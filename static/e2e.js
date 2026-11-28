@@ -2931,7 +2931,7 @@ async function x3dhRespond(x3dhHeader) {
   let dh4 = new Uint8Array(0);
   let consumedOtpkId = null;
   if (x3dhHeader.used_otpk_id != null) {
-    if (!Number.isInteger(x3dhHeader.used_otpk_id)) throw new Error('bad used_otpk_id');
+    if (!_e2eOtpkIdOk(x3dhHeader.used_otpk_id)) throw new Error('bad used_otpk_id');
     const otpkBlob = await loadSessionBlobFromCache(`__otpk__${x3dhHeader.used_otpk_id}`);  // now async
     if (!otpkBlob) {
       throw new Error('E2E_OTPK_MISSING: consumed one-time prekey blob unavailable — cannot complete X3DH (try re-establishing)');
@@ -3132,7 +3132,7 @@ async function _e2eEstablishInner(from, header, opts = {}) {
   // #1/C2: a changed identity must NOT silently re-establish. Warn and refuse; the pin
   // and the live session (if any) stay exactly as they were.
   if (trust.keyChanged) {
-    e2eShowKeyChangeWarning(from, fp, trust.firstWarning, opts.connId);
+    e2eShowKeyChangeWarning(from, fp, trust.firstWarning, opts.connId, trust.legacyDhOnly);
     return { ok: false, why: 'changed' };
   }
   if (trust.status === 'rejected') {
@@ -3164,6 +3164,11 @@ async function _e2eEstablishInner(from, header, opts = {}) {
   // the spk_id-selected SPK. opts.alt: build the session WITHOUT installing it (glare).
   const sess = await ratchetInitRecv(nk, sharedSecret, header.sender_ik, identityAD, header.ephemeral_pub, selectedSpk,
                                      { previous: _existing, theirSignPub: header.sender_sign_ik, connId:_e2eDmScope(nk)?.[1] });
+  // A signed offer proves who sent it, not that they hold the derived message keys.
+  // Keep the private one-time prekey until a ciphertext authenticates under this
+  // session and that receive is durably committed (_ratchetDecryptInner moves it
+  // to the sealed otpkRetire list in that same save; see _e2eStageOtpkRetire).
+  if (consumedOtpkId != null) sess.pendingOtpkId = consumedOtpkId;
   if (!E2E.keyReady || _e2eBootStale(gen)) return { ok:false, why:'invalid' };
   if (sharedKeyConfigured()) return { ok:false, why:'shared-key' };
   if (E2E.state?.dm?.[nk]?.on===0) return {ok:false,why:'disabled'};
@@ -3181,10 +3186,6 @@ async function _e2eEstablishInner(from, header, opts = {}) {
   if (opts.live && opts.envelope && !successor) {
     try {await _e2eShareLiveReceipt(nk,useAlt ? E2E._glareAlt?.[nk] : E2E.dmSessions[nk],opts.envelope);}
     catch (_) { /* A sibling receipt is optional to the authenticated local delivery. */ }
-  }
-  if (consumedOtpkId != null && user === _e2eUser()) {
-    _e2eWs({ type: 'e2e_delete_session', v: E2E_STORAGE_VERSION, partner: `__otpk__${consumedOtpkId}` }, () => user === _e2eUser());
-    delete E2E._sessionCache[`__otpk__${consumedOtpkId}`];
   }
   if (!E2E.keyReady || _e2eBootStale(gen)) return { ok:false, why:'invalid' };
   if (!useAlt) _e2eStateSetDm(nk, true);
@@ -3587,6 +3588,7 @@ async function _e2eRestoreSessions(gen) {
       await _withRatchetLock(nk, () => _e2eInstallStoredInner(nk, blob, null, { hint: true }));
     } else await _e2eInstallStoredSession(nk, blob);
   }
+  if (gen === undefined || !_e2eBootStale(gen)) _e2eRetryOtpkRetirements();
 }
 // r2: before sending to a DM peer this page has no session for although E2E is on for
 // it (merged in from another tab/device, or restored late): load it (throttled).
@@ -4085,6 +4087,9 @@ async function ratchetDecrypt(nick, envelope, useAlt = false, reaction = false, 
 
 async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = false, liveReceive = false, candidate = null, restartBase = null, create = false,
     historyCurrent = null, historyPast = false, historySave = null, conflictsLeft = 3} = {}) {
+  // Callers validate first; this keeps every path behind the same structural and
+  // safe-integer counter checks before any ratchet arithmetic.
+  if (!_e2eEnvelopeOk(envelope)) throw new Error('Invalid encrypted message envelope');
   // L2: null-check session BEFORE any property access
   // useAlt: decrypt with the glare-loser's responder session held aside (not installed).
   const live = restartBase?.restartPrev || candidate || (useAlt ? E2E._glareAlt?.[nick] : E2E.dmSessions[nick]);
@@ -4150,8 +4155,22 @@ async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = 
       await _e2eWriteDeviceSession(nick, activeSession);
       if (_e2eBootStale(gen) || !E2E.keyReady || E2E.dmSessions[nick] !== activeSession) throw new Error('Signal session changed');
     } else {
-      try { await saveSession(nick,session,{create,liveReceive:liveReceive && !create && !candidate && !historyCurrent}); }
+      // Only this branch durably commits the receive. History snapshots
+      // (historySave), glare alternates and restart windows keep the marker:
+      // the installed session still carries it for a later durable commit.
+      // The authenticated prekey ID moves into the sealed retirement list in the
+      // SAME save that commits this receive, so the retry state is durable before
+      // any deletion is attempted (tab close / reconnect cannot lose it).
+      const undoRetire = _e2eStageOtpkRetire(session);
+      let durable = false;
+      try {
+        await saveSession(nick,session,{create,liveReceive:liveReceive && !create && !candidate && !historyCurrent});
+        durable = true;
+      }
       catch (error) {
+        // Not committed: back to "awaiting a durable commit" on whatever this
+        // attempt installs locally.
+        undoRetire();
         const winner = E2E.dmSessions[nick];
         const unconfirmed = error instanceof E2ESessionUnconfirmed;
         const trusted = (installed=winner) => E2E.keyReady && !_e2eBootStale(gen) && E2E.dmSessions[nick] === installed &&
@@ -4198,6 +4217,9 @@ async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = 
           if (!trusted()) throw error;
         }
       }
+      // Not awaited: a slow reply must not hold the ratchet. Unconfirmed IDs stay
+      // in the sealed list and are retried after the next restore or commit.
+      if (durable) _e2eRetireOneTimePrekeys(nick,session);
     }
     _e2eMarkConsumed(skipKey);
     if (confirmed && !restartBase && !useAlt && !_e2eBootStale(gen)) {
@@ -4903,6 +4925,7 @@ async function saveSession(nick, session, opts = null) {
   // never out-rank a newer session, and an older blob is refused on load.
   const dev = _e2eDev();
   const previous = E2E.dmSessions[nick];
+  _e2eCarryOtpkRetire(previous, session);
   const { skipped, skippedMeta, recent, restartPrev, _storeRevision, ...persist } = session;
   const expect = opts?.replaceRevision ?? _storeRevision ?? previous?._storeRevision ?? '';
   const mayPersist = () => _e2eUser() === user && !E2E._serverLocked && E2E._serverLockGen === serverGeneration &&
@@ -5274,11 +5297,18 @@ async function e2eCheckTrust(nick, fingerprint, opts = null) {
   }
   const pin = existing.fingerprint;
   if (!await e2ePinMatchesIdentity(pin, dhKey, signKey)) {
+    // A pre-#11 pin covers the DH key alone. When that key is unchanged this is a
+    // format migration, not a different DH identity, and the prompt says so. Trust
+    // is unchanged: the signing key was never pinned, so it still needs the same
+    // explicit /encrypt accept as any other identity change.
+    const legacyDhOnly = await e2eLegacyDhOnlyPinMatches(pin, dhKey);
     if (E2E.trustStore[k] !== existing || existing.fingerprint !== pin) return e2eCheckTrust(nick, fingerprint, opts);
     const firstWarning = existing.pendingFingerprint !== fingerprint;
     existing.keyChanged = true;
     existing.pendingFingerprint = fingerprint;
-    return { status:'changed', keyChanged:true, firstWarning };
+    if (legacyDhOnly) _e2eLegacyPinUpgrades.set(existing, fingerprint);
+    else _e2eLegacyPinUpgrades.delete(existing);
+    return { status:'changed', keyChanged:true, firstWarning, legacyDhOnly };
   }
   if (E2E.trustStore[k] !== existing || existing.fingerprint !== pin) return e2eCheckTrust(nick, fingerprint, opts);
   // The PINNED key is presented again: any pending (unaccepted) change is moot.
@@ -5341,6 +5371,25 @@ async function e2eLegacyIdentityFingerprint(b64DhKey, b64SignKey) {
   return _e2eFingerprintHex(await crypto.subtle.digest('SHA-256', concat(dh, sign)));
 }
 function e2eIsLegacyFingerprint(fp) { return typeof fp === 'string' && /^[0-9A-F]{4}( [0-9A-F]{4}){15}$/.test(fp); }
+// Is `pin` the pre-#11 DH-only digest of exactly this (validated) DH key? Such a pin
+// says nothing about the signing key, so it never confirms an identity on its own
+// (e2ePinMatchesIdentity stays false); it only lets the prompt describe a format
+// migration instead of a different DH key.
+async function e2eLegacyDhOnlyPinMatches(pin, b64DhKey) {
+  try {
+    if (!e2eIsLegacyFingerprint(pin) || typeof b64DhKey !== 'string') return false;
+    const dh = base64ToBytes(b64DhKey);
+    if (dh.length !== 65 || dh[0] !== 4) return false;
+    await importPub(b64DhKey, 'ECDH');
+    return pin === await e2eLegacyIdentityFingerprint(b64DhKey, null);
+  } catch (_) { return false; }
+}
+// Trust entry -> the pending fingerprint whose DH key matched a DH-only pin. Memory
+// only (never synced), so it can only change how a prompt is worded.
+const _e2eLegacyPinUpgrades = new WeakMap();
+function _e2eLegacyPinUpgradePending(entry) {
+  return !!entry && !!entry.pendingFingerprint && _e2eLegacyPinUpgrades.get(entry) === entry.pendingFingerprint;
+}
 // Does `pin` confirm exactly these two identity keys? A v2 pin by its own digest; a
 // full pin from an earlier release by the earlier digest — unambiguous only because
 // both keys are validated 65-byte points first. A DH-only pin never matches: it says
@@ -5568,7 +5617,7 @@ async function e2eHandleEvent(ev) {
           keys: [bundle.identity_dh_key, bundle.identity_sign_key] });
 
         if (trust.keyChanged) {
-          e2eShowKeyChangeWarning(nick, fp, trust.firstWarning, pend.cid);
+          e2eShowKeyChangeWarning(nick, fp, trust.firstWarning, pend.cid, trust.legacyDhOnly);
           return;
         }
         // #1: first-contact identity was not confirmed out-of-band — abort with no
@@ -6908,15 +6957,111 @@ function _e2eShowDecrypted(connId, peer, from, text, note, history) {
   } catch (e) { console.warn('[E2E] could not show a held message:', e && e.message); return; }
   _e2eSys(peer, `🔐 ${from}: ${a.text}`);   // no app.js (test harness)
 }
+// A ratchet counter that stays exact through n+1 arithmetic: a non-negative safe
+// integer strictly below MAX_SAFE_INTEGER (strings, fractions and other types fail).
+function _e2eCounterOk(n) {
+  return Number.isSafeInteger(n) && n >= 0 && n < Number.MAX_SAFE_INTEGER;
+}
+// A one-time prekey ID names a reserved storage slot (`__otpk__<id>`).
+function _e2eOtpkIdOk(id) {
+  return Number.isSafeInteger(id) && id >= 0;
+}
 // A structurally valid DM envelope (anything else is dropped at once, without any
-// lookup or wait — codex-p3 MED e2e.js:2485).
+// lookup or wait — codex-p3 MED e2e.js:2485). Compact {h:{d,p,n},c} and legacy
+// {header:{dh,pn,n},ciphertext} take the same ratchet-key and counter checks.
 function _e2eEnvelopeOk(env) {
   if (!env || typeof env !== 'object' || Array.isArray(env)) return false;
-  const c = env.c || env.ciphertext;
+  const c = env.h ? env.c : env.ciphertext;
   if (typeof c !== 'string' || c.length < 24 || c.length > 8192) return false;
-  if (env.h) return typeof env.h === 'object' && typeof env.h.d === 'string' && env.h.d.length >= 40 && env.h.d.length <= 200
-                    && Number.isInteger(env.h.n) && env.h.n >= 0 && Number.isInteger(env.h.p) && env.h.p >= 0;
-  return !!(env.header && typeof env.header === 'object' && typeof env.header.dh === 'string');
+  const h = env.h || env.header;
+  if (!h || typeof h !== 'object' || Array.isArray(h)) return false;
+  const dh = env.h ? h.d : h.dh, pn = env.h ? h.p : h.pn;
+  return typeof dh === 'string' && dh.length >= 40 && dh.length <= 200 && _e2eCounterOk(h.n) && _e2eCounterOk(pn);
+}
+
+// ── One-time prekey retirement ─────────────────────────────────────────────
+// Two sealed session fields (unknown to older releases, which keep them as-is):
+//  - pendingOtpkId: the prekey this session consumed. Its offer is signed, but no
+//    ciphertext has authenticated under the session yet, so nothing is deleted.
+//  - otpkRetire: prekey IDs whose authenticating receive is durably committed. An
+//    entry leaves the in-memory session only after the server CONFIRMED the delete
+//    (a missing slot counts as deleted, so a retry is idempotent); the stored copy
+//    drops it with the next save. Reload, reconnect and sibling devices retry it.
+// Bounded so a session blob cannot grow without limit.
+const E2E_OTPK_RETIRE_MAX = 16;
+function _e2eOtpkRetireList(session) {
+  const raw = session && Array.isArray(session.otpkRetire) ? session.otpkRetire.slice(0,E2E_OTPK_RETIRE_MAX * 4) : [];
+  const out = [];
+  for (const id of raw) if (_e2eOtpkIdOk(id) && !out.includes(id)) out.push(id);
+  return out.slice(-E2E_OTPK_RETIRE_MAX);
+}
+function _e2eSetOtpkRetire(session, list) {
+  if (list.length) session.otpkRetire = list.slice(-E2E_OTPK_RETIRE_MAX);
+  else delete session.otpkRetire;
+}
+// Before the save that durably commits an authenticated receive: move the pending
+// ID into the retirement list. Returns an undo for a save that did not commit.
+function _e2eStageOtpkRetire(session) {
+  const had = { pending:Object.hasOwn(session,'pendingOtpkId'), retire:Object.hasOwn(session,'otpkRetire') };
+  const prior = { pending:session.pendingOtpkId, retire:session.otpkRetire };
+  const list = _e2eOtpkRetireList(session);
+  if (_e2eOtpkIdOk(prior.pending) && !list.includes(prior.pending)) list.push(prior.pending);
+  delete session.pendingOtpkId;
+  _e2eSetOtpkRetire(session,list);
+  return () => {
+    if (had.pending) session.pendingOtpkId = prior.pending; else delete session.pendingOtpkId;
+    if (had.retire) session.otpkRetire = prior.retire; else delete session.otpkRetire;
+  };
+}
+// A replacement session inherits the unconfirmed retirements of the one it
+// replaces (they name this user's own prekey slots, whoever the peer is).
+function _e2eCarryOtpkRetire(previous, session) {
+  if (!previous || previous === session || !session || typeof session !== 'object') return;
+  const carried = _e2eOtpkRetireList(previous);
+  if (!carried.length) return;
+  const list = _e2eOtpkRetireList(session);
+  for (const id of carried) if (!list.includes(id)) list.push(id);
+  _e2eSetOtpkRetire(session,list);
+}
+// Drop a confirmed-deleted ID from this conversation's in-memory sessions.
+function _e2eForgetOtpkRetire(nick, session, id) {
+  for (const s of new Set([session, E2E.dmSessions?.[nick], E2E._glareAlt?.[nick]])) {
+    if (!s || typeof s !== 'object' || !Object.hasOwn(s,'otpkRetire')) continue;
+    _e2eSetOtpkRetire(s,_e2eOtpkRetireList(s).filter(x => x !== id));
+  }
+}
+// Confirmed, idempotent deletion of every due prekey of `session`. One request per
+// prekey at a time (concurrent callers share it). Never throws.
+E2E._otpkRetiring = new Map();
+function _e2eRetireOneTimePrekeys(nick, session) {
+  const ids = _e2eOtpkRetireList(session);
+  if (!ids.length || !E2E.keyReady) return Promise.resolve();
+  const gen = E2E._lockGen, user = _e2eUser(), identity = E2E.identityKeys;
+  const current = () => E2E.keyReady && !_e2eBootStale(gen) && _e2eUser() === user && E2E.identityKeys === identity;
+  const inflight = E2E._otpkRetiring instanceof Map ? E2E._otpkRetiring : (E2E._otpkRetiring = new Map());
+  return Promise.all(ids.map((id) => {
+    const key = `${user}\n${id}`;
+    let job = inflight.get(key);
+    if (!job) {
+      const slot = `__otpk__${id}`;
+      job = (async () => {
+        let confirmed = false;
+        try { confirmed = await _e2eDeleteSlot({ type:'e2e_delete_session', partner:slot },current); } catch (_) {}
+        if (!confirmed || !current()) return false;
+        delete E2E._sessionCache[slot];
+        return true;
+      })().finally(() => { if (inflight.get(key) === job) inflight.delete(key); });
+      inflight.set(key,job);
+    }
+    return job.then((ok) => { if (ok && current()) _e2eForgetOtpkRetire(nick,session,id); });
+  })).then(() => {}, () => {});
+}
+// After a restore (page load, or the re-sync that follows a reconnect): retry the
+// retirements that installed sessions still carry.
+function _e2eRetryOtpkRetirements() {
+  for (const [nick,session] of Object.entries(E2E.dmSessions || {})) {
+    if (session && !session._unusable && _e2eOtpkRetireList(session).length) _e2eRetireOneTimePrekeys(nick,session);
+  }
 }
 
 function e2eLiveResumeCheck(from,cid) {
@@ -8477,7 +8622,9 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       const t = E2E.trustStore[k];
       if (!t || !t.pendingFingerprint) { e2eSysMsg(target,`No pending key change for ${nick}`); return; }
       const prior = t.fingerprint, approved = t.pendingFingerprint;
-      const ok = typeof confirm === 'function' && confirm(
+      const ok = typeof confirm === 'function' && confirm(_e2eLegacyPinUpgradePending(t) ?
+        `🔐 Upgrade the saved identity pin for ${nick}?\n\nSaved DH-only pin (older release):\n${t.fingerprint}\n\nFull fingerprint (both identity keys):\n${t.pendingFingerprint}\n\n` +
+        `Their DH key matches the saved pin, but the signing key was never confirmed. Only accept after confirming the full fingerprint with ${nick} over a trusted channel.` :
         `⚠️ Accept a NEW identity key for ${nick}?\n\nPinned (old) fingerprint:\n${t.fingerprint}\n\nNEW fingerprint:\n${t.pendingFingerprint}\n\n` +
         `Only accept after confirming the NEW fingerprint with ${nick} over a trusted channel. If you did not expect ${nick} to change keys, this may be an attack.`);
       if (!ok) { e2eSysMsg(target,'Key change NOT accepted — messages under the new key stay blocked'); return; }
@@ -8724,10 +8871,13 @@ function updateE2EIndicator(target) {
   try { if (typeof renderSidebar === 'function') renderSidebar(); } catch (_) {}
 }
 
-function e2eShowKeyChangeWarning(nick, fp, first = true, cid) {
+function e2eShowKeyChangeWarning(nick, fp, first = true, cid, legacyDhOnly = false) {
   const k = _e2eDmKey(nick, cid);
   const t = E2E.trustStore[k];
   const pinned = t ? t.fingerprint : '(none)';
+  // Same gate as a key change (nothing is trusted until /encrypt accept); only the
+  // wording differs when a pre-#11 DH-only pin still matches the presented DH key.
+  const upgrade = !!legacyDhOnly && _e2eLegacyPinUpgradePending(t) && t.pendingFingerprint === fp;
   // r3 (agy-flash P3 HIGH, same class): the warning is the app's NON-blocking in-app
   // alert, and a peer cycling keys can't stack them: no new one while that peer's alert
   // is still on screen, at most 5 per peer per 10 minutes (the system line below is
@@ -8738,7 +8888,12 @@ function e2eShowKeyChangeWarning(nick, fp, first = true, cid) {
   const log = (E2E._kcLog[k] || []).filter((t) => now - t < 10 * 60 * 1000);
   if (first && !E2E._kcOpen[k] && log.length < 5) {
     log.push(now); E2E._kcLog[k] = log;
-    const msg = `⚠️ KEY CHANGE WARNING\n\nSomeone using the nick ${nick} presented a DIFFERENT identity key.\nThis may indicate a MITM attack or key regeneration.\n\nPinned (trusted) fingerprint:\n${pinned}\n\nNew fingerprint:\n${fp}\n\nThe new key is NOT used. Verify with ${nick} out-of-band, then /encrypt accept ${nick} — or /encrypt reject ${nick}.`;
+    const msg = upgrade ?
+      `🔐 IDENTITY PIN UPGRADE NEEDED\n\nYour saved pin for ${nick} comes from an older CryptIRC release and covers only their DH identity key. ` +
+      `That DH key is unchanged, but their signing key was never pinned, so it still needs your confirmation.\n\n` +
+      `Saved DH-only pin:\n${pinned}\n\nFull fingerprint (both identity keys):\n${fp}\n\n` +
+      `The new pin is NOT used yet. Compare the full fingerprint with ${nick} out-of-band, then /encrypt accept ${nick} — or /encrypt reject ${nick}.` :
+      `⚠️ KEY CHANGE WARNING\n\nSomeone using the nick ${nick} presented a DIFFERENT identity key.\nThis may indicate a MITM attack or key regeneration.\n\nPinned (trusted) fingerprint:\n${pinned}\n\nNew fingerprint:\n${fp}\n\nThe new key is NOT used. Verify with ${nick} out-of-band, then /encrypt accept ${nick} — or /encrypt reject ${nick}.`;
     try {
       if (typeof customAlert === 'function') {
         E2E._kcOpen[k] = true;
@@ -8746,7 +8901,9 @@ function e2eShowKeyChangeWarning(nick, fp, first = true, cid) {
       } else if (typeof alert === 'function') alert(msg);   // no app.js (test harness)
     } catch (_) { delete E2E._kcOpen[k]; }
   }
-  _e2eSys(nick, `⚠️ KEY CHANGED for ${nick} — new key ${fp} NOT accepted. Verify, then /encrypt accept ${nick} (or /encrypt reject ${nick})`, cid);
+  _e2eSys(nick, upgrade ?
+    `🔐 Identity pin upgrade for ${nick}: the saved DH-only pin from an older release matches, but the signing key is unconfirmed. Full fingerprint ${fp} NOT accepted yet. Verify, then /encrypt accept ${nick} (or /encrypt reject ${nick})` :
+    `⚠️ KEY CHANGED for ${nick} — new key ${fp} NOT accepted. Verify, then /encrypt accept ${nick} (or /encrypt reject ${nick})`, cid);
   updateE2EIndicator(nick);
 }
 

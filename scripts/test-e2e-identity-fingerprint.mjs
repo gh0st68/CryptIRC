@@ -50,9 +50,9 @@ const ctx = {
 vm.createContext(ctx);
 const names = ['base64ToBytes', 'bytesToBase64', 'concat', 'importPub', 'computeFingerprint',
   'computeIdentityFingerprint', 'e2eLegacyIdentityFingerprint', 'e2eValidIdentityKeys', 'e2eIsLegacyFingerprint',
-  'e2ePinMatchesIdentity', 'e2eCheckTrust', '_e2eSessFpKey', '_e2eSessFpCached', '_e2eSessFp', '_e2eSessPinIs',
+  'e2ePinMatchesIdentity', 'e2eLegacyDhOnlyPinMatches', 'e2eCheckTrust', '_e2eSessFpKey', '_e2eSessFpCached', '_e2eSessFp', '_e2eSessPinIs',
   '_e2eSessPinMismatch', '_e2eFingerprintHex', 'safetyPhrase', 'safetyPhraseV2', 'bytesToMnemonic'];
-const consts = ['E2E_FP_V2_DOMAIN', 'E2E_FP_V2_PREFIX', 'E2E_PHRASE_V2_DOMAIN'];
+const consts = ['E2E_FP_V2_DOMAIN', 'E2E_FP_V2_PREFIX', 'E2E_PHRASE_V2_DOMAIN', '_e2eLegacyPinUpgrades'];
 const missing = [];
 for (const c of consts) { try { vm.runInContext(extractConst(c), ctx); } catch (e) { missing.push(c); } }
 for (const n of names) { try { vm.runInContext(extract(n), ctx); } catch (e) { missing.push(n); } }
@@ -156,6 +156,7 @@ await check('an existing full pin keeps matching the same keys without a silent 
   assert.deepEqual(ctx.stateWrites, []);
   const swapped = await trust('alice', {dh: A.dh, sign: B.sign});
   assert.equal(swapped.status, 'changed');
+  assert.equal(swapped.legacyDhOnly, false);
   assert.equal(ctx.E2E.trustStore.alice.fingerprint, legacyFull(A));
   assert.equal(ctx.E2E.trustStore.alice.pendingFingerprint, v2({dh: A.dh, sign: B.sign}));
 });
@@ -164,8 +165,10 @@ await check('a DH-only pin asks before a signing key is trusted', async () => {
   resetTrust({alice: legacyDh(A)});
   const r = await trust('alice', A);
   assert.equal(r.status, 'changed');
+  assert.equal(r.legacyDhOnly, true);
   assert.equal(ctx.E2E.trustStore.alice.fingerprint, legacyDh(A));
   assert.equal(ctx.E2E.trustStore.alice.pendingFingerprint, v2(A));
+  assert.equal((await trust('alice', B)).legacyDhOnly, false);
 });
 
 await check('a v2 pin trusts exactly its keys', async () => {
@@ -188,11 +191,14 @@ await check('sessions are compared with the pin in either format, never by the D
   assert.equal(call('_e2eSessPinIs', sess(B), v2(B)), undefined, 'not computed yet');
 });
 
-await check('no other code path computes a DH-only fingerprint', async () => {
+await check('only explicit retirement and migration wording compute a DH-only fingerprint', async () => {
   assert.doesNotMatch(SRC, /computeIdentityFingerprint\([^)]*,\s*null\)/);
   assert.doesNotMatch(SRC, /'dh\|'/);
   const legacyDhUses = SRC.match(/e2eLegacyIdentityFingerprint\([^)]*,\s*null\)/g) || [];
-  assert.equal(legacyDhUses.length, 1, 'only /encrypt accept retires sessions under a DH-only pin');
+  assert.deepEqual(legacyDhUses.sort(), [
+    'e2eLegacyIdentityFingerprint(b64DhKey, null)',
+    'e2eLegacyIdentityFingerprint(session.theirIdentityPub,null)',
+  ]);
 });
 
 await check('the safety phrase covers both identity keys of both sides, in either order', async () => {

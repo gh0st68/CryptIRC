@@ -261,6 +261,12 @@ yourdomain.com {
         -Server
     }
 
+    # Guest Chat: keep guest WebSocket and attachment paths (attachment links are
+    # capabilities) out of the access log. Caddy 2.8+: log_skip; Caddy 2.7: write
+    # skip_log; older Caddy can't exclude paths, so remove the log block there.
+    @guest_paths path /guest/*
+    log_skip @guest_paths
+
     log {
         output file /var/log/caddy/cryptirc.log {
             roll_size 10mb
@@ -425,6 +431,8 @@ server {
     }
 }
 ```
+
+If you enable Guest Chat behind nginx, also keep `/guest/` requests out of the access log (see the `access_log off;` example under "Reverse-proxy logs" below, with the prefix `/guest/`). The installers' Caddy site does this for you on Caddy 2.7+ and keeps no access log on older Caddy.
 
 Already running nginx for CryptIRC with the default access log? Add the `log_format` and the two `access_log` lines above, `sudo nginx -t && sudo systemctl reload nginx`, and delete or restrict the old log files that hold full URLs (reset links expire after an hour). nginx's **error** log can still name a request line when CryptIRC itself is down (`upstream … request: "GET …"`), so keep that log root-only too.
 

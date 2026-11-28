@@ -1650,6 +1650,20 @@ except Exception:
 CADDY_MODE="$(caddy_main_mode)"
 CADDY_CLIENT='{remote_host}'
 _cv="$(caddy version 2>/dev/null | grep -oE '^v?[0-9]+\.[0-9]+' | head -1 || true)"; _cv="${_cv#v}"
+# Guest Chat privacy: guest paths (attachment links are capabilities) are kept out of
+# the access log. The directive is `log_skip` on Caddy 2.8+ and `skip_log` on 2.7; an
+# older or unknown Caddy gets no site access log rather than a directive it can't load.
+CADDY_GUEST_SKIP=none
+if [[ "$_cv" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+    if (( BASH_REMATCH[1] > 2 || ( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 8 ) )); then
+        CADDY_GUEST_SKIP=log_skip
+    elif (( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] == 7 )); then
+        CADDY_GUEST_SKIP=skip_log
+    fi
+fi
+if [[ "$CADDY_GUEST_SKIP" == none ]]; then
+    echo -e "  ${DIM}(Caddy ${_cv:-version unknown} can't exclude Guest Chat paths from an access log, so CryptIRC's site keeps none. Caddy 2.7+ keeps one without guest paths.)${NC}"
+fi
 if [[ "$_cv" =~ ^([0-9]+)\.([0-9]+)$ ]] && (( BASH_REMATCH[1] > 2 || ( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 7 ) )); then
     CADDY_CLIENT='{client_ip}'
     # (A main Caddyfile this run regenerates has no servers options: nothing to check.)
@@ -1684,6 +1698,15 @@ CADDY
         X-Robots-Tag "noindex, nofollow"
         -Server
     }
+CADDY
+    if [[ "$CADDY_GUEST_SKIP" != log_skip && "$CADDY_GUEST_SKIP" != skip_log ]]; then
+        echo '    # No access log: this Caddy cannot keep Guest Chat paths out of it.'
+        return 0
+    fi
+    echo '    # Guest Chat: guest WebSocket and attachment paths never reach the access log.'
+    echo '    @guest_paths path /guest/*'
+    echo "    $CADDY_GUEST_SKIP @guest_paths"
+    cat <<'CADDY'
     log {
         output file /var/log/caddy/cryptirc.log {
             roll_size 10mb

@@ -18,6 +18,8 @@ node --check static/page-controls.js
 cargo test --locked
 node scripts/test-interactions.mjs
 node scripts/test-layout.mjs
+node scripts/test-e2e-identity-fingerprint.mjs
+node scripts/test-e2e-otpk-retire.mjs
 ```
 
 Run focused suites under [scripts/](../scripts/) when their feature changes. If a check fails, compare against the base revision under the same conditions and note whether the failure predates the candidate.

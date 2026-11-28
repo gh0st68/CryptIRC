@@ -1225,6 +1225,7 @@ function enableGuestEntry() {
     const proto=location.protocol==='https:'?'wss':'ws';
     const ws=new WebSocket(`${proto}://${location.host}/cryptirc/guest/ws`);
     socket=ws;
+    let filePrefix=guestFilePrefix();
     get('connect').disabled=get('nick').disabled=get('channel').disabled=true;
     status('Connecting to IRC…');
     ws.addEventListener('open',()=>{if(socket===ws)ws.send(JSON.stringify({type:'connect',nick,channel}));});
@@ -1239,8 +1240,11 @@ function enableGuestEntry() {
         get('conversation').hidden=false;
         get('input').disabled=get('send').disabled=false;
         get('upload').hidden=!msg.uploads;
+        filePrefix=guestFilePrefix(msg.file_prefix);
         status(`Connected to ${msg.channel} as ${msg.nick}.`);
         get('input').focus();
+      }else if(msg.type==='nick'&&joined&&typeof msg.nick==='string'){
+        status(`The IRC server changed your nickname to ${msg.nick}.`);
       }else if(msg.type==='notice'&&joined){
         status(msg.message);
         if(msg.uploads===false)get('upload').hidden=true;
@@ -1249,7 +1253,6 @@ function enableGuestEntry() {
         const follows=log.scrollHeight-log.scrollTop-log.clientHeight<40;
         const row=document.createElement('div');
         row.textContent=msg.type==='queued'?'You (delivery unconfirmed): ':`${msg.from}: `;
-        const filePrefix=location.origin+'/cryptirc/guest/files/';
         const fileId=msg.text.startsWith(filePrefix)?msg.text.slice(filePrefix.length):'';
         if(/^[0-9a-f-]{36}$/.test(fileId)){
           const link=document.createElement('a');
@@ -1282,6 +1285,18 @@ function enableGuestEntry() {
     const name=file.name.replace(/[^a-zA-Z0-9._ -]/g,'_').replace(/^\.+/,'').slice(0,80)||'attachment';
     socket.send(new Blob([name+'\n',file]));
   });
+}
+
+// Guest attachment links live on this origin unless the server names a separate
+// download origin; only a plain http(s) URL ending in /guest/files/ is accepted.
+function guestFilePrefix(value){
+  const fallback=location.origin+'/cryptirc/guest/files/';
+  if(typeof value!=='string'||value.length>300)return fallback;
+  try{
+    const url=new URL(value);
+    if(!/^https?:$/.test(url.protocol)||url.username||url.password||url.search||url.hash||!url.pathname.endsWith('/guest/files/')||url.href!==value)return fallback;
+    return value;
+  }catch(_){return fallback;}
 }
 
 async function checkAuth() {

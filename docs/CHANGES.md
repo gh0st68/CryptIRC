@@ -1,5 +1,12 @@
 # CryptIRC changelog
 
+## v0.5.30 (November 2026)
+
+- Add shared pacing, fair admission limits and privacy-preserving counters for Guest Chat. Track server-assigned nicknames and allow an isolated HTTPS attachment host.
+- Keep guest paths out of the supplied reverse-proxy access-log configurations and reject ambiguous visitor-address headers.
+- Clear stale network opt-outs when rotating legacy shared keys. Validate encrypted wire framing at the send guard and bound the wait for the IRC connection lock.
+- Retire private one-time prekeys after an authenticated receive is saved, retrying after reconnect until confirmed. Distinguish older fingerprint upgrades from identity changes without accepting keys automatically.
+
 ## v0.5.29 (November 2026)
 
 - Add optional accountless Guest Chat on one administrator-configured IRC network. Guest sessions end when the app closes, an administrator disables access, or the guest or upstream connection times out.

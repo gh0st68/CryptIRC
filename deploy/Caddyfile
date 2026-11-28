@@ -75,20 +75,28 @@ cryptirc.yourdomain.com {
     #     match path /auth/login /auth/register
     # }
 
-    # Access log — useful for debugging, comment out for privacy
-    log {
-        output file /var/log/caddy/cryptirc.log {
-            roll_size 10mb
-            roll_keep 5
-        }
-        # Keep one-time secrets out of the log: email-verify / password-reset tokens and
-        # paste passwords travel in the query string (and the Referer would repeat them).
-        format filter {
-            request>uri query {
-                replace token REDACTED
-                replace password REDACTED
-            }
-            request>headers>Referer delete
-        }
-    }
+    # Access log: off by default, so this file loads on every Caddy version and
+    # Guest Chat paths (attachment links are capabilities) are never stored next to
+    # client IPs. To enable it for debugging, uncomment the block below AND the guest
+    # exclusion that matches `caddy version`:
+    #   Caddy 2.8+: log_skip @guest_paths      Caddy 2.7: skip_log @guest_paths
+    #   Older Caddy cannot exclude paths: leave the access log off there.
+    # Under a base path, match e.g. /cryptirc/guest/* instead.
+    # @guest_paths path /guest/*
+    # log_skip @guest_paths
+    # log {
+    #     output file /var/log/caddy/cryptirc.log {
+    #         roll_size 10mb
+    #         roll_keep 5
+    #     }
+    #     # Keep one-time secrets out of the log: email-verify / password-reset tokens and
+    #     # paste passwords travel in the query string (and the Referer would repeat them).
+    #     format filter {
+    #         request>uri query {
+    #             replace token REDACTED
+    #             replace password REDACTED
+    #         }
+    #         request>headers>Referer delete
+    #     }
+    # }
 }

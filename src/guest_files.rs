@@ -233,6 +233,10 @@ pub(crate) async fn download(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
+    // With an isolated download origin, files are never served from the app origin.
+    if !download_host_ok(state.guest.files_host(), &headers) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let ip = crate::client_ip(&headers);
     let (name, bytes) =
         match state
@@ -252,10 +256,23 @@ pub(crate) async fn download(
             ),
             (header::CACHE_CONTROL, "private, no-store".into()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            // Even if a browser rendered the bytes, they get an opaque origin and no
+            // subresources: the security middleware adds a second, sandboxing CSP.
+            (header::HeaderName::from_static(crate::DOWNLOAD_SANDBOX_MARKER), "1".into()),
+            (header::HeaderName::from_static("cross-origin-resource-policy"), "same-origin".into()),
         ],
         bytes,
     )
         .into_response()
+}
+
+/// The request's Host must name the isolated download origin when one is configured.
+fn download_host_ok(isolated: Option<&str>, headers: &HeaderMap) -> bool {
+    let Some(expected) = isolated else { return true };
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|host| host.eq_ignore_ascii_case(expected))
 }
 
 #[cfg(test)]
@@ -308,6 +325,17 @@ mod tests {
         }
         assert_eq!(files.download(id, true, "peer"), Err(StatusCode::NOT_FOUND));
     }
+    #[test]
+    fn isolated_downloads_require_the_files_host() {
+        let mut headers = HeaderMap::new();
+        assert!(download_host_ok(None, &headers), "no isolation: unchanged");
+        assert!(!download_host_ok(Some("files.example.net"), &headers));
+        headers.insert(header::HOST, "chat.example.net".parse().unwrap());
+        assert!(!download_host_ok(Some("files.example.net"), &headers));
+        headers.insert(header::HOST, "Files.Example.net".parse().unwrap());
+        assert!(download_host_ok(Some("files.example.net"), &headers));
+    }
+
     #[test]
     fn closing_a_guest_purges_only_that_sessions_uploads() {
         let files = Files::new(true, true);

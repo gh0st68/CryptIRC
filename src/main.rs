@@ -37,6 +37,7 @@ mod keepnick;
 mod email;
 mod guest;
 mod guest_files;
+mod guest_limits;
 mod ipc_client;
 mod irc;
 mod lastfm;
@@ -1258,10 +1259,7 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
     let h = response.headers_mut();
     // `serve_paste_app` marks its response so it may be framed by the same-origin
     // paste page; the marker is private and removed here before the response leaves.
-    let is_app_frame = h.remove(HeaderName::from_static(PASTE_APP_FRAME_MARKER)).is_some();
-    let is_sandbox_doc = h.remove(HeaderName::from_static(PASTE_SANDBOX_DOC_MARKER)).is_some();
-    apply_security_headers(h, is_app_frame, page_scripts.as_ref());
-    if is_sandbox_doc && !is_app_frame { apply_sandbox_doc_csp(h); }
+    apply_marked_security_headers(h, page_scripts.as_ref());
     h.insert(HeaderName::from_static("x-content-type-options"),   HeaderValue::from_static("nosniff"));
     h.insert(HeaderName::from_static("referrer-policy"),          HeaderValue::from_static("no-referrer"));
     h.insert(HeaderName::from_static("permissions-policy"),       HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
@@ -1279,6 +1277,18 @@ async fn security_headers_mw(req: Request<Body>, next: Next) -> Response {
                  HeaderValue::from_static("max-age=63072000; includeSubDomains; preload"));
     }
     response
+}
+
+/// Consume the private route markers and apply the matching framing/CSP policy.
+fn apply_marked_security_headers(h: &mut HeaderMap, nonce: Option<&PageScriptNonce>) {
+    let is_app_frame = h.remove(HeaderName::from_static(PASTE_APP_FRAME_MARKER)).is_some();
+    let is_sandbox_doc = h.remove(HeaderName::from_static(PASTE_SANDBOX_DOC_MARKER)).is_some();
+    let is_download = h.remove(HeaderName::from_static(DOWNLOAD_SANDBOX_MARKER)).is_some();
+    apply_security_headers(h, is_app_frame, nonce);
+    if is_sandbox_doc && !is_app_frame { apply_sandbox_doc_csp(h); }
+    if is_download && !is_app_frame {
+        h.append(HeaderName::from_static("content-security-policy"), HeaderValue::from_static(DOWNLOAD_SANDBOX_CSP));
+    }
 }
 
 /// Apply the framing/CSP headers for a response. `is_app_frame` selects the
@@ -1361,6 +1371,22 @@ mod security_headers_tests {
     }
 
     #[test]
+    fn untrusted_downloads_get_a_second_sandboxing_policy_and_no_marker() {
+        let mut h = HeaderMap::new();
+        h.insert(HeaderName::from_static(DOWNLOAD_SANDBOX_MARKER), HeaderValue::from_static("1"));
+        apply_marked_security_headers(&mut h, None);
+        assert!(h.get(DOWNLOAD_SANDBOX_MARKER).is_none());
+        let policies: Vec<_> = h.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap().to_owned()).collect();
+        assert_eq!(policies.len(), 2, "{policies:?}");
+        assert!(policies[0].contains("frame-ancestors 'none'"));
+        assert_eq!(policies[1], DOWNLOAD_SANDBOX_CSP);
+        assert_eq!(h.get("x-frame-options").unwrap(), "DENY");
+        let mut plain = HeaderMap::new();
+        apply_marked_security_headers(&mut plain, None);
+        assert_eq!(plain.get_all("content-security-policy").iter().count(), 1);
+    }
+
+    #[test]
     fn normal_responses_keep_deny_policy() {
         let mut h = HeaderMap::new();
         apply_security_headers(&mut h, false, None);
@@ -1414,6 +1440,7 @@ async fn main() -> Result<()> {
     // email link concatenation can't produce a double slash (`https://host//paste/…`)
     // when a self-hoster sets CRYPTIRC_BASE_URL with a trailing "/".
     let base_url    = std::env::var("CRYPTIRC_BASE_URL").unwrap_or_else(|_| "http://localhost:9000".into()).trim_end_matches('/').to_string();
+    let guest_app_base = base_url.clone();
     let from_email  = std::env::var("CRYPTIRC_FROM_EMAIL").unwrap_or_else(|_| "noreply@cryptirc.local".into());
     // Load admin settings from disk (persisted), fall back to env vars
     let admin_settings_path = std::path::PathBuf::from(&data_dir).join("admin_settings.json");
@@ -1602,7 +1629,7 @@ async fn main() -> Result<()> {
             let chat_off = guest::Service::disabled_at_boot(&data_dir, false);
             let uploads_off = guest::Service::disabled_at_boot(&data_dir, true);
             let preset = admin_settings_val.as_ref().and_then(|v| v.get("guest_irc_server")).and_then(|v| v.as_str());
-            let guest = guest::Service::from_env(saved_chat && !chat_off, saved_uploads && !uploads_off, preset);
+            let guest = guest::Service::from_env(saved_chat && !chat_off, saved_uploads && !uploads_off, preset, &guest_app_base);
             guest.chat_unsaved.store(saved_chat && chat_off, Ordering::Release);
             guest.uploads_unsaved.store(saved_uploads && uploads_off, Ordering::Release);
             guest
@@ -2369,6 +2396,69 @@ fn guest_webirc_ip(peer: std::net::IpAddr, headers: &HeaderMap, cfg: &ClientIpCo
     if is_trusted_proxy(ip, cfg) || ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST { None } else { Some(ip) }
 }
 
+/// Guest admission refuses a request whose forwarded client address is ambiguous:
+/// several X-Real-IP values, an unparseable value in the configured header, or (in
+/// auto mode) X-Real-IP and X-Forwarded-For naming different clients. A shipped proxy
+/// overwrites these headers, so this only fires behind a misconfigured custom proxy
+/// or when a client's own header was passed through. Forwarding headers from an
+/// untrusted peer are ignored anyway, so they are never ambiguous.
+fn guest_forwarding_ambiguous(peer: std::net::IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> bool {
+    if cfg.header == RealIpHeader::Off || !is_trusted_proxy(peer, cfg) { return false; }
+    let real = headers.get_all("x-real-ip").iter().collect::<Vec<_>>();
+    if real.len() > 1 { return true; }
+    let unparseable = |v: &HeaderValue| v.to_str().ok().and_then(parse_forwarded_ip).is_none();
+    match cfg.header {
+        RealIpHeader::XRealIp => real.first().is_some_and(|v| unparseable(v)),
+        // Walk from the nearest hop like resolve_client_key: an unparseable entry
+        // before the first untrusted address leaves the client unknown. Entries a
+        // client wrote further left are ignored there and here.
+        RealIpHeader::XForwardedFor => {
+            let joined = headers.get_all("x-forwarded-for").iter()
+                .map(|v| v.to_str().unwrap_or("\u{0}")).collect::<Vec<_>>().join(",");
+            for entry in joined.rsplit(',') {
+                match parse_forwarded_ip(entry) {
+                    None => return !joined.is_empty(),
+                    Some(ip) if !is_trusted_proxy(ip, cfg) => return false,
+                    Some(_) => {}
+                }
+            }
+            false
+        }
+        RealIpHeader::Auto => resolve_client_key(Some(peer), headers, cfg).as_deref() == Some(AMBIGUOUS_FWD_KEY)
+            || real.first().is_some_and(|v| unparseable(v)),
+        RealIpHeader::Off => false,
+    }
+}
+
+#[test]
+fn guest_forwarding_ambiguity_is_refused_only_for_conflicting_trusted_headers() {
+    let proxy: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let direct: std::net::IpAddr = "198.51.100.9".parse().unwrap();
+    let headers = |pairs: &[(&'static str, &'static str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs { h.append(*k, HeaderValue::from_static(v)); }
+        h
+    };
+    let auto = parse_client_ip_config("", "");
+    let xrip = parse_client_ip_config("", "x-real-ip");
+    let xff = parse_client_ip_config("", "x-forwarded-for");
+    // Normal use: the shipped proxies set both headers to the same client.
+    let same = headers(&[("x-real-ip", "192.0.2.5"), ("x-forwarded-for", "192.0.2.5")]);
+    for cfg in [&auto, &xrip, &xff] { assert!(!guest_forwarding_ambiguous(proxy, &same, cfg)); }
+    // No headers at all: the visitor shares the restrictive unresolved bucket instead.
+    assert!(!guest_forwarding_ambiguous(proxy, &HeaderMap::new(), &auto));
+    // Conflicting values from a trusted proxy.
+    assert!(guest_forwarding_ambiguous(proxy, &headers(&[("x-real-ip", "192.0.2.5"), ("x-forwarded-for", "203.0.113.7")]), &auto));
+    assert!(guest_forwarding_ambiguous(proxy, &headers(&[("x-real-ip", "192.0.2.5"), ("x-real-ip", "192.0.2.6")]), &xrip));
+    assert!(guest_forwarding_ambiguous(proxy, &headers(&[("x-real-ip", "unknown")]), &xrip));
+    assert!(guest_forwarding_ambiguous(proxy, &headers(&[("x-forwarded-for", "192.0.2.5, garbage")]), &xff));
+    // Junk a client wrote left of the address the proxy appended is ignored.
+    assert!(!guest_forwarding_ambiguous(proxy, &headers(&[("x-forwarded-for", "garbage, 192.0.2.5")]), &xff));
+    // An untrusted peer's headers are ignored, never ambiguous.
+    assert!(!guest_forwarding_ambiguous(direct, &headers(&[("x-real-ip", "192.0.2.5"), ("x-real-ip", "192.0.2.6")]), &xrip));
+    assert!(!guest_forwarding_ambiguous(proxy, &headers(&[("x-real-ip", "a"), ("x-real-ip", "b")]), &parse_client_ip_config("", "off")));
+}
+
 #[test]
 fn guest_webirc_never_accepts_forwarding_from_an_untrusted_peer() {
     let mut headers = HeaderMap::new();
@@ -2931,6 +3021,9 @@ async fn admin_settings(state: &AppState) -> serde_json::Value {
         "guest_uploads_enabled": state.guest.files.preferred(),
         "guest_chat_unsaved": state.guest.chat_unsaved.load(Ordering::Acquire),
         "guest_uploads_unsaved": state.guest.uploads_unsaved.load(Ordering::Acquire),
+        // Slot use, refusals by reason and pacing limits. Counts only: no address,
+        // nickname or channel.
+        "guest_status": state.guest.status(),
         "max_upload_mb": upload_mb,
         "email_required": *state.email_required.read().await,
         "captcha_enabled": *state.captcha_enabled.read().await,
@@ -4367,6 +4460,10 @@ const PASTE_APP_FRAME_MARKER: &str = "x-cryptirc-app-frame";
 /// removed by `security_headers_mw`) asking for `PASTE_SANDBOX_DOC_CSP` on top of
 /// the normal global policy.
 const PASTE_SANDBOX_DOC_MARKER: &str = "x-cryptirc-sandbox-doc";
+/// Private marker for a download of untrusted bytes (guest attachments): the
+/// middleware removes it and appends DOWNLOAD_SANDBOX_CSP as a second policy.
+pub(crate) const DOWNLOAD_SANDBOX_MARKER: &str = "x-cryptirc-download-sandbox";
+const DOWNLOAD_SANDBOX_CSP: &str = "sandbox; default-src 'none'";
 /// Extra CSP for a rendered Markdown paste. Sent as a SECOND CSP header (browsers
 /// enforce both), so the global policy still applies; this adds a `sandbox` with no
 /// `allow-scripts` and no `allow-same-origin`: the page gets an opaque origin, so
@@ -6676,10 +6773,99 @@ fn e2e_text_is_cleartext(text: &str) -> bool {
     true
 }
 
-/// E2E wire a browser sends to a protected conversation: shared-key ciphertext and
-/// Signal messages / X3DH setup (whose IRC handoff holds the identity permit).
+/// Text in the reserved E2E wire namespace (shared-key ciphertext, Signal messages,
+/// X3DH setup), by prefix. Used only where a broader match is the safer direction:
+/// refusing such lines from MCP and keeping avatar tags off them. Skipping the
+/// protected-target check needs `e2e_wire_structure_ok` as well.
 fn e2e_wire_text(text: &str) -> bool {
     text.starts_with("sd8~") || text.starts_with("[e2edm") || text.starts_with("[e2ex3dh]")
+}
+
+/// Upper bound of one E2E wire text (the browser's own decode limit).
+const E2E_WIRE_MAX: usize = 8192;
+
+/// Standard, padded base64 (what the browser's `btoa` emits), decoded within the
+/// wire bound.
+fn e2e_wire_b64(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || text.len() > E2E_WIRE_MAX || text.len() % 4 != 0 { return None; }
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text).ok()
+}
+
+/// A JSON object carried as base64 after a wire prefix.
+fn e2e_wire_json(text: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_slice(&e2e_wire_b64(text)?).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// A ratchet counter the browser accepts: a non-negative integer below 2^53 - 1.
+fn e2e_wire_counter(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(serde_json::Value::as_u64).is_some_and(|n| n < (1u64 << 53) - 1)
+}
+
+/// A base64 string field whose decoded length is within `min..=max` bytes.
+fn e2e_wire_bytes(value: Option<&serde_json::Value>, min: usize, max: usize) -> bool {
+    value.and_then(serde_json::Value::as_str).and_then(e2e_wire_b64).is_some_and(|b| (min..=max).contains(&b.len()))
+}
+
+/// A Signal DH ratchet envelope: compact `{h:{d,p,n},c}` or legacy
+/// `{header:{dh,pn,n},ciphertext}` (the browser's `_e2eEnvelopeOk`).
+fn e2e_signal_envelope_ok(env: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let (header, ciphertext, dh, pn) = match env.get("h") {
+        Some(h) => (h, env.get("c"), "d", "p"),
+        None => match env.get("header") { Some(h) => (h, env.get("ciphertext"), "dh", "pn"), None => return false },
+    };
+    let Some(header) = header.as_object() else { return false };
+    let ciphertext_ok = ciphertext.and_then(serde_json::Value::as_str)
+        .is_some_and(|c| (24..=E2E_WIRE_MAX).contains(&c.len()) && e2e_wire_b64(c).is_some());
+    let dh_ok = header.get(dh).and_then(serde_json::Value::as_str).is_some_and(|d| (40..=200).contains(&d.len()));
+    ciphertext_ok && dh_ok && e2e_wire_counter(header.get("n")) && e2e_wire_counter(header.get(pn))
+        && env.get("x3dh_header").is_none_or(serde_json::Value::is_object)
+}
+
+/// A single-line X3DH offer: a JSON object naming the sender identity and ephemeral key.
+fn e2e_x3dh_offer_ok(hdr: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["sender_ik", "ephemeral_pub"].iter().all(|k| hdr.get(*k).and_then(serde_json::Value::as_str).is_some_and(|v| !v.is_empty()))
+}
+
+/// One fragment of a fragmented X3DH offer: `[e2ex3dh]~<id>~<i>~<n>~<base64>` with
+/// a 4–12 character `[a-z0-9]` id, 1 <= i <= n <= 8 and at most 600 base64 characters
+/// (the browser's `_e2eHdrFragment`).
+fn e2e_x3dh_fragment_ok(rest: &str) -> bool {
+    let mut parts = rest.splitn(4, '~');
+    let (Some(id), Some(i), Some(n), Some(data)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+    let digit = |s: &str| (s.len() == 1).then(|| s.as_bytes()[0]).filter(|b| (b'1'..=b'8').contains(b));
+    (4..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && digit(i).zip(digit(n)).is_some_and(|(i, n)| i <= n)
+        && (1..=600).contains(&data.len()) && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// E2E wire a browser sends to a protected conversation, validated by structure:
+/// shared-key ciphertext (`sd8~`), a Signal message (`[e2edm2]`) or X3DH setup
+/// (`[e2ex3dh]`, single line or one fragment). Only these lines skip the
+/// protected-target check; anything else that merely starts with a wire prefix is
+/// treated as ordinary text and checked like it. Signal setup lines additionally
+/// hold the identity permit at their IRC handoff.
+fn e2e_wire_structure_ok(text: &str) -> bool {
+    if text.len() > E2E_WIRE_MAX { return false; }
+    if let Some(rest) = text.strip_prefix("sd8~") {
+        let Some(env) = e2e_wire_json(rest) else { return false };
+        let version_ok = match env.get("v") {
+            None => true,
+            Some(v) => v.as_u64() == Some(2) && e2e_wire_counter(env.get("t"))
+                && env.get("a").is_none_or(|a| a.as_u64() == Some(1)),
+        };
+        return version_ok && e2e_wire_bytes(env.get("n"), 12, 12) && e2e_wire_bytes(env.get("c"), 16, E2E_WIRE_MAX);
+    }
+    if let Some(rest) = text.strip_prefix("[e2edm2]") {
+        return e2e_wire_json(rest).is_some_and(|env| e2e_signal_envelope_ok(&env));
+    }
+    if let Some(rest) = text.strip_prefix("[e2ex3dh]") {
+        if let Some(fragment) = rest.strip_prefix('~') { return e2e_x3dh_fragment_ok(fragment); }
+        return rest.len() <= 4096 && e2e_wire_json(rest).is_some_and(|hdr| e2e_x3dh_offer_ok(&hdr));
+    }
+    false
 }
 
 /// A payload-free CTCP discovery request (/version, /time, /ping, /ctcp nick
@@ -6705,7 +6891,7 @@ fn e2e_ctcp_discovery_request(text: &str) -> bool {
 fn e2e_guarded_targets(raw: &str, strict: bool) -> Option<String> {
     let (verb, targets, text) = e2e_chat_line(raw)?;
     let allowed = verb != "TAGMSG" && !strict
-        && (text.is_empty() || e2e_wire_text(&text) || (verb == "PRIVMSG" && e2e_ctcp_discovery_request(&text)));
+        && (text.is_empty() || e2e_wire_structure_ok(&text) || (verb == "PRIVMSG" && e2e_ctcp_discovery_request(&text)));
     (!allowed).then_some(targets)
 }
 
@@ -6737,6 +6923,25 @@ fn strip_client_tags(raw: &str) -> String {
     let (tags, rest) = (&tagged[..i], tagged[i..].trim_start_matches(' '));
     let kept: Vec<&str> = tags.split(';').filter(|tag| !tag.is_empty() && !tag.starts_with('+')).collect();
     if kept.is_empty() { rest.to_string() } else { format!("@{} {rest}", kept.join(";")) }
+}
+
+/// May an opt-in avatar announce tag ride on this outgoing PRIVMSG / NOTICE text?
+/// Never on anything in the E2E wire namespace (matched by prefix, the broader and
+/// safer test): the tag is cleartext metadata beside the ciphertext.
+fn avatar_tag_allowed_on(text: &str) -> bool {
+    !e2e_wire_text(text) && !text.starts_with("e2r1:") && !text.starts_with("e2r1p:")
+}
+
+/// Longest wait for a connection's lock while an account-wide send permit is held.
+const IRC_HANDOFF_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lock a connection for an IRC handoff. With `bounded` (an account-wide send permit
+/// is held) the wait ends after `IRC_HANDOFF_LOCK_WAIT` with None: nothing was handed
+/// to IRC, and the caller releases its permit. Cancelling here is safe because no
+/// line has been written yet.
+async fn lock_for_irc_handoff<T>(conn: &tokio::sync::Mutex<T>, bounded: bool) -> Option<tokio::sync::MutexGuard<'_, T>> {
+    if !bounded { return Some(conn.lock().await); }
+    tokio::time::timeout(IRC_HANDOFF_LOCK_WAIT, conn.lock()).await.ok()
 }
 
 /// Why an ordinary send was refused before its IRC handoff.
@@ -6872,15 +7077,37 @@ async fn disable_scoped_psk(store: &e2e::E2EStore, username: &str, channel: &str
     Ok(())
 }
 
-/// Drop a scoped shared key's network opt-out in every spelling: after the key is
-/// stored again (so the opt-out cannot outlive the key it replaced), and before a
-/// scoped key is removed outright (so the legacy key protects that network again).
-/// Reads the strict inventory and reports any failure: Ok only when no opt-out of this
-/// key is left. The caller holds the slot write permit.
+/// The network opt-out markers that a store or removal of `channel` must reset.
+///
+/// A marker `~off:@<network>:<name>` only ever disables the legacy (unscoped) key of
+/// `<name>` on `<network>`. So:
+/// - a scoped key `@<network>:<name>` resets that network's marker;
+/// - a legacy key `<name>` resets the markers of every network, so an opt-out made
+///   for one key generation cannot silently carry over to a key that is deleted
+///   and added again (or rotated in place).
+///
+/// Names are compared with the IRC casefold the send guards use (`e2e_fold_all`), so
+/// no spelling of the channel keeps a stale opt-out. Disabling still matches
+/// narrowly (`match_e2e_target`), which can only leave more keys protecting.
+fn psk_off_markers_to_reset<'a>(slots: &'a [String], channel: &str) -> Vec<&'a String> {
+    let target = scoped_psk_name(channel);
+    let channel_fold = e2e_fold_all(target.map_or(channel, |(_, name)| name));
+    slots.iter().filter(|slot| {
+        let Some((scope, name)) = slot.strip_prefix(PSK_OFF_PREFIX).and_then(scoped_psk_name) else { return false };
+        target.is_none_or(|(want, _)| want.eq_ignore_ascii_case(scope)) && e2e_fold_all(name) == channel_fold
+    }).collect()
+}
+
+/// Reset the network opt-outs tied to a shared key (see `psk_off_markers_to_reset`):
+/// after the key is stored again (so an opt-out cannot outlive the key generation it
+/// was made for), and before a key is removed outright (a scoped key's legacy key
+/// protects that network again; a legacy key leaves no opt-out for a later re-add).
+/// Reads the strict inventory and reports any failure: Ok only when no such opt-out
+/// is left. The caller holds the slot write permit.
 async fn clear_scoped_psk_off(store: &e2e::E2EStore, username: &str, channel: &str) -> anyhow::Result<()> {
-    if scoped_psk_name(channel).is_none() { return Ok(()); }
-    let marker = format!("{PSK_OFF_PREFIX}{channel}").to_lowercase();
-    for slot in store.protected_channel_names(username).await?.iter().filter(|slot| slot.to_lowercase() == marker) {
+    if channel.starts_with(PSK_OFF_PREFIX) || channel.is_empty() { return Ok(()); }
+    let slots = store.protected_channel_names(username).await?;
+    for slot in psk_off_markers_to_reset(&slots, channel) {
         store.delete_channel_key(username, slot).await?;
     }
     Ok(())
@@ -7545,8 +7772,11 @@ async fn handle_command(
                 // A previously committed message can wait in a paced browser
                 // queue across an identity reset. Serialize its actual IRC
                 // handoff with rotation, including when the socket stayed up.
+                // Only structurally valid Signal wire takes the identity permit (which
+                // replaces the protected-target check); a line that merely starts with
+                // a Signal prefix is checked as ordinary text below.
                 let signal_wire = out.params.get(1).filter(|text| !report_command_errors && matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE")
-                    && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]")));
+                    && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]")) && e2e_wire_structure_ok(text));
                 let identity_permit = if let Some(wire) = signal_wire {
                     let Ok(permit) = state.e2e_store.signal_delivery_permit(username, e2e_identity_revision.as_deref(), outdated_browser).await else {
                         // Setup fragments have no chat rows. Report the refusal
@@ -7580,9 +7810,27 @@ async fn handle_command(
                     }
                 };
                 let is_tagmsg = out.verb == "TAGMSG";
+                // An account-wide permit (identity, approved plaintext or the ordinary
+                // protection check) orders this send against protection changes. Hold it
+                // only for a bounded wait on this connection: a stalled network must not
+                // hold up the account's other sends or key changes. Timing out hands
+                // nothing to IRC, so the protection ordering is unchanged.
+                let bounded = identity_permit.is_some() || plain_permit.is_some() || ordinary_permit.is_some();
+                let handoff_timed_out = || {
+                    if is_tagmsg { return; }
+                    if report_command_errors {
+                        send_self(ServerEvent::Error { message: "The IRC connection is busy. The message was not sent.".into() });
+                    } else if let [target, text, ..] = out.params.as_slice() {
+                        send_self(ServerEvent::IrcDeliveryWarning { conn_id: conn_id.clone(), target: target.to_string(),
+                            unsent_wire: text.starts_with("[e2edm2]").then(|| text.to_string()),
+                            text: "The IRC connection is busy. The message was not sent; try again.".into() });
+                    } else {
+                        send_self(ServerEvent::Error { message: "The IRC connection is busy. The command was not sent.".into() });
+                    }
+                };
                 // Silently drop TAGMSG for connections that don't support message-tags
                 if is_tagmsg {
-                    let c = conn.lock().await;
+                    let Some(c) = lock_for_irc_handoff(&conn, bounded).await else { return };
                     if !c.message_tags { return; }
                     drop(c);
                 }
@@ -7591,7 +7839,11 @@ async fn handle_command(
                 // never log message bodies — log only verb+target+byte-count. Use a
                 // char-safe truncation so a multibyte byte at the boundary can't panic.
                 info!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
-                let mut c = conn.lock().await;
+                let Some(mut c) = lock_for_irc_handoff(&conn, bounded).await else {
+                    warn!("[{}] send not handed off: connection busy past {:?}", conn_id, IRC_HANDOFF_LOCK_WAIT);
+                    handoff_timed_out();
+                    return;
+                };
                 let nick = c.nick.clone();
                 // Our own user@host, learned from the self-JOIN prefix / CHGHOST. Used to
                 // build the owner's full mask for the bot-trigger hook below. It can be
@@ -7614,7 +7866,9 @@ async fn handle_command(
                 if (out.verb == "PRIVMSG" || out.verb == "NOTICE") && out.params.len() >= 2 && c.message_tags && c.avx.tags_allowed() {
                     let text = &out.params[1];
                     let plain_ctcp = text.starts_with('\u{1}') && !text.starts_with("\u{1}ACTION ");
-                    if !plain_ctcp {
+                    // Never on protected wire: an avatar URL beside shared-key or Signal
+                    // ciphertext would be cleartext metadata of the encrypted conversation.
+                    if !plain_ctcp && avatar_tag_allowed_on(text) {
                         if let Some(url) = avatar::remote::share_url(&state, username) {
                             // Account status from disk (codex astra L remote.rs:1056), only when due.
                             if state.avatar_remote.announce_due(&conn_id, &out.params[0], &url) && avatar::remote::owner_active(&state.auth, username).await {
@@ -8523,9 +8777,9 @@ async fn handle_command(
             // non-canonical names are rejected as an Err below.
             match state.e2e_store.store_channel_key(username, &channel, &blob).await {
                 Ok(_)  => {
-                    // The key is saved (and protects its network regardless of an opt-out),
-                    // so other devices still load it. A stale opt-out left behind would let
-                    // a later removal of this key skip the legacy key: report it, never
+                    // The key is saved, so other devices still load it. A stale opt-out left
+                    // behind would leave a re-added legacy key off on that network, or let a
+                    // later removal of a scoped key skip the legacy key: report it, never
                     // treat it as cleared. The next store or removal retries it.
                     if let Err(error) = clear_scoped_psk_off(&state.e2e_store, username, &channel).await {
                         warn!("[E2E] could not clear a shared-key network opt-out for '{}': {}", username, error);
@@ -8558,8 +8812,9 @@ async fn handle_command(
                     }
                 } else { false }
             } else {
-                // Removing a scoped key outright: clear any stale opt-out of it first, so the
-                // legacy key protects that network again. If that fails nothing is removed.
+                // Removing a key outright: clear its opt-outs first. For a scoped key the
+                // legacy key protects that network again; for a legacy key no opt-out is
+                // left to disable a later re-added key. If that fails nothing is removed.
                 clear_scoped_psk_off(&state.e2e_store, username, &channel).await.is_ok()
                     && state.e2e_store.delete_channel_key(username, &channel).await.is_ok()
             };
@@ -12168,10 +12423,28 @@ mod e2e_send_policy_tests {
         }
     }
 
+    fn guard_fixture_wire(prefix: &str, envelope: serde_json::Value) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        format!("{prefix}{}", STANDARD.encode(serde_json::to_vec(&envelope).unwrap()))
+    }
+
+    fn guard_fixture_shared_key_wire() -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        guard_fixture_wire("sd8~", serde_json::json!({
+            "v": 2, "t": 1700000000000u64,
+            "n": STANDARD.encode([0u8; 12]), "c": STANDARD.encode([0u8; 24])
+        }))
+    }
+
     #[test]
     fn browser_guard_keeps_encrypted_flows_discovery_and_non_chat_commands() {
-        // Encrypted and authenticated E2E wire from the browser.
-        for wire in ["sd8~eyJ2IjoxfQ==", "[e2edm2]eyJ9", "[e2ex3dh]~abcd~1~2~AAAA"] {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        // Model the browser's wire structures. This tests framing, not authentication.
+        let signal = guard_fixture_wire("[e2edm2]", serde_json::json!({
+            "h": {"d": STANDARD.encode([0u8; 33]), "p": 0, "n": 0},
+            "c": STANDARD.encode([0u8; 24])
+        }));
+        for wire in [guard_fixture_shared_key_wire(), signal, "[e2ex3dh]~abcd~1~2~AAAA".into()] {
             assert_eq!(guarded(&format!("PRIVMSG bob :{wire}"), false), None);
             assert_eq!(guarded(&format!("PRIVMSG bob :{wire}"), true).as_deref(), Some("bob"));
         }
@@ -12198,8 +12471,9 @@ mod e2e_send_policy_tests {
             assert_eq!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, false, false).await.err(),
                 Some(OrdinarySendRefusal::Protected("#enc".into())), "{raw}");
         }
+        let protected_wire = format!("PRIVMSG #enc :{}", guard_fixture_shared_key_wire());
         for raw in ["@+typing=active TAGMSG #open", "PRIVMSG #open :\u{1}FOO x\u{1}", "PRIVMSG #open :hello",
-                    "PRIVMSG #enc :sd8~eyJ2IjoxfQ==", "PRIVMSG #enc :\u{1}VERSION\u{1}"] {
+                    protected_wire.as_str(), "PRIVMSG #enc :\u{1}VERSION\u{1}"] {
             assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, false, false).await.is_ok(), "{raw}");
         }
         // MCP keeps its stricter policy on the same protected names.
@@ -12493,5 +12767,126 @@ mod e2e_send_policy_tests {
         std::fs::write(&invalid, "test").unwrap();
         assert!(clear_scoped_psk_off(&store, "alice", &scoped(NET_A, "#test")).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Defensive invariants: opt-out reset, counter limits, bounded handoff ──
+
+    #[test]
+    fn opt_out_reset_selects_markers_by_scope_and_irc_casefold() {
+        let up_a = NET_A.to_ascii_uppercase();
+        let slots: Vec<String> = [
+            format!("{PSK_OFF_PREFIX}{}", scoped(NET_A, "#chan")),
+            format!("{PSK_OFF_PREFIX}{}", scoped(&up_a, "#CHAN")),
+            format!("{PSK_OFF_PREFIX}{}", scoped(NET_B, "#Chan")),
+            format!("{PSK_OFF_PREFIX}{}", scoped(NET_A, "#chan[1]")),   // folds to #chan{1}
+            format!("{PSK_OFF_PREFIX}{}", scoped(NET_A, "#other")),
+            format!("{PSK_OFF_PREFIX}@not-a-network:#chan"),
+            "#chan".into(), scoped(NET_A, "#chan"),                      // keys, not markers
+        ].into_iter().collect();
+        let reset = |channel: &str| -> Vec<usize> {
+            psk_off_markers_to_reset(&slots, channel).into_iter()
+                .map(|hit| slots.iter().position(|s| std::ptr::eq(s, hit)).unwrap()).collect()
+        };
+        // A legacy key resets its opt-outs on every network, in every spelling.
+        assert_eq!(reset("#chan"), [0, 1, 2]);
+        assert_eq!(reset("#CHAN"), [0, 1, 2]);
+        assert_eq!(reset("#Chan{1}"), [3], "IRC casefold: [ ] equal {{ }}");
+        // A scoped key resets only its own network (network ID compared case-insensitively).
+        assert_eq!(reset(&scoped(NET_A, "#Chan")), [0, 1]);
+        assert_eq!(reset(&scoped(&up_a, "#chan")), [0, 1]);
+        assert_eq!(reset(&scoped(NET_B, "#chan")), [2]);
+        // Unrelated names, keys themselves and malformed markers are never selected.
+        assert!(reset("#nope").is_empty());
+        assert!(reset(&scoped(NET_B, "#other")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn re_adding_a_legacy_key_resets_opt_outs_on_every_network() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        store.store_channel_key("alice", "#test", "e2e3.legacy").await.unwrap();
+        for net in [NET_A, NET_B] {
+            store.store_channel_key("alice", &scoped(net, "#test"), "e2e3.scoped").await.unwrap();
+            disable_scoped_psk(&store, "alice", &scoped(net, "#test")).await.unwrap();
+        }
+        assert!(!protects(&store, NET_A, "#test").await && !protects(&store, NET_B, "#test").await);
+        // The legacy key is removed and added again under another spelling.
+        clear_scoped_psk_off(&store, "alice", "#TEST").await.unwrap();
+        store.delete_channel_key("alice", "#test").await.unwrap();
+        store.store_channel_key("alice", "#Test", "e2e3.rotated").await.unwrap();
+        clear_scoped_psk_off(&store, "alice", "#Test").await.unwrap();
+        let (_, disabled) = split_psk_slots(store.list_channel_keys("alice").await);
+        assert!(disabled.is_empty(), "{disabled:?}");
+        for net in [NET_A, NET_B] { assert!(protects(&store, net, "#test").await); }
+        // Repeating the reset is a no-op, and a marker-named or empty channel changes nothing.
+        clear_scoped_psk_off(&store, "alice", "#test").await.unwrap();
+        clear_scoped_psk_off(&store, "alice", "").await.unwrap();
+        clear_scoped_psk_off(&store, "alice", &format!("{PSK_OFF_PREFIX}{}", scoped(NET_A, "#test"))).await.unwrap();
+        let (channels, _) = split_psk_slots(store.list_channel_keys("alice").await);
+        assert!(!channels.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_counters_are_finite_safe_integers() {
+        let limit = (1u64 << 53) - 1;   // Number.MAX_SAFE_INTEGER
+        for ok in [serde_json::json!(0), serde_json::json!(1), serde_json::json!(limit - 1)] {
+            assert!(e2e_wire_counter(Some(&ok)), "{ok}");
+        }
+        for bad in [serde_json::json!(limit), serde_json::json!(limit + 1), serde_json::json!(u64::MAX),
+                    serde_json::json!(-1), serde_json::json!(1.5), serde_json::json!("1"), serde_json::Value::Null] {
+            assert!(!e2e_wire_counter(Some(&bad)), "{bad}");
+        }
+        assert!(!e2e_wire_counter(None));
+    }
+
+    #[test]
+    fn envelope_structure_applies_counter_limits_to_both_formats() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let limit = (1u64 << 53) - 1;
+        let d = STANDARD.encode([4u8; 65]);
+        let c = STANDARD.encode([0u8; 24]);
+        let compact = |n: serde_json::Value, p: serde_json::Value|
+            guard_fixture_wire("[e2edm2]", serde_json::json!({"h": {"d": d, "p": p, "n": n}, "c": c}));
+        let legacy = |n: serde_json::Value, p: serde_json::Value|
+            guard_fixture_wire("[e2edm2]", serde_json::json!({"header": {"dh": d, "pn": p, "n": n}, "ciphertext": c}));
+        for make in [&compact as &dyn Fn(_, _) -> String, &legacy] {
+            assert!(e2e_wire_structure_ok(&make(0.into(), 0.into())));
+            assert!(e2e_wire_structure_ok(&make((limit - 1).into(), 3.into())));
+            for (n, p) in [(limit.into(), 0.into()), (0.into(), limit.into()), ((-1).into(), 0.into()),
+                           (serde_json::json!(0.5), 0.into()), (serde_json::json!("0"), 0.into())] {
+                assert!(!e2e_wire_structure_ok(&make(n, p)));
+            }
+        }
+        assert!(e2e_wire_structure_ok(&guard_fixture_shared_key_wire()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_lock_wait_is_bounded_only_under_an_account_permit() {
+        let conn = Arc::new(tokio::sync::Mutex::new(0u32));
+        // Uncontended: both modes lock at once.
+        for bounded in [false, true] { assert!(lock_for_irc_handoff(&conn, bounded).await.is_some()); }
+        // Contended past the bound: the bounded wait gives up after IRC_HANDOFF_LOCK_WAIT.
+        let held = conn.clone().lock_owned().await;
+        let start = tokio::time::Instant::now();
+        assert!(lock_for_irc_handoff(&conn, true).await.is_none());
+        assert_eq!(start.elapsed(), IRC_HANDOFF_LOCK_WAIT);
+        // Released within the bound: the bounded wait succeeds.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(IRC_HANDOFF_LOCK_WAIT / 2).await;
+            drop(held);
+        });
+        assert!(lock_for_irc_handoff(&conn, true).await.is_some());
+        release.await.unwrap();
+        // Unbounded (no account permit held): waits as long as the holder needs.
+        let held = conn.clone().lock_owned().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(IRC_HANDOFF_LOCK_WAIT * 4).await;
+            drop(held);
+        });
+        let start = tokio::time::Instant::now();
+        assert!(lock_for_irc_handoff(&conn, false).await.is_some());
+        assert!(start.elapsed() >= IRC_HANDOFF_LOCK_WAIT * 4);
+        release.await.unwrap();
     }
 }
