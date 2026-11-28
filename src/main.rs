@@ -35,6 +35,8 @@ mod e2e_bridge;
 mod reactions;
 mod keepnick;
 mod email;
+mod guest;
+mod guest_files;
 mod ipc_client;
 mod irc;
 mod lastfm;
@@ -116,6 +118,7 @@ pub struct AppState {
     /// Live signup captchas: id -> (answer, expires_at unix secs). One-time use, short TTL.
     pub captchas:            Arc<DashMap<String, (i64, i64)>>,
     pub admin_settings_lock: Arc<tokio::sync::Mutex<()>>,
+    guest: Arc<guest::Service>,
     pub base_path:           String,
     pub static_index:        Arc<String>,
     pub static_manifest:     Arc<String>,
@@ -1591,6 +1594,19 @@ async fn main() -> Result<()> {
         lastfm_api_key:    Arc::new(tokio::sync::RwLock::new(lastfm_api_key)),
         captchas:          Arc::new(DashMap::new()),
         admin_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
+        guest: Arc::new({
+            let saved_chat = admin_settings_val.as_ref().and_then(|v| v.get("guest_chat_enabled"))
+                .and_then(|v| v.as_bool()).unwrap_or(false);
+            let saved_uploads = admin_settings_val.as_ref().and_then(|v| v.get("guest_uploads_enabled"))
+                .and_then(|v| v.as_bool()).unwrap_or(false);
+            let chat_off = guest::Service::disabled_at_boot(&data_dir, false);
+            let uploads_off = guest::Service::disabled_at_boot(&data_dir, true);
+            let preset = admin_settings_val.as_ref().and_then(|v| v.get("guest_irc_server")).and_then(|v| v.as_str());
+            let guest = guest::Service::from_env(saved_chat && !chat_off, saved_uploads && !uploads_off, preset);
+            guest.chat_unsaved.store(saved_chat && chat_off, Ordering::Release);
+            guest.uploads_unsaved.store(saved_uploads && uploads_off, Ordering::Release);
+            guest
+        }),
         base_path: bp_trimmed.to_string(),
         static_index, static_manifest, static_sw, static_app_js,
         // #33: bound outbound link-preview fetch concurrency + per-user rate.
@@ -1732,6 +1748,15 @@ async fn main() -> Result<()> {
         .saturating_mul(1024 * 1024)
         .saturating_add(1024 * 1024);
 
+    let guest = Arc::downgrade(&state.guest);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            timer.tick().await;
+            let Some(service) = guest.upgrade() else { break; };
+            service.files.expire();
+        }
+    });
     let inner = Router::new()
         .route("/",                      get(serve_index))
         .route("/Sortable.min.js",       get(serve_sortable_js))
@@ -1831,6 +1856,8 @@ async fn main() -> Result<()> {
         .route("/push/test",             post(route_push_test))
         // E2E public key bundle (unauthenticated — public keys are public)
         .route("/e2e/bundle/:username",  get(route_e2e_get_bundle))
+        .route("/guest/ws",              get(guest::upgrade))
+        .route("/guest/files/:id",       get(guest_files::download))
         .route("/ws",                    get(ws_handler));
 
     let bp = &state.base_path;
@@ -2303,6 +2330,56 @@ fn parse_forwarded_ip(s: &str) -> Option<std::net::IpAddr> {
         .map(canonical_ip)
 }
 
+/// Resolve the full address for WEBIRC, not the rate-limit bucket. Auto/header-only
+/// fallback is deliberately not allowed when vouching for a visitor to another server.
+fn guest_webirc_ip(peer: std::net::IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> Option<std::net::IpAddr> {
+    let peer = canonical_ip(peer);
+    if !matches!(cfg.header, RealIpHeader::XRealIp | RealIpHeader::XForwardedFor) { return None; }
+    let ip = if !is_trusted_proxy(peer, cfg) {
+        peer
+    } else {
+        match cfg.header {
+            RealIpHeader::XRealIp => {
+                let all = headers.get_all("x-real-ip");
+                let mut values = all.iter();
+                let value = values.next()?.to_str().ok()?;
+                if values.next().is_some() { return None; }
+                let ip = parse_forwarded_ip(value)?;
+                if is_trusted_proxy(ip, cfg) { return None; }
+                ip
+            }
+            RealIpHeader::XForwardedFor => {
+                let all = headers.get_all("x-forwarded-for");
+                let values = all.iter().collect::<Vec<_>>();
+                let mut found = None;
+                'hops: for value in values.into_iter().rev() {
+                    for part in value.to_str().ok()?.rsplit(',') {
+                        let ip = parse_forwarded_ip(part)?;
+                        if !is_trusted_proxy(ip, cfg) {
+                            found = Some(ip);
+                            break 'hops;
+                        }
+                    }
+                }
+                found?
+            }
+            RealIpHeader::Auto | RealIpHeader::Off => return None,
+        }
+    };
+    if is_trusted_proxy(ip, cfg) || ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST { None } else { Some(ip) }
+}
+
+#[test]
+fn guest_webirc_never_accepts_forwarding_from_an_untrusted_peer() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", HeaderValue::from_static("192.0.2.125"));
+    let cfg = parse_client_ip_config("", "x-real-ip");
+    let actual = "198.51.100.210".parse().unwrap();
+    assert_eq!(guest_webirc_ip(actual, &headers, &cfg), Some(actual));
+    headers.append("x-real-ip", HeaderValue::from_static("192.0.2.126"));
+    assert_eq!(guest_webirc_ip("127.0.0.1".parse().unwrap(), &headers, &cfg), None);
+}
+
 /// #4: the rate-limit bucket for an address. IPv4 is keyed per address (unchanged);
 /// IPv6 per /64 — one host/LAN normally owns a whole /64, so per-address keys let a
 /// single machine rotate through 2^64 fresh buckets and bypass every per-IP limiter.
@@ -2696,6 +2773,9 @@ async fn route_auth_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "registration_open": open,
         "requires_code": has_code,
+        "guest_chat_enabled": state.guest.active(),
+        "guest_webirc_enabled": state.guest.webirc_enabled(),
+        "guest_uploads_enabled": state.guest.files.active(),
         "email_required": *state.email_required.read().await,
         "captcha_enabled": *state.captcha_enabled.read().await,
     }))
@@ -2845,6 +2925,12 @@ async fn admin_settings(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "registration_open": open,
         "registration_code_set": code_set,
+        "guest_chat_enabled": state.guest.active(),
+        "guest_chat_available": state.guest.available(),
+        "guest_irc_server": state.guest.preset(),
+        "guest_uploads_enabled": state.guest.files.preferred(),
+        "guest_chat_unsaved": state.guest.chat_unsaved.load(Ordering::Acquire),
+        "guest_uploads_unsaved": state.guest.uploads_unsaved.load(Ordering::Acquire),
         "max_upload_mb": upload_mb,
         "email_required": *state.email_required.read().await,
         "captcha_enabled": *state.captcha_enabled.read().await,
@@ -2865,6 +2951,9 @@ async fn admin_settings(state: &AppState) -> serde_json::Value {
 #[derive(Deserialize)]
 struct AdminSettings {
     registration_open: Option<bool>,
+    guest_chat_enabled: Option<bool>,
+    guest_uploads_enabled: Option<bool>,
+    guest_irc_server: Option<String>,
     registration_code: Option<String>,
     new_registration_code: Option<String>,
     #[serde(default)]
@@ -2970,6 +3059,49 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
         (code, false) => code,
     };
     let _guard = state.admin_settings_lock.lock().await;
+    let disabling_guest = body.guest_chat_enabled == Some(false);
+    let disabling_uploads = body.guest_uploads_enabled == Some(false);
+    let preset_change = if let Some(preset) = body.guest_irc_server.as_deref() {
+        if body.guest_chat_enabled.is_some() || body.guest_uploads_enabled.is_some() {
+            return (StatusCode::BAD_REQUEST, Json(Msg { message: "Save the server and the Guest Chat switches separately.".into() })).into_response();
+        }
+        match state.guest.preset_change(preset) {
+            Ok(target) => Some(target),
+            Err((status, message)) => return (status, Json(Msg { message: message.into() })).into_response(),
+        }
+    } else { None };
+    if (body.guest_chat_enabled == Some(true) || body.guest_uploads_enabled == Some(true)) && !state.guest.available() {
+        return (StatusCode::CONFLICT, Json(Msg { message: "Choose a Guest Chat server first.".into() })).into_response();
+    }
+    if disabling_guest {
+        state.guest.chat_unsaved.store(true, Ordering::Release);
+        state.guest.set(false);
+    }
+    if disabling_uploads {
+        state.guest.uploads_unsaved.store(true, Ordering::Release);
+        state.guest.files.set_uploads(false);
+    }
+    let persist_guest = |uploads, disabled| tokio::task::block_in_place(||
+        guest::Service::persist_disable(&state.data_dir, uploads, disabled));
+    let write_guard = |uploads| match persist_guest(uploads, true) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("Cannot persist guest disable marker (uploads={uploads}): {e}");
+            false
+        }
+    };
+    let chat_protected = !disabling_guest || write_guard(false);
+    let uploads_protected = !disabling_uploads || write_guard(true);
+    let guests_drained = !disabling_guest || state.guest.disable_and_drain().await;
+    let save_error = || (StatusCode::INTERNAL_SERVER_ERROR, Json(Msg {
+        message: if (disabling_guest || disabling_uploads) && !(chat_protected && uploads_protected) {
+            "Requested guest features are off now, but the setting and restart protection were not saved. Repair storage or unset CRYPTIRC_GUEST_IRC_ADDR before restarting."
+        } else if disabling_guest {
+            "Guest Chat is off now and protected across restart, but the admin setting was not saved. Retry when storage is repaired."
+        } else if disabling_uploads {
+            "Guest uploads are off now and protected across restart, but the admin setting was not saved. Retry when storage is repaired."
+        } else { "Failed to save settings." }.into(),
+    })).into_response();
     // #5: remember whether THIS save explicitly set the registration fields. Only then
     // (or if the file already holds them) are they persisted — a GIF / Last.fm save must
     // not freeze the env-derived CRYPTIRC_REGISTRATION / CRYPTIRC_REG_CODE into the file.
@@ -3018,20 +3150,39 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     let path = std::path::PathBuf::from(&state.data_dir).join("admin_settings.json");
     let mut existing: serde_json::Value = match tokio::fs::read_to_string(&path).await {
         Ok(json) => match serde_json::from_str(&json) {
-            Ok(v) => v,
+            Ok(serde_json::Value::Object(v)) => serde_json::Value::Object(v),
+            Ok(_) => { tracing::error!("admin_settings.json is not an object; refusing to overwrite"); return save_error(); },
             // #17: file present but UNPARSEABLE — refuse to overwrite. Vivifying an
             // empty object here would drop registration_open/captcha/etc. and silently
             // re-open registration on next boot, defeating the fail-CLOSED boot logic.
             Err(e) => {
                 drop(_guard);
                 tracing::error!("admin_settings.json present but unparseable; refusing to overwrite: {}", e);
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(Msg { message: "Failed to save settings.".into() })).into_response();
+                return save_error();
             }
         },
-        Err(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => {
+            tracing::error!("cannot read admin_settings.json: {}", e);
+            return save_error();
+        }
     };
     if set_reg_open || existing.get("registration_open").is_some() {
         existing["registration_open"] = serde_json::json!(*state.registration_open.read().await);
+    }
+    if let Some(enabled) = body.guest_chat_enabled {
+        existing["guest_chat_enabled"] = serde_json::json!(enabled);
+        if enabled && state.guest.operator_locked {
+            // Removing an operator override must never activate a dusty GUI preset.
+            existing["guest_irc_server"] = serde_json::json!("none");
+        }
+    }
+    if let Some(enabled) = body.guest_uploads_enabled {
+        existing["guest_uploads_enabled"] = serde_json::json!(enabled);
+    }
+    if let Some(preset) = body.guest_irc_server.as_deref() {
+        existing["guest_irc_server"] = serde_json::json!(preset);
+        existing["guest_chat_enabled"] = serde_json::json!(false);
     }
     if let Some(code) = &reg_code {
         existing["registration_code"] = serde_json::json!(code);
@@ -3051,10 +3202,34 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     if let Err(e) = write_secret_json_atomic(&path, &existing).await { // #30/#112
         drop(_guard);
         tracing::error!("failed to persist admin_settings.json: {}", e);
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(Msg { message: "Failed to save settings.".into() })).into_response();
+        return save_error();
     }
     if let Some(code) = reg_code {
         *state.registration_code.write().await = code;
+    }
+    // Never activate a feature until its positive setting is on disk and the
+    // independent deny marker is removed. A failed removal leaves it off.
+    if let Some(target) = preset_change {
+        state.guest.install_preset(target);
+        state.guest.chat_unsaved.store(false, Ordering::Release);
+    }
+    let mut guest_enable_failed = false;
+    for (uploads, requested, unsaved) in [
+        (false, body.guest_chat_enabled, &state.guest.chat_unsaved),
+        (true, body.guest_uploads_enabled, &state.guest.uploads_unsaved),
+    ] {
+        if let Some(enabled) = requested {
+            if enabled {
+                if let Err(e) = persist_guest(uploads, false) {
+                    tracing::error!("Cannot clear guest disable marker (uploads={uploads}): {e}");
+                    unsaved.store(true, Ordering::Release);
+                    guest_enable_failed = true;
+                    continue;
+                }
+            }
+            if uploads { state.guest.files.set_uploads(enabled); } else { state.guest.set(enabled); }
+            unsaved.store(false, Ordering::Release);
+        }
     }
     drop(_guard);
     if avatars_switched {
@@ -3062,10 +3237,18 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     }
     // Old panels also set registration/captcha policy in this request. Keep
     // those changes even for clients that don't check the response status.
+    if guest_enable_failed {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(Msg {
+            message: "A guest feature was not enabled. Could not clear restart protection; check storage and retry.".into(),
+        })).into_response();
+    }
     if legacy_code {
         return (StatusCode::CONFLICT, Json(Msg {
             message: "Other settings saved. Invite code unchanged. Refresh CryptIRC to set an invite code.".into(),
         })).into_response();
+    }
+    if !guests_drained {
+        return (StatusCode::ACCEPTED, Json(Msg { message: "Guest Chat is off; existing sessions are still closing.".into() })).into_response();
     }
     (StatusCode::OK, Json(Msg { message: "Settings updated.".into() })).into_response()
 }

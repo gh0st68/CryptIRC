@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.28-00b894?style=flat-square" alt="Version 0.5.28"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.29-00b894?style=flat-square" alt="Version 0.5.29"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
 </p>
@@ -572,11 +572,32 @@ Routine web-server updates restart `cryptirc` while `irc-core` keeps running. Up
 
 ## Configuration
 
+### Guest Chat
+
+Guest Chat is off by default. In **Admin → Guest Chat → IRC server**, select **TwistedNET (TLS)** and save it, then turn on **Allow accountless IRC**. The preset connects to `irc.twistednet.org:6697` with verified TLS and does not forward visitor IPs. There is no restart for GUI changes. Disable Guest Chat before changing its destination. To use a different target or WEBIRC, the host operator can instead set `CRYPTIRC_GUEST_IRC_ADDR` to a fixed numeric `IP:port` (for the Arch lab: `127.0.0.1:17001`), with `CRYPTIRC_GUEST_IRC_TLS_NAME` for non-loopback destinations. Operator settings override and lock the GUI selector. Set `CRYPTIRC_BASE_URL` to the origin visitors actually use so their WebSockets pass the origin check.
+
+The **Allow accountless IRC** switch is independent of account registration. Turning it off disconnects existing guests. Guests select an IRC nickname and one `#channel` on the configured network. Closing the tab or app ends the IRC session; if the link goes silent without closing, a heartbeat timeout ends it. There is no automatic reconnect, CryptIRC guest account, saved guest transcript, E2E encryption, or account feature access. The IRC server and other participants can still see or log messages.
+
+Guest IRC traffic originates at the web host. Before enabling on a public instance, coordinate connection limits and channel access with the IRC operator. The guest endpoint limits connections and messages independently of registered IRC sessions, terminates guests after 30 minutes without sending a message, and disconnects unresponsive upstream IRC connections. Visitors with no resolved address share a restrictive connection bucket. Disabling chat or uploads takes effect immediately and writes a separate deny marker in the data directory (`guest-chat.disabled` or `guest-uploads.disabled`) before updating the admin settings. Startup honors that marker even if the settings write failed or stale settings were restored. Re-enable through the admin panel, not by editing the marker. If storage rejects both writes, repair it or unset `CRYPTIRC_GUEST_IRC_ADDR` before restarting.
+
+**Forward guest IPs via WEBIRC.** Set `CRYPTIRC_GUEST_WEBIRC_PASSWORD_FILE` to a private regular file (e.g. mode `0600`) with the shared password (one nonempty token, up to 128 bytes). WEBIRC requires `CRYPTIRC_GUEST_IRC_TLS_NAME` and verified TLS 1.2 or later, even on loopback. Configure the destination to accept WEBIRC only from the web host's exact IRC-facing source IP with that password. Keep CryptIRC's loopback HTTP listener private to its reverse proxy and trusted local processes. Set `CRYPTIRC_REAL_IP_HEADER=x-real-ip` (the proxy must overwrite it with the verified client address) or `x-forwarded-for` (each trusted hop must append its verified peer). List extra trusted proxy addresses in `CRYPTIRC_TRUSTED_PROXIES`; never trust a subnet that contains clients. `off` and `auto` are incompatible with WEBIRC. Missing, invalid, loopback, or proxy addresses cannot be forwarded as the visitor's identity. This affects Guest Chat only; cloaking follows the IRC network's rules.
+
+**Allow guest uploads** is a separate switch under **Admin → Guest Chat**, off by default. It requires IRCv3 `echo-message`; a file becomes downloadable only after the IRC server echoes the channel send. The limit is one upload up to 1 MiB per 30 seconds and two live files per IP bucket. Links are usable by anyone until the uploader disconnects, or until the file reaches 15 minutes or 24 downloads, whichever comes first. Downloads are also rate-limited by IP. Keep guest URLs out of proxy logs. On disconnect, CryptIRC clears the browser's guest transcript, draft, nickname, channel and file picker, and removes the session's attachments from the server. Short-lived abuse counters remain so reconnects cannot reset rate limits. CryptIRC cannot clear IRC logs, messages shown in other clients, or downloads that already started. This does not change account uploads.
+
+On the linked Arch lab, build with `cargo build --locked --bins`, set `CRYPTIRC_BIN` and `CRYPTIRC_CORE_BIN` to the resulting binaries, and set `IRC_PORT=17001` and `IRC_LEAF_PORT=17003`. Run `node scripts/test-guest-browser.mjs` with uploads off, run it again with `GUEST_TEST_UPLOADS=1`, and run `node scripts/test-guest-policy.mjs`. Use Node's built-in WebSocket support and Chromium. The tests start disposable web/core processes and use throwaway IRC identities.
+
+Run `python scripts/test-guest-webirc.py` with Python `websockets` and OpenSSL for the TLS and proxy-trust checks. Setting `GUEST_WEBIRC_TEST_UNREAL_ROOT` also starts a disposable UnrealIRCd instance under `bwrap` and checks the received addresses via operator WHOIS. The test generates a temporary certificate and private key and trusts that certificate only in its fixture processes.
+
+### Environment variables
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CRYPTIRC_DATA` | `./data` | Path to the data directory |
 | `CRYPTIRC_BASE_URL` | `http://localhost:9000` | Public URL of your instance |
 | `CRYPTIRC_BASE_PATH` | `/cryptirc` | URL path prefix |
+| `CRYPTIRC_GUEST_IRC_ADDR` | (none) | Fixed numeric IRC destination for Guest Chat |
+| `CRYPTIRC_GUEST_IRC_TLS_NAME` | (none) | Verified IRC TLS certificate name; required for non-loopback destinations |
+| `CRYPTIRC_GUEST_WEBIRC_PASSWORD_FILE` | (none) | Private password file enabling WEBIRC for Guest Chat only |
 | `CRYPTIRC_PORT` | `9001` | Port the server listens on |
 | `CRYPTIRC_HSTS` | `on` | Set to `off` to disable the HSTS header (for self-signed / bare-IP deployments) |
 | `CRYPTIRC_FROM_EMAIL` | `noreply@cryptirc.local` | Sender address for emails |

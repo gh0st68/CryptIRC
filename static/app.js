@@ -1176,6 +1176,114 @@ function hideBootSplash(){
   else init();
 })();
 
+function enableGuestEntry() {
+  const get=id=>document.getElementById('guest-'+id);
+  const entry=get('open');
+  entry.hidden=false;
+  if(entry.dataset.initialized)return;
+  entry.dataset.initialized='1';
+  let socket=null, joined=false;
+  const textBytes=new TextEncoder();
+  const status=text=>{get('status').textContent=text;};
+  function reset(text) {
+    const active=socket;
+    socket=null; joined=false;
+    if(active && active.readyState<WebSocket.CLOSING)active.close();
+    get('conversation').hidden=true;
+    get('upload').hidden=true;
+    get('login').hidden=false;
+    get('connect').disabled=get('nick').disabled=get('channel').disabled=false;
+    get('input').disabled=get('send').disabled=true;
+    get('log').replaceChildren();
+    for(const id of ['input','nick','channel','file'])get(id).value='';
+    status(text);
+  }
+  entry.addEventListener('click',async()=>{
+    try {
+      const r=await fetch('/cryptirc/auth/status',{cache:'no-store'});
+      const policy=r.ok?await r.json():null;
+      if(!policy?.guest_chat_enabled){entry.hidden=true;showToast('Guest Chat is unavailable.');return;}
+      get('ip-notice').hidden=!policy.guest_webirc_enabled;
+    } catch(_){showToast('Could not check Guest Chat availability.');return;}
+    get('account-view').hidden=true;
+    get('panel').hidden=false;
+    get('nick').focus();
+  });
+  get('back').addEventListener('click',()=>{
+    reset('');
+    get('panel').hidden=true;
+    get('account-view').hidden=false;
+    entry.focus();
+  });
+  get('disconnect').addEventListener('click',()=>{reset('Disconnected.');get('connect').focus();});
+  window.addEventListener('pagehide',()=>reset('Disconnected.'));
+  get('login').addEventListener('submit',event=>{
+    event.preventDefault();
+    if(socket)return;
+    const nick=get('nick').value.trim(), channel=get('channel').value.trim();
+    if(!nick||!channel.startsWith('#')||channel.length<2||textBytes.encode(channel).length>50){status('Enter a nickname and a channel beginning with #.');return;}
+    const proto=location.protocol==='https:'?'wss':'ws';
+    const ws=new WebSocket(`${proto}://${location.host}/cryptirc/guest/ws`);
+    socket=ws;
+    get('connect').disabled=get('nick').disabled=get('channel').disabled=true;
+    status('Connecting to IRC…');
+    ws.addEventListener('open',()=>{if(socket===ws)ws.send(JSON.stringify({type:'connect',nick,channel}));});
+    ws.addEventListener('close',()=>{if(socket===ws)reset(joined?'Disconnected from IRC.':'Could not start Guest Chat. It may be disabled or at capacity.');});
+    ws.addEventListener('message',event=>{
+      if(socket!==ws)return;
+      let msg;try{msg=JSON.parse(event.data);}catch(_){return;}
+      if(msg.type==='error'){reset(msg.message);get('connect').focus();return;}
+      if(msg.type==='ready'){
+        joined=true;
+        get('login').hidden=true;
+        get('conversation').hidden=false;
+        get('input').disabled=get('send').disabled=false;
+        get('upload').hidden=!msg.uploads;
+        status(`Connected to ${msg.channel} as ${msg.nick}.`);
+        get('input').focus();
+      }else if(msg.type==='notice'&&joined){
+        status(msg.message);
+        if(msg.uploads===false)get('upload').hidden=true;
+      }else if((msg.type==='message'||msg.type==='queued')&&joined){
+        const log=get('log');
+        const follows=log.scrollHeight-log.scrollTop-log.clientHeight<40;
+        const row=document.createElement('div');
+        row.textContent=msg.type==='queued'?'You (delivery unconfirmed): ':`${msg.from}: `;
+        const filePrefix=location.origin+'/cryptirc/guest/files/';
+        const fileId=msg.text.startsWith(filePrefix)?msg.text.slice(filePrefix.length):'';
+        if(/^[0-9a-f-]{36}$/.test(fileId)){
+          const link=document.createElement('a');
+          link.href=filePrefix+fileId;
+          link.textContent='Download attachment';
+          row.append(link);
+        }else row.append(msg.text);
+        log.append(row);
+        while(log.childElementCount>200)log.firstElementChild.remove();
+        if(follows)log.scrollTop=log.scrollHeight;
+      }
+    });
+  });
+  get('compose').addEventListener('submit',event=>{
+    event.preventDefault();
+    if(!joined||socket?.readyState!==WebSocket.OPEN)return;
+    const input=get('input'), text=input.value.trim();
+    if(!text)return;
+    if(textBytes.encode(text).length>380){status('Message is too long (maximum 380 UTF-8 bytes).');return;}
+    socket.send(JSON.stringify({type:'msg',text}));
+    input.value='';
+  });
+  get('upload').addEventListener('click',()=>get('file').click());
+  get('file').addEventListener('change',()=>{
+    const file=get('file').files[0];
+    get('file').value='';
+    if(!file||!joined||get('upload').hidden||socket?.readyState!==WebSocket.OPEN)return;
+    if(!file.size||file.size>1024*1024){status('Choose a nonempty file up to 1 MiB.');return;}
+    if(socket.bufferedAmount){status('Wait for the current message to finish sending.');return;}
+    const name=file.name.replace(/[^a-zA-Z0-9._ -]/g,'_').replace(/^\.+/,'').slice(0,80)||'attachment';
+    socket.send(new Blob([name+'\n',file]));
+  });
+}
+
 async function checkAuth() {
   await _finishPendingWipe();
   // Check if registration is open
@@ -1183,6 +1291,7 @@ async function checkAuth() {
     const sr=await fetch('/cryptirc/auth/status');
     if(sr.ok){
       const sd=await sr.json();
+      if(sd.guest_chat_enabled)enableGuestEntry();
       if(!sd.registration_open){
         const regTab=document.getElementById('tab-register');
         if(regTab) regTab.style.display='none';
@@ -22843,6 +22952,19 @@ async function showAdminPanel(){
       </div>
 
       <div class="adm-card">
+        <div class="adm-ct">Guest Chat</div>
+        <div class="adm-row"><span class="l" id="admin-guest-label">Allow accountless IRC</span><button type="button" class="appear-toggle${settings.guest_chat_enabled?' on':''}" id="admin-guest-chat" role="switch" aria-labelledby="admin-guest-label" aria-checked="${!!settings.guest_chat_enabled}"${settings.guest_chat_available?'':' disabled'}></button></div>
+        <div class="adm-hint" id="admin-guest-server-hint"></div>
+        <div class="adm-row"><label class="l" for="admin-guest-server">IRC server</label><select class="adm-input" id="admin-guest-server">
+          <option value="none">No server selected</option><option value="twistednet">TwistedNET (TLS)</option><option value="operator" disabled>Managed by server operator</option>
+        </select> <button class="adm-save" id="admin-guest-server-save" type="button">Save server</button></div>
+        <div class="adm-row"><span class="l" id="admin-guest-uploads-label">Allow guest uploads</span><button type="button" class="appear-toggle${settings.guest_uploads_enabled?' on':''}" id="admin-guest-uploads" role="switch" aria-labelledby="admin-guest-uploads-label" aria-checked="${!!settings.guest_uploads_enabled}"${settings.guest_chat_available?'':' disabled'}></button></div>
+        <div class="adm-hint">Off by default. Files are download-only (up to 1 MiB). Links expire when the uploader disconnects, or earlier if a file reaches its time or download limit. Guests reconnect after enabling uploads.</div>
+        <div id="admin-guest-chat-unsaved" class="adm-hint" role="alert"${settings.guest_chat_unsaved?'':' hidden'}>Guest Chat is off, but the admin setting needs to be saved again. If restart protection also failed, it may return after a restart. <button type="button" class="adm-save">Retry saving off</button></div>
+        <div id="admin-guest-uploads-unsaved" class="adm-hint" role="alert"${settings.guest_uploads_unsaved?'':' hidden'}>Guest uploads are off, but the admin setting needs to be saved again. If restart protection also failed, they may return after a restart. <button type="button" class="adm-save">Retry saving off</button></div>
+      </div>
+
+      <div class="adm-card">
         <div class="adm-ct">Link previews</div>
         <div class="adm-row"><span class="l">Mode</span><select id="admin-lp-mode" class="adm-sel" data-cryptirc-change="saveLinkPreview">
           <option value="off"${lp.mode==='off'?' selected':''}>Off — no previews</option>
@@ -22912,6 +23034,12 @@ async function showAdminPanel(){
       }
     });
     body.querySelector('#admin-reg-code-set').onclick=()=>adminSaveRegistrationCode(false);
+    adminApplyGuestSettings(settings);
+    body.querySelector('#admin-guest-server-save').onclick=adminSaveGuestServer;
+    body.querySelector('#admin-guest-chat').onclick=event=>adminSaveGuestChat(event.currentTarget);
+    body.querySelector('#admin-guest-uploads').onclick=event=>adminSaveGuestChat(event.currentTarget,true);
+    body.querySelector('#admin-guest-chat-unsaved button').onclick=()=>adminSaveGuestChat(body.querySelector('#admin-guest-chat'),false,false);
+    body.querySelector('#admin-guest-uploads-unsaved button').onclick=()=>adminSaveGuestChat(body.querySelector('#admin-guest-uploads'),true,false);
     body.querySelector('#admin-reg-code-clear').onclick=()=>adminSaveRegistrationCode(true);
     // Roster — clean rows, tap to open the dossier. Username rides the row dataset (no
     // user data in an inline-handler JS-string, #10); a delegated listener reads it.
@@ -23835,6 +23963,70 @@ async function adminSaveSettings(){
     // Check the status: a 4xx/5xx used to show "saved" anyway.
     showToast(r.ok?'Admin settings saved':await _adminFailMsg(r,'Admin settings not saved'));
   }catch(e){showToast('Admin settings not saved — network error');}
+}
+function adminApplyGuestSettings(policy){
+  const get=id=>document.getElementById('admin-guest-'+id);
+  if(!get('server'))return;
+  get('server').value=policy.guest_irc_server||'none';
+  get('server').disabled=get('server-save').disabled=policy.guest_chat_enabled||policy.guest_irc_server==='operator';
+  get('server-hint').textContent=policy.guest_chat_available
+    ?(policy.guest_chat_enabled?'Turn off Guest Chat before changing its server.':'Guests connect to this network without an account. The TwistedNET preset does not forward visitor IPs.')
+    :(policy.guest_irc_server==='operator'?'The server operator needs to finish configuring Guest Chat.':'Choose an IRC server and tap Save server, then turn on Allow accountless IRC.');
+  for(const [id,field] of [['chat','guest_chat_enabled'],['uploads','guest_uploads_enabled']]){
+    get(id).disabled=!policy.guest_chat_available;
+    get(id).classList.toggle('on',!!policy[field]);
+    get(id).setAttribute('aria-checked',String(!!policy[field]));
+    get(id+'-unsaved').hidden=!policy[id==='chat'?'guest_chat_unsaved':'guest_uploads_unsaved'];
+  }
+}
+async function adminSaveGuestServer(){
+  const select=document.getElementById('admin-guest-server'),save=document.getElementById('admin-guest-server-save');
+  if(save.disabled || !['none','twistednet'].includes(select.value))return;
+  const chosen=select.value;
+  select.disabled=save.disabled=true;
+  try{
+    const hdr={'Authorization':'Bearer '+sessionToken};
+    const r=await fetch('/cryptirc/admin/settings',{method:'PUT',headers:{...hdr,'Content-Type':'application/json'},body:JSON.stringify({guest_irc_server:chosen})});
+    showToast(r.ok?'Guest Chat server saved':await _adminFailMsg(r,'Guest Chat server not saved'));
+    const current=await fetch('/cryptirc/admin/settings',{headers:hdr,cache:'no-store'});
+    if(current.ok){adminApplyGuestSettings(await current.json());return;}
+    throw new Error('Could not refresh settings');
+  }catch(_){select.disabled=save.disabled=false;showToast('Could not confirm the server setting. Reopen the Admin Panel to check it.');}
+}
+async function adminSaveGuestChat(button,uploads=false,force){
+  const warning=document.getElementById(button.id+'-unsaved');
+  const retry=warning.querySelector('button');
+  if(retry.disabled)return;
+  const on=force??(warning.hidden&&button.getAttribute('aria-checked')!=='true');
+  const field=uploads?'guest_uploads_enabled':'guest_chat_enabled';
+  const label=uploads?'Guest uploads':'Guest Chat';
+  const reflect=value=>{button.classList.toggle('on',value);button.setAttribute('aria-checked',String(value));};
+  const wasDisabled=button.disabled;
+  button.disabled=retry.disabled=true;
+  try{
+    const r=await fetch('/cryptirc/admin/settings',{
+      method:'PUT',headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},
+      body:JSON.stringify({[field]:on})
+    });
+    if(!r.ok){
+      showToast(await _adminFailMsg(r,label+' setting not saved'));
+      const current=await fetch('/cryptirc/admin/settings',{headers:{'Authorization':'Bearer '+sessionToken}});
+      if(current.ok)adminApplyGuestSettings(await current.json());
+      return;
+    }
+    reflect(on);
+    if(!uploads){
+      const select=document.getElementById('admin-guest-server');
+      const save=document.getElementById('admin-guest-server-save');
+      select.disabled=save.disabled=on||select.value==='operator';
+      document.getElementById('admin-guest-server-hint').textContent=on
+        ?'Turn off Guest Chat before changing its server.'
+        :'Guests connect to this network without an account. The TwistedNET preset does not forward visitor IPs.';
+    }
+    warning.hidden=true;
+    showToast(r.status===202?(await r.json()).message:label+(on?' enabled':' disabled'));
+  }catch(_){showToast(label+' setting not saved — network error');}
+  finally{button.disabled=wasDisabled;retry.disabled=false;}
 }
 async function adminSaveRegistrationCode(clear){
   const field=document.getElementById('admin-reg-code');

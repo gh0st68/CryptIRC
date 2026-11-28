@@ -122,6 +122,14 @@ body > style, body > script { visibility:hidden; }
   background-clip:text; text-align:center; margin-bottom:6px;
 }
 .auth-sub { color:var(--text3); font-size:11px; text-align:center; margin-bottom:22px; line-height:1.6; }
+#guest-open { margin-top:14px; }
+.auth-btn.guest-secondary { border:1px solid var(--border); background:var(--bg3); color:var(--text); }
+.guest-status { color:var(--text2); font-size:12px; line-height:1.45; margin:10px 0; overflow-wrap:anywhere; }
+#guest-log { height:clamp(130px,32dvh,290px); overflow:auto; overscroll-behavior:contain; padding:8px; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:13px; overflow-wrap:anywhere; white-space:pre-wrap; }
+#guest-compose { display:flex; gap:6px; margin:8px 0; }
+#guest-compose [type=text] { min-width:0; flex:1; }
+#guest-compose button { width:auto; padding-inline:10px; }
+#guest-panel button:disabled { opacity:.55; cursor:default; }
 .auth-tabs { display:flex; gap:4px; background:var(--bg3); border-radius:8px; padding:3px; margin-bottom:22px; }
 .auth-tab {
   flex:1; text-align:center; padding:9px; border-radius:6px; cursor:pointer;
@@ -2664,6 +2672,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="auth-screen">
   <div class="auth-box">
     <div class="auth-logo">CryptIRC</div>
+    <div id="guest-account-view">
     <div class="auth-sub">End-to-end encrypted IRC client</div>
     <div class="auth-tabs">
       <button class="auth-tab active" id="tab-login" data-cryptirc-click="switchAuthTabLogin">Sign In</button>
@@ -2727,6 +2736,30 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <span class="auth-badge">Argon2id</span>
       <span class="auth-badge">E2E DMs</span>
     </div>
+    <button type="button" class="auth-btn guest-secondary" id="guest-open" hidden>Continue as guest</button>
+    </div>
+    <section id="guest-panel" aria-label="Guest Chat" hidden>
+      <p class="guest-status">Join a channel without an account. Guest chat is not end-to-end encrypted. CryptIRC does not save guest history.</p>
+      <p class="guest-status">IRC operators and channel members may log messages. Attachment links stop working when the uploader leaves. CryptIRC can't remove copies already downloaded.</p>
+      <p class="guest-status" id="guest-ip-notice" hidden>Your IP address is shared with the IRC network.</p>
+      <form id="guest-login" autocomplete="off">
+        <div class="auth-field"><label class="auth-label" for="guest-nick">IRC nickname</label><input class="auth-input" type="text" id="guest-nick" maxlength="30" required autocapitalize="none" spellcheck="false"></div>
+        <div class="auth-field"><label class="auth-label" for="guest-channel">IRC channel</label><input class="auth-input" type="text" id="guest-channel" maxlength="50" placeholder="#channel" required autocapitalize="none" spellcheck="false"></div>
+        <button class="auth-btn" id="guest-connect" type="submit">Join as guest</button>
+      </form>
+      <p class="guest-status" id="guest-status" role="status"></p>
+      <div id="guest-conversation" hidden>
+        <div id="guest-log" role="log" aria-label="Channel messages" tabindex="0"></div>
+        <form id="guest-compose" autocomplete="off">
+          <input class="auth-input" id="guest-input" type="text" aria-label="Channel message" maxlength="380" disabled required>
+          <button class="auth-btn" id="guest-send" type="submit" disabled>Send</button>
+        </form>
+        <input type="file" id="guest-file" hidden>
+        <button class="auth-btn guest-secondary" id="guest-upload" type="button" hidden>Attach a file (up to 1 MiB)</button>
+        <button class="auth-btn guest-secondary" id="guest-disconnect" type="button">Disconnect</button>
+      </div>
+      <button class="auth-btn guest-secondary" style="margin-top:8px" id="guest-back" type="button">Back to sign in</button>
+    </section>
   </div>
 </div>
 

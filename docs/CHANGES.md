@@ -1,5 +1,12 @@
 # CryptIRC changelog
 
+## v0.5.29 (November 2026)
+
+- Add optional accountless Guest Chat on one administrator-configured IRC network. Guest sessions end when the app closes, an administrator disables access, or the guest or upstream connection times out.
+- Keep guest uploads off by default. When enabled, enforce per-address upload limits, require an IRC server echo before publishing the link, and cap downloads. Guest attachments are stored only in memory.
+- Support optional WEBIRC forwarding with an explicitly trusted forwarding header and verified TLS. Never report the loopback or proxy address as the visitor.
+- Preserve guest disables across restart with a separate deny marker when the main settings file cannot be updated. Give guest attachment downloads their own rate limiter, separate from login.
+
 ## v0.5.28 (November 2026)
 
 - Apply one protection policy to browser and MCP sends to encrypted chats. The server now also blocks TAGMSG (typing notices, silently) and CTCP with text. From the browser, encrypted messages, Signal setup and payload-free CTCP VERSION, TIME, CLIENTINFO, SOURCE and PING requests still go through. NAMES, WHO, MODE and other IRC commands are unchanged, and reactions keep their own encrypted and plain rules.
