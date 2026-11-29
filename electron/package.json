@@ -7,6 +7,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
+    "test": "node --test test/*.test.js",
     "build": "electron-builder",
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
@@ -19,6 +20,7 @@
   "build": {
     "appId": "com.cryptirc.app",
     "productName": "CryptIRC",
+    "files": ["main.js", "preload.js", "policy.js", "certpin.js", "icons/**", "package.json"],
     "directories": {
       "output": "dist"
     },

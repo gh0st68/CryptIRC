@@ -147,7 +147,7 @@ For self-hosters, MCP token setup and passkeys use the canonical HTTPS URL confi
 | **iPhone / iPad** | Open the client in Safari, then choose **Share → Add to Home Screen**. |
 | **Terminal / SSH / tmux** | Build and run [cryptirc-tui](tui/README.md). It can share an account with the web client. |
 
-Desktop releases support 64-bit Windows, macOS 13 or newer (Intel / Apple Silicon), and Linux.
+Desktop releases support 64-bit Windows, macOS 13 or newer (Intel / Apple Silicon), and Linux. The desktop app does not download or install updates automatically. Obtain new versions manually through a release channel you trust; the GitHub feed configuration is not a publisher-signature policy.
 
 <details>
 <summary><strong>See terminal previews</strong></summary>

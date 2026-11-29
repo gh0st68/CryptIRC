@@ -1,8 +1,8 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, Notification, dialog, session } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, Notification, dialog } = require('electron');
 const path = require('path');
-const fs = require('fs');
 const net = require('net');
-const { autoUpdater } = require('electron-updater');
+const { SERVER_URL_HELP, webUrl, normalizeServerUrl, loadConfig, saveConfig,
+  topFrame, appFrameOrigin, allowPermission, notificationInput, unreadCount } = require('./policy');
 const certpin = require('./certpin');
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -14,21 +14,7 @@ const PIN_FILE = path.join(app.getPath('userData'), 'cert-pins.json');
 // your own server is done via File ▸ Change Server URL… and is remembered after that.
 const DEFAULT_URL = 'https://client.twistednet.org/cryptirc/';
 
-function loadConfig() {
-  try {
-    return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-function saveConfig(cfg) {
-  try {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
-  } catch (err) {
-    console.error('[config] save failed:', err && err.message);
-  }
-}
+const readSettings = () => loadConfig(CONFIG_FILE);
 
 // HTML-escape for any value interpolated into our local data: chrome pages.
 function esc(s) {
@@ -58,18 +44,6 @@ function isLocalOrLan(hostname) {
   return false;
 }
 
-// The server URL the user typed, validated HERE (the setup page's own check is
-// only a convenience — the main process must not trust what a renderer sends).
-// http is still allowed, exactly as the setup page has always allowed it.
-function normalizeServerUrl(raw) {
-  let u;
-  try { u = new URL(String(raw == null ? '' : raw).trim()); } catch { return null; }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-  if (!u.hostname) return null;
-  if (!u.pathname.endsWith('/')) u.pathname += '/';
-  return u.href;
-}
-
 // Only hand web links to the OS. Anything else (file:, smb:, custom app
 // protocols…) clicked in chat could launch local programs, so it is dropped.
 // r5 (agy-flash electron/main.js:78): a mailto: link from chat may carry ?subject=/body=/
@@ -78,7 +52,7 @@ function normalizeServerUrl(raw) {
 function openExternalSafe(u) {
   let url;
   try { url = new URL(u); } catch { return; }
-  if (url.protocol === 'http:' || url.protocol === 'https:') { shell.openExternal(u).catch(() => {}); return; }
+  if (url.protocol === 'http:' || url.protocol === 'https:') { shell.openExternal(url.href).catch(() => {}); return; }
   if (url.protocol === 'mailto:') {
     const addr = url.pathname;
     // one or more plain addresses, no parameters, nothing a shell handler could mis-parse
@@ -132,6 +106,17 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let saveBoundsTimer = null;
+let connectionGeneration = 0;
+let documentGeneration = 0;
+let setupOpen = false;
+
+function restoreMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 // Origins the main window treats as "the app" (in-app navigation, popups). Reset
 // to the configured server whenever one is loaded — it used to be captured once
 // at window creation, so after Change Server the NEW server's links went to the
@@ -157,8 +142,16 @@ function addAppOrigin(u) {
   try { const o = new URL(u).origin; if (o && o !== 'null') appOrigins.add(o); } catch {}
 }
 // Load the server into the main window (the single path for every app load).
-function loadApp(url) {
+function loadApp(raw) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  const url = normalizeServerUrl(raw);
+  if (!url) { showErrorPage('', SERVER_URL_HELP, 'settings'); return; }
+  connectionGeneration++;
+  documentGeneration++;
+  shownCertChange = null;
+  certProblems.clear();
+  localPages.delete(mainWindow.webContents);
+  setBadge(0);
   if (crashReloadTimer) { clearTimeout(crashReloadTimer); crashReloadTimer = null; }
   setAppUrl(url);
   ownLoadUrl = url;
@@ -173,9 +166,8 @@ function loadApp(url) {
 // or a different host (apex -> www, an auth proxy, anything else) is not: that
 // page would get the notification/badge bridge and in-app popups.
 function ownRedirectAllowed(target) {
-  let t, base;
-  try { t = new URL(target); base = new URL(ownLoadUrl); } catch { return false; }
-  if (t.protocol !== 'https:' && t.protocol !== 'http:') return false;
+  const t = webUrl(target), base = webUrl(ownLoadUrl);
+  if (!t || !base || isPasteUrl(t.href)) return false;
   if (appOrigins.has(t.origin)) return true;
   return t.protocol === 'https:' && t.hostname === base.hostname;
 }
@@ -186,28 +178,25 @@ function ownRedirectAllowed(target) {
 // remote server's — so the channel name alone proves nothing: without this a
 // compromised server (or any XSS in the web app) could call changeServer() +
 // setupSubmit() and silently repoint and persist the app's server URL.
-function fromLocalPage(e, wc) {
+function fromLocalPage(e, wc, ...kinds) {
   try {
-    if (!wc || wc.isDestroyed() || !e || e.sender !== wc) return false;
-    const f = e.senderFrame;
-    if (!f || f.parent) return false;                       // top frame only
-    return isLocalPage(wc, f.url);
+    const frame = topFrame(e, wc);
+    const page = localPages.get(wc);
+    return !!frame && !!page && kinds.includes(page.kind) && isLocalPage(wc, frame.url);
   } catch { return false; }
 }
 
-// The exact data: URL of the local page (setup or connection error) we last
-// loaded into each webContents. Only that page is "ours". Any other data: page,
-// however it got there, gets neither the navigation exemption nor the IPC.
+// Exact URL and capability of the last local chrome page for these contents.
 const localPages = new WeakMap();
 const normUrl = (u) => { try { return new URL(String(u)).href; } catch { return null; } };
-function loadLocalPage(wc, html) {
-  const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
-  localPages.set(wc, normUrl(url));
+function loadLocalPage(wc, kind, html) {
+  const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!--cryptirc:${kind}-->` + html);
+  localPages.set(wc, { url: normUrl(url), kind });
   return Promise.resolve(wc.loadURL(url)).catch(() => {});
 }
 function isLocalPage(wc, u) {
-  const want = wc && localPages.get(wc);
-  return !!want && normUrl(u) === want;
+  const page = wc && localPages.get(wc);
+  return !!page && normUrl(u) === page.url;
 }
 
 // ─── Branding ────────────────────────────────────────────────────────────────
@@ -220,7 +209,7 @@ function showSetupPrompt(existingUrl) {
   return new Promise((resolve) => {
     const setup = new BrowserWindow({
       width: 480,
-      height: 260,
+      height: 310,
       resizable: false,
       minimizable: false,
       maximizable: false,
@@ -240,12 +229,12 @@ function showSetupPrompt(existingUrl) {
     let done = false;
     // Only the setup window's own page may answer — see fromLocalPage().
     const onUrl = (e, url) => {
-      if (!fromLocalPage(e, setup.webContents)) { console.error('[ipc] setup-url from a foreign page ignored'); return; }
+      if (!fromLocalPage(e, setup.webContents, 'setup')) { console.error('[ipc] setup-url from a foreign page ignored'); return; }
       const norm = normalizeServerUrl(url);
       if (!norm) {
-        console.error('[ipc] setup-url rejected: not a valid http(s) URL');
+        console.error('[ipc] setup-url rejected by server URL policy');
         // Say so on the page; a dead Connect button looked like a hang.
-        const msg = 'That is not a valid server address (example: https://example.com/cryptirc/)';
+        const msg = SERVER_URL_HELP;
         try {
           setup.webContents.executeJavaScript(
             `(function(){var e=document.getElementById('err');if(e)e.textContent=${JSON.stringify(msg)};})()`).catch(() => {});
@@ -254,7 +243,7 @@ function showSetupPrompt(existingUrl) {
       }
       finish(norm);
     };
-    const onQuit = (e) => { if (fromLocalPage(e, setup.webContents)) finish(null); };
+    const onQuit = (e) => { if (fromLocalPage(e, setup.webContents, 'setup')) finish(null); };
     function finish(result) {
       if (done) return;
       done = true;
@@ -287,7 +276,7 @@ function showSetupPrompt(existingUrl) {
     </style></head><body>
     <div class="card">
       <h2>CryptIRC</h2>
-      <p>Enter the URL of your CryptIRC server to connect.</p>
+      <p>Enter the URL of your CryptIRC server to connect. ${SERVER_URL_HELP} HTTP is not encrypted.</p>
       <label>Server URL</label>
       <input id="url" value="${val}" placeholder="https://example.com/cryptirc/" spellcheck="false" />
       <div class="err" id="err"></div>
@@ -311,13 +300,27 @@ function showSetupPrompt(existingUrl) {
       urlEl.addEventListener('keydown',e=>{if(e.key==='Enter')submit();});
     </script></body></html>`;
 
-    loadLocalPage(setup.webContents, html);
+    loadLocalPage(setup.webContents, 'setup', html);
   });
 }
 
 // ─── Connection-error page (loaded INTO the secure main window) ──────────────
+function loadConfiguredServer(settings = readSettings()) {
+  if (settings.kind === 'valid') { loadApp(settings.config.url || DEFAULT_URL); return; }
+  showErrorPage(settings.previousUrl || '', settings.kind === 'blocked'
+    ? `The saved server address is not allowed. ${SERVER_URL_HELP} Use Change Server to replace it.`
+    : 'The saved settings are unreadable. They have not been changed. Restore them and retry, or use Change Server to replace them.', 'settings');
+}
+
 function showErrorPage(failedUrl, desc, code) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  connectionGeneration++;
+  documentGeneration++;
+  ownLoadPending = false;
+  appOrigins.clear();
+  shownCertChange = null;
+  certProblems.clear();
+  setBadge(0);
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
     body{font-family:system-ui;background:#0a0e13;color:#dce6f2;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
     .box{text-align:center;max-width:420px;padding:24px}
@@ -332,7 +335,7 @@ function showErrorPage(failedUrl, desc, code) {
     .change:hover{background:#16202e}
   </style></head><body><div class="box">
     <h2>Connection Failed</h2>
-    <p>Could not connect to:<br><code>${esc(failedUrl)}</code></p>
+    ${failedUrl ? `<p>Could not connect to:<br><code>${esc(failedUrl)}</code></p>` : ''}
     <p>Error: ${esc(desc)} (${esc(code)})</p>
     <div class="btns">
       <button class="change" id="changeBtn">Change Server</button>
@@ -343,7 +346,7 @@ function showErrorPage(failedUrl, desc, code) {
     document.getElementById('changeBtn').addEventListener('click',()=>window.electronAPI.changeServer());
     document.getElementById('retryBtn').addEventListener('click',()=>window.electronAPI.retryLoad());
   </script></body></html>`;
-  loadLocalPage(mainWindow.webContents, html);
+  loadLocalPage(mainWindow.webContents, 'error', html);
 }
 
 // ─── LAN certificates: trust on first use, then pinned ───────────────────────
@@ -356,12 +359,7 @@ function showErrorPage(failedUrl, desc, code) {
 //  - later connections: only the pinned certificate (same public key) is
 //    accepted, silently; anything else is refused with a page that explains it
 //    and offers a deliberate, confirmed re-trust of the certificate shown there;
-//  - an install that was already using a LAN server over https before this
-//    check existed may pin that server's certificate without a prompt, on the
-//    FIRST connection after the update only: the window ends at the first
-//    finished or failed load of the app, at the end of that launch, or after
-//    24 h, and it is never granted when the pin file cannot be written
-//    (certpin.initStore / takeAutoPin, endAutoPinWindow below);
+//  - if no pin exists, including after upgrades, first use always asks;
 //  - the exception exists only for the configured server (appOrigins: its
 //    origin plus an accepted same-host https redirect of it) and only in the
 //    app's own windows (the main window and windows it opened). Any other
@@ -369,14 +367,14 @@ function showErrorPage(failedUrl, desc, code) {
 //    So a link or image in chat pointing at https://192.168.1.1/ is never
 //    accepted, and never prompts; a pin of a server you no longer use is inert;
 //  - only the page itself (a main-frame load) can raise the prompt.
-let pinData = null;
-function pins() { return pinData || (pinData = certpin.loadStore(PIN_FILE).data); }
-function savePins() { return certpin.saveStore(PIN_FILE, pins()); }
-function setPin(key, id) { pins().pins[key] = certpin.pinRecord(id); return savePins(); }
-// The first load of the app after start-up has finished or failed: whatever
-// happened, the existing-install silent pin is over.
-function endAutoPinWindow() {
-  if (pinData && certpin.endAutoPin(pinData)) { savePins(); console.error('[cert] first connection done; silent first-use pin window closed'); }
+let pinData;
+function pins() { return pinData || (pinData = certpin.loadStore(PIN_FILE)); }
+function setPin(key, id) {
+  const next = { version: pins().version, pins: Object.assign(Object.create(null), pins().pins) };
+  next.pins[key] = certpin.pinRecord(id);
+  if (!saveConfig(PIN_FILE, next)) return false;
+  pinData = next;
+  return true;
 }
 
 // The last certificate problem per host:port, so the failed load it causes shows
@@ -414,7 +412,7 @@ function showBox(opts) {
 }
 
 function askFirstUse(key, id, error) {
-  const pk = `${key}|${id.sha256}`;
+  const pk = `${connectionGeneration}|${key}|${id.sha256}`;
   if (certPrompts.has(pk)) return certPrompts.get(pk);
   const p = showBox({
     type: 'warning',
@@ -446,7 +444,8 @@ function askFirstUse(key, id, error) {
 }
 
 // Decide one certificate error for a LAN/local host. Resolves true to accept.
-async function checkLanCert(url, error, cert, isMainFrame) {
+async function checkLanCert(wc, url, error, cert, isMainFrame) {
+  const generation = connectionGeneration;
   const key = certpin.hostKey(url);
   const id = certpin.certIdentity(cert);
   if (!key || !id.sha256) return false;
@@ -462,26 +461,16 @@ async function checkLanCert(url, error, cert, isMainFrame) {
     if (!isMainFrame) showChangedForRunningApp(key, url);
     return false;
   }
-  if (pins().autoPin.length) {
-    if (certpin.takeAutoPin(pins(), key)) {
-      // Granted only if it is on disk: otherwise ask, like any other first use.
-      if (setPin(key, id)) {
-        console.error(`[cert] ${key}: pinned ${id.sha256} (first connection after the update to certificate pinning)`);
-        return true;
-      }
-      delete pins().pins[key];
-      console.error(`[cert] ${key}: could not save the pin file; asking instead of pinning silently`);
-    } else savePins();
-  }
   if (!isMainFrame) return false;
-  if (await askFirstUse(key, id, error)) {
+  const accepted = await askFirstUse(key, id, error);
+  if (generation !== connectionGeneration || !isAppContents(wc) || !isAppOriginUrl(url)) return false;
+  if (accepted) {
     // Another prompt for this host may have pinned a different certificate meanwhile.
     const now = pins().pins[key];
-    if (now && !certpin.matchPin(now, id)) return false;
-    setPin(key, id);
-    return true;
+    if (now) return certpin.matchPin(now, id);
+    if (setPin(key, id)) return true;
   }
-  certProblems.set(key, { kind: 'declined', key, id, at: Date.now() });
+  certProblems.set(key, { kind: accepted ? 'save-failed' : 'declined', key, id, at: Date.now() });
   return false;
 }
 
@@ -497,7 +486,8 @@ function showChangedForRunningApp(key, url) {
   if (shownCertChange && shownCertChange.key === key && isLocalPage(mainWindow.webContents, mainWindow.webContents.getURL())) return;
   lastRunningAppCertPage = { key, at: now };
   const p = certProblems.get(key);
-  if (p) setImmediate(() => showCertPage(url, p));
+  const generation = connectionGeneration;
+  if (p) setImmediate(() => { if (generation === connectionGeneration && !ownLoadPending) showCertPage(url, p); });
 }
 let lastRunningAppCertPage = { key: '', at: 0 };
 
@@ -517,6 +507,8 @@ function certPageFor(failedUrl, code) {
 
 function showCertPage(failedUrl, p) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  documentGeneration++;
+  setBadge(0);
   const changed = p.kind === 'changed';
   shownCertChange = changed ? { key: p.key, pin: p.pin, id: p.id } : null;
   const body = changed
@@ -534,7 +526,9 @@ function showCertPage(failedUrl, p) {
       server (e.g. <code>openssl x509 -in /etc/caddy/selfsigned/cert.pem -noout -fingerprint -sha256</code>).
       A server that renews its certificate by itself (Caddy's <code>tls internal</code>) changes it every few hours:
       install its root certificate on this computer instead, and no exception is needed.</p>`
-    : `<h2>Certificate not trusted</h2>
+    : p.kind === 'save-failed'
+      ? '<h2>Certificate was not saved</h2><p>CryptIRC did not connect. Check that its settings directory is writable, then retry.</p>'
+      : `<h2>Certificate not trusted</h2>
       <p>You chose not to trust the certificate of <code>${esc(p.key)}</code>
       (SHA-256 <code>${esc(p.id.sha256)}</code>), so CryptIRC did not connect.</p>
       <p>Retry to see the question again, or change the server.</p>`;
@@ -569,13 +563,13 @@ function showCertPage(failedUrl, p) {
     var rt=document.getElementById('retrustBtn');
     if(rt)rt.addEventListener('click',()=>window.electronAPI.retrustCert());
   </script></body></html>`;
-  loadLocalPage(mainWindow.webContents, html);
+  loadLocalPage(mainWindow.webContents, changed ? 'cert-changed' : 'error', html);
 }
 
 // "Trust the new certificate…" on the certificate-changed page. A second,
 // explicit confirmation, and it pins exactly the certificate shown on that page
 // (never whatever the next connection happens to present).
-async function retrustFlow() {
+async function retrustFlow(wc) {
   const c = shownCertChange;
   if (!c) return;
   const r = await showBox({
@@ -590,14 +584,20 @@ async function retrustFlow() {
       'Only do this if you changed the server\'s certificate yourself and the new fingerprint matches the one on the server.\n\n' +
       `Remembered: ${c.pin.sha256}\nNew: ${c.id.sha256}`,
   }).catch(() => null);
-  if (!r || r.response !== 0 || shownCertChange !== c) return;
-  setPin(c.key, c.id);
+  if (!r || r.response !== 0 || shownCertChange !== c || pins().pins[c.key] !== c.pin ||
+      wc.isDestroyed() || !isLocalPage(wc, wc.getURL())) return;
+  if (!setPin(c.key, c.id)) {
+    await showBox({ type: 'error', message: 'The new certificate could not be saved. No trust settings were changed.' });
+    return;
+  }
+  const generation = connectionGeneration;
   shownCertChange = null;
   console.error(`[cert] ${c.key}: re-trusted, now pinned ${c.id.sha256}`);
   // Start over on fresh connections, verified against the new pin.
   try { if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.webContents.session.closeAllConnections(); } catch {}
+  if (generation !== connectionGeneration || wc.isDestroyed() || !isLocalPage(wc, wc.getURL())) return;
   crashTimes = [];
-  loadApp(loadConfig().url || DEFAULT_URL);
+  loadConfiguredServer();
 }
 
 // ─── Navigation policy ───────────────────────────────────────────────────────
@@ -608,21 +608,28 @@ async function retrustFlow() {
 const isPasteUrl = (u) => { try { return /\/paste\//.test(new URL(u).pathname); } catch { return false; } };
 // Reads the CURRENT app origins on every call, so Change Server takes effect
 // without re-hardening (and for windows opened before the change).
-const inApp = (u) => { try { return appOrigins.has(new URL(u).origin) && !isPasteUrl(u); } catch { return false; } };
+const inApp = (u) => { const url = webUrl(u); return !!url && appOrigins.has(url.origin) && !isPasteUrl(url.href); };
+// During navigation or while local chrome owns the document, the previous page
+// is not allowed to keep using the native bridge or session permissions.
+const trustedAppDocument = (u) => !ownLoadPending && mainWindow && !mainWindow.isDestroyed() &&
+  !localPages.has(mainWindow.webContents) && inApp(u);
 
 // Apply the policy to a webContents and, recursively, to every window it opens
 // (detached channel windows included) — child windows otherwise get no guards.
 function hardenContents(wc) {
   wc.setWindowOpenHandler(({ url: linkUrl }) => {
     if (!inApp(linkUrl)) { openExternalSafe(linkUrl); return { action: 'deny' }; }
-    return { action: 'allow' };
+    return { action: 'allow', overrideBrowserWindowOptions: {
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    } };
   });
-  const guardNav = (e, navUrl) => {
+  const guardNav = (e, navUrl = e.url) => {
     if (isLocalPage(wc, navUrl)) return;     // our own error/setup page
     if (!inApp(navUrl)) { e.preventDefault(); openExternalSafe(navUrl); }
   };
   wc.on('will-navigate', guardNav);
   wc.on('will-redirect', (e, navUrl, isInPlace, isMainFrameArg) => {
+    navUrl = e.url ?? navUrl;
     const isMainFrame = (e && typeof e.isMainFrame === 'boolean') ? e.isMainFrame : !!isMainFrameArg;
     // A redirect of the configured URL that WE asked the main window to load
     // and that stays on that server (http->https as in the INSTALL.md nginx
@@ -630,17 +637,19 @@ function hardenContents(wc) {
     // the final origin as the app too. Bouncing it to the system browser left an
     // empty window, because the resulting ERR_ABORTED is (rightly) not an error.
     if (isMainFrame && ownLoadPending && mainWindow && !mainWindow.isDestroyed() && wc === mainWindow.webContents) {
-      if (ownRedirectAllowed(navUrl)) { addAppOrigin(navUrl); return; }
+      if (ownRedirectAllowed(navUrl)) { setAppUrl(navUrl); return; }
       // Anything else is refused with a clear page instead of a blank window.
       e.preventDefault();
       ownLoadPending = false;
       const from = ownLoadUrl;
-      setImmediate(() => showErrorPage(from,
-        `The server redirected to ${navUrl}, which is not the same server (or is not https). ` +
-        'If that is your server, use Change Server to connect to that address directly', 'redirect'));
+      const generation = connectionGeneration;
+      setImmediate(() => {
+        if (generation === connectionGeneration) showErrorPage(from,
+          'The server redirected away from its approved address. If that is your server, use Change Server to enter the new HTTPS address directly', 'redirect');
+      });
       return;
     }
-    guardNav(e, navUrl);
+    if (isMainFrame) guardNav(e, navUrl);
   });
   wc.on('did-create-window', (child) => {
     // A window the app opened is the app too (for the LAN certificate check).
@@ -650,8 +659,8 @@ function hardenContents(wc) {
 }
 
 // ─── Main window ─────────────────────────────────────────────────────────────
-function createWindow(url) {
-  const cfg = loadConfig();
+function createWindow(settings) {
+  const cfg = settings.config;
   const saved = cfg.bounds || {};
   mainWindow = new BrowserWindow({
     width: saved.width || 1200,
@@ -676,10 +685,15 @@ function createWindow(url) {
 
   mainWindow.webContents.session.setSpellCheckerLanguages(['en-US']);
 
-  // Only allow camera/mic/etc. that the client actually needs; deny the rest.
-  const ALLOWED_PERMS = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
-  mainWindow.webContents.session.setPermissionRequestHandler((wc, permission, cb) => cb(ALLOWED_PERMS.has(permission)));
-  mainWindow.webContents.session.setPermissionCheckHandler((wc, permission) => ALLOWED_PERMS.has(permission));
+  const wc = mainWindow.webContents;
+  const expectedContents = () => mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  wc.session.setPermissionRequestHandler((sender, permission, cb, details) => {
+    cb(allowPermission(sender, expectedContents(), permission, details, trustedAppDocument));
+  });
+  wc.session.setPermissionCheckHandler((sender, permission, origin, details) => (
+    typeof origin === 'string' && allowPermission(sender, expectedContents(), permission, details, trustedAppDocument, origin)
+  ));
+  wc.session.setDevicePermissionHandler(() => false);
 
   // Connection error → show the error page IN this window (keeps tray/close
   // wiring intact). Ignore subframe failures and benign aborts (ERR_ABORTED).
@@ -687,17 +701,23 @@ function createWindow(url) {
     if (!isMainFrame) return;
     ownLoadPending = false;
     if (code === -3) return;
-    endAutoPinWindow();
     if (certPageFor(failedUrl, code)) return;   // a refused/declined LAN certificate: explain it
     showErrorPage(failedUrl, desc, code);
   });
   // The navigation committed (redirects are over): later redirects are the
   // page's own and go through the normal same-origin policy.
-  mainWindow.webContents.on('did-navigate', () => { ownLoadPending = false; });
+  wc.on('did-navigate', (e, url) => {
+    url = e.url ?? url;
+    ownLoadPending = false;
+    documentGeneration++;
+    if (!isLocalPage(wc, url)) {
+      localPages.delete(wc);
+      shownCertChange = null;
+    }
+  });
 
   // Restore zoom, then persist it on change.
   mainWindow.webContents.on('did-finish-load', () => {
-    endAutoPinWindow();
     if (typeof cfg.zoomLevel === 'number') mainWindow.webContents.setZoomLevel(cfg.zoomLevel);
   });
   mainWindow.webContents.on('zoom-changed', () => persistBounds());
@@ -706,7 +726,7 @@ function createWindow(url) {
   appContents.add(mainWindow.webContents);
   hardenContents(mainWindow.webContents);
 
-  loadApp(url);
+  loadConfiguredServer(settings);
 
   // Persist window bounds (debounced).
   const onBoundsChange = () => persistBounds();
@@ -715,17 +735,22 @@ function createWindow(url) {
   mainWindow.on('maximize', onBoundsChange);
   mainWindow.on('unmaximize', onBoundsChange);
 
-  // Minimize to tray instead of closing.
+  // Close to tray only where a constructed tray is a usable UI assumption.
   mainWindow.on('close', (e) => {
-    if (!isQuitting) { e.preventDefault(); persistBounds(); mainWindow.hide(); }
+    // Linux tray objects do not tell us whether the desktop displays the icon.
+    if (!isQuitting && process.platform !== 'linux' && tray && !tray.isDestroyed()) {
+      e.preventDefault(); persistBounds(); mainWindow.hide();
+    }
   });
+  if (process.platform === 'win32') mainWindow.on('query-session-end', () => { isQuitting = true; });
   mainWindow.on('closed', () => { mainWindow = null; });
 
   // Flash + badge on unread/mention via the page title.
   mainWindow.webContents.on('page-title-updated', (e, title) => {
+    if (!appFrameOrigin({ sender: wc, senderFrame: wc.mainFrame }, wc, trustedAppDocument)) return;
     if (title.includes('*')) mainWindow.flashFrame(true);
     const m = title.match(/[([](\d+)[)\]]/);
-    setBadge(m ? parseInt(m[1], 10) : 0);
+    setBadge(m ? Number(m[1]) : 0);
   });
 
   // Right-click context menu with spell-check suggestions (template: contextMenuTemplate).
@@ -774,13 +799,13 @@ function createWindow(url) {
     crashTimes.push(now);
     if (crashReloadTimer) { clearTimeout(crashReloadTimer); crashReloadTimer = null; }
     if (crashTimes.length > CRASH_RELOAD_DELAYS.length) {
-      showErrorPage(loadConfig().url || DEFAULT_URL, 'The page keeps crashing, so automatic reloading was stopped', reason);
+      showErrorPage(ownLoadUrl, 'The page keeps crashing, so automatic reloading was stopped', reason);
       return;
     }
     crashReloadTimer = setTimeout(() => {
       crashReloadTimer = null;
       // The server is read when the reload happens, not when the crash did.
-      if (mainWindow && !mainWindow.isDestroyed()) loadApp(loadConfig().url || DEFAULT_URL);
+      loadConfiguredServer();
     }, CRASH_RELOAD_DELAYS[crashTimes.length - 1]);
   });
 }
@@ -789,30 +814,41 @@ function persistBounds() {
   if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
   saveBoundsTimer = setTimeout(() => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const cfg = loadConfig();
+    const settings = readSettings();
+    if (settings.kind !== 'valid') return;
+    const cfg = settings.config;
     cfg.isMaximized = mainWindow.isMaximized();
     if (!cfg.isMaximized) cfg.bounds = mainWindow.getBounds();
     try { cfg.zoomLevel = mainWindow.webContents.getZoomLevel(); } catch {}
-    saveConfig(cfg);
+    saveConfig(CONFIG_FILE, cfg);
   }, 400);
 }
 
 function setBadge(n) {
-  try { app.setBadgeCount(n > 0 ? n : 0); } catch {}
+  const count = unreadCount(n);
+  if (count !== null) { try { app.setBadgeCount(count); } catch {} }
 }
 
 // ─── Change-server flow (shared by tray, menu, error page) ───────────────────
 async function changeServerFlow() {
-  const cfg = loadConfig();
-  const url = await showSetupPrompt(cfg.url || DEFAULT_URL);
-  if (!url) return;
-  cfg.url = url;
-  saveConfig(cfg);
-  // The silent first-connection pin was for the server this install already
-  // used; a newly chosen server is asked about like any other.
-  endAutoPinWindow();
-  if (mainWindow && !mainWindow.isDestroyed()) loadApp(url);
-  else createWindow(url);
+  if (setupOpen) return;
+  setupOpen = true;
+  try {
+    const settings = readSettings();
+    const url = await showSetupPrompt(settings.kind === 'valid'
+      ? settings.config.url || DEFAULT_URL : settings.previousUrl);
+    if (!url) return;
+    const cfg = { ...readSettings().config, url };
+    if (!saveConfig(CONFIG_FILE, cfg)) {
+      await showBox({ type: 'error', message: 'The server address could not be saved. No server was changed.' });
+      return;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) loadConfiguredServer({ kind: 'valid', config: cfg });
+    else createWindow({ kind: 'valid', config: cfg });
+  } finally {
+    setupOpen = false;
+    if (!mainWindow && !isQuitting) app.quit();
+  }
 }
 
 // ─── Application menu (visible Quit/Ctrl+Q, copy/paste, zoom, reload) ─────────
@@ -844,26 +880,32 @@ function buildMenu() {
 
 // ─── IPC: native notifications ───────────────────────────────────────────────
 const _activeNotifs = new Set();
+const notificationTimes = [];
 ipcMain.on('show-notification', (e, title, body, meta) => {
   try {
-    if (!Notification.isSupported()) return;
-    const notif = new Notification({ title: title || 'CryptIRC', body: body || '', icon: path.join(__dirname, 'icons', 'icon.png'), silent: true });
+    const wc = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+    const origin = appFrameOrigin(e, wc, trustedAppDocument);
+    const input = origin && notificationInput(title, body, meta);
+    if (!input || !Notification.isSupported()) return;
+    const now = performance.now();
+    while (notificationTimes.length && notificationTimes[0] <= now - 10000) notificationTimes.shift();
+    if (notificationTimes.length >= 10 || _activeNotifs.size >= 30) return;
+    notificationTimes.push(now);
+    const generation = documentGeneration;
+    // Linux notification servers can interpret body markup. Use visible plain-text
+    // equivalents for markup delimiters without relying on entity support.
+    const bodyText = process.platform === 'linux' ? input.body.replace(/[<>]/g, (c) => c === '<' ? '＜' : '＞') : input.body;
+    const notif = new Notification({ title: input.title, body: bodyText, icon: path.join(__dirname, 'icons', 'icon.png'), silent: true });
     _activeNotifs.add(notif);
     // Always release the reference, even if the platform never fires close/click/
     // failed (some don't), so the Set can't grow unbounded over a long session.
     const fallback = setTimeout(() => _activeNotifs.delete(notif), 30000);
     const cleanup = () => { clearTimeout(fallback); _activeNotifs.delete(notif); };
     notif.on('click', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {   // r6: the window may be gone by now
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show(); mainWindow.focus();
-        // ONE path to the page. Every app.js that passes `meta` (since it first
-        // did, 2026-04-05) handles this message via electronAPI.onNotificationClick;
-        // also injecting a jumpToMessage() call ran every jump twice, the second
-        // cancelling the first's scroll and re-fetching its history.
-        if (meta) {
-          try { mainWindow.webContents.send('notification-click', meta); } catch {}
-        }
+      restoreMainWindow();
+      if (input.meta && mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === wc &&
+          generation === documentGeneration && appFrameOrigin({ sender: wc, senderFrame: wc.mainFrame }, wc, trustedAppDocument) === origin) {
+        try { wc.send('notification-click', input.meta); } catch {}
       }
       cleanup();
     });
@@ -874,23 +916,24 @@ ipcMain.on('show-notification', (e, title, body, meta) => {
 });
 
 // ─── IPC: unread badge / retry / change server ───────────────────────────────
-ipcMain.on('set-unread', (e, n) => setBadge(parseInt(n, 10) || 0));
+ipcMain.on('set-unread', (e, n) => {
+  if (mainWindow && !mainWindow.isDestroyed() && appFrameOrigin(e, mainWindow.webContents, trustedAppDocument)) setBadge(n);
+});
 // Retry / Change Server are buttons on our local error page, which is loaded
 // into the main window — only that page may use them (see fromLocalPage).
 ipcMain.on('retry-load', (e) => {
-  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents)) { console.error('[ipc] retry-load from a foreign page ignored'); return; }
+  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents, 'error', 'cert-changed')) { console.error('[ipc] retry-load from a foreign page ignored'); return; }
   crashTimes = [];   // an explicit retry starts the crash budget over
-  const cfg = loadConfig();
-  loadApp(cfg.url || DEFAULT_URL);
+  loadConfiguredServer();
 });
 ipcMain.on('change-server', (e) => {
-  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents)) { console.error('[ipc] change-server from a foreign page ignored'); return; }
+  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents, 'error', 'cert-changed')) { console.error('[ipc] change-server from a foreign page ignored'); return; }
   changeServerFlow();
 });
 // The re-trust button of the certificate-changed page (also a local page only).
 ipcMain.on('retrust-cert', (e) => {
-  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents)) { console.error('[ipc] retrust-cert from a foreign page ignored'); return; }
-  retrustFlow();
+  if (!mainWindow || !fromLocalPage(e, mainWindow.webContents, 'cert-changed')) { console.error('[ipc] retrust-cert from a foreign page ignored'); return; }
+  retrustFlow(mainWindow.webContents);
 });
 
 // ─── System tray ─────────────────────────────────────────────────────────────
@@ -898,48 +941,22 @@ function createTray() {
   const iconPath = path.join(__dirname, 'icons', 'icon.png');
   let trayIcon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
   if (trayIcon.isEmpty()) trayIcon = nativeImage.createFromPath(iconPath);
-  tray = new Tray(trayIcon.isEmpty() ? nativeImage.createEmpty() : trayIcon);
+  if (trayIcon.isEmpty()) throw new Error('tray icon is unavailable');
+  tray = new Tray(trayIcon);
   tray.setToolTip('CryptIRC');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Show CryptIRC', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+    { label: 'Show CryptIRC', click: restoreMainWindow },
     { label: 'Reload', click: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload(); } },
     { label: 'Change Server URL…', click: () => changeServerFlow() },
     { type: 'separator' },
     { label: 'Quit', click: () => { isQuitting = true; app.quit(); } },
   ]));
-  tray.on('click', () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } });
+  tray.on('click', restoreMainWindow);
 }
 
-// ─── Auto-update (electron-updater, GitHub feed) ─────────────────────────────
-function setupAutoUpdate() {
-  if (!app.isPackaged) return; // no app-update.yml in dev
-  // A build made without a publish config has no app-update.yml, and every
-  // check then fails silently (every 6 h, forever). Say so once instead.
-  try {
-    if (!fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'))) {
-      console.error('[updater] this build has no app-update.yml (built without a publish config) — auto-update is off; install new releases manually');
-      return;
-    }
-  } catch {}
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
-  autoUpdater.on('update-downloaded', (info) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const r = dialog.showMessageBoxSync(mainWindow, {
-      type: 'info',
-      buttons: ['Restart now', 'Later'],
-      defaultId: 0,
-      cancelId: 1,
-      title: 'Update ready',
-      message: `CryptIRC ${info.version} is ready to install.`,
-      detail: 'Restart now to update, or it will be installed automatically when you quit.',
-    });
-    if (r === 0) { isQuitting = true; autoUpdater.quitAndInstall(); }
-  });
-  autoUpdater.on('error', (err) => console.error('[updater]', err && err.message));
-  autoUpdater.checkForUpdates().catch(() => {});
-  setInterval(() => autoUpdater.checkForUpdates().catch(() => {}), 6 * 60 * 60 * 1000);
-}
+// Automatic download and install are intentionally disabled. Build feed metadata
+// does not establish a trusted publisher. Re-enable only with a separately
+// reviewed, fail-closed authenticity policy for each supported update target.
 
 // ─── Process-level safety nets ───────────────────────────────────────────────
 process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));
@@ -953,7 +970,7 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } });
+  app.on('second-instance', restoreMainWindow);
 
   // Remote servers MUST present a valid TLS cert (this is an encrypted client).
   // A localhost / private-LAN host may use one no authority vouches for, but
@@ -965,25 +982,22 @@ if (!gotLock) {
     try { host = new URL(url).hostname; } catch {}
     if (!isLocalOrLan(host) || !isAppContents(webContents) || !isAppOriginUrl(url)) { callback(false); return; }
     event.preventDefault();
-    checkLanCert(url, error, cert, isMainFrame !== false)
+    checkLanCert(webContents, url, error, cert, isMainFrame === true)
       .then((ok) => callback(!!ok), (err) => { console.error('[cert]', err && err.message); callback(false); });
   });
 
-  app.on('ready', async () => {
-    const cfg = loadConfig();
-    // Load the certificate pins (and, on the first run of this version, arrange
-    // the one silent pin for the LAN server this install was already using).
-    pinData = certpin.initStore(PIN_FILE, cfg.url, isLocalOrLan);
-    // Default to the TwistedNet-hosted client on a fresh install — no prompt. A custom
-    // server (File ▸ Change Server URL…) is saved to config and used instead thereafter.
-    const url = cfg.url || DEFAULT_URL;
+  app.whenReady().then(() => {
     buildMenu();
-    createWindow(url);
-    createTray();
-    setupAutoUpdate();
+    createWindow(readSettings());
+    try { createTray(); }
+    catch (err) {
+      console.error('[tray] unavailable:', err.message);
+      try { tray?.destroy(); } catch {}
+      tray = null;
+    }
   });
 
   app.on('before-quit', () => { isQuitting = true; });
-  app.on('activate', () => { if (!mainWindow) { const cfg = loadConfig(); createWindow(cfg.url || DEFAULT_URL); } });
-  app.on('window-all-closed', () => { /* tray keeps the app alive; quit only via menu/tray */ });
+  app.on('activate', () => { if (!mainWindow) createWindow(readSettings()); else restoreMainWindow(); });
+  app.on('window-all-closed', () => { if (!setupOpen) app.quit(); });
 }

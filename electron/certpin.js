@@ -16,10 +16,6 @@ const crypto = require('crypto');
 const fs = require('fs');
 
 const STORE_VERSION = 1;
-// How long the one-time silent pin of an existing install may wait for its
-// first connection (it also ends with that launch, see initStore).
-const AUTOPIN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
 // Certificate-supplied text (subject, issuer) is shown to the user next to the
 // fingerprint. Strip what could fake extra lines or reorder text — C0/C1
 // controls (CR/LF included), the Unicode line/paragraph separators and the bidi
@@ -83,93 +79,24 @@ function matchPin(pin, id) {
   return !!pin.sha256 && pin.sha256 === id.sha256;
 }
 
-function emptyStore() { return { version: STORE_VERSION, pins: Object.create(null), autoPin: [] }; }
+function emptyStore() { return { version: STORE_VERSION, pins: Object.create(null) }; }
 
-// Read the pin file. `existed` is false only when there is no file at all —
-// that, and nothing else, is the first run of a version that pins. A file that
-// exists but cannot be read or parsed gives an empty store with existed=true:
-// every host then asks again, and nothing is ever trusted silently because of it.
+// Older profiles may contain migration metadata. Read only remembered pins;
+// an absent or unreadable store never grants trust without a prompt.
 function loadStore(file) {
-  let raw;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) {
-    if (e && e.code === 'ENOENT') return { data: emptyStore(), existed: false };
-    console.error('[cert] cannot read', file, e && e.message);
-    return { data: emptyStore(), existed: true };
-  }
+  const out = emptyStore();
   try {
-    const d = JSON.parse(raw);
-    const out = emptyStore();
-    if (d && typeof d.pins === 'object' && d.pins) {
-      for (const [k, v] of Object.entries(d.pins)) {
-        if (!/^\S+:\d+$/.test(k)) continue;   // only "host:port" keys
-        if (v && typeof v === 'object' && (typeof v.spki === 'string' || typeof v.sha256 === 'string')) out.pins[k] = v;
+    const d = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (d?.version === STORE_VERSION && d.pins && typeof d.pins === 'object' && !Array.isArray(d.pins)) {
+      for (const [key, pin] of Object.entries(d.pins)) {
+        if (!/^\S+:\d+$/.test(key) || !pin || typeof pin !== 'object') continue;
+        if ((typeof pin.spki === 'string' && pin.spki) || (typeof pin.sha256 === 'string' && pin.sha256)) out.pins[key] = pin;
       }
     }
-    if (d && Array.isArray(d.autoPin)) {
-      out.autoPin = d.autoPin.filter((e) => e && typeof e.key === 'string' && /^\S+:\d+$/.test(e.key) && Number.isFinite(e.armedAt))
-        .map((e) => ({ key: e.key, armedAt: e.armedAt }));
-    }
-    return { data: out, existed: true };
-  } catch (e) {
-    console.error('[cert] ignoring unreadable', file, e && e.message);
-    return { data: emptyStore(), existed: true };
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.error('[cert] could not read', file, err.code || err.message);
   }
-}
-
-// Atomic write (temp file + rename), readable by this user only.
-function saveStore(file, data) {
-  const tmp = `${file}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return true;
-  } catch (e) {
-    console.error('[cert] cannot save', file, e && e.message);
-    try { fs.unlinkSync(tmp); } catch {}
-    return false;
-  }
-}
-
-// First run of a version that pins: an install that was ALREADY using a LAN
-// server over https (the saved server URL) had every certificate accepted for it
-// without a question. Its certificate may be pinned without a prompt, but only on
-// the FIRST connection after the update, whatever that connection's outcome:
-//  - armed for the saved URL's host:port only, with the time it was armed;
-//  - main.js ends it at the first finished or failed load of the app;
-//  - it never survives this launch (the next start finds the file and clears it)
-//    nor AUTOPIN_MAX_AGE_MS;
-//  - it is not armed when the pin file cannot be written (then the prompt asks).
-// Every other host, and that one afterwards, asks first.
-function initStore(file, savedUrl, isLanHost, now = Date.now()) {
-  const { data, existed } = loadStore(file);
-  if (existed) {
-    if (data.autoPin.length) { data.autoPin = []; saveStore(file, data); }
-    return data;
-  }
-  try {
-    const u = new URL(String(savedUrl));
-    if (u.protocol === 'https:' && isLanHost(u.hostname.toLowerCase())) data.autoPin = [{ key: hostKey(u.href), armedAt: now }];
-  } catch {}
-  if (!saveStore(file, data)) data.autoPin = [];
-  return data;
-}
-
-// Take the one-time silent pin for host:port `key`. True only when it is armed
-// for exactly that key and not older than AUTOPIN_MAX_AGE_MS. Any attempt uses it up.
-function takeAutoPin(data, key, now = Date.now()) {
-  const i = data.autoPin.findIndex((e) => e.key === key);
-  if (i < 0) return false;
-  const age = now - data.autoPin[i].armedAt;
-  data.autoPin.splice(i, 1);
-  return age >= 0 && age <= AUTOPIN_MAX_AGE_MS;
-}
-
-// End the silent-pin window (first load of the app done, server changed, …).
-// Returns true when something was cleared.
-function endAutoPin(data) {
-  if (!data.autoPin.length) return false;
-  data.autoPin = [];
-  return true;
+  return out;
 }
 
 function pinRecord(id) {
@@ -180,6 +107,5 @@ function pinRecord(id) {
 }
 
 module.exports = {
-  AUTOPIN_MAX_AGE_MS, cleanText, hostKey, keyHost, certIdentity, matchPin, emptyStore, loadStore, saveStore,
-  initStore, takeAutoPin, endAutoPin, pinRecord,
+  cleanText, hostKey, keyHost, certIdentity, matchPin, loadStore, pinRecord,
 };
