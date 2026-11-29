@@ -1,5 +1,13 @@
 # CryptIRC changelog
 
+## v0.5.31 (unreleased)
+
+- Guard encrypted conversation sends across composer, device and stored-policy changes, preserving held drafts until the active protection state is authenticated.
+- Default encryption recovery to memory-only, with an explicit per-browser remember option and continuity checks for older saved keys.
+- Add a dual-reader vault storage bridge: preserve legacy writes by default and require explicit opt-in to typed v1 writes. Keep typed records typed across bridge rollback.
+- Restrict authenticated IRC dials and reconnects to vetted public addresses. Adoption requires the separately authorized IRC core update; web-only upgrades retain the existing core behavior.
+- Improve legacy encrypted-chat compatibility, private theme-color resolution, and regression coverage.
+
 ## v0.5.30 (November 2026)
 
 - Add shared pacing, fair admission limits and privacy-preserving counters for Guest Chat. Track server-assigned nicknames and allow an isolated HTTPS attachment host.

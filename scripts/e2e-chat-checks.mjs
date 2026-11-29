@@ -217,7 +217,21 @@ export async function seedLegacyE2e({browser, waitFor, check, tmp, user, passwor
 export async function checkLegacyMigration({browser, waitFor, check, tmp, user, password, vault, channel, legacy, cached = false}) {
   if (!await browser.evaluate('!!sessionToken && _wsReady()')) await login(browser, user, password, waitFor);
   await unlockVault(browser, vault);
-  await waitFor(() => browser.evaluate('!document.getElementById("e2e-setup-offer").hidden'), 'legacy recovery offer');
+  // A clean browser shutdown preserves the old active protected PM. The global
+  // setup offer intentionally yields to that chat's unlock banner; inspect the
+  // optional offer from the network status view instead of assuming lost prefs.
+  if(cached) await browser.evaluate("setActive(networks[0].config.id,'status')");
+  try {
+    await waitFor(() => browser.evaluate('!document.getElementById("e2e-setup-offer").hidden'), 'legacy recovery offer');
+  } catch(error) {
+    console.error('LEGACY-RECOVERY-STATUS',await browser.evaluate(`(async()=>({
+      user:_e2eUser(),phase:E2E._bootPhase,reason:E2E._lockReason,vault:E2E._vaultUp,
+      key:E2E.keyReady,cacheVersion:(await _e2eIdbGetKey(_e2eUser(),true,true))?.v,
+      pinned:!!(await _e2eReadKeyringPin(_e2eUser())),statePrefix:_e2eDev().st?.slice(0,5),
+      messages:document.getElementById('chat-area').textContent
+    }))()`));
+    throw error;
+  }
   check('legacy recovery setup is offered without a passphrase popup', !await browser.evaluate(promptOpen));
   if (cached) check('old IndexedDB key remains continuity evidence but does not auto-unlock', await browser.evaluate(`(async()=>{
     const key = await _e2eIdbGetKey(_e2eUser(),true,true);
@@ -228,6 +242,8 @@ export async function checkLegacyMigration({browser, waitFor, check, tmp, user, 
     const s = await _e2eDecodeState(_e2eDev().st,key.k,2);
     return s && {idfp:s.idfp,seq:s.seq,trust:s.trust};
   })()`) : null;
+  if (cached) check('the cached legacy checkpoint contains identity, sequence and a confirmed contact',
+    previousState?.idfp && previousState.seq>0 && Object.values(previousState.trust).some(pin=>pin?.fp));
   await browser.evaluate("document.querySelector('[data-cryptirc-click=ignoreEncryptionSetup]').click()");
   check('ignoring the offer hides it', await browser.evaluate('document.getElementById("e2e-setup-offer").hidden'));
   await browser.evaluate(openEncryptionSettings);
@@ -5889,6 +5905,16 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     'an explicit encryption command still offers manual setup instructions',30000);
   check('no ordinary IRC setup note leaves until the sender chooses it',
     !ordinaryLines.some(line=>line.includes('/encrypt unlock')));
+  // The install offer is a real, dismissible overlay above chat content.
+  // Clear it through its visible UI before reaching the inline setup control;
+  // never bypass hit-testing or suppress it in production just for this test.
+  if(await browser.evaluate("!!document.querySelector('#pwa-banner.show')")) {
+    // A comma selector follows DOM order: never select Install before its later dismiss button.
+    await clickVisible(browser,'#pwa-banner .pwa-b-x, #pwa-banner .pwa-b-btn:last-child');
+    await waitFor(()=>browser.evaluate("!document.getElementById('pwa-banner')"),'install offer dismissed through its UI');
+    check('dismissing the install offer sends no private setup instructions',
+      !ordinaryLines.some(line=>line.includes('/encrypt unlock')));
+  }
   await clickVisible(browser,setupButton);
   check('the ordinary IRC peer receives private instructions only when requested',
     await waitFor(()=>ordinaryLines.some(line=>line.includes(' NOTICE '+ordinary+' :')&&line.includes('/encrypt unlock')),

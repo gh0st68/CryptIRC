@@ -12818,6 +12818,7 @@ function showEncryptPanel(){
     body.innerHTML=`<div class="encrypt-status">${setup?'Set up an encryption recovery code':'🔒 Encrypted chats are locked on this device'}</div>
       <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>
       <div class="encrypt-note">Use Sign Out before leaving a shared browser. If this browser saved a key before this setting was added, unlock with your recovery code to finish removing that saved copy.</div>`;
+    if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
     const overlay=document.getElementById('encrypt-overlay');
     _overlayOpen('encryptPanel', closeEncryptPanel);
     overlay.classList.add('show');
@@ -13007,6 +13008,7 @@ function showEncryptPanel(){
       actions.appendChild(button);
     }).catch(()=>{note.textContent='Could not check whether this browser remembers encryption.';});
   }
+  if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
   document.getElementById('encrypt-overlay').classList.add('show');
   _overlayOpen('encryptPanel', closeEncryptPanel);
 }

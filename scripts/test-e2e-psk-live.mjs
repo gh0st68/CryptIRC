@@ -80,6 +80,13 @@ async function startBrowser() {
 
 try {
   let run = await startBrowser();
+  assert.deepEqual(await run(`(()=>{
+    const body=document.createElement('div'); document.body.appendChild(body);
+    e2eAppendTroubleshooting(body);
+    const help=body.querySelector('details'); help.open=true;
+    return {summary:help.querySelector('summary').textContent,paragraphs:help.querySelectorAll('p').length,
+      safe:!help.querySelector('script,input,button,a'),visible:help.getBoundingClientRect().height>0};
+  })()`),{summary:'Troubleshooting',paragraphs:9,safe:true,visible:true});
   assert.equal(await run(`(async()=>{
     window.currentUser = 'disposable';
     window.networks = [{config:{id:'lab'},network_name:'lab'}];
@@ -137,15 +144,22 @@ try {
       const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,new TextEncoder().encode('legacy copy'));
       const env = {v:1,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(cipher)),i:'test',t:1};
       env.m = bytesToBase64(await _e2ePskMac(key,_e2ePskBinding('#lab','alice'),env));
-      const legacy = await channelDecrypt('#lab',E2E_CHAN_PREFIX+btoa(JSON.stringify(env)),'alice',{conn_id:'lab',history:true});
-      return {incoming,reaction,own:own.plaintext,echo,history,replayedHistory:replayedHistory.plaintext,legacy};
+      const legacyWire = E2E_CHAN_PREFIX+btoa(JSON.stringify(env));
+      const legacy = await channelDecrypt('#lab',legacyWire,'alice',{conn_id:'lab',history:true});
+      const legacyLive = await receive(legacyWire);
+      return {incoming,reaction,own:own.plaintext,echo,history,replayedHistory:replayedHistory.plaintext,legacy,legacyLive};
     } finally { Object.defineProperty(window,'indexedDB',{value:original,configurable:true}); }
   })()`);
+  assert.equal(unavailable.legacyLive.pskStatus,'refused');
+  assert.equal(unavailable.legacyLive.encrypted,false);
+  assert.match(unavailable.legacyLive.plaintext,/older format.*sender of this message.*Encryption.*Troubleshooting/);
+  assert.doesNotMatch(unavailable.legacyLive.plaintext,/legacy copy/);
   assert.equal(unavailable.incoming.pskStatus,'storage');
   assert.match(unavailable.incoming.plaintext,/storage is unavailable/);
   assert.equal(unavailable.incoming.reactionReady,undefined);
   assert.deepEqual(unavailable.reaction,{plaintext:null,encrypted:false});
-  for (const copy of ['own','echo','history','replayedHistory']) assert.equal(unavailable[copy],'disposable message',copy);
+  assert.match(unavailable.own,/storage is unavailable/);
+  for (const copy of ['echo','history','replayedHistory']) assert.equal(unavailable[copy],'disposable message',copy);
   assert.equal(unavailable.legacy,'⚠️ (legacy encrypted history) legacy copy');
   assert.equal(await run(count),3,'storage failure, self, and history did not write any receipt');
   console.log('PASS: unavailable storage withholds live plaintext and reactions without blocking history or echo');
@@ -171,6 +185,15 @@ try {
   assert.deepEqual(competition,['accepted','duplicate','duplicate']);
   assert.equal(await run(count),4);
   console.log('PASS: simultaneous claims on one disposable marker commit once');
+
+  const ownAdmissions = await run(`(async()=>{
+    const own = await receive(await seal('#lab','bob'),'#lab','bob');
+    const reaction = await receive(await seal('#lab','bob',true),'#lab','bob',{reaction:true});
+    return [own.reactionReady,reaction.reactionReady];
+  })()`);
+  assert.deepEqual(ownAdmissions,[true,true]);
+  assert.equal(await run(count),6,'fresh own live message and reaction each checkpoint admission');
+  console.log('PASS: fresh self-labelled live traffic commits admission before display');
 
   const limits = await run(`(async()=>{
     const now = Date.now(), seconds = Math.floor(now/1000);

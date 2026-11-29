@@ -4860,7 +4860,8 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const scoped = _e2eDmScope(slot);
   if (!key || (scoped && scoped[1] !== _e2eK(opts.conn_id))) return null;
   const live = !!opts.live && !opts.history;
-  const account = live && !opts.self ? _e2eUser() : '';
+  // A network-supplied nick/self label is not proof of local authorship.
+  const account = live ? _e2eUser() : '';
   const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration);
   let env, plaintext, scope, nonce;
   const refused = {bad:true,verified:false};
@@ -4916,32 +4917,58 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
     const r = {verified:env.v===2,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
     if (live && scope) {
       if (Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
-      if (!opts.self) {
-        const liveCurrent = () => current() && E2E.keyReady && _e2eUser() === account;
-        const keyId = _e2ePskIds.get(key);
+      // Every network-delivered live message is admitted durably, including
+      // self-labelled traffic. Local display/history uses the non-live path.
+      const liveCurrent = () => current() && E2E.keyReady && _e2eUser() === account;
+      const keyId = _e2ePskIds.get(key);
+      if (!liveCurrent()) return null;
+      if (!account || !keyId) return {storage:'unavailable'};
+      let status;
+      try {
+        // Scope is the authenticated network, conversation and sender/recipient.
+        const id = await _e2eSha256Hex(JSON.stringify([account,keyId,scope,reaction,bytesToBase64(nonce)]));
         if (!liveCurrent()) return null;
-        if (!account || !keyId) return {storage:'unavailable'};
-        let status;
-        try {
-          // Scope is the authenticated network, conversation and sender/recipient.
-          const id = await _e2eSha256Hex(JSON.stringify([account,keyId,scope,reaction,bytesToBase64(nonce)]));
-          if (!liveCurrent()) return null;
-          status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
-        } catch (_) { status = 'unavailable'; }
-        if (!liveCurrent()) return null;
-        if (status === 'duplicate') return {...r,replay:true};
-        if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
-        if (status !== 'accepted') return {storage:status};
-      }
+        status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
+      } catch (_) { status = 'unavailable'; }
+      if (!liveCurrent()) return null;
+      if (status === 'duplicate') return {...r,replay:true};
+      if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
+      if (status !== 'accepted') return {storage:status};
     }
     return {...r,pt:new TextDecoder().decode(pt)};
   } finally { pt.fill(0); }
 }
+// Informational only: no key operations, network requests, or trust changes.
+function e2eAppendTroubleshooting(body) {
+  const details = document.createElement('details');
+  details.className = 'encrypt-note';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Troubleshooting';
+  details.appendChild(summary);
+  const steps = [
+    'Older message format — 1. The sender of the unreadable message needs a compatible client for new messages. First confirm a published compatible release is available: a public fetch/update alone does not make an unpublished candidate available. If no compatible release is published, stop and ask the operator about availability. This live older-format shared-key message was withheld before authentication; it does not diagnose a wrong passphrase or verify the displayed sender.',
+    '2. Web/iPhone: ask the server operator for that sender’s CryptIRC instance to use the published release’s documented web-only deployment to rebuild/install the CryptIRC web binary and serve its matching embedded web assets. Preserve the Lounge/IRC core (irc_core); do not stop or restart it. Any authorized web-process replacement must follow that deployment procedure, not a general server restart. Merely replacing source files or updating the recipient’s instance is not enough. Once the new web build is served, reload the sender’s browser tab; on iPhone, reopen Safari or the installed web app if an old page remains. Do not clear site data.',
+    '3. Electron: once a compatible release is published, update/restart the desktop app as documented and reload its connected CryptIRC server page. Electron loads web encryption code from that server; a desktop-only update cannot fix an outdated served build. If you use different instances, each operator must verify their own instance. Both people must reload and use compatible published releases; confirm the actual served web build and available controls with the operators, not just a Git checkout, version label or installer version.',
+    '4. Keep the existing keys and verified identities. After both clients are ready, the sender must resend the original text as a new encrypted message in the same conversation and IRC network. Do not forward the rejected ciphertext. Updating does not guarantee incompatible history will open. Only history that the reader can authenticate and decrypt can be shown.',
+    'Locked on this device — If this served build offers Unlock encrypted chats (or /encrypt unlock), use that local control, finish its vault/recovery-code prompt and wait for keys to load before retrying. If the control or command is absent, do not assume a public fetch adds it: ask the operator to confirm published release availability and the actual served web build. Do not type unsupported commands. Unlocking this device is separate from updating the sender’s message format.',
+    'Missing or incorrect passphrase / recovery code — Enter the credential requested by the local unlock dialog, not your IRC password or a chat’s shared key. Check the account and keyboard entry privately. A shared-key message authentication failure can also mean a different key, network, conversation, or damaged data; it does not prove your vault passphrase is wrong. If a chat key is missing, use your existing trusted key source; stop if it is unavailable.',
+    'Identity or trust warning — Keep sending blocked. Open Verify Identity and compare the full fingerprint or safety phrase with your contact through an independently trusted channel. Accept a changed identity only after that verification; an app update alone is not proof of identity.',
+    'Delivery or connection failure — Check the IRC connection, intended nick and network, and the held/failed message status before retrying; a retry may duplicate a message. An outgoing lock icon means encryption was used locally, not that the recipient received or decrypted it. Ask the recipient to confirm they can read a fresh encrypted message.',
+    'Never share your passphrase, recovery code, private keys, or chat key in chat, screenshots, or support logs. Do not reset or wipe keys, downgrade, disable encryption, or bypass trust checks to fix these errors. For support, provide only the error category, client/server release and web build, and which side sees it — never message contents or secrets.'
+  ];
+  for (const text of steps) {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = text;
+    details.appendChild(paragraph);
+  }
+  body.appendChild(details);
+}
+
 function _e2ePskShown(r, sender) {
   if (r.pending) return '🔐 Waiting for the IRC network or recipient before opening this shared-key message.';
-  if (r.authFailed) return '🔐 Shared-key message could not be opened. Check the shared key and IRC conversation used when it was sent.';
-  if (r.oldFormat) return '🔐 This shared-key message uses an older format. Ask the sender to update CryptIRC and resend it.';
-  if (r.bad) return `🔐 [encrypted message REFUSED — it was not sent by ${sender || 'this sender'} here (re-sent under another name or in another channel)]`;
+  if (r.authFailed) return '🔐 Shared-key message could not be opened: authentication failed. Check the shared key and IRC conversation used when it was sent, including the IRC network. A mismatch or damaged message may be the cause. This is not a vault-passphrase diagnosis. Open Encryption → Troubleshooting; keep encryption on.';
+  if (r.oldFormat) return '🔐 This shared-key message uses an older format and was not opened; the displayed sender is unverified. When a compatible release is published, the sender of this message needs the updated client they sent from; both people need compatible served web builds. Then the sender must resend the original text as a new encrypted message. Open Encryption → Troubleshooting for availability and web/server/Electron steps. Updating does not guarantee old messages will open.';
+  if (r.bad) return '🔐 Shared-key message refused: its format or conversation binding could not be authenticated. No plaintext was shown. Open Encryption → Troubleshooting; do not bypass this check.';
   if (r.legacy) return '⚠️ (legacy encrypted history) ' + r.pt;
   if (r.old) return '🔐 A shared-key message was withheld because its timestamp is outside the allowed window. Check the device clocks or open chat history.';
   if (r.storage === 'full') return '🔐 A live shared-key message was withheld because replay protection is at capacity. Reload to read it in chat history.';

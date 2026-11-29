@@ -228,11 +228,15 @@ this restriction. The separate Guest Chat connection explicitly configured
 by the operator via `CRYPTIRC_GUEST_IRC_ADDR` and its existing TLS settings is
 unchanged, as is the fixed public Guest Chat preset.
 
-On an upgrade, the new policy applies to fresh connections, not sockets held
-open by the old `irc-core` process. Restarting `irc-core` when adopting the
-policy closes existing account connections; restarting only the web process
-does not. The IP check is not a substitute for operator-controlled egress
-filtering where otherwise public IP ranges are routed to internal services.
+The policy runs inside `irc-core`, not the web process. A web-only upgrade
+that retains an older core does not install this policy, even for that core's
+future dials and reconnects. Do not claim egress-policy adoption until the
+running core is independently verified to include it. Existing sockets are
+not rechecked. Replacing/restarting the core closes account connections and
+requires separate authorization; if the core must stay running, defer policy
+adoption or use independently verified operator-controlled egress filtering.
+The IP check is not a substitute for that filtering where otherwise public
+IP ranges are routed to internal services.
 
 ---
 

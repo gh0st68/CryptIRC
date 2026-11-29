@@ -49,7 +49,13 @@ export async function checkDivergentWebUpgrade({core,base,env,tmp,owner,other,pa
     await login(s.page,s.nick,password,waitFor);await unlockVault(s.page,vault);
     await waitFor(()=>s.page.evaluate('E2E._vaultUp&&E2E._krReceived'),'old account vault is ready');
     await s.page.evaluate('void e2ePromptDeviceUnlock()');
-    s.recovery=await setUpRecovery(s.page,waitFor,check);
+    // Archived stock browsers predate the explicit remember-device API and
+    // already cache their key. Require opt-in only when that artifact offers it;
+    // do not call a candidate-only global in the old document.
+    const remember=await s.page.evaluate("typeof e2eSetRememberDevice==='function'");
+    s.recovery=await setUpRecovery(s.page,waitFor,check,{remember});
+    check('archived browser has a persisted device key',await s.page.evaluate(
+      '_e2eIdbGetKey(_e2eUser(),true).then(record=>!!record)'));
     await attach(s);
     const label='Archived linked IRC '+s.profile;
     s.observer.send({type:'add_network',network:{id:randomUUID(),label,server:'127.0.0.1',port:s.port,tls:false,
@@ -125,8 +131,7 @@ export async function checkDivergentWebUpgrade({core,base,env,tmp,owner,other,pa
   if(cold){
     if(!unanswered)await waitFor(async()=>Date.now()>right.previous&&!(await state(b,a)).previous,'the actual previous receive window expires',340000);
     for(const s of services){
-      await stop(s.page.chrome);
-      await fs.rm(path.join(tmp,s.profile,'DevToolsActivePort'),{force:true});
+      await s.page.close();
     }
     check('both original browsers exited before upgrading either web',services.every(s=>s.page.chrome.exitCode!==null||s.page.chrome.signalCode!==null));
   }

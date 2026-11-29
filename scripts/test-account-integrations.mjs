@@ -434,7 +434,9 @@ async function chromium(profile='chrome', endpoint=base, clockOffsetMs=0) {
     automaticPresenceSimulation:true,isUserVerified:true
   }});
   const close=async()=>{
-    process.kill(-chrome.pid,'SIGTERM');
+    // Flush Chromium's asynchronous profile stores before reusing the profile.
+    // SIGTERM can exit with recent localStorage checkpoints still only in RAM.
+    await send('Browser.close');
     await waitFor(()=>chrome.exitCode!==null||chrome.signalCode!==null,'browser exited before reopening its profile');
     children.splice(children.indexOf(chrome),1);
     await fs.rm(path.join(tmp,profile,'DevToolsActivePort'),{force:true});
@@ -603,14 +605,18 @@ async function checkComposerEncryption(browser, id, observer) {
   const restoring=()=>locked.evaluate(`({lookup:composerCache.started,inventory:E2E._krReceived,
     key:E2E._serverHints?.channels.includes(${slot}),network:networks.some(n=>n.config.id===${q(id)}&&n.connected),phase:E2E._bootPhase})`);
   try{
-    await waitFor(async()=>{const s=await restoring();return s.lookup&&s.inventory&&s.key&&s.network;},
+    // Inventory is deliberately untrusted until the held device-key lookup
+    // finishes. Server hints plus the loading phase are the pre-unlock signal.
+    await waitFor(async()=>{const s=await restoring();return s.lookup&&s.key&&s.network&&s.phase==='loading';},
       'fresh browser is restoring its saved key');
   }catch(error){throw new Error(error.message+' '+JSON.stringify(await restoring()));}
   const encryptedDraft='held for saved channel key '+stamp;
   const count=observer.events.length;
   await locked.evaluate(`setActive(${view});${field}.value=${q(encryptedDraft)};${sendButton}.click()`);
-  check('a known encrypted channel shows Loading while the device key lookup is pending',await locked.evaluate(
-    `${inputDrafts}${q(encryptedDraft)}&&${status}==='Loading your encryption key…'&&${action}.hidden`));
+  check('a known encrypted channel holds its draft while continuity/key lookup is pending',await waitFor(()=>locked.evaluate(
+    `${inputDrafts}${q(encryptedDraft)}&&["Loading your encryption key…",${q('Checking encryption settings for '+channel+'…')}].includes(${status})&&${action}.hidden`),
+    'non-transmitting encryption lookup status') &&
+    !observer.events.slice(count).some(e=>e.type==='irc_message'&&e.from===owner&&e.target===channel));
   await locked.evaluate(`_e2eIdbGetKey=composerCache.read;composerCache.resume();`);
   await waitFor(()=>locked.evaluate(`${inputDrafts}${q(encryptedDraft)}&&${status}==='Unlock encrypted chats to send.'&&${action}.textContent==='Unlock'`),
     'a fresh device with no cached key offers Unlock');
@@ -729,7 +735,17 @@ async function prepareLegacyHandoff(browser,nick,legacy) {
   await legacyAccept(peer,sender);
   await waitFor(()=>legacyRow(peer,sender,first),'genuine encrypted handshake reaches the old peer');
   await checkLegacyDelivery(peer,sender,'archived browser encrypted reply '+stamp);
-  for(const device of [sender,peer])device.beforeRestart=device.browser.frames.length;
+  // The genuine old client saves its encrypted continuity state asynchronously.
+  // Observe that prerequisite before killing its web, rather than racing the
+  // checkpoint and then blaming the replacement browser for missing old state.
+  for(const device of [sender,peer]) {
+    await waitFor(()=>device.browser.evaluate(`(async()=>{
+      const state=await _e2eDecodeState(_e2eDev().st);
+      return !!state?.idfp && state.seq>0 && Object.values(state.trust).some(p=>p?.fp);
+    })()`),'old release durably checkpointed identity, sequence and contact');
+    device.beforeRestart=device.browser.frames.length;
+  }
+  check('both old browsers checkpointed authenticated state before the web swap',true);
   return {sender,peer,peerLegacy};
 }
 

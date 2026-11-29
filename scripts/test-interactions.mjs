@@ -140,17 +140,27 @@ for(const [w,h] of [[320,640],[390,844],[768,1024]]){
  ok(w+'px: tapping a channel selects it and dismisses drawer',await ev(`active.target==='#channel-1'&&!document.getElementById('sidebar').classList.contains('open')`));
  await ev('openSidebar()');await sleep(350);await tap('#settings-gear-btn');
  ok(w+'px: Settings button opens a reachable menu',await ev(`document.getElementById('settings-menu').classList.contains('open')`)&&await receives('#settings-search'));
- // Recreate a root-level install banner overlapping the Settings button. Its
- // existing layer belongs below drawers and menus, not above the entire app.
- await ev(`(()=>{const r=document.getElementById('settings-gear-btn').getBoundingClientRect(),b=document.createElement('div');b.id='audit-banner';b.style.cssText='position:fixed;z-index:40;background:#999;left:'+r.x+'px;top:'+r.y+'px;width:'+r.width+'px;height:'+r.height+'px';document.body.appendChild(b);})()`);
- ok(w+'px: app banner cannot block sidebar controls',await receives('#settings-gear-btn'));
- await ev(`document.getElementById('audit-banner').remove();closeSettingsMenu();`);
+ // Exercise the actual PWA banner and its shipped CSS, not a look-alike whose
+ // hard-coded z-index would pass even if the product regressed.
+ await ev(`_showPwaBanner()`);await sleep(350);
+ ok(w+'px: real PWA banner is displayed',await ev(`!!document.querySelector('#pwa-banner.show')`));
+ ok(w+'px: real PWA banner cannot block sidebar controls',await receives('#settings-gear-btn'));
+ ok(w+'px: real PWA banner cannot block Settings search',await receives('#settings-search'));
+ // Stress a genuine overlap at the drawer footer without substituting the
+ // banner or its z-index. A z-index regression must change the actual hit-test.
+ await ev(`(()=>{const b=document.getElementById('pwa-banner'),r=document.getElementById('settings-gear-btn').getBoundingClientRect();
+   Object.assign(b.style,{top:r.y+'px',bottom:'auto',left:r.x+'px',transform:'none'});})()`);
+ ok(w+'px: overlapping real PWA banner stays below drawer controls',await receives('#settings-gear-btn'));
+ await ev(`['top','bottom','left','transform'].forEach(p=>document.getElementById('pwa-banner').style.removeProperty(p));closeSettingsMenu();`);
  // Tap the real scrim outside the drawer, not a JS-only close call.
  await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:w-8,y:h/2}]});await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await sleep(350);
  ok(w+'px: backdrop tap closes the drawer',await ev(`!document.getElementById('sidebar').classList.contains('open')`));
  await ev('showAddNetwork()');await sleep(100);
- ok(w+'px: modal fields remain above app and scrim',await receives('#modal-overlay .form-input'));
+ ok(w+'px: modal fields remain above app, scrim and real install banner',await receives('#modal-overlay .form-input'));
  await ev('closeModal()');await sleep(100);
+ ok(w+'px: real install dismissal receives touch',await receives('#pwa-banner .pwa-b-btn'));
+ await tap('#pwa-banner .pwa-b-btn');await sleep(350);
+ ok(w+'px: native touch dismisses real install banner',await ev(`!document.getElementById('pwa-banner')`));
 }
 await load(320,640,true);
 await ev(`applyThemeCSS({...loadAppearance(),sidebarW:360,nickPanelW:320});openSidebar();`);
