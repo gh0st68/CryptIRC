@@ -1398,10 +1398,13 @@ let _lastWsActivity=Date.now();
 // closes on) anything that arrives before the auth frame, so queued chat lines
 // must not drain on a merely-OPEN socket (see drainRateQueue).
 let _wsAuthed=false;
+let _composerHasNetworkState=false;
 function _wsReady(){ return !!(ws && ws.readyState===1 && _wsAuthed); }
 function connectWs() {
   if(!sessionToken) return;
   _wsAuthed=false;
+  _composerHasNetworkState=false;
+  if(!active) updateInputPlaceholder();
   // Close any existing connection to prevent duplicate event streams
   if(ws){
     failPendingChanLists('The web connection closed before the channel list finished.');
@@ -1425,7 +1428,7 @@ function connectWs() {
   // The outgoing queue SURVIVES a close (it used to be wiped here, silently losing
   // lines typed during an outage that were already shown as sent). Stop the drain
   // poll, flag the still-queued rows as pending, and flush once auth_ok arrives.
-  ws.onclose=()=>{_wsAuthed=false;failPendingChanLists('The web connection closed before the channel list finished.');if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}_markRateQueuePending();const d=Math.min(1000*Math.pow(2,_wsRetries),60000);setTimeout(connectWs,d+Math.random()*1000);_wsRetries++;};
+  ws.onclose=()=>{_wsAuthed=false;_composerHasNetworkState=false;if(!active)updateInputPlaceholder();failPendingChanLists('The web connection closed before the channel list finished.');if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}_markRateQueuePending();const d=Math.min(1000*Math.pow(2,_wsRetries),60000);setTimeout(connectWs,d+Math.random()*1000);_wsRetries++;};
   ws.onerror=()=>ws.close();
 }
 // ── Outgoing chat lines vs. the rate queue ──
@@ -2297,6 +2300,8 @@ function handleEvent(ev) {
       }
       // Drain any pending notification-click nav now that networks are loaded
       _drainPendingNotifNav();
+      _composerHasNetworkState=_wsReady();
+      if(!active) updateInputPlaceholder();
       if(typeof updateE2EIndicator==='function') updateE2EIndicator();
       break;
     case 'connecting':   reactionSupport(ev.conn_id,false); avatarForgetConn(ev.conn_id); sysMsg(ev.conn_id,'status',`Connecting to ${ev.server}…`,'system'); setNetDot(ev.conn_id,'connecting'); break;
@@ -4648,10 +4653,26 @@ function _renderSidebarNow(){
   renderPMList();
   applyFavsOnly();
 }
+// The welcome view has no recipient. Offer only network navigation, and only
+// when the network is unambiguous. Otherwise the drawer is the network picker.
+function _welcomeComposerCommand(){
+  if(_detMode||!_composerHasNetworkState||!_wsReady()||_vaultNeedsUnlock||
+      encryptionDeviceLocked()||window._cryptircWiping) return null;
+  const online=networks.filter(n=>n.connected);
+  if(online.length===1) return {net:online[0],verb:'join'};
+  if(!online.length&&networks.length===1) return {net:networks[0],verb:'connect'};
+  return null;
+}
 function updateInputPlaceholder(){
   const inp=document.getElementById('msg-input');
   if(!inp)return;
-  if(!active){inp.placeholder='Select a channel…';inp.disabled=true;return;}
+  if(!active){
+    const command=_welcomeComposerCommand();
+    inp.disabled=!command;
+    inp.placeholder=command?.verb==='join'?'Type /join #channel…':
+      command?.verb==='connect'?'Type /connect…':'Select a network or channel…';
+    return;
+  }
   if(isChanListActive()){inp.disabled=true;return;}
   if(isUploadsConn(active.conn_id)){
     inp.placeholder='Upload Status — pick a chat to send messages';
@@ -4674,7 +4695,7 @@ function setNetDot(conn_id,state){
   const net=networks.find(n=>n.config.id===conn_id);
   if(net)net.connected=state==='online';
   renderSidebar();
-  if(active&&active.conn_id===conn_id)updateInputPlaceholder();
+  if(!active||active.conn_id===conn_id)updateInputPlaceholder();
 }
 function updateNick(conn_id,nick){
   const net=networks.find(n=>n.config.id===conn_id);
@@ -4950,7 +4971,7 @@ function renderChat(position){
   document.getElementById('main').classList.toggle('chanlist-active',isList);
   chanListEl('box').hidden=!isList;
   if(isList){renderedChatKey=null;return;}
-  if(!active){renderedChatKey=null;area.style.display='none';welcome.style.display='flex';return;}
+  if(!active){renderedChatKey=null;area.style.display='none';welcome.style.display='flex';updateInputPlaceholder();return;}
   // Uploads pseudo-channel uses its own renderer; bail before IRC paths run.
   if(isUploadsActive()){ renderedChatKey=null; welcome.style.display='none'; renderUploadsView(); updateTopbar(); updateInputPlaceholder(); return; }
   // Messages inbox pseudo-view — its own renderer.
@@ -8232,9 +8253,39 @@ function _lineSendsText(raw){
 function _statusWinRefuse(conn_id){
   sysMsg(conn_id,'status','⛔ Not sent: this is the server (status) window, not a conversation. Use /msg <nick> <text>, open a query, or join a channel (↑ recalls your line).','error');
 }
+function _sendJoinCommand(conn_id,args){
+  const chans=(args[0]||'').split(',').filter(Boolean);
+  const keys=(args[1]||'').split(',');
+  const ks=loadChanKeys();
+  for(let i=0;i<chans.length;i++){
+    let ch=chans[i];
+    if(!/^[#&+!]/.test(ch)) ch='#'+ch;
+    const key=keys[i]||ks[bk(conn_id,ch)]||null;
+    if(keys[i]) ks[bk(conn_id,ch)]=keys[i];
+    markUserJoin(conn_id,ch);
+    wsend({type:'join_channel',conn_id,channel:ch,key});
+  }
+  if(keys.some(Boolean)) saveChanKeys(ks);
+}
+function _submitWelcomeCommand(raw){
+  const command=_welcomeComposerCommand();
+  if(!command) return 'keep';
+  const [verb,...args]=raw.split(/\s+/);
+  const id=command.net.config.id;
+  if(command.verb==='join'&&verb.toLowerCase()==='/join'&&args[0]?.split(',').some(Boolean)){
+    _sendJoinCommand(id,args);
+  }else if(command.verb==='connect'&&raw.toLowerCase()==='/connect'){
+    if(!wsend({type:'connect',id})) return 'keep';
+  }else{
+    showToast(command.verb==='join'?'Not sent: use /join #channel or open a conversation.':
+      'Not sent: use /connect to connect to the IRC network.');
+    return 'keep';
+  }
+}
 async function handleInput(raw,composer=null,draftCurrent=null){
-  raw=raw.trim(); if(!raw||!active)return;
+  raw=raw.trim(); if(!raw)return;
   if(encryptionDeviceLocked()||isChanListActive()) return 'keep';
+  if(!active) return _submitWelcomeCommand(raw);
   const sendsText=_lineSendsText(raw);
   const targets=_statusWinSendsText(raw)?[active.target]:_histTargetsOf(raw,null).map(_dmTarget);
   const uncheckedOff=new Set(sendsText&&typeof e2eSignalOptOutKey==='function'
@@ -8340,21 +8391,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
     if(['MSG','PRIVMSG','QUERY','NOTICE','CTCP'].includes(cmd)&&args[0]) args[0]=args[0].split(',').map(_dmTarget).join(',');
     switch(cmd){
       // ── Navigation ──────────────────────────────────────────────────
-      case 'JOIN': {
-        const chans=(args[0]||'').split(',').filter(Boolean);
-        const keys=(args[1]||'').split(',');
-        const ks=loadChanKeys();
-        for(let i=0;i<chans.length;i++){
-          let ch=chans[i];
-          if(ch&&!ch.startsWith('#')&&!ch.startsWith('&')&&!ch.startsWith('+')&&!ch.startsWith('!')) ch='#'+ch;
-          let jKey=keys[i]||null;
-          if(!jKey){jKey=ks[bk(conn_id,ch)]||null;}
-          if(keys[i]){ks[bk(conn_id,ch)]=keys[i];}
-          markUserJoin(conn_id,ch); wsend({type:'join_channel',conn_id,channel:ch,key:jKey});
-        }
-        if(keys.some(Boolean)) saveChanKeys(ks);
-        break;
-      }
+      case 'JOIN': _sendJoinCommand(conn_id,args); break;
       case 'PART': case 'LEAVE':
         wsend({type:'part_channel',conn_id,channel:args[0]||target}); break;
       case 'CYCLE': case 'REJOIN': {
@@ -11141,6 +11178,7 @@ function setVaultUnlockNeeded(needed){
   const btn=document.getElementById('vault-lock-btn');
   if(btn){btn.textContent=needed?'🔒':'🔓';btn.title=needed?'Unlock vault':'Lock vault';}
   if(!needed){_vaultWasUnlocked=true;_vaultUnlockForEncryption=false;}
+  if(!active) updateInputPlaceholder();
 }
 function showVaultForEncryptedChat(){
   const overlay=document.getElementById('vault-overlay');
@@ -15991,7 +16029,7 @@ document.addEventListener('click',e=>{
 
   function updateSlash(){
     const v=inp.value;
-    if(!v.startsWith('/')||v.includes(' ')){slashEl.style.display='none';slashIdx=-1;return;}
+    if(!active||!v.startsWith('/')||v.includes(' ')){slashEl.style.display='none';slashIdx=-1;return;}
     const q=v.slice(1).toLowerCase();
     const matches=q?CMDS.filter(c=>c.cmd.startsWith(q)):CMDS;
     const show=matches.slice(0,80);
