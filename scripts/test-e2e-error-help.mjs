@@ -54,7 +54,7 @@ test('troubleshooting is available from locked and unlocked panels with safe act
   const text=help.children.map(el=>el.textContent).join('\n');
   for(const expected of [/Locked on this device/,/Missing or incorrect passphrase/,/Older message format/,/Identity or trust warning/,/Delivery or connection failure/,
     /sender of the unreadable message/,/server operator/,/documented web-only deployment/i,/embedded web assets/,/iPhone.*Safari/,
-    /published compatible release/,/public fetch.*does not make.*candidate available/i,/Lounge.*irc_core/,
+    /published compatible release/,/public fetch.*does not make.*candidate available/i,/CryptIRC IRC core.*irc_core/,
     /do not stop or restart it/i,/If this served build offers Unlock encrypted chats/,
     /Electron.*server/i,/both.*compatible/i,/original text.*new encrypted message/i,/does not guarantee.*history/i,
     /lock icon.*not.*decrypted/i,/Never share.*passphrase/i,/Do not.*wipe/i]) assert.match(text,expected);

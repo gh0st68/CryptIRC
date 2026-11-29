@@ -34,7 +34,7 @@ function body(source, name) {
 }
 const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTarget', '_resolveChanKeyName',
   '_isPskHistoryWire', 'pskHistoryRow', 'dmHistoryRow', '_decryptPskHistoryRow', '_decryptLogLines',
-  'lockCachedDmHistory', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
+  'lockCachedDmHistory', 'renderMessagesView', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
   'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory',
   // Round 2: the real originating send helpers/callsites, local search and self-row reconcile.
   '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
@@ -76,6 +76,14 @@ function renderSearchResults(c,t,q,hits){
   el.replaceChildren(...hits.map(m=>{const d=document.createElement('div');d.className='search-result';d.textContent=m.text;return d;}));
 }
 function renderSplitChat(){}
+function isMessagesActive(){return !!window.__inboxActive;}
+function disposeTweetPreviews(){}
+function _msgsTime(){return '';}
+function _msgsPlain(text){return text;}
+function _isOwnMsg(){return false;}
+let _pendingLogs=new Set(), _msgsPreviewAsked=new Set();
+function wsend(){ window.__inboxFetches=(window.__inboxFetches||0)+1;return true; }
+function _msgsConversations(){return (window.__inboxPeers||[]).map(display=>({display,conn_id:'lab',last:buffers[bk('lab',display)]?.at(-1)}));}
 function reactionEnabled(){return true;}
 async function hashChatReactionReference(wire){return 'ref:'+wire.length+':'+wire.slice(-16);}
 function refreshReactionRows(){}
@@ -112,7 +120,7 @@ const server = http.createServer((req, res) => {
   const js = {'/harness.js': harness, '/app-subset.js': subset, '/e2e.js': e2eSource}[req.url];
   if (js !== undefined) res.writeHead(200, {'Content-Type': 'application/javascript; charset=utf-8'}).end(js);
   else res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'}).end(
-    '<!doctype html><body><div id="rows"></div><script src="/harness.js"></script>' +
+    '<!doctype html><body><div id="rows"></div><div id="chat-area"></div><script src="/harness.js"></script>' +
     '<script src="/app-subset.js"></script><script src="/e2e.js"></script></body>');
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1095,4 +1103,26 @@ test('round 2 fixture: a shared-key CryptoKey without its derived key ID mints n
     'both mismatched synthetic keys are registered with their derived ID before installation');
   assert.doesNotMatch(site, /\(await generateChannelKey\(\)\)\.key/, 'no unregistered key is installed');
   assert.match(checks, /check\('shared-key history uses the recorded IRC recipient after our nick changes',\n\s+archivedShared\.irc_recipient===owner&&/, 'the recorded-recipient assertion is unchanged');
+});
+
+
+test('device lock repaints DM inbox previews without fetching logs', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    window.__inboxActive=true; window.__inboxPeers=['alice','bob','empty']; window.__inboxFetches=0;
+    try {
+      getBuf('lab','alice').push({text:'disposable encrypted preview',encrypted:true});
+      getBuf('lab','bob').push({text:'disposable ordinary preview'});
+      renderMessagesView();
+      const previews=()=>[...document.querySelectorAll('.msgs-preview')].map(el=>el.textContent);
+      const before=previews();
+      _msgsPreviewAsked.clear(); window.__inboxFetches=0;
+      lockDevice();
+      return {before,after:previews(),fetches:window.__inboxFetches};
+    } finally {window.__inboxActive=false; window.__inboxPeers=[];}
+  })()`);
+  assert.equal(r.before[0], 'disposable encrypted preview');
+  assert.match(r.after[0], /Encrypted message hidden on lock/);
+  assert.equal(r.after[1], 'disposable ordinary preview');
+  assert.equal(r.fetches, 0);
 });

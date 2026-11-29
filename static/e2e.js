@@ -5034,7 +5034,7 @@ function e2eAppendTroubleshooting(body) {
   details.appendChild(summary);
   const steps = [
     'Older message format — 1. The sender of the unreadable message needs a compatible client for new messages. First confirm a published compatible release is available: a public fetch/update alone does not make an unpublished candidate available. If no compatible release is published, stop and ask the operator about availability. This live older-format shared-key message was withheld before authentication; it does not diagnose a wrong passphrase or verify the displayed sender.',
-    '2. Web/iPhone: ask the server operator for that sender’s CryptIRC instance to use the published release’s documented web-only deployment to rebuild/install the CryptIRC web binary and serve its matching embedded web assets. Preserve the Lounge/IRC core (irc_core); do not stop or restart it. Any authorized web-process replacement must follow that deployment procedure, not a general server restart. Merely replacing source files or updating the recipient’s instance is not enough. Once the new web build is served, reload the sender’s browser tab; on iPhone, reopen Safari or the installed web app if an old page remains. Do not clear site data.',
+    '2. Web/iPhone: ask the server operator for that sender’s CryptIRC instance to use the published release’s documented web-only deployment to rebuild/install the CryptIRC web binary and serve its matching embedded web assets. Preserve the CryptIRC IRC core (irc_core); do not stop or restart it. Any authorized web-process replacement must follow that deployment procedure, not a general server restart. Merely replacing source files or updating the recipient’s instance is not enough. Once the new web build is served, reload the sender’s browser tab; on iPhone, reopen Safari or the installed web app if an old page remains. Do not clear site data.',
     '3. Electron: once a compatible release is published, update/restart the desktop app as documented and reload its connected CryptIRC server page. Electron loads web encryption code from that server; a desktop-only update cannot fix an outdated served build. If you use different instances, each operator must verify their own instance. Both people must reload and use compatible published releases; confirm the actual served web build and available controls with the operators, not just a Git checkout, version label or installer version.',
     '4. Keep the existing keys and verified identities. After both clients are ready, the sender must resend the original text as a new encrypted message in the same conversation and IRC network. Do not forward the rejected ciphertext. Updating does not guarantee incompatible history will open. Only history that the reader can authenticate and decrypt can be shown.',
     'Locked on this device — If this served build offers Unlock encrypted chats (or /encrypt unlock), use that local control, finish its vault/recovery-code prompt and wait for keys to load before retrying. If the control or command is absent, do not assume a public fetch adds it: ask the operator to confirm published release availability and the actual served web build. Do not type unsupported commands. Unlocking this device is separate from updating the sender’s message format.',
@@ -7618,22 +7618,28 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     // Always a first network display: admitted durably whether or not the server
     // labelled it replay (opts.live false) — that label is not authenticated.
     const po = {self:!!me && fk === me,reaction:!!opts.reaction,conn_id:opts.conn_id,recipient:opts.recipient ?? me};
-    const generation = E2E._lockGen;
-    let name = _e2ePskSlot(pskTarget,opts.conn_id), key = E2E.channelKeys[name], keyGeneration = E2E._chanKeyGen[name];
+    const generation = E2E._lockGen, account = _e2eUser(), cid = opts.conn_id;
+    const cm = _e2eRecvCaseMap(cid), network = _e2ePskNetworkName(cid);
+    const localNick = () => typeof networks === 'undefined' ? undefined : networks.find(n=>n.config.id===cid)?.nick;
+    const nick = localNick();
+    const primarySlot = _e2ePskSlot(pskTarget,cid), targetSlot = _e2ePskSlot(target,cid);
+    let name = primarySlot, key = E2E.channelKeys[name], keyGeneration = E2E._chanKeyGen[name];
+    const pskCurrent = () => E2E.keyReady && !_e2eBootStale(generation) && _e2eUser()===account &&
+      _e2ePskSlot(_e2eRecvName(isDM ? from : target,cid),cid)===primarySlot && _e2ePskSlot(target,cid)===targetSlot &&
+      _e2ePskKeyCurrent(name,key,keyGeneration) && _e2eRecvCaseMap(cid)===cm && _e2ePskNetworkName(cid)===network && localNick()===nick;
     let r = await channelDecryptEx(name, text, from, po);
-    const targetSlot = _e2ePskSlot(target,opts.conn_id);
     if ((!r || r.authFailed || r.pending) && isDM && targetSlot!==name && E2E.channelKeys[targetSlot] && !_e2eBootStale(generation)) {
       name = targetSlot; key = E2E.channelKeys[name]; keyGeneration = E2E._chanKeyGen[name];
       r = await channelDecryptEx(name, text, from, po);
     }
     // A receipt committed just before a lock/account/key change: forward its capability
     // (bound to the original context) without plaintext so unlock reopens this row.
-    const held = r?.locked && r.proof ? {pskProof:r.proof} : {};
+    const held = r?.proof ? {pskProof:r.proof} : {};
     if (!E2E.keyReady || _e2eBootStale(generation)) return opts.reaction ? {plaintext:null,encrypted:false} :
       {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',...held};
-    if (key && !_e2ePskKeyCurrent(name,key,keyGeneration)) return opts.reaction ? {plaintext:null,encrypted:false} :
-      {plaintext:'🔐 The shared key changed while opening this message. It requires the shared key used when it was sent.',encrypted:true,pskStatus:'needs-key',...held};
     if (r?.locked) return {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',pskProof:r.proof};
+    if (key && !pskCurrent()) return opts.reaction ? {plaintext:null,encrypted:false} :
+      {plaintext:'🔐 The shared key changed while opening this message. It requires the shared key used when it was sent.',encrypted:true,pskStatus:'needs-key',...held};
     if (r) {
       if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
@@ -7641,7 +7647,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (r.bad) return {plaintext:_e2ePskShown(r,from),encrypted:false,pskStatus:'refused',...(r.oldFormat?{pskOldFormat:true}:{})};
       if (r.pending || r.authFailed || !r.proof && !opts.reaction)
         return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:'needs-key'};
-      return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof };
+      return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof,pskCurrent };
     }
     if (opts.reaction) return { plaintext:null, encrypted:false };
     if (!E2E.keyReady) return { plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]', encrypted:true, pskStatus:'locked' };
