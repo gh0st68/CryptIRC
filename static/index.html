@@ -4540,7 +4540,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
      measured rects by _layoutResizeHandles(); empty until app.js builds them. -->
 <div id="resize-handles" aria-hidden="true"></div>
 <!-- Custom prompt modal (Electron doesn't support window.prompt) -->
-<div id="custom-prompt-overlay"><div id="custom-prompt-box"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div></div></div>
+<div id="custom-prompt-overlay"><div id="custom-prompt-box" role="dialog" aria-labelledby="custom-prompt-msg" tabindex="-1"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div></div></div>
 <!-- Cover div prevents iOS keyboard from exposing raw source below the app -->
 <div style="position:fixed;inset:-100px;background:var(--bg0,#000004);z-index:-1;pointer-events:none"></div>
 </body>

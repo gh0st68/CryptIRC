@@ -105,6 +105,35 @@ for(const [w,h,m] of [[320,640,true],[390,844,true],[768,1024,true],[844,390,tru
 
 const tap=async(selector,touch=true)=>{const p=await ev(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);if(touch){await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]});await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}else{await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',...p,button:'left',clickCount:1});}await sleep(150);};
 const receives=selector=>ev(`(()=>{const e=document.querySelector(${JSON.stringify(selector)}),r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));})()`);
+for(const [w,h,touch] of [[390,844,true],[844,390,true],[1440,900,false]]){
+ await load(w,h,touch);
+ await ev(`window.joinFrames=[];ws={readyState:1,send:s=>joinFrames.push(JSON.parse(s))};
+  networks[0].channels=[];setActive('preview','status');`);
+ await tap('#topic-menu-btn',touch);
+ const joinSelector=await ev(`Array.from(document.querySelectorAll('#topic-menu button'))
+  .findIndex(b=>b.textContent.includes('Join channel'))+1`);
+ if(!joinSelector)throw new Error('Missing Join channel menu item');
+ await tap('#topic-menu button:nth-child('+joinSelector+')',touch);
+ ok(w+'px: Join channel shows a reachable native input',await receives('#custom-prompt-input'));
+ if(touch){
+  // Chromium touch emulation has no OS keyboard. Check the app-side focus path:
+  // don't pre-focus the field, so the first direct tap performs native focus.
+  ok(w+'px: Join channel leaves input focus to the direct touch',await ev(`document.activeElement.id!=='custom-prompt-input'`));
+  await tap('#custom-prompt-input');
+ }
+ ok(w+'px: Join channel input is focused for typing',await ev(`document.activeElement.id==='custom-prompt-input'`));
+ await send('Input.insertText',{text:'fixture-room'});
+ ok(w+'px: Join channel accepts typed text',await ev(`document.getElementById('custom-prompt-input').value==='fixture-room'`));
+ if(touch)await tap('#custom-prompt-ok');
+ else{
+  await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r'});
+  await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+ }
+ ok(w+'px: Join submits the channel on the selected network exactly once',await ev(`
+  JSON.stringify(joinFrames.filter(f=>f.type==='join_channel'))===
+   JSON.stringify([{type:'join_channel',conn_id:'preview',channel:'#fixture-room',key:null}])&&
+  !document.getElementById('custom-prompt-overlay').classList.contains('open')`));
+}
 for(const [w,h] of [[320,640],[390,844],[768,1024]]){
  await load(w,h,true);await manyChannels();await ev('openSidebar()');await sleep(350);
  await tap('#sidebar-scroll .chan-item[data-target="#channel-1"]');

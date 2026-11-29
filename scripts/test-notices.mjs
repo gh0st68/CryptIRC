@@ -98,6 +98,36 @@ for(const [w,h,m] of [[320,640,true],[390,844,true],[844,390,true],[1440,900,fal
  await click('#msg-input',m);
  ok(w+'px: outside click closes panel',await ev(`!document.getElementById('mentions-panel').classList.contains('show')&&!_overlayStack.some(x=>x.name==='mentionsPanel')`));
 }
+await reset();
+const sendFormatted=async(id,text,replayed=false)=>{
+ await ev(`handleEvent({type:'irc_message',kind:'Privmsg',conn_id:'preview',target:'#dev',
+  from:'river',text:${JSON.stringify(text)},ts:Math.floor(Date.now()/1000),msg_id:${id},replayed:${replayed}})`);
+ for(let i=0;i<50;i++){
+  if(await ev(`!!document.querySelector('#chat-area [data-msg-id="${id}"]')`))return;
+  await sleep(30);
+ }
+ throw new Error('Missing formatted message '+id);
+};
+const highlighted=id=>ev(`document.querySelector('#chat-area [data-msg-id="${id}"]').dataset.mentioned==='1'`);
+const hasNotice=id=>ev(`mentionsList.some(m=>m.id===${id})`);
+const coloredNick='\x0304ghost\x0f: hello';
+await sendFormatted(640,coloredNick);
+ok('color arguments immediately before the nickname do not suppress a highlight',await highlighted(640));
+ok('a live colored nickname raises a notice with the original message text',await hasNotice(640)&&
+ await ev(`mentionsList.find(m=>m.id===640)?.text===${JSON.stringify(coloredNick)}`));
+ok('mention matching does not remove the rendered IRC color',await ev(`
+ [...document.querySelectorAll('#chat-area [data-msg-id="640"] .msg-body span[style]')]
+  .some(s=>s.style.color==='rgb(255, 0, 0)')`));
+await sendFormatted(641,'gh\x0304,12ost\x0f: hello',true);
+ok('a color change inside the nickname still highlights replay, without adding a notice',await highlighted(641)&&!await hasNotice(641));
+await sendFormatted(642,'ghost\x0304writer\x0f says hello');
+ok('a color change is not a word boundary inside a longer name',!await highlighted(642)&&!await hasNotice(642));
+await sendFormatted(643,'g\x03,04host says hello');
+ok('a bare color reset leaves the visible comma and digits in the name',!await highlighted(643)&&!await hasNotice(643));
+await ev(`localStorage.setItem('cryptirc_highlight_words',JSON.stringify(['check-in']))`);
+await sendFormatted(644,'time to check\x0304-in\x0f');
+ok('configured highlight words match through color changes',await highlighted(644)&&await hasNotice(644));
+await ev(`localStorage.removeItem('cryptirc_highlight_words')`);
 await reset();await ev(seed);await click('#search-btn');await click('#mentions-btn');
 ok('opening Notices closes Search',await ev(`!document.getElementById('search-panel').classList.contains('show')`));
 await ev(`document.getElementById('mentions-btn').focus()`);

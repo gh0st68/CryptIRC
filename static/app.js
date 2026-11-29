@@ -10457,7 +10457,8 @@ function _msgsTotalUnread(){
 }
 // Strip mIRC formatting control codes for a plain-text preview.
 function _msgsPlain(s){
-  return String(s||'').replace(/\x03\d{0,2}(?:,\d{1,2})?|[\x02\x1d\x1f\x16\x0f\x04\x11\x12\x13]/g,'');
+  // Match parseMircColors: a bare color reset doesn't consume a following comma.
+  return String(s||'').replace(/\x03(?:\d{1,2}(?:,\d{0,2})?)?|[\x02\x1d\x1f\x16\x0f\x04\x11\x12\x13]/g,'');
 }
 function _msgsTime(ts){
   if(!ts) return '';
@@ -20173,7 +20174,7 @@ function showTopicMenu(e){
     b.className='topic-menu-item';
     if(danger)b.style.color='#f87171';
     b.textContent=label;
-    b.onclick=()=>{try{fn();}finally{closeTopicMenu();}};
+    b.onclick=event=>{try{fn(event);}finally{closeTopicMenu();}};
     m.appendChild(b);
     return b;
   };
@@ -20214,7 +20215,7 @@ function showTopicMenu(e){
     _mkItem('✎ Edit '+netLabel,()=>editNetwork(conn_id));
     // Join-channel button opened the prompt AFTER closing the menu; preserve order
     // by closing first then prompting (closeTopicMenu also runs again harmlessly).
-    _mkItem('📺 Join channel',()=>{closeTopicMenu();promptJoinChannel(conn_id);});
+    _mkItem('📺 Join channel',event=>{closeTopicMenu();promptJoinChannel(conn_id,event.pointerType==='touch');});
     _mkItem('📋 List channels',()=>openChanList(conn_id));
     _mkItem('🚫 Ignored users',()=>showIgnorePanel());
     const netMuted=isMuted('net:'+conn_id);
@@ -20267,7 +20268,7 @@ function viewFullTopic(){
   ov.innerHTML='';ov.appendChild(box);
 }
 let _finishCustomPrompt=null;
-function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,cancelLabel='Cancel',onCancelClick=null){
+function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,cancelLabel='Cancel',onCancelClick=null,{focusInput=true}={}){
   // Replacing a dialog settles its caller without triggering its Cancel button.
   _finishCustomPrompt?.(null);
   return new Promise(resolve=>{
@@ -20284,8 +20285,8 @@ function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,ca
     inp.type=isPassword?'password':'text';
     inp.value=defaultValue||'';
     ov.classList.add('open');
-    inp.focus();
-    inp.select();
+    if(focusInput){inp.focus();inp.select();}
+    else document.getElementById('custom-prompt-box').focus();
     // For password prompts, clear the shared input's value on close so the secret
     // doesn't linger in the live DOM for later scripts/inspection to read.
     function finish(val){_finishCustomPrompt=null;ov.classList.remove('open');ok.onclick=null;cancel.onclick=null;cancel.textContent='Cancel';inp.onkeydown=null;if(clearOnClose)inp.value='';resolve(val);}
@@ -20396,8 +20397,11 @@ async function editTopic(){
   if(newTopic===null)return;
   wsend({type:'send',conn_id:active.conn_id,raw:`TOPIC ${active.target} :${newTopic}`});
 }
-async function promptJoinChannel(conn_id){
-  const ch=await customPrompt('Channel name:');
+async function promptJoinChannel(conn_id,touch=false){
+  // Let the first direct tap focus the editor. Some mobile browsers can focus
+  // it programmatically without opening the keyboard on that first focus.
+  const focusInput=!(touch||isMobileView()||window.matchMedia('(pointer: coarse)').matches);
+  const ch=await customPrompt('Channel name:',undefined,undefined,undefined,undefined,undefined,{focusInput});
   if(ch){let c=ch.trim();if(c&&!c.startsWith('#')&&!c.startsWith('&'))c='#'+c;if(c){markUserJoin(conn_id,c); wsend({type:'join_channel',conn_id,channel:c,key:null});}}
 }
 function copyTopic(){
@@ -24682,14 +24686,16 @@ function checkMention(conn_id,target,from,text,ts,record,id,enc){
   if(record===undefined)record=true;
   if(!currentUser)return false;
   const nick=getNick(conn_id);
-  const t=text.toLowerCase();
+  // Match what the reader sees; keep the original text for rendering and notice jumps.
+  const plain=_msgsPlain(text);
+  const t=plain.toLowerCase();
   const n=nick.toLowerCase();
   let mentioned=false;
   // Whole-word match bounded by non-letter/digit/_ on BOTH sides (lookarounds, not
   // \b: \b needs a word char next to the boundary, so nicks that start/end with
-  // ` [ ] ^ | { } never matched). Same boundary rule as the server's
-  // text_mentions_nick, so in-app highlights and push agree.
-  if(n&&t.includes(n)){const re=new RegExp('(?<![\\p{L}\\p{N}_])'+n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?![\\p{L}\\p{N}_])','iu');if(re.test(text))mentioned=true;}
+  // ` [ ] ^ | { } never matched). Keep the same boundary rule as the server's
+  // text_mentions_nick; IRC formatting is normalized only for in-app matching.
+  if(n&&t.includes(n)){const re=new RegExp('(?<![\\p{L}\\p{N}_])'+n.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?![\\p{L}\\p{N}_])','iu');if(re.test(plain))mentioned=true;}
   if(!mentioned){const words=getHighlightWords();for(const w of words){if(w&&t.includes(w.toLowerCase()))mentioned=true;}}
   // Only channel mentions enter the Notices list. PMs are recorded separately
   // via addPmNotice (one entry per sender) to avoid duplicate rows.
