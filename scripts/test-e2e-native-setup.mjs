@@ -108,6 +108,7 @@ async function clickVisible(browser, selector, touch = false, beforeTouch) {
 
 
 const q=JSON.stringify,browser={evaluate:ev,send};
+for (const nativeInstall of [true,false]) {
 await load(390,844,true);
 await send('Emulation.clearDeviceMetricsOverride');
 await send('Emulation.setTouchEmulationEnabled',{enabled:false});
@@ -116,14 +117,23 @@ await ev(`window.instructions=[];ws={readyState:1,send:s=>instructions.push(JSON
   E2E._krReceived=true;E2E.state=_e2eEmptyState();setActive('preview','ordinary');
   sysMsg('preview','ordinary','Explicit ordinary IRC fixture','system',{
     e2eSetupAction:'send',e2eSetupConn:'preview',e2eSetupNick:'ordinary'});
-  window.events=[];for(const type of ['pointerdown','pointerup','mousedown','mouseup','click'])document.addEventListener(type,e=>events.push({type,target:e.target.id||e.target.className,x:e.clientX,y:e.clientY}),true);
+  window.events=[];for(const type of ['pointerdown','pointerup','mousedown','mouseup','click'])document.addEventListener(type,e=>events.push({type,target:e.target.id||e.target.className,trusted:e.isTrusted}),true);
+  window.installPrompts=0;
+  // Model install availability, not the browser chrome; native page input and
+  // the real banner/dismiss handlers remain under test in both branches.
+  _bipEvent=${nativeInstall}?{prompt:()=>{installPrompts++;},userChoice:Promise.resolve({outcome:'dismissed'})}:null;
   _showPwaBanner();`);
 await sleep(350);
-console.log('PWA-ACTION',await ev(`({nativeInstall:!!_bipEvent,text:document.querySelector('#pwa-banner .pwa-b-btn').textContent})`)); await clickVisible(browser,'#pwa-banner .pwa-b-x, #pwa-banner .pwa-b-btn:last-child');await sleep(350);
+const action=await ev(`({nativeInstall:!!_bipEvent,text:document.querySelector('#pwa-banner .pwa-b-btn').textContent})`);
+if(action.nativeInstall!==nativeInstall||action.text!==(nativeInstall?'Install':'Got it'))throw new Error('wrong install availability fixture');
+await clickVisible(browser,'#pwa-banner .pwa-b-x, #pwa-banner .pwa-b-btn:last-child');await sleep(350);
+const dismissed=await ev(`({prompted:installPrompts,dismissed:_pwaDismissedRecently(),trusted:events.some(e=>e.type==='click'&&e.trusted&&e.target===${q(nativeInstall?'pwa-b-x':'pwa-b-btn')})})`);
+if(dismissed.prompted!==0||!dismissed.dismissed||!dismissed.trusted)throw new Error('native dismissal selected Install or bypassed the visible dismiss control');
 
 await clickVisible(browser,'#chat-area .e2e-setup-button');await sleep(100);
 const result=await ev(`({nativeSetupClick:events.some(e=>e.type==='click'&&e.target==='e2e-setup-button'),noticeCount:instructions.filter(f=>f.type==='send'&&f.raw.startsWith('NOTICE ordinary :')).length,bannerGone:!document.getElementById('pwa-banner')})`);
-console.log('NATIVE-SETUP',JSON.stringify(result));
+console.log('NATIVE-SETUP',JSON.stringify({nativeInstall,...result,...dismissed}));
 if(!result.nativeSetupClick||result.noticeCount!==1||!result.bannerGone)throw new Error('native setup action was not delivered exactly once');
+}
 socket.close();
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

@@ -158,8 +158,8 @@ for(const [w,h] of [[320,640],[390,844],[768,1024]]){
  await ev('showAddNetwork()');await sleep(100);
  ok(w+'px: modal fields remain above app, scrim and real install banner',await receives('#modal-overlay .form-input'));
  await ev('closeModal()');await sleep(100);
- ok(w+'px: real install dismissal receives touch',await receives('#pwa-banner .pwa-b-btn'));
- await tap('#pwa-banner .pwa-b-btn');await sleep(350);
+ ok(w+'px: real install dismissal receives touch',await receives('#pwa-banner .pwa-b-x, #pwa-banner .pwa-b-btn:last-child'));
+ await tap('#pwa-banner .pwa-b-x, #pwa-banner .pwa-b-btn:last-child');await sleep(350);
  ok(w+'px: native touch dismisses real install banner',await ev(`!document.getElementById('pwa-banner')`));
 }
 await load(320,640,true);
