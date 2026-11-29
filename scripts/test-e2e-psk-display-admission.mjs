@@ -45,7 +45,8 @@ const harness = `
 var currentUser='', networks=[], buffers={}, active=null, _splitActive=false, _splitTarget=null, ignoreList=new Set();
 var _STATUS_NICK_Q='\\u0000status-query';
 function getNick(){return 'bob';}
-function isActive(){return false;}
+function isActive(c,t){return !!window.__activeKey&&window.__activeKey===bk(c,t);}
+var conversationHistory=new Map();
 function renderChat(){window.__renders=(window.__renders||0)+1;}
 function renderSplitChat(){}
 function reactionEnabled(){return true;}
@@ -63,11 +64,14 @@ if (location.search === '?sender') addEventListener('load', () => {
       const raw = new Uint8Array(data.raw);
       const key = await crypto.subtle.importKey('raw',raw,{name:'AES-GCM'},true,['encrypt','decrypt']);
       await _e2eRecordPskKey(key,raw);
-      E2E.channelKeys['#lab'] = key; E2E.keyReady = true;
+      // Optional disposable context: another conversation slot/connection or a shared scope.
+      const slot = data.slot || '#lab', cid = data.cid || 'lab';
+      if (data.shared) _e2ePskScopes.set(key,data.shared);
+      E2E.channelKeys[slot] = key; E2E.keyReady = true;
       const now = Date.now;
       if (data.age) Date.now = () => now() - data.age * 1000;
       let wire;
-      try { wire = await channelEncrypt('#lab',data.text,data.from,false,'lab'); } finally { Date.now = now; }
+      try { wire = await channelEncrypt(slot,data.text,data.from,false,cid); } finally { Date.now = now; }
       channel.postMessage({id:data.id,wire});
     } catch (error) { channel.postMessage({id:data.id,error:String(error)}); }
   };
@@ -156,7 +160,7 @@ async function stopBrowser() {
 const SETUP = `(async()=>{
   window.currentUser = 'disposable-'+crypto.randomUUID();
   window.networks = [{config:{id:'lab',server:'irc.example.invalid',port:6697},network_name:'lab',nick:'bob'}];
-  buffers = {};
+  buffers = {}; conversationHistory.clear(); window.__activeKey = null;
   E2E.keyReady = true;
   const raw = crypto.getRandomValues(new Uint8Array(32));
   window.__raw = raw;
@@ -169,7 +173,7 @@ const SETUP = `(async()=>{
   await installKey();
   window.receipts = ()=>_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound([E2E_PSK_LIVE_PREFIX],[E2E_PSK_LIVE_PREFIX,[]])));
   // Foreign ciphertext from the separate sender tab; sealLocal is this device's own send.
-  window.seal = (text, from='alice', ageSeconds=0)=>new Promise((resolve,reject)=>{
+  window.seal = (text, from='alice', ageSeconds=0, context={})=>new Promise((resolve,reject)=>{
     const channel = new BroadcastChannel('psk-sender'), id = crypto.randomUUID();
     const timer = setTimeout(()=>{channel.close();reject(new Error('sender tab did not answer'));},10000);
     channel.onmessage = ({data})=>{
@@ -177,9 +181,16 @@ const SETUP = `(async()=>{
       clearTimeout(timer); channel.close();
       if (data.error) reject(new Error(data.error)); else resolve(data.wire);
     };
-    channel.postMessage({id,text,from,age:ageSeconds,raw:Array.from(window.__raw),networks:window.networks});
+    channel.postMessage({networks:window.networks,...context,id,text,from,age:ageSeconds,raw:Array.from(window.__raw)});
   });
   window.sealLocal = (text, from='bob')=>channelEncrypt('#lab',text,from,false,'lab');
+  // The same disposable key held for another conversation slot on this device.
+  window.installSlot = async(slot)=>{
+    const key = await crypto.subtle.importKey('raw',window.__raw,{name:'AES-GCM'},true,['encrypt','decrypt']);
+    await _e2eRecordPskKey(key,window.__raw);
+    E2E.channelKeys[slot] = key;
+    return key;
+  };
   window.lockDevice = ()=>{ E2E._lockGen++; _e2eWipeMemory(); };
   window.unlockDevice = async()=>{ await installKey(); await redecryptChannelHistory('#lab'); };
   // The irc_message handler's PSK row: the fixed helper when present, otherwise the
@@ -530,4 +541,259 @@ test('races: lock mid-reopen keeps the new proof; key rotation and account switc
   assert.equal(r.restored.text, 'race nu');
   assert.equal(r.restored.receipts, 1);
   assert.equal(r.proofForOther, false);
+});
+
+// ── Follow-up: context-bound capabilities, live-only first-display scope, receipt
+// commit barrier and saved history windows. Fresh disposable keys only; every
+// ciphertext is sealed in this run by the real channelEncrypt in a separate tab. ──
+test('follow-up source: copies never lend plaintext and automatic context is derived locally', () => {
+  const network = body(appSource, '_pskNetworkRow');
+  assert.doesNotMatch(network, /shown\.text/, 'a buffered row never lends its plaintext to another row by wire');
+  assert.match(network, /_pskResolve\(/, 'readable copies are reopened by the capability-checked opener');
+  const opener = body(appSource, '_pskOpen');
+  assert.doesNotMatch(opener, /recipient=line\.irc_recipient\|\|/, 'log recipient labels do not choose the automatic conversation');
+  assert.doesNotMatch(opener, /network:line\.irc_network[,}]/, 'log network labels are offered only with a capability');
+  assert.match(body(e2eSource, '_e2ePskMintProof'), /scope/, 'a proof is bound to its authenticated conversation');
+  assert.match(body(appSource, '_pskCarry'), /\.from/, 'a proof transfers only within the same sender context');
+});
+test('follow-up source: historical binding relaxation needs a validated capability', () => {
+  const decrypt = body(e2eSource, 'channelDecryptEx');
+  assert.doesNotMatch(decrypt, /opts\.history/, 'history:true is read only by _e2ePskTrusted, never as scope policy');
+  assert.match(body(e2eSource, '_e2ePskTrusted'), /opts\.history/);
+  assert.match(decrypt, /_e2ePskScopeAvailable\(slot,shared\)/);
+});
+test('follow-up source: a committed receipt keeps its capability through a racing lock; lock covers saved windows', () => {
+  const decrypt = body(e2eSource, 'channelDecryptEx');
+  assert.match(decrypt, /locked:true/, 'a receipt committed before a lock returns its capability, no plaintext');
+  const incoming = body(e2eSource, 'e2eDecryptIncoming');
+  const psk = incoming.slice(incoming.indexOf('// Pre-shared key decryption'), incoming.indexOf('// r4 (agy-flash F3-3'));
+  assert.match(psk, /pskStatus:'locked',pskProof/, 'locked/needs-key results forward the capability');
+  assert.match(body(appSource, 'lockCachedDmHistory'), /conversationHistory/, 'saved history windows are locked too');
+  assert.match(body(appSource, 'setActive'), /savedHistory[\s\S]*redecryptChannelHistory\(/, 'a restored saved window reopens after unlock');
+});
+
+test('follow-up F1: a readable buffered row lends nothing to another sender, key or account', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const start = await receipts();
+    const wire = await seal('context alpha','alice');
+    const {row} = await liveRow(wire);
+    const afterLive = (await receipts())-start;
+    const [same] = await fetchLogs([logLine(wire,'alice')]);      // ordinary same-context history copy
+    const [other] = await fetchLogs([logLine(wire,'carol')]);     // same ciphertext, another sender label
+    const afterCopies = (await receipts())-start;
+    // Another disposable key replaces the channel key without a lock (the buffered row stays "ready").
+    const original = window.__raw;
+    window.__raw = crypto.getRandomValues(new Uint8Array(32)); await installKey();
+    const [rotated] = await fetchLogs([logLine(wire,'alice')]);
+    window.__raw = original; await installKey();
+    const afterRotation = (await receipts())-start;
+    // Another account in this page: any plaintext needs that account's own admission.
+    window.currentUser = 'disposable-other-'+crypto.randomUUID();
+    const [account] = await fetchLogs([logLine(wire,'alice')]);
+    return {live:row.text,afterLive,same:same.text,sameState:same._pskHistoryState,sameRef:!!same.reactionRef,
+      other:other.text,otherState:other._pskHistoryState,afterCopies,rotated:rotated.text,rotatedState:rotated._pskHistoryState,
+      afterRotation,account:account.text,accountState:account._pskHistoryState,accountReceipts:(await receipts())-start-afterRotation,
+      accountProof:e2ePskProofValid(_pskMeta(account)?.proof||null,wire,'#lab','lab')};
+  })()`);
+  assert.equal(r.live, 'context alpha');
+  assert.equal(r.afterLive, 1);
+  assert.equal(r.same, 'context alpha', 'an ordinary same-context copy stays readable');
+  assert.equal(r.sameState, 'ready');
+  assert.equal(r.sameRef, true);
+  assert.doesNotMatch(r.other, /context alpha/, 'identical ciphertext under another sender is not readable');
+  assert.notEqual(r.otherState, 'ready');
+  assert.equal(r.afterCopies, 1, 'neither copy consumed a receipt');
+  assert.doesNotMatch(r.rotated, /context alpha/, 'no stale plaintext after the key changed');
+  assert.notEqual(r.rotatedState, 'ready');
+  assert.equal(r.afterRotation, 1);
+  assert.equal(r.accountReceipts, 1, 'another account opens it only through its own durable admission');
+  assert.equal(r.account, 'context alpha');
+  assert.equal(r.accountState, 'ready');
+  assert.equal(r.accountProof, true);
+});
+
+test('follow-up F1: private-chat context comes from this buffer and nick, not log recipient labels', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    await installSlot('alice');
+    const start = await receipts();
+    const toBob = await seal('dm to bob','alice',0,{slot:'bob'});      // alice -> bob
+    const toCarol = await seal('dm to carol','alice',0,{slot:'carol'}); // same key, alice -> carol
+    const fetch = lines=>_decryptLogLines('alice',lines,'lab');
+    const [first] = await fetch([logLine(toBob,'alice',{irc_recipient:'mallory'})]);
+    getBuf('lab','alice').push(first);
+    const afterFirst = (await receipts())-start;
+    const [carol] = await fetch([logLine(toCarol,'alice',{irc_recipient:'carol'})]);
+    const [mallory] = await fetch([logLine(toBob,'mallory',{irc_recipient:'bob'})]);
+    const [again] = await fetch([logLine(toBob,'alice',{irc_recipient:'bob'})]);
+    return {first:first.text,firstState:first._pskHistoryState,afterFirst,carol:carol.text,carolState:carol._pskHistoryState,
+      mallory:mallory.text,malloryState:mallory._pskHistoryState,again:again.text,againState:again._pskHistoryState,
+      receipts:(await receipts())-start};
+  })()`);
+  assert.equal(r.first, 'dm to bob', 'the locally derived alice -> bob conversation opens despite a forged label');
+  assert.equal(r.firstState, 'ready');
+  assert.equal(r.afterFirst, 1);
+  assert.doesNotMatch(r.carol, /dm to carol/, 'a log label cannot move this chat to another conversation');
+  assert.notEqual(r.carolState, 'ready');
+  assert.doesNotMatch(r.mallory, /dm to bob/, 'the admitted ciphertext is not readable under another sender');
+  assert.notEqual(r.malloryState, 'ready');
+  assert.equal(r.again, 'dm to bob', 'an ordinary same-context reload copy stays readable');
+  assert.equal(r.againState, 'ready');
+  assert.equal(r.receipts, 1, 'only the first display consumed a receipt');
+});
+
+test('follow-up F2: a first automatic display uses only the live network and shared-scope context', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const start = await receipts();
+    const oldNetworks = [{config:{id:'lab',server:'irc.example.invalid',port:6697},network_name:'oldnet',nick:'alice'}];
+    const oldNet = await seal('old network label','alice',0,{networks:oldNetworks});
+    const [labelled] = await fetchLogs([logLine(oldNet,'alice',{irc_network:'oldnet'})]);
+    const direct = await channelDecryptEx('#lab',oldNet,'alice',{history:true,conn_id:'lab',network:'oldnet'});
+    const afterLabel = (await receipts())-start;
+    const [fresh] = await fetchLogs([logLine(await seal('current network label'),'alice',{irc_network:'oldnet'})]);
+    // A validated local proof may still use the historical label after the network renames itself.
+    const own = await sealLocal('own before rename','bob');
+    networks[0].network_name = 'renamed';
+    const [ownCopy] = await fetchLogs([logLine(own,'bob',{irc_network:'lab'})]);
+    networks[0].network_name = 'lab';
+    const afterFresh = (await receipts())-start;
+    // Shared scope on a connection-scoped slot.
+    const U1 = '11111111-1111-4111-8111-111111111111', U2 = '22222222-2222-4222-8222-222222222222';
+    networks.push({config:{id:U1,server:'a.example.invalid',port:6697},network_name:'neta',nick:'bob'},
+      {config:{id:U2,server:'b.example.invalid',port:6697},network_name:'netb',nick:'bob'});
+    const slot = '@'+U1+':#lab', shared = 'shared-scope-'+crypto.randomUUID();
+    _e2ePskScopes.set(await installSlot(slot),shared);
+    const wireA = await seal('shared available','alice',0,{slot,cid:U1,shared});
+    const wireB = await seal('shared moved','alice',0,{slot,cid:U1,shared});
+    const [ok] = await _decryptLogLines('#lab',[logLine(wireA)],U1);
+    const afterShared = (await receipts())-start;
+    _e2ePskScopes.set(await installSlot('@'+U2+':#lab'),shared);     // the scope now also belongs to another connection
+    const [moved] = await _decryptLogLines('#lab',[logLine(wireB)],U1);
+    const directMoved = await channelDecryptEx(slot,wireB,'alice',{history:true,conn_id:U1});
+    return {labelled:labelled.text,labelledState:labelled._pskHistoryState,direct:direct&&{pt:direct.pt||null,authFailed:!!direct.authFailed},
+      afterLabel,fresh:fresh.text,ownCopy:ownCopy.text,ownState:ownCopy._pskHistoryState,afterFresh,ok:ok.text,afterShared,
+      moved:moved.text,movedState:moved._pskHistoryState,directMoved:directMoved&&{pt:directMoved.pt||null,authFailed:!!directMoved.authFailed},
+      receipts:(await receipts())-start};
+  })()`);
+  assert.doesNotMatch(r.labelled, /old network label/, 'a server network label does not widen a first automatic display');
+  assert.notEqual(r.labelledState, 'ready');
+  assert.deepEqual(r.direct, {pt: null, authFailed: true}, 'history:true without a capability uses only live bindings');
+  assert.equal(r.afterLabel, 0);
+  assert.equal(r.fresh, 'current network label', 'the live network context opens with admission');
+  assert.equal(r.ownCopy, 'own before rename', 'a validated local proof may use the historical binding');
+  assert.equal(r.ownState, 'ready');
+  assert.equal(r.afterFresh, 1, 'the local-proof copy consumed no receipt');
+  assert.equal(r.ok, 'shared available', 'an available shared scope opens with admission');
+  assert.equal(r.afterShared, 2);
+  assert.doesNotMatch(r.moved, /shared moved/, 'an unavailable shared scope is not opened automatically');
+  assert.notEqual(r.movedState, 'ready');
+  assert.deepEqual(r.directMoved, {pt: null, authFailed: true});
+  assert.equal(r.receipts, 2);
+});
+
+test('follow-up F3: a lock after the receipt commits keeps the original capability, never plaintext', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const start = await receipts();
+    const admit = _e2ePskAdmitLive;
+    // Deterministic barrier: runs right after the durable transaction completes.
+    const barrier = after=>{ window._e2ePskAdmitLive = async(...args)=>{
+      window._e2ePskAdmitLive = admit; const status = await admit(...args); window.__barrierStatus = status; after(); return status; }; };
+    const liveWire = await seal('barrier live');
+    barrier(()=>lockDevice());
+    const {dr,row:live} = await liveRow(liveWire);
+    const raced = {barrier:window.__barrierStatus,status:dr.pskStatus,text:String(dr.plaintext||''),proof:!!dr.pskProof,
+      state:live._pskHistoryState,receipts:(await receipts())-start};
+    await installKey();
+    const logWire = await seal('barrier log');
+    barrier(()=>lockDevice());
+    const logRow = mergeRow((await fetchLogs([logLine(logWire)]))[0]);
+    const rawLog = {text:logRow.text,state:logRow._pskHistoryState,receipts:(await receipts())-start};
+    await unlockDevice();
+    const reopened = {live:live.text,liveState:live._pskHistoryState,log:logRow.text,logState:logRow._pskHistoryState,
+      receipts:(await receipts())-start};
+    // Account switch at the barrier: the capability stays with the original account.
+    const acctWire = await seal('barrier account'), firstUser = currentUser;
+    barrier(()=>{ window.currentUser = 'disposable-other-'+crypto.randomUUID(); });
+    const acct = await e2eDecryptIncoming('alice','#lab',acctWire,{conn_id:'lab',live:true});
+    const acctOther = {text:String(acct.plaintext||''),status:acct.pskStatus,valid:!!acct.pskProof&&e2ePskProofValid(acct.pskProof,acctWire,'#lab','lab')};
+    window.currentUser = firstUser;
+    const acctOriginal = !!acct.pskProof&&e2ePskProofValid(acct.pskProof,acctWire,'#lab','lab');
+    // Key rotation at the barrier: the capability names the original key only.
+    const keyWire = await seal('barrier key'), original = window.__raw;
+    barrier(()=>lockDevice());
+    const {row:keyRow} = await liveRow(keyWire);
+    window.__raw = crypto.getRandomValues(new Uint8Array(32));
+    await unlockDevice();
+    const rotated = {text:keyRow.text,state:keyRow._pskHistoryState};
+    lockDevice(); window.__raw = original; await unlockDevice();
+    const restored = {text:keyRow.text,state:keyRow._pskHistoryState};
+    return {raced,rawLog,reopened,acctOther,acctOriginal,rotated,restored,receipts:(await receipts())-start};
+  })()`);
+  assert.equal(r.raced.barrier, 'accepted', 'the barrier ran after a committed receipt');
+  assert.equal(r.raced.receipts, 1);
+  assert.equal(r.raced.status, 'locked');
+  assert.doesNotMatch(r.raced.text, /barrier live/, 'no plaintext while locked');
+  assert.equal(r.raced.proof, true, 'the committed capability is forwarded');
+  assert.equal(r.raced.state, 'locked');
+  assert.doesNotMatch(r.rawLog.text, /barrier log/);
+  assert.equal(r.rawLog.state, 'locked');
+  assert.equal(r.rawLog.receipts, 2);
+  assert.equal(r.reopened.live, 'barrier live', 'genuine deferred recovery reopens under the original context');
+  assert.equal(r.reopened.liveState, 'ready');
+  assert.equal(r.reopened.log, 'barrier log');
+  assert.equal(r.reopened.logState, 'ready');
+  assert.equal(r.reopened.receipts, 2, 'no second receipt');
+  assert.doesNotMatch(r.acctOther.text, /barrier account/);
+  assert.equal(r.acctOther.status, 'locked');
+  assert.equal(r.acctOther.valid, false, 'never valid for the account that raced in');
+  assert.equal(r.acctOriginal, true, 'bound to the originally captured account');
+  assert.doesNotMatch(r.rotated.text, /barrier key/, 'never valid for another key');
+  assert.notEqual(r.rotated.state, 'ready');
+  assert.equal(r.restored.text, 'barrier key', 'the original key reopens it');
+  assert.equal(r.restored.state, 'ready');
+  assert.equal(r.receipts, 4, 'one receipt per first display, none for recovery');
+});
+
+test('follow-up F4: lock hides saved history-window rows and re-renders visible history UI', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const key = bk('lab','#lab');
+    const {row:visible} = await liveRow(await seal('visible window'));
+    const {row:saved} = await liveRow(await seal('saved window'));
+    const {row:refused} = await liveRow(await seal('saved refusal','alice',7200));
+    const refusedText = refused.text;
+    // rememberChatPosition: a historical window's rows leave buffers for conversationHistory.
+    const buf = getBuf('lab','#lab');
+    buf.splice(buf.indexOf(saved),1); buf.splice(buf.indexOf(refused),1);
+    const dmSaved = {id:9,ts:1,from:'alice',kind:'action',text:'dm plaintext window',encrypted:true,
+      _dmHistoryWire:'[e2edm2]disposable',_dmHistoryState:'ready',reactionRef:'ref'};
+    conversationHistory.set('lab/alice',{view:{bk:'lab/alice'},rows:[dmSaved]});
+    conversationHistory.set(key,{view:{bk:key},rows:[saved,refused]});
+    const results = document.createElement('div'); results.id = 'search-results';
+    results.innerHTML = '<div class="search-result">visible window</div>'; document.body.appendChild(results);
+    window.__activeKey = key; window.__renders = 0;
+    lockDevice();
+    const out = {visible:visible.text,saved:saved.text,savedState:saved._pskHistoryState,savedRef:saved.reactionRef,
+      refused:refused.text,refusedSame:refused.text===refusedText,refusedState:refused._pskHistoryState,
+      dm:dmSaved.text,dmState:dmSaved._dmHistoryState,dmRef:dmSaved.reactionRef,dmKind:dmSaved.kind,
+      renders:window.__renders,search:results.textContent,ciphertextKept:saved._pskHistoryWire===_pskMeta(saved)?.wire};
+    results.remove(); window.__activeKey = null;
+    return out;
+  })()`);
+  assert.doesNotMatch(r.visible, /visible window/);
+  assert.doesNotMatch(r.saved, /saved window/, 'a saved history window keeps no plaintext after lock');
+  assert.equal(r.savedState, 'locked');
+  assert.equal(r.savedRef, null);
+  assert.equal(r.ciphertextKept, true, 'ciphertext and provenance are preserved');
+  assert.equal(r.refusedSame, true, 'a saved refusal keeps its refusal');
+  assert.equal(r.refusedState, 'old');
+  assert.doesNotMatch(r.dm, /dm plaintext window/, 'saved private-chat history rows are hidden too');
+  assert.equal(r.dmState, 'locked');
+  assert.equal(r.dmRef, null);
+  assert.equal(r.dmKind, 'privmsg');
+  assert.ok(r.renders >= 1, 'the visible conversation is re-rendered on lock');
+  assert.doesNotMatch(r.search, /visible window/, 'visible decrypted search/history results are cleared on lock');
 });

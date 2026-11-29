@@ -4842,18 +4842,19 @@ function _e2ePskParams(nonce, scope, ts, reaction) {
 
 // Shared-key display provenance. Plaintext is shown without a fresh durable admission
 // only for a capability minted HERE: an admission/local-send proof bound to the exact
-// wire, slot, connection, account and key, or a one-shot archive grant created from a
+// wire, slot, connection, account, key and authenticated conversation scope (network,
+// conversation, sender/recipient), or a one-shot archive grant created from a
 // trusted user gesture. Server JSON can copy any field or flag, but cannot produce an
 // object registered in these WeakMaps. Only ciphertext and frozen metadata are kept.
 const _e2ePskProofs = new WeakMap();
 const _e2ePskKnown = new Map();
 const _e2ePskArchiveGrants = new WeakMap();
 const E2E_PSK_KNOWN_CAP = 4096;
-function _e2ePskMintProof(kind, wire, slot, key, cid) {
-  const account = _e2eUser(), keyId = _e2ePskIds.get(key);
-  if (!account || !keyId || typeof wire !== 'string' || !cid) return null;
+function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser()) {
+  const keyId = _e2ePskIds.get(key);
+  if (!account || !keyId || typeof wire !== 'string' || !cid || typeof scope !== 'string') return null;
   const token = Object.freeze(Object.create(null));
-  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid)}));
+  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid), scope}));
   _e2ePskKnown.delete(wire);
   _e2ePskKnown.set(wire, token);
   while (_e2ePskKnown.size > E2E_PSK_KNOWN_CAP) _e2ePskKnown.delete(_e2ePskKnown.keys().next().value);
@@ -4898,7 +4899,7 @@ async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = n
   const wire = (reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX) +
     btoa(JSON.stringify({v:2,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(ct)),t,...(network[0]==='shared'?{a:1}:{})}));
   // Local send provenance: this device produced this exact ciphertext.
-  if (!reaction) _e2ePskMintProof('local',wire,slot,key,cid);
+  if (!reaction) _e2ePskMintProof('local',wire,slot,key,cid,scope);
   return wire;
 }
 async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
@@ -4909,10 +4910,15 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const key = E2E.channelKeys[slot], name = _e2eDmNick(slot);
   const scoped = _e2eDmScope(slot);
   if (!key || (scoped && scoped[1] !== _e2eK(opts.conn_id))) return null;
-  // Server replay/history labels and history:true are never admission exemptions; they
-  // only widen the authenticated candidate bindings. A locally minted capability is.
+  // Server replay/history labels and history:true are never admission exemptions or scope
+  // policy. A locally minted capability (validated proof or archive grant) is.
   const trusted = _e2ePskTrusted(opts, wire, slot);
   const live = !trusted;
+  // Historical candidate bindings (a logged network label, the server endpoint, a shared
+  // scope since moved) are a capability, not a request flag: only a validated local proof
+  // or an explicit archive grant may relax them. A proof is pinned to its own scope.
+  const historical = !!trusted;
+  const pinned = trusted === 'proof' ? _e2ePskProofs.get(opts.proof).scope : null;
   // A network-supplied nick/self label is not proof of local authorship.
   const account = live ? _e2eUser() : '';
   const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration);
@@ -4930,19 +4936,30 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       const bindings = [];
       if (env.a === 1) {
         const shared = _e2ePskScopes.get(key);
-        if (!shared || (!opts.history && !_e2ePskScopeAvailable(slot,shared))) return {authFailed:true};
+        if (!shared || (!historical && !_e2ePskScopeAvailable(slot,shared))) return {authFailed:true};
         bindings.push(['shared',shared]);
       } else {
-        if (opts.history && opts.network) bindings.push(['network',_e2eK(opts.network)]);
+        if (historical && opts.network) bindings.push(['network',_e2eK(opts.network)]);
         const advertised = _e2ePskNetworkName(cid);
         if (advertised) bindings.push(['network',advertised]);
-        if (opts.history) {
+        if (historical) {
           const config = typeof networks === 'undefined' ? null : networks.find(n=>n.config.id===cid)?.config;
           if (config?.server) bindings.push(['server',_e2eK(config.server).replace(/\.$/,''),Number(config.port)]);
         }
       }
       const scopes = new Set(bindings.map(binding=>_e2ePskConversation(name,sender,opts.recipient,cid,binding)).filter(Boolean));
       if (!scopes.size) return {pending:true};
+      // A first automatic private-chat display stays in this slot's conversation: one side
+      // is the peer this key is held for (a server sender/recipient label cannot move it).
+      if (live && !_e2eIsChan(name)) {
+        const cm = _e2eRecvCaseMap(cid), peer = _e2eRecvFold(name,cm);
+        if (_e2eRecvFold(sender,cm) !== peer && _e2eRecvFold(opts.recipient,cm) !== peer) return {authFailed:true};
+      }
+      // A proof re-authenticates this row's sender/recipient/network against its own scope.
+      if (pinned !== null) {
+        if (!scopes.has(pinned)) return {authFailed:true};
+        scopes.clear(); scopes.add(pinned);
+      }
       for (const candidate of scopes) {
         try {
           plaintext = await crypto.subtle.decrypt(_e2ePskParams(nonce,candidate,env.t,reaction),key,ct);
@@ -4986,11 +5003,19 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
         if (!liveCurrent()) return null;
         status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
       } catch (_) { status = 'unavailable'; }
-      if (!liveCurrent()) return null;
+      if (!liveCurrent()) {
+        // The receipt committed but the device locked, or the account/key changed, before
+        // display: no plaintext, but keep the capability bound to the ORIGINAL account, key,
+        // wire and scope so genuine deferred recovery reopens it without a second receipt.
+        // It is never valid for another account or key (e2ePskProofValid).
+        if (status !== 'accepted' || reaction || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return null;
+        const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
+        return proof ? {locked:true,proof} : null;
+      }
       if (status === 'duplicate') return {...r,replay:true};
       if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
       if (status !== 'accepted') return {storage:status};
-      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id);
+      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
     }
     return {...r,pt:new TextDecoder().decode(pt)};
   } finally { pt.fill(0); }
@@ -7596,10 +7621,14 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       name = targetSlot; key = E2E.channelKeys[name]; keyGeneration = E2E._chanKeyGen[name];
       r = await channelDecryptEx(name, text, from, po);
     }
+    // A receipt committed just before a lock/account/key change: forward its capability
+    // (bound to the original context) without plaintext so unlock reopens this row.
+    const held = r?.locked && r.proof ? {pskProof:r.proof} : {};
     if (!E2E.keyReady || _e2eBootStale(generation)) return opts.reaction ? {plaintext:null,encrypted:false} :
-      {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked'};
+      {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',...held};
     if (key && !_e2ePskKeyCurrent(name,key,keyGeneration)) return opts.reaction ? {plaintext:null,encrypted:false} :
-      {plaintext:'🔐 The shared key changed while opening this message. It requires the shared key used when it was sent.',encrypted:true,pskStatus:'needs-key'};
+      {plaintext:'🔐 The shared key changed while opening this message. It requires the shared key used when it was sent.',encrypted:true,pskStatus:'needs-key',...held};
+    if (r?.locked) return {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',pskProof:r.proof};
     if (r) {
       if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
