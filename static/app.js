@@ -2662,7 +2662,8 @@ function handleEvent(ev) {
           }
         }
         const dmHistoryWire=(_dr.reactionReady||_dr.historyPending)&&e2eIsDmHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
-        const pskHistoryWire=_dr.pskStatus&&_isPskHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
+        // A live storage refusal is not an in-buffer history row for auto-decrypt on unlock.
+        const pskHistoryWire=_dr.pskStatus&&_dr.pskStatus!=='storage'&&_isPskHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
         if(_dr.methodConflict&&!ev.replayed&&_isDmIncoming&&ev.target===_realTarget&&ev.target===ev.from){
           _e2eSetupRow(ev.conn_id,ev.from,'🔐 Review encryption methods for this private chat.','methods',ev.prefix);
         }

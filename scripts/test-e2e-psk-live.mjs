@@ -1,0 +1,215 @@
+// Real IndexedDB and WebCrypto in a disposable Chromium profile; no IRC or account server.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const source = await readFile(new URL('../static/e2e.js', import.meta.url));
+const profile = await mkdtemp(path.join(os.tmpdir(), 'cryptirc-psk-'));
+const server = http.createServer((req, res) => {
+  if (req.url === '/e2e.js') res.writeHead(200, {'Content-Type':'application/javascript; charset=utf-8'}).end(source);
+  else res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}).end('<script src="/e2e.js"></script>');
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const origin = `http://127.0.0.1:${server.address().port}`;
+let chrome, socket;
+async function stopBrowser() {
+  socket?.close();
+  if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+    const exited = once(chrome, 'exit');
+    chrome.kill();
+    await exited;
+  }
+  await rm(path.join(profile, 'DevToolsActivePort'), {force:true});
+}
+async function startBrowser() {
+  chrome = spawn(process.env.CHROMIUM || '/usr/bin/chromium', ['--headless', '--no-sandbox',
+    '--disable-background-networking', '--disable-component-update', '--no-first-run',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], {stdio:'inherit'});
+  const ready = path.join(profile, 'DevToolsActivePort');
+  const signal = AbortSignal.timeout(10000);
+  let port;
+  while (!port) {
+    if (chrome.exitCode !== null) throw new Error('Chromium exited');
+    port = await readFile(ready,'utf8').then(s=>Number(s.split('\n')[0]),()=>null);
+    if (!port) await delay(50, null, {signal});
+  }
+  const tabs = await (await fetch(`http://127.0.0.1:${port}/json`, {signal})).json();
+  socket = new WebSocket(tabs.find(tab=>tab.type==='page').webSocketDebuggerUrl);
+  await Promise.race([once(socket,'open'),once(socket,'error').then(()=>{throw new Error('CDP connection failed');})]);
+  const pending = new Map();
+  let seq = 0;
+  socket.addEventListener('message', ({data}) => {
+    const msg = JSON.parse(data);
+    pending.get(msg.id)?.(msg);
+  });
+  const send = (method,params) => new Promise((resolve,reject) => {
+    const id = ++seq;
+    const timer = setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}`));},15000);
+    pending.set(id,msg=>{
+      clearTimeout(timer);
+      pending.delete(id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    });
+    socket.send(JSON.stringify({id,method,params}));
+  });
+  const run = async expr => {
+    const r = await send('Runtime.evaluate',{expression:expr,awaitPromise:true,returnByValue:true});
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+    return r.result.value;
+  };
+  await send('Page.enable');
+  const loaded = new Promise(resolve => {
+    const listener = ({data}) => {
+      if (JSON.parse(data).method !== 'Page.loadEventFired') return;
+      socket.removeEventListener('message',listener);
+      resolve(true);
+    };
+    socket.addEventListener('message',listener);
+  });
+  await send('Page.navigate',{url:origin});
+  assert(await Promise.race([loaded,delay(5000,false,{ref:false})]),'fixture failed to load');
+  assert.equal(await run('E2E._engineLoaded'),true);
+  return run;
+}
+
+try {
+  let run = await startBrowser();
+  assert.equal(await run(`(async()=>{
+    window.currentUser = 'disposable';
+    window.networks = [{config:{id:'lab'},network_name:'lab'}];
+    window.getNick = ()=>'bob';
+    E2E.keyReady = true;
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await crypto.subtle.importKey('raw',raw,{name:'AES-GCM'},true,['encrypt','decrypt']);
+    await _e2eRecordPskKey(key,raw);
+    E2E.channelKeys['#lab'] = key;
+    const wire = await channelEncrypt('#lab','hello','alice',false,'lab');
+    const r = await e2eDecryptIncoming('alice','#lab',wire,{conn_id:'lab',live:true});
+    return r.encrypted && r.reactionReady && r.plaintext === 'hello';
+  })()`),true,'a valid live channel message opens');
+  const count = `_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound(['psk-live:v1'],['psk-live:v1',[]])))`;
+  assert.equal(await run(count),1,'live acceptance is checkpointed before plaintext is returned');
+  await stopBrowser();
+  run = await startBrowser();
+  assert.equal(await run(count),1,'new browser process retains acceptance metadata');
+  console.log('PASS: fresh authenticated live admission survives browser process restart');
+
+  await run(`(async()=>{
+    window.currentUser = 'disposable';
+    window.networks = [{config:{id:'lab'},network_name:'lab'}];
+    window.getNick = ()=>'bob';
+    E2E.keyReady = true;
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await crypto.subtle.importKey('raw',raw,{name:'AES-GCM'},true,['encrypt','decrypt']);
+    await _e2eRecordPskKey(key,raw);
+    for (const slot of ['#lab','alice','bob']) E2E.channelKeys[slot]=key;
+    window.receive = (wire, target='#lab', from='alice', opts={})=>
+      e2eDecryptIncoming(from,target,wire,{conn_id:'lab',live:true,...opts});
+    window.seal = (target='#lab', from='alice', reaction=false)=>
+      channelEncrypt(target,'disposable message',from,reaction,'lab');
+  })()`);
+  const admits = await run(`(async()=>{
+    const dm = await receive(await seal('bob'),'alice');
+    const reaction = await receive(await seal('#lab','alice',true),'#lab','alice',{reaction:true});
+    return [dm.reactionReady, reaction.reactionReady];
+  })()`);
+  assert.deepEqual(admits,[true,true]);
+  assert.equal(await run(count),3,'fresh DM and reaction each checkpoint a separate admission');
+  console.log('PASS: fresh authenticated DM and encrypted reaction');
+
+  const unavailable = await run(`(async()=>{
+    const original = window.indexedDB;
+    Object.defineProperty(window,'indexedDB',{value:undefined,configurable:true});
+    try {
+      const incoming = await receive(await seal());
+      const reaction = await receive(await seal('#lab','alice',true),'#lab','alice',{reaction:true});
+      const own = await receive(await seal('#lab','bob'),'#lab','bob');
+      const echo = await channelDecrypt('#lab',await seal('#lab','bob'),'bob',{conn_id:'lab',history:true});
+      const history = await channelDecrypt('#lab',await seal(),'alice',{conn_id:'lab',history:true});
+      const replayedHistory = await receive(await seal(),'#lab','alice',{live:false});
+      const key = E2E.channelKeys['#lab'], nonce = crypto.getRandomValues(new Uint8Array(12));
+      const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,new TextEncoder().encode('legacy copy'));
+      const env = {v:1,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(cipher)),i:'test',t:1};
+      env.m = bytesToBase64(await _e2ePskMac(key,_e2ePskBinding('#lab','alice'),env));
+      const legacy = await channelDecrypt('#lab',E2E_CHAN_PREFIX+btoa(JSON.stringify(env)),'alice',{conn_id:'lab',history:true});
+      return {incoming,reaction,own:own.plaintext,echo,history,replayedHistory:replayedHistory.plaintext,legacy};
+    } finally { Object.defineProperty(window,'indexedDB',{value:original,configurable:true}); }
+  })()`);
+  assert.equal(unavailable.incoming.pskStatus,'storage');
+  assert.match(unavailable.incoming.plaintext,/storage is unavailable/);
+  assert.equal(unavailable.incoming.reactionReady,undefined);
+  assert.deepEqual(unavailable.reaction,{plaintext:null,encrypted:false});
+  for (const copy of ['own','echo','history','replayedHistory']) assert.equal(unavailable[copy],'disposable message',copy);
+  assert.equal(unavailable.legacy,'⚠️ (legacy encrypted history) legacy copy');
+  assert.equal(await run(count),3,'storage failure, self, and history did not write any receipt');
+  console.log('PASS: unavailable storage withholds live plaintext and reactions without blocking history or echo');
+
+  const aborted = await run(`(async()=>{
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function(...args) {
+      const req = add.apply(this,args);
+      this.transaction.abort();
+      return req;
+    };
+    try { return await receive(await seal()); } finally { IDBObjectStore.prototype.add = add; }
+  })()`);
+  assert.equal(aborted.pskStatus,'storage');
+  assert.equal(await run(count),3,'an aborted commit left no receipt');
+  console.log('PASS: aborted IndexedDB commit fails closed');
+
+  const competition = await run(`(async()=>{
+    const now = Math.floor(Date.now()/1000);
+    const statuses = await Promise.all([1,2,3].map(()=>_e2ePskAdmitLive('same-test-marker',now,()=>true)));
+    return statuses.sort();
+  })()`);
+  assert.deepEqual(competition,['accepted','duplicate','duplicate']);
+  assert.equal(await run(count),4);
+  console.log('PASS: simultaneous claims on one disposable marker commit once');
+
+  const limits = await run(`(async()=>{
+    const now = Date.now(), seconds = Math.floor(now/1000);
+    const range = IDBKeyRange.bound([E2E_PSK_LIVE_PREFIX],[E2E_PSK_LIVE_PREFIX,[]]);
+    await _e2eIdbOp('readwrite',s=>{
+      s.delete(range);
+      for (let i=0; i<E2E_PSK_LIVE_CAP; i++) s.add(1,[E2E_PSK_LIVE_PREFIX,
+        i===0 ? now+1000 : now+3600000,'seed-'+i]);
+    });
+    const originalNow = Date.now;
+    Date.now = ()=>now;
+    try {
+      const full = await receive(await seal());
+      const atCapacity = await _e2eIdbOp('readonly',s=>s.count(range));
+      const originalKept = await _e2eIdbOp('readonly',s=>s.get([E2E_PSK_LIVE_PREFIX,now+1000,'seed-0']));
+      const boundaryOld = await _e2ePskAdmitLive('old',seconds-3601,()=>true);
+      const boundaryFuture = await _e2ePskAdmitLive('future',seconds+3602,()=>true);
+      Date.now = ()=>now+1001;
+      const afterExpiry = await receive(await seal());
+      const expired = await _e2eIdbOp('readonly',s=>s.get([E2E_PSK_LIVE_PREFIX,now+1000,'seed-0']));
+      // Even after a clock correction, the trimmed interval stays closed.
+      Date.now = ()=>now;
+      const clockRollback = await _e2ePskAdmitLive('past-pruned-interval',seconds-3599,()=>true);
+      return {full,atCapacity,cap:E2E_PSK_LIVE_CAP,originalKept,boundaryOld,boundaryFuture,afterExpiry,expired,clockRollback};
+    } finally { Date.now = originalNow; }
+  })()`);
+  assert.match(limits.full.plaintext,/at capacity/);
+  assert.equal(limits.full.reactionReady,undefined);
+  assert.equal(limits.atCapacity,limits.cap);
+  assert.equal(limits.originalKept,1);
+  assert.equal(limits.boundaryOld,'old');
+  assert.equal(limits.boundaryFuture,'old');
+  assert.equal(limits.afterExpiry.plaintext,'disposable message');
+  assert.equal(limits.expired,undefined);
+  assert.equal(limits.clockRollback,'old');
+  assert.equal(await run(count),limits.cap);
+  console.log('PASS: hard cap preserves active entries; expiration restores capacity without reopening a pruned window');
+} finally {
+  await stopBrowser();
+  await new Promise(resolve=>server.close(resolve));
+  await rm(profile,{recursive:true,force:true});
+}

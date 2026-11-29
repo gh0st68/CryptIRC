@@ -1332,7 +1332,7 @@ function _e2eIdbOpen(version, signal) {
     r.onblocked = () => fail(new Error('idb open blocked'));
   });
 }
-async function _e2eIdbOp(mode, fn, timeoutMs) {
+async function _e2eIdbOp(mode, fn, timeoutMs, options) {
   const controller = timeoutMs ? new AbortController() : null;
   const signal = controller?.signal;
   const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
@@ -1341,7 +1341,7 @@ async function _e2eIdbOp(mode, fn, timeoutMs) {
     db = await _e2eIdbOpen(undefined, signal);
     if (signal?.aborted) throw new Error('idb transaction timed out');
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction(E2E_IDB_STORE, mode);
+      const tx = db.transaction(E2E_IDB_STORE, mode, options);
       const req = fn(tx.objectStore(E2E_IDB_STORE));
       const cleanup = () => signal?.removeEventListener('abort', cancel);
       const fail = error => { cleanup(); reject(error); };
@@ -4624,7 +4624,49 @@ async function messageDecrypt(keyBytes, ctWithNonce, header, identAD) {
 const E2E_PSK_BIND_INFO = 'CryptIRC-PSK-BIND-v1';
 const E2E_PSK_OLD_SECS  = 3600;
 E2E._pskMacKeys = new WeakMap();
-E2E._pskSeen = new Map();
+// Array keys keep these receipts disjoint from the device keys and continuity pins.
+// Only digests and expiry times are stored, not plaintext, wire data or PSKs.
+const E2E_PSK_LIVE_PREFIX = 'psk-live:v1';
+const E2E_PSK_LIVE_CLOCK = 'psk-live:clock:v1';
+const E2E_PSK_LIVE_CAP = 16384; // global per origin (including all scopes/accounts)
+const E2E_PSK_WINDOW_MS = E2E_PSK_OLD_SECS * 1000;
+async function _e2ePskAdmitLive(id, ts, current) {
+  const expires = ts * 1000 + E2E_PSK_WINDOW_MS;
+  const first = [E2E_PSK_LIVE_PREFIX], last = [E2E_PSK_LIVE_PREFIX, []];
+  const slot = [...first, expires, id];
+  let status = 'unavailable';
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const clock = s.get(E2E_PSK_LIVE_CLOCK);
+      clock.onsuccess = () => {
+        if (!current()) return;
+        const floor = clock.result;
+        if (floor !== undefined && (!Number.isSafeInteger(floor) || floor < 0)) return;
+        // Never reopen an expired window (whose receipts may have been pruned)
+        // if the wall clock subsequently moves backwards.
+        const now = Math.max(Date.now(), floor ?? 0);
+        if (Math.abs(now - ts * 1000) > E2E_PSK_WINDOW_MS) { status = 'old'; return; }
+        const seen = s.getKey(slot);
+        seen.onsuccess = () => {
+          if (!current()) return;
+          if (seen.result !== undefined) { status = 'duplicate'; return; }
+          // The short upper array sorts before all entries expiring exactly now.
+          s.delete(IDBKeyRange.bound(first, [...first, now], false, true));
+          const count = s.count(IDBKeyRange.bound(first, last));
+          count.onsuccess = () => {
+            if (!current()) { s.transaction.abort(); return; }
+            // Never evict a still-eligible receipt to make room for new traffic.
+            s.put(now, E2E_PSK_LIVE_CLOCK);
+            if (count.result >= E2E_PSK_LIVE_CAP) { status = 'full'; return; }
+            s.add(1, slot);
+            status = 'accepted';
+          };
+        };
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS, {durability:'strict'});
+    return status; // Only after transaction completion, including any writes.
+  } catch (_) { return 'unavailable'; }
+}
 async function _e2ePskMacKey(key) {
   let mk = E2E._pskMacKeys.get(key);
   if (!mk) {
@@ -4717,12 +4759,16 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const key = E2E.channelKeys[slot], name = _e2eDmNick(slot);
   const scoped = _e2eDmScope(slot);
   if (!key || (scoped && scoped[1] !== _e2eK(opts.conn_id))) return null;
-  let env, plaintext, scope;
+  const live = !!opts.live && !opts.history;
+  const account = live && !opts.self ? _e2eUser() : '';
+  const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration);
+  let env, plaintext, scope, nonce;
   const refused = {bad:true,verified:false};
   try {
     env = JSON.parse(atob(wire.slice(prefix.length)));
     if (!env || typeof env.n !== 'string' || typeof env.c !== 'string') return null;
-    const nonce = base64ToBytes(env.n), ct = base64ToBytes(env.c);
+    nonce = base64ToBytes(env.n);
+    const ct = base64ToBytes(env.c);
     if (nonce.length !== 12 || ct.length < 16) return null;
     if (env.v === 2) {
       if (!Number.isSafeInteger(env.t) || env.t < 0 || (env.a !== undefined && env.a !== 1)) return refused;
@@ -4764,20 +4810,32 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       plaintext = await crypto.subtle.decrypt({name:'AES-GCM',iv:nonce},key,ct);
     }
   } catch (_) { return null; }
-  if (_e2eBootStale(generation) || !_e2ePskKeyCurrent(slot,key,keyGeneration)) return null;
-  const r = {pt:new TextDecoder().decode(plaintext),verified:env.v===2,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
-  if (opts.live && scope) {
-    r.old = Math.abs(Date.now()/1000-env.t) > E2E_PSK_OLD_SECS;
-    if (!opts.self) {
-      let seen = E2E._pskSeen.get(scope);
-      if (!seen) { seen = new Map(); E2E._pskSeen.set(scope,seen); }
-      if (E2E._pskSeen.size > 512) E2E._pskSeen.delete(E2E._pskSeen.keys().next().value);
-      const id = bytesToBase64(base64ToBytes(env.n));
-      if (seen.has(id)) r.replay = true;
-      else { seen.set(id,env.t); if (seen.size > 2000) seen.delete(seen.keys().next().value); }
+  const pt = new Uint8Array(plaintext);
+  try {
+    if (!current()) return null;
+    const r = {verified:env.v===2,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
+    if (live && scope) {
+      if (Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
+      if (!opts.self) {
+        const liveCurrent = () => current() && E2E.keyReady && _e2eUser() === account;
+        const keyId = _e2ePskIds.get(key);
+        if (!liveCurrent()) return null;
+        if (!account || !keyId) return {storage:'unavailable'};
+        let status;
+        try {
+          // Scope is the authenticated network, conversation and sender/recipient.
+          const id = await _e2eSha256Hex(JSON.stringify([account,keyId,scope,reaction,bytesToBase64(nonce)]));
+          if (!liveCurrent()) return null;
+          status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
+        } catch (_) { status = 'unavailable'; }
+        if (!liveCurrent()) return null;
+        if (status === 'duplicate') return {...r,replay:true};
+        if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
+        if (status !== 'accepted') return {storage:status};
+      }
     }
-  }
-  return r;
+    return {...r,pt:new TextDecoder().decode(pt)};
+  } finally { pt.fill(0); }
 }
 function _e2ePskShown(r, sender) {
   if (r.pending) return '🔐 Waiting for the IRC network or recipient before opening this shared-key message.';
@@ -4785,13 +4843,15 @@ function _e2ePskShown(r, sender) {
   if (r.oldFormat) return '🔐 This shared-key message uses an older format. Ask the sender to update CryptIRC and resend it.';
   if (r.bad) return `🔐 [encrypted message REFUSED — it was not sent by ${sender || 'this sender'} here (re-sent under another name or in another channel)]`;
   if (r.legacy) return '⚠️ (legacy encrypted history) ' + r.pt;
-  if (r.old) { let when = ''; try { when = new Date(r.ts * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'; } catch (_) {} return `⚠️ (sent ${when} — delayed or replayed) ` + r.pt; }
+  if (r.old) return '🔐 A shared-key message was withheld because its timestamp is outside the allowed window. Check the device clocks or open chat history.';
+  if (r.storage === 'full') return '🔐 A live shared-key message was withheld because replay protection is at capacity. Reload to read it in chat history.';
+  if (r.storage) return '🔐 A live shared-key message was withheld because replay-protection storage is unavailable. Reload to read it in chat history.';
   return r.pt;
 }
 // String API kept for app.js (history / echo paths): plaintext with a marker, or null.
 async function channelDecrypt(channel, wireText, sender = null, opts = {}) {
   const r = await channelDecryptEx(channel, wireText, sender,opts);
-  return r ? _e2ePskShown(r, sender) : null;
+  return r && !r.replay ? _e2ePskShown(r, sender) : null;
 }
 
 async function generateChannelKey() {
@@ -7355,7 +7415,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     if (r) {
       if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
-      if (r.old && opts.live) return {plaintext:'🔐 A shared-key message was withheld because its timestamp is outside the allowed window. Check the device clocks or open chat history.',encrypted:true,pskStatus:'old'};
+      if (r.old || r.storage) return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:r.old?'old':'storage'};
       return { plaintext:_e2ePskShown(r,from),encrypted:!r.bad,reactionReady:r.verified&&!r.old,
         pskStatus:r.bad?'refused':(r.pending||r.authFailed)?'needs-key':'ready' };
     }
