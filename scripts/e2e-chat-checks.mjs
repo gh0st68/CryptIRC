@@ -1741,7 +1741,7 @@ export async function checkE2eChat({
         unbound?.bad&&!unbound.pt&&snapshot?.network_name&&bootstrapped?.verified;
     } finally {_isupport[cid]=previous;delete _isupport[other];delete E2E.channelKeys[wrongRoom];}
   })()`));
-  check('older authenticated shared-key history keeps its media private and shows a legacy warning',await peer.evaluate(`(async()=>{
+  check('older-format shared-key history is withheld automatically and offers only a separate archive action',await peer.evaluate(`(async()=>{
     const target=${q(channel)}, cid=${q(networkB)}, from=${q(owner)}, text='legacy saved message https://fixture.example.invalid/image.png';
     const slot=_e2ePskSlot(target,cid), key=E2E.channelKeys[slot];
     const nonce=crypto.getRandomValues(new Uint8Array(12));
@@ -1752,10 +1752,28 @@ export async function checkE2eChat({
     const [saved]=await _decryptLogLines(target,[{id:0,ts:1,from,kind:'privmsg',text:wire}],cid);
     const presented=buildRow(saved,{conn_id:cid,target});
     const live=await e2eDecryptIncoming(from,target,wire,{conn_id:cid,live:true});
-    return saved.encrypted&&saved._pskHistoryState==='legacy'&&saved.text.includes('legacy encrypted history')&&
-      saved.text.endsWith(text)&&!presented.querySelector('[title="E2E encrypted"]')&&
-      !!presented.querySelector('.msg-media-load')&&!presented.querySelector('.msg-media img')&&
+    const archive=presented.querySelector('[data-psk-archive]');
+    const box=document.createElement('div');
+    box.id='psk-archive-fixture';
+    box.style.cssText='position:fixed;left:8px;top:8px;z-index:2147483647;background:var(--bg,#000)';
+    box.appendChild(presented);
+    document.body.appendChild(box);
+    window.__legacyArchiveRow={saved,text,cid,target};
+    return saved.encrypted&&saved._pskHistoryState==='old-format'&&!saved.text.includes(text)&&
+      !!archive&&/freshness not verified/i.test(archive.textContent)&&!presented.querySelector('[title="E2E encrypted"]')&&
       live.pskStatus==='refused'&&!live.plaintext.includes(text);
+  })()`));
+  // A real (trusted) pointer gesture on the visible control — not element.click().
+  await clickVisible(peer,'#psk-archive-fixture [data-psk-archive]');
+  await waitFor(()=>peer.evaluate(`window.__legacyArchiveRow.saved._pskHistoryState==='archive'`),'the explicit archive action opened the older copy');
+  check('an explicitly opened older-format archive copy is labelled, keeps media private and has no lock badge',await peer.evaluate(`(()=>{
+    const {saved,text,cid,target}=window.__legacyArchiveRow;
+    const presented=buildRow(saved,{conn_id:cid,target});
+    document.getElementById('psk-archive-fixture')?.remove();
+    delete window.__legacyArchiveRow;
+    return saved.encrypted&&/freshness not verified/i.test(saved.text)&&saved.text.includes('legacy encrypted history')&&
+      saved.text.endsWith(text)&&!saved.reactionRef&&!presented.querySelector('[title="E2E encrypted"]')&&
+      !presented.querySelector('[data-psk-archive]')&&!!presented.querySelector('.msg-media-load')&&!presented.querySelector('.msg-media img');
   })()`));
   check('a complete shared-key code works across different unnamed IRC endpoints',await browser.evaluate(`(async()=>{
     const a='a1a00000-0000-4000-8000-000000000001', b='a1a00000-0000-4000-8000-000000000002';
@@ -5610,7 +5628,8 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       const line={id:2600,ts:1,from:${remoteTarget},kind:'privmsg',text:${q(wire)}};
       const decoded=await _decryptLogLines(${q(owner)},[line],${q(remoteNetwork)});
       const hiddenAction=pskHistoryRow({...decoded[0],kind:'action'},undefined,false);
-      const restored=await _decryptPskHistoryRow(${q(owner)},hiddenAction,${q(remoteNetwork)},true);
+      // Reopen: this page's local-send/admission proof for the wire (no new receipt).
+      const restored=await _pskReopenRow(${q(owner)},hiddenAction,${q(remoteNetwork)});
       const ready=E2E.keyReady;
       let locked;
       try{E2E.keyReady=false;locked=await _decryptLogLines(${q(owner)},[line],${q(remoteNetwork)});}

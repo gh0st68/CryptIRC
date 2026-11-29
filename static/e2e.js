@@ -1816,6 +1816,7 @@ function e2eOnSessionEnd() {
   E2E._serverLockGen++;
   E2E._sessionTombstones.clear();
   clearTimeout(E2E._stateBootTimer);
+  _e2ePskKnown.clear();   // proofs are account-bound; drop retained ciphertext at session end
   _e2eWipeMemory();
   E2E._bootPhase = undefined; E2E._lockReason = null; E2E._krReceived = false; E2E._serverHints = null; E2E._migrated = false;
   E2E._recoverySetup = false; E2E._offerRecoverySetup = false;
@@ -4839,6 +4840,52 @@ function _e2ePskParams(nonce, scope, ts, reaction) {
     JSON.stringify(['CryptIRC-PSK-v2',reaction,scope,ts]))};
 }
 
+// Shared-key display provenance. Plaintext is shown without a fresh durable admission
+// only for a capability minted HERE: an admission/local-send proof bound to the exact
+// wire, slot, connection, account and key, or a one-shot archive grant created from a
+// trusted user gesture. Server JSON can copy any field or flag, but cannot produce an
+// object registered in these WeakMaps. Only ciphertext and frozen metadata are kept.
+const _e2ePskProofs = new WeakMap();
+const _e2ePskKnown = new Map();
+const _e2ePskArchiveGrants = new WeakMap();
+const E2E_PSK_KNOWN_CAP = 4096;
+function _e2ePskMintProof(kind, wire, slot, key, cid) {
+  const account = _e2eUser(), keyId = _e2ePskIds.get(key);
+  if (!account || !keyId || typeof wire !== 'string' || !cid) return null;
+  const token = Object.freeze(Object.create(null));
+  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid)}));
+  _e2ePskKnown.delete(wire);
+  _e2ePskKnown.set(wire, token);
+  while (_e2ePskKnown.size > E2E_PSK_KNOWN_CAP) _e2ePskKnown.delete(_e2ePskKnown.keys().next().value);
+  return token;
+}
+// A proof previously minted in this page for this exact ciphertext (local send or admission).
+function e2ePskKnownProof(wire) { return _e2ePskKnown.get(wire) || null; }
+function e2ePskProofValid(token, wire, slot, cid) {
+  const binding = token ? _e2ePskProofs.get(token) : null;
+  const key = E2E.channelKeys[slot];
+  return !!binding && !!key && !!cid && E2E.keyReady && binding.wire === wire && binding.slot === slot &&
+    binding.conn === _e2eK(cid) && binding.account === _e2eUser() && binding.keyId === _e2ePskIds.get(key);
+}
+// Explicit archive viewing: only a trusted (browser-generated) user activation event.
+function e2ePskArchiveGrant(event, wire) {
+  if (typeof Event === 'undefined' || !(event instanceof Event) || event.isTrusted !== true ||
+      !['click','keydown'].includes(event.type) || typeof wire !== 'string') return null;
+  const grant = Object.freeze(Object.create(null));
+  _e2ePskArchiveGrants.set(grant, {wire, used:false});
+  return grant;
+}
+function _e2ePskTrusted(opts, wire, slot) {
+  if (!opts.history) return null;
+  if (opts.archive) {
+    const grant = _e2ePskArchiveGrants.get(opts.archive);
+    if (!grant || grant.used || grant.wire !== wire) return null;
+    grant.used = true;
+    return 'archive';
+  }
+  return opts.proof && e2ePskProofValid(opts.proof, wire, slot, opts.conn_id) ? 'proof' : null;
+}
+
 async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = null) {
   const key = E2E.channelKeys[slot];
   const name = _e2eDmNick(slot);
@@ -4848,8 +4895,11 @@ async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = n
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const t = Math.floor(Date.now()/1000);
   const ct = await crypto.subtle.encrypt(_e2ePskParams(nonce,scope,t,reaction),key,new TextEncoder().encode(plaintext));
-  return (reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX) +
+  const wire = (reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX) +
     btoa(JSON.stringify({v:2,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(ct)),t,...(network[0]==='shared'?{a:1}:{})}));
+  // Local send provenance: this device produced this exact ciphertext.
+  if (!reaction) _e2ePskMintProof('local',wire,slot,key,cid);
+  return wire;
 }
 async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const reaction = !!opts.reaction;
@@ -4859,7 +4909,10 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const key = E2E.channelKeys[slot], name = _e2eDmNick(slot);
   const scoped = _e2eDmScope(slot);
   if (!key || (scoped && scoped[1] !== _e2eK(opts.conn_id))) return null;
-  const live = !!opts.live && !opts.history;
+  // Server replay/history labels and history:true are never admission exemptions; they
+  // only widen the authenticated candidate bindings. A locally minted capability is.
+  const trusted = _e2ePskTrusted(opts, wire, slot);
+  const live = !trusted;
   // A network-supplied nick/self label is not proof of local authorship.
   const account = live ? _e2eUser() : '';
   const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration);
@@ -4899,10 +4952,10 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       }
       if (!scope) return {authFailed:true};
     } else {
-      // Only authenticated older messages can be opened from scrollback. Live messages
-      // require the current format with an authenticated network and conversation.
-      if (!opts.history && env.v === 1) return {...refused,oldFormat:true};
-      if (!opts.history || reaction || env.v !== 1 || typeof env.m !== 'string' ||
+      // Older messages have no authenticated conversation/timestamp admission. They are
+      // opened only as an explicitly requested archive copy, never automatically.
+      if (trusted !== 'archive' && env.v === 1) return {...refused,oldFormat:true};
+      if (trusted !== 'archive' || reaction || env.v !== 1 || typeof env.m !== 'string' ||
           typeof env.i !== 'string' || !Number.isSafeInteger(env.t)) return refused;
       const got = base64ToBytes(env.m);
       const binding = _e2ePskBinding(name,sender), legacy = _e2ePskBinding(name,sender,true);
@@ -4915,10 +4968,13 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   try {
     if (!current()) return null;
     const r = {verified:env.v===2,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
-    if (live && scope) {
+    if (trusted) r.trusted = trusted;
+    if (trusted === 'archive') r.archive = true;
+    if (live) {
+      if (!scope) return refused;
       if (Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
-      // Every network-delivered live message is admitted durably, including
-      // self-labelled traffic. Local display/history uses the non-live path.
+      // Every first network display is admitted durably: live, server replay, fetched
+      // history and key-deferred rows, including self-labelled traffic.
       const liveCurrent = () => current() && E2E.keyReady && _e2eUser() === account;
       const keyId = _e2ePskIds.get(key);
       if (!liveCurrent()) return null;
@@ -4934,6 +4990,7 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       if (status === 'duplicate') return {...r,replay:true};
       if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
       if (status !== 'accepted') return {storage:status};
+      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id);
     }
     return {...r,pt:new TextDecoder().decode(pt)};
   } finally { pt.fill(0); }
@@ -4970,12 +5027,13 @@ function _e2ePskShown(r, sender) {
   if (r.oldFormat) return '🔐 This shared-key message uses an older format and was not opened; the displayed sender is unverified. When a compatible release is published, the sender of this message needs the updated client they sent from; both people need compatible served web builds. Then the sender must resend the original text as a new encrypted message. Open Encryption → Troubleshooting for availability and web/server/Electron steps. Updating does not guarantee old messages will open.';
   if (r.bad) return '🔐 Shared-key message refused: its format or conversation binding could not be authenticated. No plaintext was shown. Open Encryption → Troubleshooting; do not bypass this check.';
   if (r.legacy) return '⚠️ (legacy encrypted history) ' + r.pt;
-  if (r.old) return '🔐 A shared-key message was withheld because its timestamp is outside the allowed window. Check the device clocks or open chat history.';
-  if (r.storage === 'full') return '🔐 A live shared-key message was withheld because replay protection is at capacity. Reload to read it in chat history.';
-  if (r.storage) return '🔐 A live shared-key message was withheld because replay-protection storage is unavailable. Reload to read it in chat history.';
+  if (r.old) return '🔐 A shared-key message was withheld because its freshness could not be verified: its timestamp is outside the allowed window. Check the device clocks. Unlocking or reloading does not open it; you can choose to view an archived copy marked “freshness not verified”.';
+  if (r.storage === 'full') return '🔐 A shared-key message was withheld because replay protection is at capacity. It stays withheld here; reloading does not skip replay protection — a later copy opens only if it passes this check.';
+  if (r.storage) return '🔐 A shared-key message was withheld because replay-protection storage is unavailable. It stays withheld here; reloading does not skip replay protection — a later copy opens only if it passes this check.';
   return r.pt;
 }
-// String API kept for app.js (history / echo paths): plaintext with a marker, or null.
+// String API without row provenance (app.js uses channelDecryptEx through _pskOpen):
+// plaintext with a marker, or null. history:true here is still admitted unless a capability is passed.
 async function channelDecrypt(channel, wireText, sender = null, opts = {}) {
   const r = await channelDecryptEx(channel, wireText, sender,opts);
   return r && !r.replay ? _e2ePskShown(r, sender) : null;
@@ -7507,7 +7565,8 @@ async function _e2eOpenResumeEnvelope(key,from,messageId,envelope,opts) {
 }
 
 // opts: { conn_id: the connection it arrived on, live: a message arriving now (not
-// history / a daemon replay), held: re-processing something held while locked }.
+// history / a daemon replay; Signal only — shared-key traffic is always admitted),
+// held: re-processing something held while locked }.
 // Result: { plaintext, encrypted, duplicate? } — duplicate: an exact repeat of a live
 // encrypted channel message already shown (drop it).
 async function e2eDecryptIncoming(from, target, text, opts = {}) {
@@ -7526,7 +7585,9 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     // network's casemapping (the server relays its own spelling of the channel).
     // r4 (SEC-HOOK-W1): receive side → the network's REAL casemapping (_e2eRecvName).
     const pskTarget = _e2eRecvName(isDM ? from : target, opts.conn_id);
-    const po = {live:!!opts.live,self:!!me && fk === me,reaction:!!opts.reaction,conn_id:opts.conn_id,recipient:opts.recipient ?? me};
+    // Always a first network display: admitted durably whether or not the server
+    // labelled it replay (opts.live false) — that label is not authenticated.
+    const po = {self:!!me && fk === me,reaction:!!opts.reaction,conn_id:opts.conn_id,recipient:opts.recipient ?? me};
     const generation = E2E._lockGen;
     let name = _e2ePskSlot(pskTarget,opts.conn_id), key = E2E.channelKeys[name], keyGeneration = E2E._chanKeyGen[name];
     let r = await channelDecryptEx(name, text, from, po);
@@ -7543,8 +7604,10 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
       if (r.old || r.storage) return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:r.old?'old':'storage'};
-      return { plaintext:_e2ePskShown(r,from),encrypted:!r.bad,reactionReady:r.verified&&!r.old,
-        pskStatus:r.bad?'refused':(r.pending||r.authFailed)?'needs-key':'ready' };
+      if (r.bad) return {plaintext:_e2ePskShown(r,from),encrypted:false,pskStatus:'refused',...(r.oldFormat?{pskOldFormat:true}:{})};
+      if (r.pending || r.authFailed || !r.proof && !opts.reaction)
+        return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:'needs-key'};
+      return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof };
     }
     if (opts.reaction) return { plaintext:null, encrypted:false };
     if (!E2E.keyReady) return { plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]', encrypted:true, pskStatus:'locked' };

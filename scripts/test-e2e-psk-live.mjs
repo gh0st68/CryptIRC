@@ -75,6 +75,7 @@ async function startBrowser() {
   await send('Page.navigate',{url:origin});
   assert(await Promise.race([loaded,delay(5000,false,{ref:false})]),'fixture failed to load');
   assert.equal(await run('E2E._engineLoaded'),true);
+  run.send = send;
   return run;
 }
 
@@ -130,6 +131,26 @@ try {
   assert.equal(await run(count),3,'fresh DM and reaction each checkpoint a separate admission');
   console.log('PASS: fresh authenticated DM and encrypted reaction');
 
+  // History, replay and older-format copies are not admission exemptions; an explicit
+  // archive view needs a grant from a trusted user gesture (native CDP input below).
+  const button = await run(`(async()=>{
+    window.historyWire = await seal();
+    const key = E2E.channelKeys['#lab'], nonce = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,new TextEncoder().encode('legacy copy'));
+    const env = {v:1,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(cipher)),i:'test',t:1};
+    env.m = bytesToBase64(await _e2ePskMac(key,_e2ePskBinding('#lab','alice'),env));
+    window.legacyWire = E2E_CHAN_PREFIX+btoa(JSON.stringify(env));
+    window.grants = [];
+    const b = document.createElement('button');
+    b.textContent = 'View archived copy (freshness not verified)';
+    b.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:40px';
+    b.onclick = e=>{ grants.push(e2ePskArchiveGrant(e,[historyWire,legacyWire][grants.length])); };
+    document.body.appendChild(b);
+    return {x:100,y:20};
+  })()`);
+  for (let i=0; i<2; i++) for (const type of ['mousePressed','mouseReleased'])
+    await run.send('Input.dispatchMouseEvent',{type,x:button.x,y:button.y,button:'left',clickCount:1});
+  assert.equal(await run('grants.filter(Boolean).length'),2,'two native clicks produced two archive grants');
   const unavailable = await run(`(async()=>{
     const original = window.indexedDB;
     Object.defineProperty(window,'indexedDB',{value:undefined,configurable:true});
@@ -137,17 +158,19 @@ try {
       const incoming = await receive(await seal());
       const reaction = await receive(await seal('#lab','alice',true),'#lab','alice',{reaction:true});
       const own = await receive(await seal('#lab','bob'),'#lab','bob');
-      const echo = await channelDecrypt('#lab',await seal('#lab','bob'),'bob',{conn_id:'lab',history:true});
-      const history = await channelDecrypt('#lab',await seal(),'alice',{conn_id:'lab',history:true});
+      // This page's own send: its local-send proof (not the server's nick) opens the echo.
+      const sent = await seal('#lab','bob');
+      const echo = await channelDecrypt('#lab',sent,'bob',{conn_id:'lab',history:true,proof:e2ePskKnownProof(sent)});
+      const history = await channelDecrypt('#lab',historyWire,'alice',{conn_id:'lab',history:true});
       const replayedHistory = await receive(await seal(),'#lab','alice',{live:false});
-      const key = E2E.channelKeys['#lab'], nonce = crypto.getRandomValues(new Uint8Array(12));
-      const cipher = await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce},key,new TextEncoder().encode('legacy copy'));
-      const env = {v:1,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(cipher)),i:'test',t:1};
-      env.m = bytesToBase64(await _e2ePskMac(key,_e2ePskBinding('#lab','alice'),env));
-      const legacyWire = E2E_CHAN_PREFIX+btoa(JSON.stringify(env));
       const legacy = await channelDecrypt('#lab',legacyWire,'alice',{conn_id:'lab',history:true});
       const legacyLive = await receive(legacyWire);
-      return {incoming,reaction,own:own.plaintext,echo,history,replayedHistory:replayedHistory.plaintext,legacy,legacyLive};
+      const archived = await channelDecrypt('#lab',historyWire,'alice',{conn_id:'lab',history:true,archive:grants[0]});
+      const archivedAgain = await channelDecrypt('#lab',historyWire,'alice',{conn_id:'lab',history:true,archive:grants[0]});
+      const legacyArchived = await channelDecrypt('#lab',legacyWire,'alice',{conn_id:'lab',history:true,archive:grants[1]});
+      const scripted = e2ePskArchiveGrant(new MouseEvent('click'),historyWire);
+      return {incoming,reaction,own:own.plaintext,echo,history,replayedHistory:replayedHistory.plaintext,legacy,legacyLive,
+        archived,archivedAgain,legacyArchived,scripted};
     } finally { Object.defineProperty(window,'indexedDB',{value:original,configurable:true}); }
   })()`);
   assert.equal(unavailable.legacyLive.pskStatus,'refused');
@@ -159,10 +182,19 @@ try {
   assert.equal(unavailable.incoming.reactionReady,undefined);
   assert.deepEqual(unavailable.reaction,{plaintext:null,encrypted:false});
   assert.match(unavailable.own,/storage is unavailable/);
-  for (const copy of ['echo','history','replayedHistory']) assert.equal(unavailable[copy],'disposable message',copy);
-  assert.equal(unavailable.legacy,'⚠️ (legacy encrypted history) legacy copy');
-  assert.equal(await run(count),3,'storage failure, self, and history did not write any receipt');
-  console.log('PASS: unavailable storage withholds live plaintext and reactions without blocking history or echo');
+  assert.equal(unavailable.echo,'disposable message','a local echo opens by local send provenance');
+  for (const copy of ['history','replayedHistory']) {
+    assert.match(unavailable[copy],/storage is unavailable/,copy);
+    assert.doesNotMatch(unavailable[copy],/disposable message/,copy);
+  }
+  assert.match(unavailable.legacy,/older format/);
+  assert.doesNotMatch(unavailable.legacy,/legacy copy/);
+  assert.equal(unavailable.scripted,null,'a script-created event grants nothing');
+  assert.equal(unavailable.archived,'disposable message','an explicit archive view still authenticates history');
+  assert.match(unavailable.archivedAgain,/storage is unavailable/,'an archive grant is single-use');
+  assert.equal(unavailable.legacyArchived,'⚠️ (legacy encrypted history) legacy copy');
+  assert.equal(await run(count),3,'storage failure, self, echo, history and archive did not write any receipt');
+  console.log('PASS: unavailable storage withholds live, replayed and history plaintext; local echo and explicit archive stay readable');
 
   const aborted = await run(`(async()=>{
     const add = IDBObjectStore.prototype.add;

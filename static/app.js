@@ -2486,7 +2486,8 @@ function handleEvent(ev) {
           const echoBuf=getBuf(_eConn,_eTarget), generation=window.E2E?._lockGen;
           const dmWire=_isDMTarget(_eTarget)&&typeof e2eIsDmHistoryWire==='function'&&e2eIsDmHistoryWire(_eText);
           let dtext=_eText, enc=false;
-          const pskHistory=_isPskHistoryWire(_eText)?await _decryptPskHistoryRow(_eTarget,{text:_eText,from:_eFrom,irc_recipient:_eTarget,
+          // A network row: local send provenance or durable admission (never history:true alone).
+          const pskHistory=_isPskHistoryWire(_eText)?await _pskNetworkRow(_eTarget,{text:_eText,from:_eFrom,irc_recipient:_eTarget,
             kind:_eKind==='Notice'?'notice':_eKind==='Action'?'action':'privmsg'},_eConn):null;
           if(pskHistory){dtext=pskHistory.text;enc=true;_eKind=pskHistory.kind==='action'?'Action':pskHistory.kind==='notice'?'Notice':'Privmsg';}
           const dmHistory = dmWire ? (await _decryptLogLines(_eTarget,[{text:_eText,from:_eFrom,ts:_eTs,kind:_eKind==='Notice'?'notice':'privmsg'}],_eConn))[0] : null;
@@ -2498,7 +2499,7 @@ function handleEvent(ev) {
             dtext=dmHistory.text; _eKind=dmHistory.kind==='notice'?'Notice':'Privmsg';
           }
           if(pskHistory&&(!E2E.keyReady||E2E._lockGen!==generation)){
-            Object.assign(pskHistory,pskHistoryRow(pskHistory,undefined,false));
+            _pskLockRow(pskHistory);
             dtext=pskHistory.text; _eKind=pskHistory.kind==='notice'?'Notice':'Privmsg';
           }
           if(_ePre) dtext=_ePre+dtext;
@@ -2517,7 +2518,7 @@ function handleEvent(ev) {
           // own:true — an IrcEcho is always THIS account's own send (from some
           // device); it must never bump unread or fire a PM sound/notification,
           // even if the local nick tracker is stale/case-mismatched (see _isOwnMsg).
-          addMessage(_eConn,_eTarget,{
+          const echoRow={
             id:_eId, ts:_eTs, from:_eFrom, text:dtext, encrypted:enc, own:true,
             kind:_eKind==='Action'?'action':_eKind==='Notice'?'notice':'privmsg',
             reactionRef:pskHistory?._pskHistoryState==='locked'?null:reactionRef,
@@ -2527,7 +2528,9 @@ function handleEvent(ev) {
             _pskHistoryWire:pskHistory?._pskHistoryWire,
             _pskHistoryState:pskHistory?._pskHistoryState,
             irc_recipient:pskHistory?.irc_recipient,
-          });
+          };
+          if(pskHistory) _pskCarry(pskHistory,echoRow);   // intentional transfer, same wire
+          addMessage(_eConn,_eTarget,echoRow);
           if(dmHistory?._dmHistoryState==='locked') void restoreCachedDmHistory(_eConn,_eTarget);
           if(dmHistory?._dmHistoryState==='unavailable' && typeof _e2eScheduleOwnEchoes==='function') _e2eScheduleOwnEchoes(_e2eDmKey(_eTarget,_eConn));
           if(pskHistory?._pskHistoryState==='locked'&&E2E.keyReady) void redecryptChannelHistory(_eTarget);
@@ -2662,8 +2665,10 @@ function handleEvent(ev) {
           }
         }
         const dmHistoryWire=(_dr.reactionReady||_dr.historyPending)&&e2eIsDmHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
-        // A live storage refusal is not an in-buffer history row for auto-decrypt on unlock.
-        const pskHistoryWire=_dr.pskStatus&&_dr.pskStatus!=='storage'&&_isPskHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
+        // Every shared-key row keeps its wire with client-owned provenance: a refusal
+        // (old/storage/format) stays refused and is never an auto-decrypt candidate.
+        const pskFields=_pskLiveRowFields(_dr,_txt,ev.target===_realTarget,false,ircRecipient);
+        const pskHistoryWire=pskFields._pskHistoryWire;
         if(_dr.methodConflict&&!ev.replayed&&_isDmIncoming&&ev.target===_realTarget&&ev.target===ev.from){
           _e2eSetupRow(ev.conn_id,ev.from,'🔐 Review encryption methods for this private chat.','methods',ev.prefix);
         }
@@ -2673,7 +2678,7 @@ function handleEvent(ev) {
         const reactionRef=_dr.reactionReady&&reactionEnabled(ev.conn_id)?await hashChatReactionReference(_txt):null;
         if(dmBuffer&&buffers[bk(ev.conn_id,ev.target)]!==dmBuffer) return;
         const dmLocked=dmHistoryWire&&(!E2E.keyReady||dmGeneration!==E2E._lockGen);
-        const pskLocked=pskHistoryWire&&(!E2E.keyReady||dmGeneration!==E2E._lockGen);
+        const pskLocked=pskHistoryWire&&!_pskStatusRefusal(_dr)&&(!E2E.keyReady||dmGeneration!==E2E._lockGen);
         if(dmLocked) displayText=DM_HISTORY_LOCKED;
         if(pskLocked) displayText=PSK_HISTORY_LOCKED;
         // Host-change announcements ("*** X has changed hostname to Y", sent by the
@@ -2697,8 +2702,9 @@ function handleEvent(ev) {
         // ZNC playback detection — batch old messages silently
         const zncMsg={id:ev.msg_id||0,ts:ev.ts,from:ev.from,text:displayText,kind:_msgKind,encrypted,mentioned,prefix:ev.prefix||null,_tgt:ev.target,
           _dmHistoryWire:dmHistoryWire,_dmHistoryState:dmHistoryWire?(dmLocked?'locked':_dr.historyPending?'pending':'ready'):undefined,
-          _pskHistoryWire:pskHistoryWire,_pskHistoryState:pskHistoryWire?(pskLocked?'locked':_dr.pskStatus):undefined,
-          irc_recipient:pskHistoryWire?ircRecipient:undefined};
+          _pskHistoryWire:pskHistoryWire,_pskHistoryState:pskHistoryWire?(pskLocked?'locked':pskFields._pskHistoryState):undefined,
+          irc_recipient:pskFields.irc_recipient};
+        _pskAdoptLive(zncMsg,_dr);
         // Daemon ring-buffer replay (a cryptirc.service restart reattaching to the
         // live daemon) sets ev.replayed — a DETERMINISTIC signal to take the silent
         // path (render to scrollback, dedup, but no notification/unread/sound),
@@ -2800,6 +2806,7 @@ function handleEvent(ev) {
           _pskHistoryState:zncMsg._pskHistoryState,
           irc_recipient:zncMsg.irc_recipient,
         };
+        _pskAdoptLive(liveMessage,_dr);
         markLiveTranslation(ev.conn_id,ev.target,liveMessage);
         addMessage(ev.conn_id,ev.target,liveMessage);
         if(!encrypted&&_isDmIncoming&&_msgKind==='privmsg'&&isActive(ev.conn_id,ev.target)) _prepareVisiblePmReply();
@@ -4002,15 +4009,19 @@ async function _decryptLogLines(target,lines,cid){
       continue;
     }
     if(_isPskHistoryWire(l?.text)){
-      out[i]=await _decryptPskHistoryRow(target,l,cid,true);
+      out[i]=await _pskNetworkRow(target,l,cid);
       continue;
     }
     out[i]=l;
   }
+  // Shared-key row state is client-owned: never accept it from server/log JSON.
+  for(let i=0;i<out.length;i++) {
+    if(!_isPskHistoryWire(lines[i]?.text)&&out[i]&&typeof out[i]==='object'&&Object.keys(out[i]).some(k=>k.startsWith('_psk'))) out[i]=_pskStripServerFields(out[i]);
+  }
   if(generation!==window.E2E?._lockGen) {
     for(let i=0;i<out.length;i++) {
       if(out[i]?._dmHistoryWire) out[i]=dmHistoryRow(out[i],undefined,false);
-      else if(out[i]?._pskHistoryWire) out[i]=pskHistoryRow(out[i],undefined,false);
+      else if(out[i]?._pskHistoryWire) out[i]=_pskLockRow(_pskCarry(out[i],{...out[i]}));
     }
   }
   return out;
@@ -4039,41 +4050,200 @@ function _isPskHistoryWire(wire){
 
 function pskHistoryRow(line,plaintext,ready) {
   const decoded=typeof plaintext==='string'?e2eSplitAction(plaintext):null;
-  return {...line,_pskHistoryWire:line._pskHistoryWire||line.text,
+  return _pskCarry(line,{...line,_pskHistoryWire:line._pskHistoryWire||line.text,
     _pskHistoryState:decoded?'ready':ready?'needs-key':'locked',
     text:decoded?decoded.text:ready?PSK_HISTORY_UNAVAILABLE:PSK_HISTORY_LOCKED,
-    kind:decoded?.action?'action':line.kind==='notice'?'notice':'privmsg',encrypted:true};
+    kind:decoded?.action?'action':line.kind==='notice'?'notice':'privmsg',encrypted:true});
 }
 
-async function _decryptPskHistoryRow(target,line,cid,restoreReaction = false) {
-  const generation=window.E2E?._lockGen;
-  if(!window.E2E?.keyReady) return pskHistoryRow(line,undefined,false);
+// ─── Shared-key display provenance ──────────────────────────────────────────
+// Every first network display of shared-key plaintext (live, server replay, fetched
+// logs, other-device echo, key-deferred) is durably admitted by e2e.js. Re-rendering
+// a row this page already admitted, or this device's own send, uses a locally minted
+// proof instead (no second receipt). Provenance lives in this WeakMap keyed by the
+// buffered row OBJECT: server/log JSON fields (_pskHistoryState, own, self, flags) can
+// neither create nor change it, and a copy gets it only through _pskCarry (same wire).
+// A refusal is monotonic: lock, unlock, key load and refetch never reopen it.
+const _pskRowMeta=new WeakMap();
+const _pskArchivable=new Set(['old','storage','duplicate','old-format']);
+const PSK_HISTORY_DUPLICATE='🔐 This shared-key message was already received on this device before, so its freshness cannot be verified again. It stays withheld; you can choose to view an archived copy marked “freshness not verified”.';
+const PSK_ARCHIVE_LABEL='🗄️ Archived copy — freshness not verified: ';
+
+function _pskMeta(row){ return row&&typeof row==='object'?_pskRowMeta.get(row)||null:null; }
+function _pskSetMeta(row,wire,{proof=null,refusal=null,refusalText=null}={}){
+  if(!row||typeof row!=='object'||typeof wire!=='string') return null;
+  const old=_pskRowMeta.get(row);
+  if(old&&old.wire!==wire) return old;
+  const kept=old?.refusal||refusal||null;
+  const meta=Object.freeze({wire,refusal:kept,refusalText:old?.refusal?old.refusalText:kept?refusalText:null,
+    proof:kept?null:(proof||old?.proof||null)});
+  _pskRowMeta.set(row,meta);
+  return meta;
+}
+// Intentional transfer to a copy of the same ciphertext (merge, echo, lock rebuild).
+function _pskCarry(from,to){
+  const meta=_pskMeta(from);
+  if(meta&&to&&typeof to==='object'&&to._pskHistoryWire===meta.wire) _pskSetMeta(to,meta.wire,meta);
+  return to;
+}
+function _pskStripServerFields(line){
+  const out={};
+  for(const [k,v] of Object.entries(line||{})) if(!k.startsWith('_psk')) out[k]=v;
+  return out;
+}
+function _pskShowRefusal(row){
+  const meta=_pskMeta(row);
+  if(!meta?.refusal) return row;
+  row.text=meta.refusalText||PSK_HISTORY_UNAVAILABLE;
+  row._pskHistoryState=meta.refusal;
+  row.kind=row.kind==='notice'?'notice':'privmsg';
+  row.encrypted=true;
+  row.reactionRef=null;
+  return row;
+}
+// Lock hides readable plaintext; a refusal keeps its own text, and an explicit archive
+// view reverts to the refusal (unlock never restores it).
+function _pskLockRow(row){
+  if(_pskMeta(row)?.refusal) return _pskShowRefusal(row);
+  Object.assign(row,pskHistoryRow(row,undefined,false));
+  row.reactionRef=null;
+  return row;
+}
+function _pskStatusRefusal(dr){
+  const status=dr?.pskStatus;
+  if(status==='refused') return dr.pskOldFormat?'old-format':'refused';
+  return status==='old'||status==='storage'?status:null;
+}
+// The irc_message handler's shared-key fields (e2eDecryptIncoming result `dr`).
+function _pskLiveRowFields(dr,wire,sameTarget,locked,recipient){
+  const w=dr?.pskStatus&&sameTarget&&_isPskHistoryWire(wire)?wire:null;
+  if(!w) return {_pskHistoryWire:null,_pskHistoryState:undefined,irc_recipient:undefined};
+  const refusal=_pskStatusRefusal(dr);
+  const state=refusal||(locked?'locked':dr.pskStatus==='ready'&&!dr.pskProof?'needs-key':dr.pskStatus);
+  return {_pskHistoryWire:w,_pskHistoryState:state,irc_recipient:recipient||undefined};
+}
+function _pskAdoptLive(row,dr){
+  const wire=row?._pskHistoryWire;
+  if(!wire) return row;
+  const refusal=_pskStatusRefusal(dr);
+  _pskSetMeta(row,wire,{proof:dr?.pskProof||null,refusal,refusalText:refusal?String(dr.plaintext||''):null});
+  if(row._pskHistoryState!=='ready') row.reactionRef=null;
+  return row;
+}
+// The ONLY app.js shared-key decrypt. Without a valid local proof or a one-shot archive
+// grant, e2e.js treats it as a first network display: timestamp + durable admission.
+async function _pskOpen(target,line,cid,wire,cap={}){
   const name=_resolveChanKeyName(target,cid);
   const key=name&&E2E.channelKeys[name];
   const keyGeneration=E2E._chanKeyGen?.[name];
-  const wire=line._pskHistoryWire||line.text;
-  let result,reactionRef;
+  let result=null;
   try{
     const peer=_e2eRealTarget(target), me=networks.find(n=>n.config.id===cid)?.nick;
     const cm=_e2eRecvCaseMap(cid);
     const recipient=line.irc_recipient||(_e2eRecvFold(line.from,cm)===_e2eRecvFold(me,cm)?peer:me);
-    if(key) result=await channelDecryptEx(name,wire,line.from,{history:true,conn_id:cid,recipient,network:line.irc_network});
-    if(restoreReaction&&result?.verified&&!result.bad&&!line.reactionRef&&reactionEnabled(cid)){
-      reactionRef=await hashChatReactionReference(wire);
-    }
-  }catch(_){}
+    if(key) result=await channelDecryptEx(name,wire,line.from,{history:true,conn_id:cid,recipient,network:line.irc_network,
+      proof:cap.proof||undefined,archive:cap.archive||undefined});
+  }catch(_){result=null;}
+  const keyCurrent=!!key&&(typeof _e2ePskKeyCurrent==='function'
+    ? _e2ePskKeyCurrent(name,key,keyGeneration) : key===E2E.channelKeys[name]);
+  return {result,keyCurrent,name};
+}
+// Opens `line` (a row whose _pskHistoryWire is client-set) and returns a new row
+// carrying its provenance plus any new proof/refusal.
+async function _pskResolve(target,line,cid,cap={}){
+  const wire=line._pskHistoryWire, generation=E2E._lockGen;
+  const {result,keyCurrent}=await _pskOpen(target,line,cid,wire,cap);
+  const proof=typeof result?.pt==='string'&&!result.archive&&(result.proof||(result.trusted==='proof'?cap.proof:null))||null;
+  const reactionRef=proof&&reactionEnabled(cid)?await hashChatReactionReference(wire):null;
   const ready=E2E.keyReady&&E2E._lockGen===generation;
-  const keyCurrent=typeof _e2ePskKeyCurrent==='function'
-    ? _e2ePskKeyCurrent(name,key,keyGeneration) : key===E2E.channelKeys[name];
-  if(ready&&result&&keyCurrent){
-    const row=pskHistoryRow(line,_e2ePskShown(result,line.from),true);
-    if(result.bad) row._pskHistoryState='refused';
-    else if(result.legacy) row._pskHistoryState='legacy';
-    else if(result.pending||result.authFailed) row._pskHistoryState='needs-key';
-    if(reactionRef) row.reactionRef=reactionRef;
+  const row=pskHistoryRow({...line,reactionRef:null},undefined,ready);
+  _pskCarry(line,row);
+  if(!result||!keyCurrent){ _pskSetMeta(row,wire); return ready?row:_pskLockRow(row); }
+  const refusal=result.replay?'duplicate':result.old?'old':result.storage?'storage':result.bad?(result.oldFormat?'old-format':'refused'):null;
+  if(refusal){
+    _pskSetMeta(row,wire,{refusal,refusalText:refusal==='duplicate'?PSK_HISTORY_DUPLICATE:_e2ePskShown(result,line.from)});
+    return _pskShowRefusal(row);
+  }
+  // Keep a new proof even if the device locked meanwhile: unlock reopens it, no 2nd receipt.
+  const meta=_pskSetMeta(row,wire,{proof});
+  if(meta.refusal) return _pskShowRefusal(row);
+  if(!ready) return _pskLockRow(row);
+  if(!proof){
+    if(result.pending||result.authFailed) row.text=_e2ePskShown(result,line.from);
     return row;
   }
-  return pskHistoryRow(line,undefined,ready);
+  const opened=pskHistoryRow(line,result.pt,true);
+  row.text=opened.text; row.kind=opened.kind; row._pskHistoryState='ready';
+  row.reactionRef=reactionRef;
+  return row;
+}
+// Rows of this conversation already holding client-owned provenance for `wire`.
+function _pskBufferedRow(cid,target,wire){
+  const buf=buffers[bk(cid,target)];
+  return buf?.find(m=>{const meta=_pskMeta(m);return meta?.wire===wire&&(meta.refusal||(meta.proof&&m._pskHistoryState==='ready'));})||null;
+}
+// First display of a network line (log/sync/search/echo). Only its ciphertext is
+// trusted input; any server-supplied _psk* fields are discarded.
+async function _pskNetworkRow(target,line,cid){
+  const wire=line.text;
+  const base=_pskStripServerFields(line);
+  base._pskHistoryWire=wire; base.reactionRef=null;
+  if(!window.E2E?.keyReady){ const row=pskHistoryRow(base,undefined,false); _pskSetMeta(row,wire); return row; }
+  const shown=_pskBufferedRow(cid,target,wire);
+  if(shown){
+    const row=_pskCarry(shown,{...base,text:shown.text,kind:shown.kind,encrypted:true,_pskHistoryState:shown._pskHistoryState,
+      reactionRef:shown._pskHistoryState==='ready'?shown.reactionRef??null:null});
+    return _pskShowRefusal(row);
+  }
+  const name=_resolveChanKeyName(target,cid);
+  const known=typeof e2ePskKnownProof==='function'?e2ePskKnownProof(wire):null;
+  return _pskResolve(target,base,cid,{proof:known&&name&&e2ePskProofValid(known,wire,name,cid)?known:null});
+}
+// Re-open a buffered row on unlock/key load: a refusal stays refused; a row this page
+// admitted or sent reopens with its proof; anything else needs durable admission.
+async function _pskReopenRow(target,row,cid){
+  const meta=_pskMeta(row), wire=row._pskHistoryWire;
+  if(meta?.refusal) return _pskShowRefusal(_pskCarry(row,{...row}));
+  const name=_resolveChanKeyName(target,cid);
+  let proof=meta?.wire===wire?meta.proof:null;
+  if(!proof&&typeof e2ePskKnownProof==='function') proof=e2ePskKnownProof(wire);
+  if(proof&&!(name&&e2ePskProofValid(proof,wire,name,cid))) proof=null;
+  return _pskResolve(target,row,cid,{proof});
+}
+// Separate, explicit archive view for a refused row: a trusted user gesture, a visible
+// per-row "freshness not verified" label, no reactions, no receipt, gone on lock.
+function _pskArchiveButton(row,connId,target){
+  const meta=_pskMeta(row);
+  if(!meta||!_pskArchivable.has(meta.refusal)||row._pskHistoryState==='archive'||typeof document==='undefined') return null;
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='e2e-setup-button';
+  button.dataset.pskArchive='';
+  button.textContent='View archived copy (freshness not verified)';
+  button.onclick=event=>void _pskOpenArchive(event,row,connId,target);
+  return button;
+}
+async function _pskOpenArchive(event,row,connId,target){
+  const meta=_pskMeta(row);
+  if(!meta||!_pskArchivable.has(meta.refusal)||!window.E2E?.keyReady) return false;
+  const grant=typeof e2ePskArchiveGrant==='function'?e2ePskArchiveGrant(event,meta.wire):null;
+  if(!grant) return false;
+  const generation=E2E._lockGen;
+  const {result,keyCurrent}=await _pskOpen(target,row,connId,meta.wire,{archive:grant});
+  if(!E2E.keyReady||E2E._lockGen!==generation||!keyCurrent||!result?.archive||typeof result.pt!=='string'||
+      _pskMeta(row)?.refusal!==meta.refusal||row._pskHistoryWire!==meta.wire){
+    showToast('The archived copy could not be opened with the current key.');
+    return false;
+  }
+  const shown=e2eSplitAction(_e2ePskShown(result,row.from));
+  row.text=PSK_ARCHIVE_LABEL+shown.text;
+  row.kind=shown.action?'action':row.kind==='notice'?'notice':'privmsg';
+  row._pskHistoryState='archive';
+  row.reactionRef=null;
+  const key=bk(connId,target);
+  if(isActive(connId,target)) renderChat();
+  if(_splitActive&&_splitTarget===key) renderSplitChat();
+  return true;
 }
 
 function dmHistoryRow(line,plaintext,ready,deviceCopy=false) {
@@ -4155,7 +4325,7 @@ function lockCachedDmHistory(){
       message._dmHistoryState='locked';
       message._dmHistoryDeviceCopy=false;
       message.reactionRef=null;
-    } else if(message._pskHistoryWire) Object.assign(message,pskHistoryRow(message,undefined,false));
+    } else if(message._pskHistoryWire) _pskLockRow(message);
   }
 }
 
@@ -4215,10 +4385,12 @@ async function redecryptChannelHistory(channel){
     for(const m of buf){
       if(m?._pskHistoryWire&&['locked','needs-key'].includes(m._pskHistoryState)){
         const previous=m._pskHistoryState;
-        const row=await _decryptPskHistoryRow(bt,m,k.slice(0,slash),true);
+        const row=await _pskReopenRow(bt,m,k.slice(0,slash));
+        // A proof minted by this admission survives a concurrent lock (no 2nd receipt).
+        if(buffers[k]===buf&&buf.includes(m)) _pskCarry(row,m);
         if(!E2E.keyReady||E2E._lockGen!==generation) return;
         if(buffers[k]!==buf||!buf.includes(m)||m._pskHistoryState!==previous) continue;
-        if(row._pskHistoryState!==previous){Object.assign(m,row);changed=true;}
+        if(row._pskHistoryState!==previous||row.text!==m.text){Object.assign(m,row);_pskCarry(row,m);changed=true;}
       }
     }
     if(changed){
@@ -4328,7 +4500,7 @@ async function prependLogs(conn_id,target,lines){
   const _selfNick=getNick(conn_id);
   // Track highest msg_id from log lines
   for(const l of lines) trackMsgId(conn_id,target,l.id||0);
-  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id));
+  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_pskCarry(l,_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
   // A device that never saw this connection's live 005 (new browser, cleared data)
   // can still learn PREFIX/CHANMODES from the logged copy in the status history.
   if(target==='status'){ for(const m of newMsgs){ if(m.from==='*'&&_isIsupportLine(m.text)) _sniffIsupport(conn_id,m.text); } }
@@ -4484,7 +4656,7 @@ async function appendSyncLines(conn_id,target,lines){
     // above, which were computed once before the loop.
     if(id>0) existingIds.add(id);
     existingKeys.add(fk);
-    buf.push(_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id));
+    buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
     restoreDm ||= l._dmHistoryState==='locked';
     restorePsk ||= !!l._pskHistoryWire&&l._pskHistoryState!=='ready';
     added++;
@@ -5604,6 +5776,10 @@ function buildRow(msg,conv,tweetConv){
     button.textContent='Verify Signal identity';
     button.onclick=()=>void e2eReviewIncomingIdentity(setupConversation.conn_id,setupConversation.target);
     msgBody.append(' ',button);
+  }
+  if(msg._pskHistoryWire&&msgBody&&setupConversation){
+    const archive=_pskArchiveButton(msg,setupConversation.conn_id,msg._tgt||setupConversation.target);
+    if(archive) msgBody.append(' ',archive);
   }
   if (msg.encrypted && msgBody && (!msg._pskHistoryState || msg._pskHistoryState === 'ready')) {
     const lock = document.createElement('span');

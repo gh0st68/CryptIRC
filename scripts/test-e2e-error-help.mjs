@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../static/e2e.js', import.meta.url), 'utf8'
 const app = readFileSync(new URL('../static/app.js', import.meta.url), 'utf8');
 const ctx = vm.createContext({atob, btoa, Uint8Array, E2E:{_lockGen:0,_chanKeyGen:{},channelKeys:{room:{}}},
   _e2eDmNick:s=>s, _e2eDmScope:()=>null, _e2eUser:()=>'', base64ToBytes:s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0))});
-for (const name of ['channelDecryptEx','_e2ePskShown']) {
+for (const name of ['channelDecryptEx','_e2ePskTrusted','_e2ePskShown']) {
   const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`,'m'));
   assert.notEqual(start,-1,name);
   vm.runInContext(source.slice(start,source.indexOf('\n}',start)+2),ctx);
