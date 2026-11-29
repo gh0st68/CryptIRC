@@ -36,7 +36,8 @@ test('history checks the captured context after hashing and before plaintext and
 test('async history consumers check pending PSK displays at their own publication boundary', () => {
   for (const name of ['_decryptLogLines','prependLogs','appendSyncLines','renderSearchResults','redecryptChannelHistory']) {
     const source = appFunction(name).replace(/^\s*\/\/.*$/gm, '');
-    assert.ok(source.lastIndexOf('_pskCheckPublication(') > source.lastIndexOf('await '), name);
+    const awaits=source.replace(/await (?:psks|_pskScheduleOwners\([^;]+\));/g,'');
+    assert.ok(awaits.lastIndexOf('_pskCheckPublication(') > awaits.lastIndexOf('await '), name);
   }
 });
 
@@ -66,7 +67,7 @@ test('batch recovery stages plaintext until the last opening has completed', () 
   const staged = reopen.indexOf('staged.push(');
   const consume = reopen.indexOf('of staged)',staged);
   const check = reopen.indexOf('_pskCheckPublication(row,true)',consume);
-  assert.ok(staged > reopen.indexOf('await _pskReopenRow') && consume > staged && check > consume);
+  assert.ok(staged > reopen.indexOf('await _e2eEnqueue(') && consume > staged && check > consume);
   assert.ok(reopen.indexOf('Object.assign(m,{text,kind,encrypted,_pskHistoryState,reactionRef})') > check);
 });
 
@@ -89,7 +90,7 @@ test('queued live PSK captures recipient and context together before enqueue', (
   const attempt=live.indexOf('_e2eCapturePskAttempt(pskIngress)');
   assert.ok(capture>=0 && capture<attempt && attempt<live.indexOf('_e2eEnqueue('));
   assert.match(live,/ircRecipient=_isDMTarget\(_realTarget\)\?\(pskIngress\?pskIngress\.recipient:/);
-  assert.match(live,/recipient:ircRecipient, pskIngress, pskAttempt, resume/);
+  assert.match(live,/recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume/);
   assert.match(source,/pskCurrent = \(\) => attempt\.origin===ingress && attempt\.current\(\)/);
 });
 
@@ -102,14 +103,14 @@ test('completed history refusal is recorded before checking plaintext eligibilit
 test('an overflow echo uses its original PSK route independent of display', () => {
   assert.match(app,/_pskNetworkRow\(_eCryptoTarget,\{text:_eText,from:_eFrom,irc_recipient:_eCryptoTarget,/);
   assert.match(app,/displayTarget:_eTarget,label:_ePre/);
-  assert.match(app,/redecryptChannelHistory\(_eCryptoTarget\)/);
+  assert.match(app,/_pskScheduleOwners\(getBuf\(_eConn,_eTarget\),\[echoRow\]\)/);
   assert.match(appFunction('_pskNetworkRow'),/_pskSetContext\(base,\{cid,target,label:route\?\.label,ingress\}\)/);
 });
 
 test('overlapping folded-target reopen batches serialize through publication', () => {
   const reopen=appFunction('redecryptChannelHistory');
   assert.ok(reopen.indexOf('_pskReopenLanes.set(fc,turn)')>0);
-  assert.ok(reopen.indexOf('await previous;')<reopen.indexOf('await _pskReopenRow'));
+  assert.ok(reopen.indexOf('await previous;')<reopen.indexOf('await _e2eEnqueue('));
   assert.ok(reopen.indexOf('release();')>reopen.indexOf('_pskCheckPublication(row,true)'));
 });
 
@@ -129,4 +130,20 @@ test('completed duplicates are classified before live eligibility fallbacks', ()
   const path=source.slice(begin,source.indexOf('if (r) {',begin));
   assert.match(path,/r\?\.replay[^\n]+duplicate: true/);
   assert.ok(path.indexOf('r?.replay')<path.indexOf('if (!E2E.keyReady'));
+});
+
+
+test('log and sync plan PSK rows without admission until the buffer chooses owners', () => {
+  for (const name of ['prependLogs','appendSyncLines']) {
+    const fn=appFunction(name);
+    assert.match(fn, /_decryptLogLines\(target,lines,conn_id,\{deferPsk:true\}\)/);
+    assert.match(fn, /_pskReconcileOwner\(conn_id,target,buf,/);
+  }
+  assert.match(appFunction('_pskNetworkRow'), /route\?\.defer/);
+});
+test('frozen history owns masked PSK rows separately from the displayed past window', () => {
+  assert.match(appFunction('addMessage'), /_pskParkFrozenRow\(_historyView,msg\)/);
+  assert.match(appFunction('_pskParkFrozenRow'), /_pskLockRow\(row\)/);
+  assert.match(appFunction('_exitHistoryView'), /_pskRestorePresent\(history,/);
+  assert.doesNotMatch(appFunction('_pskParkFrozenRow'), /e2ePskPublishProof/);
 });

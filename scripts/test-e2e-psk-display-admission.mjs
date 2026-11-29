@@ -35,16 +35,17 @@ function body(source, name) {
 const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTarget', '_resolveChanKeyName',
   '_isPskHistoryWire', 'pskHistoryRow', 'dmHistoryRow', '_decryptPskHistoryRow', '_decryptLogLines',
   'lockCachedDmHistory', 'renderMessagesView', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
-  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory',
+  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory', '_e2eEnqueue', '_enterHistoryView', '_exitHistoryView',
+  'prependLogs','appendSyncLines','_idlessRowIndex','_stampIdlessRow','addMessage','_isOwnMsg', 'stageLogSignalRecovery',
   // Round 2: the real originating send helpers/callsites, local search and self-row reconcile.
   '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
 for (const m of appSource.matchAll(/^(?:async )?function (_psk\w+)\(/gm)) appFunctions.push(m[1]);
 const appConsts = ['DM_HISTORY_LOCKED', 'DM_HISTORY_UNAVAILABLE', 'PSK_HISTORY_LOCKED', 'PSK_HISTORY_UNAVAILABLE',
-  '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE'];
+  '_e2eQueues', '_SELF_RECONCILE_TAIL','_SELF_RECONCILE_SKEW', '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE'];
 for (const m of appSource.matchAll(/^const ((?:_psk|PSK_)\w+)\b/gm)) if (!appConsts.includes(m[1])) appConsts.push(m[1]);
 const subset = [
   ...appConsts.map(name => appSource.match(new RegExp(`^const ${name}\\b.*$`, 'm'))?.[0]).filter(Boolean),
-  ...[...new Set(appFunctions)].map(name => extract(appSource, name)).filter(Boolean),
+  ...[...new Set(appFunctions)].map(name => name==='addMessage'?extract(appSource,name)?.replace('function addMessage(','function fixtureAddMessage('):extract(appSource, name)).filter(Boolean),
 ].join('\n');
 const harness = `
 var currentUser='', networks=[], buffers={}, active=null, _splitActive=false, _splitTarget=null, ignoreList=new Set();
@@ -62,7 +63,22 @@ function renderChat(){
 var _rateQueue=[];
 function _wsReady(){return true;}
 function rateLimitedSend(p){(window.__wire||(window.__wire=[])).push(p);}
-function addMessage(c,t,m){getBuf(c,t).push(m);if(isActive(c,t))renderChat();}
+var _historyView=null,_jumpAnchor=false,_jumpAnchorBk=null,_lastMsgId={},_unsentChat=[],renderedChatKey=null;
+var conversationScroll=new Map();
+function _isIgnoredLogLine(){return false;}
+function _isStatusKind(){return false;}
+function _reconstructStatusFields(m){return m;}
+function trackMsgId(){}
+function _flushE2eSetupRow(){}
+function restoreCachedDmHistory(){}
+function scrollForce(){}
+function showPrivateNetworkNotices(){}
+function _restoreMessageJump(){}
+function captureChatPosition(){return null;}
+function _scheduleMessagesRender(){}
+var _suppressLastReadAdvance=false;
+const _pendingE2eSetupRows=new Map();
+function addMessage(c,t,m){if(window.__useRealAdd) return fixtureAddMessage(c,t,m);getBuf(c,t).push(m);if(isActive(c,t))renderChat();}
 function playChatEffect(){}
 function setActive(){}
 function _e2eBlockedWarn(){return false;}
@@ -1260,4 +1276,67 @@ test('committed first display only publishes in its original context, without a 
       metadata:[row.id,row.ts,row.sendState],count:(await receipts())-start};
   })()`);
   assert.deepEqual(r,{staged:{state:'committed',unlisted:true,masked:true},withheld:true,state:'published',listed:true,ready:true,metadata:[42,123,'sent'],count:1});
+});
+
+
+test('prepend and sync reconcile the existing pending owner before durable admission', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), outcome=[];
+    for(const [merge,id] of [[prependLogs,101],[appendSyncLines,102]]){
+      const wire=await seal('disposable owner '+id);
+      lockDevice();
+      const raw=logLine(wire,'alice',{id:0});
+      const row=mergeRow((await _decryptLogLines('#lab',[raw],'lab',{deferPsk:true}))[0]);
+      await installKey();
+      const before=await receipts();
+      await merge('lab','#lab',[{...raw,id}]);
+      await redecryptChannelHistory('#lab');
+      outcome.push({published:row.text==='disposable owner '+id&&_pskMeta(row)?.state==='published',id:row.id,
+        owns:getBuf('lab','#lab').filter(m=>m._pskHistoryWire===wire).length,receipts:(await receipts())-before});
+    }
+    return {outcome,total:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{outcome:[{published:true,id:101,owns:1,receipts:1},{published:true,id:102,owns:1,receipts:1}],total:2});
+});
+
+test('jump to present restores the original masked owner after a disposable receipt commits', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(),wire=await seal('disposable frozen tail');
+    const ingress=_e2eCapturePskIngress('lab','#lab','alice',wire);
+    const dr=await e2eDecryptIncoming('alice','#lab',wire,{conn_id:'lab',pskIngress:ingress,pskAttempt:_e2eCapturePskAttempt(ingress)});
+    const row={id:103,ts:Math.floor(Date.now()/1000),from:'alice',kind:'privmsg',encrypted:true,text:dr.plaintext,
+      ..._pskLiveRowFields(dr,wire,true,false,null)};
+    _pskAdoptLive(row,dr,{cid:'lab',target:'#lab',ingress});
+    const frozen=getBuf('lab','#lab'); frozen.push({id:1,text:'past window'});
+    _enterHistoryView('lab','#lab');
+    window.__useRealAdd=true;
+    try{addMessage('lab','#lab',row);}finally{window.__useRealAdd=false;}
+    const before={unchanged:frozen.length===1&&frozen[0].id===1,masked:!row.text.includes('disposable frozen tail'),
+      committed:_pskMeta(row)?.state==='committed',unlisted:!e2ePskKnownProof(wire)};
+    _exitHistoryView();
+    await redecryptChannelHistory('#lab');
+    await prependLogs('lab','#lab',[logLine(wire,'alice',{id:103})]);
+    return {before,owner:frozen.length===1&&frozen[0]===row,published:_pskMeta(row)?.state==='published',
+      origin:_pskContext(row)?.ingress===ingress,ready:row.text==='disposable frozen tail',total:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{before:{unchanged:true,masked:true,committed:true,unlisted:true},owner:true,published:true,origin:true,ready:true,total:1});
+});
+
+
+test('same-origin buffer reconciliation can retain an opaque committed receipt without publishing it', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(),wire=await seal('disposable receipt owner');
+    const origin=_e2eCapturePskIngress('lab','#lab','alice',wire);
+    const provisional=await _pskNetworkRow('#lab',logLine(wire,'alice',{id:104}),'lab',{ingress:origin});
+    const kept=mergeRow((await _decryptLogLines('#lab',[logLine(wire,'alice',{id:0})],'lab',{deferPsk:true}))[0]);
+    const owner=_pskReconcileOwner('lab','#lab',getBuf('lab','#lab'),provisional);
+    const withheld=owner===kept&&_pskMeta(kept)?.state==='committed'&&_pskContext(kept)?.ingress===origin&&
+      !kept.text.includes('disposable receipt owner')&&!e2ePskKnownProof(wire);
+    await redecryptChannelHistory('#lab');
+    return {withheld,id:kept.id,ready:kept.text==='disposable receipt owner'&&_pskMeta(kept)?.state==='published',total:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{withheld:true,id:104,ready:true,total:1});
 });

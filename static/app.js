@@ -2494,15 +2494,14 @@ function handleEvent(ev) {
         // permanently rejected and silently drop ALL later messages. This resets it.
         const pskWire=_isPskHistoryWire(_eText);
         const pskIngress=pskWire?_e2eCapturePskIngress(_eConn,_eCryptoTarget,_eFrom,_eText,'echo'):null;
-        const pskAttempt=pskIngress?_e2eCapturePskAttempt(pskIngress):null;
         _e2eEnqueue(_eConn,pskWire?_eCryptoTarget:_eTarget,async()=>{
           const echoBuf=getBuf(_eConn,_eTarget), generation=window.E2E?._lockGen;
           const dmWire=_isDMTarget(_eTarget)&&typeof e2eIsDmHistoryWire==='function'&&e2eIsDmHistoryWire(_eText);
           let dtext=_eText, enc=false;
-          // A network row: local send provenance or durable admission (never history:true alone).
+          // Select a buffer owner before opening a shared-key other-device echo.
           const pskHistory=pskWire?await _pskNetworkRow(_eCryptoTarget,{text:_eText,from:_eFrom,irc_recipient:_eCryptoTarget,
             kind:_eKind==='Notice'?'notice':_eKind==='Action'?'action':'privmsg'},_eConn,
-            {displayTarget:_eTarget,label:_ePre,ingress:pskIngress,attempt:pskAttempt}):null;
+            {displayTarget:_eTarget,label:_ePre,ingress:pskIngress,defer:true}):null;
           if(pskHistory){dtext=pskHistory.text;enc=true;_eKind=pskHistory.kind==='action'?'Action':pskHistory.kind==='notice'?'Notice':'Privmsg';}
           const dmHistory = dmWire ? (await _decryptLogLines(_eTarget,[{text:_eText,from:_eFrom,ts:_eTs,kind:_eKind==='Notice'?'notice':'privmsg'}],_eConn))[0] : null;
           if(dmHistory){dtext=dmHistory.text;enc=true;_eKind=dmHistory.kind==='action'?'Action':dmHistory.kind==='notice'?'Notice':'Privmsg';}
@@ -2521,17 +2520,16 @@ function handleEvent(ev) {
           }
           if(_ePre&&!pskHistory) dtext=_ePre+dtext;
           const echoKey=_historyRowKey({ts:_eTs,from:_eFrom,text:dtext,_dmHistoryWire:dmHistory?._dmHistoryWire,_pskHistoryWire:pskHistory?._pskHistoryWire});
-          if(_eId&&echoBuf.some(m=>m.id===_eId)) return;
+          if(!pskHistory&&_eId&&echoBuf.some(m=>m.id===_eId)) return;
           const duplicate=echoBuf.find(m=>_historyRowKey(m)===echoKey);
-          if(duplicate){
+          if(duplicate&&!pskHistory){
             if(dmHistory&&_eId&&!duplicate.id) _stampSignalRow(_eConn,_eTarget,duplicate,_eId);
-            else if(pskHistory&&_eId&&!duplicate.id) duplicate.id=_eId;   // same wire: this row's server id
             return;
           }
           // A self-sent optimistic row (id 0, client-clock ts) that missed the
           // _sentMsgs window lands here; reconcile by stamping it rather than adding
           // a 2nd copy (the exact-ts key above can't catch the client/server skew).
-          if(!dmHistory&&(!pskHistory||pskHistory._pskHistoryState==='ready')&&
+          if(!dmHistory&&!pskHistory&&
             _reconcileSelfRow(echoBuf,_eFrom,dtext,_eId,_eTs)) return;
           // own:true — an IrcEcho is always THIS account's own send (from some
           // device); it must never bump unread or fire a PM sound/notification,
@@ -2551,7 +2549,7 @@ function handleEvent(ev) {
           addMessage(_eConn,_eTarget,echoRow);
           if(dmHistory?._dmHistoryState==='locked') void restoreCachedDmHistory(_eConn,_eTarget);
           if(dmHistory?._dmHistoryState==='unavailable' && typeof _e2eScheduleOwnEchoes==='function') _e2eScheduleOwnEchoes(_e2eDmKey(_eTarget,_eConn));
-          if(['locked','needs-key'].includes(pskHistory?._pskHistoryState)&&E2E.keyReady&&_e2ePskIngressCurrent(pskIngress,_eConn)) void redecryptChannelHistory(_eCryptoTarget);
+          if(pskHistory) _pskScheduleOwners(getBuf(_eConn,_eTarget),[echoRow]);
         });
       }
       break;
@@ -2612,12 +2610,28 @@ function handleEvent(ev) {
       // silently drop every subsequent incoming message.
       const resume=!ev.replayed&&_isDMTarget(_realTarget)&&typeof ev.text==='string'&&ev.text.startsWith('[e2edm2]')&&
         typeof e2eLiveResumeCheck==='function' ? e2eLiveResumeCheck(ev.from,ev.conn_id) : null;
-      _e2eEnqueue(ev.conn_id,(/^[#&+!]/.test(_realTarget||'')?_realTarget:ev.from),async()=>{
+      _e2eEnqueue(ev.conn_id,_pskLaneTarget(_realTarget,ev.from),async()=>{
         // #62: coerce ev.text to a string up front so a null/non-string value from the
         // server can't throw inside e2eDecryptIncoming/startsWith and silently drop the
         // message via the queue's catch.
         const _txt = String(ev.text||'');
-        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt, resume });
+        // Decide whether the live tail can own this message before any PSK receipt.
+        const overflow=ev.target!=='status'&&!/^[#&+!]/.test(ev.target)&&ev.from!==getNick(ev.conn_id)&&ev.from!=='*'&&_strangerOverflow(ev.conn_id,ev.target);
+        const displayTarget=overflow?OVERFLOW_Q:ev.target;
+        const displayKey=bk(ev.conn_id,displayTarget);
+        const retained=()=>_pskOwner(buffers[displayKey],ev.conn_id,_realTarget,ev.from,_txt);
+        if(pskIngress){
+          if(ev.from&&ev.from!=='*'&&isIgnored(ev.from,ev.prefix)) return;
+          const owner=retained();
+          if(owner){
+            if(!owner.id&&ev.msg_id&&!buffers[displayKey].some(m=>m.id===ev.msg_id)) owner.id=ev.msg_id;
+            _pskScheduleOwners(buffers[displayKey],[owner]);
+            return;
+          }
+        }
+        const receiveAttempt=pskAttempt?{...pskAttempt,current:()=>pskAttempt.current()&&
+          _historyView?.bk!==displayKey&&!retained()&&!(ev.msg_id&&buffers[displayKey]?.some(m=>m.id===ev.msg_id))}:null;
+        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume });
         // For shared-key messages, finish the async reference before any plaintext
         // publication, including the existing local Notices/blocked-PM previews.
         let pskReactionRef=null;
@@ -2649,7 +2663,7 @@ function handleEvent(ev) {
         // the TUI and the server's log budget — a spam flood under changing nicks no longer
         // creates a conversation (buffer, sidebar row, Messages entry, stored list) each.
         let _pskOverflowLabel='';
-        if(ev.target!=='status'&&!/^[#&+!]/.test(ev.target)&&ev.from!==getNick(ev.conn_id)&&ev.from!=='*'&&_strangerOverflow(ev.conn_id,ev.target)){
+        if(overflow){
           _pskOverflowLabel=`[${ev.target}] `;
           displayText=`[${ev.target}] ${displayText}`; ev.target=OVERFLOW_Q;
         }
@@ -2771,10 +2785,13 @@ function handleEvent(ev) {
         }
         const _isReplayBatch = _isDmIncoming ? _dmReplayDup : zncDetectBatch(ev.conn_id,ev.target,zncMsg);
         if(ev.replayed || _isReplayBatch){
+          if(zncMsg._pskHistoryWire&&_historyView?.bk===displayKey){_pskParkFrozenRow(_historyView,zncMsg);return;}
           // Filter ignored users in ZNC batch path too
           if(isIgnored(ev.from, ev.prefix)) return;
           // Still add to buffer but don't trigger notifications/sounds — dedup by msg_id + fuzzy
           const _zbuf=getBuf(ev.conn_id,ev.target);
+          const owner=_pskReconcileOwner(ev.conn_id,ev.target,_zbuf,zncMsg);
+          if(owner){_pskScheduleOwners(_zbuf,[owner]);return;}
           let _zdup=false;
           // B1: daemon ring-replay lines carry msg_id=0 (log-append is skipped on replay),
           // so the whole-buffer id scan below can't fire for them — scan the ENTIRE buffer
@@ -3823,6 +3840,7 @@ function addMessage(conn_id,target,msg){
   if(_historyView && _historyView.bk===bk(conn_id,target)){
     if(_isOwnMsg(conn_id,msg)){ _exitHistoryView(); }
     else {
+      if(msg._pskHistoryWire) _pskParkFrozenRow(_historyView,msg);
       if(msg.e2eSetupAction){
         if(_pendingE2eSetupRows.size>=32)_pendingE2eSetupRows.delete(_pendingE2eSetupRows.keys().next().value);
         _pendingE2eSetupRows.set(bk(conn_id,target),msg);
@@ -3842,6 +3860,8 @@ function addMessage(conn_id,target,msg){
   // identical messages like sending "lol" twice must still appear twice).
   // irc_echo / echo-message reconciliation is handled separately in its own
   // handler via _sentMsgs, not here.
+  const pskOwner=_pskReconcileOwner(conn_id,target,buf,msg);
+  if(pskOwner){_pskScheduleOwners(buf,[pskOwner]);return;}
   if(msg&&msg.id&&msg.from!=='*'&&msg.kind!=='system'&&msg.kind!=='error'){
     for(let i=0;i<buf.length;i++){
       if(buf[i].id===msg.id) return;
@@ -4028,7 +4048,7 @@ function e2eCanRecoverSignalHistory(target){
     return bang>=0?wildcardMatch(target.toLowerCase(),mask.slice(0,bang)||'*'):mask.includes('@');
   });
 }
-async function _decryptLogLines(target,lines,cid){
+async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
   if(!Array.isArray(lines)||!lines.length) return lines;
   const dm=_isDMTarget(target)&&typeof e2eReadDmHistory==='function';
   const generation=window.E2E?._lockGen;
@@ -4037,7 +4057,7 @@ async function _decryptLogLines(target,lines,cid){
   const pskRoutes=lines.map(line=>{
     if(!_isPskHistoryWire(line?.text)) return null;
     const ingress=_e2eCapturePskIngress(cid,target,line.from,line.text,'history');
-    return {ingress,attempt:_e2eCapturePskAttempt(ingress)};
+    return {ingress,attempt:deferPsk?null:_e2eCapturePskAttempt(ingress),defer:deferPsk};
   });
   const dmText=historyReady ? await e2eReadDmHistory(cid,target,lines,{deviceCopies}) : new Map();
   const out=new Array(lines.length);
@@ -4227,6 +4247,7 @@ function _pskAdoptLocalSend(payload,msg){
     return;
   }
   msg._pskHistoryWire=wire; msg._pskHistoryState='ready';
+  _pskSetContext(msg,{cid,target});
   _pskSetMeta(msg,wire,{proof,local:true});
   _pskSendParts.set(msg,Object.freeze([Object.freeze({wire,proof})]));
   if(!E2E.keyReady) _pskLockRow(msg);
@@ -4250,7 +4271,7 @@ async function _pskOpen(target,line,cid,wire,cap={}){
   const context={...snapshot,target:peer,recipient:snapshot.nick||loggedRecipient};
   const attemptCurrent=()=>{
     const now=resolveSlots();
-    return E2E.keyReady&&E2E._lockGen===generation&&(typeof ws==='undefined'?undefined:ws)===socket&&
+    return (!cap.eligible||cap.eligible())&&E2E.keyReady&&E2E._lockGen===generation&&(typeof ws==='undefined'?undefined:ws)===socket&&
       _e2ePskIngressCurrent(context,cid)&&_e2eRealTarget(target)===peer&&line._pskHistoryWire===wire&&line.from===from&&
       line.irc_recipient===loggedRecipient&&line.irc_network===loggedNetwork&&(!first||ownedRoute)&&
       (!attempt||(attempt.origin===origin&&attempt.current()))&&now.length===slots.length&&slots.every((slot,i)=>
@@ -4329,6 +4350,87 @@ function _pskBufferedRow(cid,target,wire,cryptoTarget=target){
     return bk(ctx?.cid??cid,ctx?.target??target)===cryptoKey&&meta?.wire===wire&&(meta.refusal||meta.proof);
   })||null;
 }
+// Buffer reconciliation never copies plaintext or promotes a proof. Keep the exact
+// existing owner, or preserve a just-completed result only for the same immutable
+// ingress when the owner appeared after the transaction committed.
+function _pskOwner(buf,cid,target,from,wire){
+  if(!wire) return null;
+  const cryptoTarget=_e2eRealTarget(target);
+  return buf?.find(row=>{
+    const ctx=_pskContext(row), meta=_pskMeta(row);
+    if(row.from!==from||row._pskHistoryWire!==wire||meta?.wire!==wire||ctx?.cid!==cid) return false;
+    const cm=ctx.ingress?.cm??_e2eRecvCaseMap(cid);
+    return _e2eRecvFold(_e2eRealTarget(ctx.target),cm)===_e2eRecvFold(cryptoTarget,cm);
+  })||null;
+}
+function _pskSameOrigin(a,b){
+  return !!a&&!!b&&['cid','target','sender','wire','recipient','account','nick','network','cm','server','port']
+    .every(field=>a[field]===b[field]);
+}
+function _pskReconcileOwner(cid,target,buf,row){
+  if(!row?._pskHistoryWire) return null;
+  const ctx=_pskContext(row);
+  const owner=_pskOwner(buf,cid,ctx?.target??target,row.from,row._pskHistoryWire);
+  if(!owner||owner===row) return owner;
+  if(!owner.id&&row.id&&!buf.some(m=>m.id===row.id)) owner.id=row.id;
+  const kept=_pskMeta(owner), incoming=_pskMeta(row), previous=_pskContext(owner);
+  if(kept.state==='pending'&&incoming&&_pskSameOrigin(previous?.ingress,ctx?.ingress)&&
+     (incoming.refusal||incoming.proof&&e2ePskProofOrigin(incoming.proof)===ctx.ingress)){
+    _pskRowContext.set(owner,Object.freeze({...previous,ingress:ctx.ingress}));
+    _pskSetMeta(owner,kept.wire,incoming);
+    _pskLockRow(owner);
+  }
+  return owner;
+}
+function _pskScheduleOwners(buf,rows){
+  if(!window.E2E?.keyReady) return;
+  const targets=new Set();
+  const retained=new Set(buf);
+  for(const row of rows){
+    const target=_pskContext(row)?.target;
+    if(target&&retained.has(row)&&['locked','needs-key'].includes(row._pskHistoryState)) targets.add(target);
+  }
+  return Promise.all([...targets].map(target=>redecryptChannelHistory(target).catch(()=>{})));
+}
+const _pskFrozenTails=new WeakMap();
+const _pskParkedOwners=new WeakMap();
+const PSK_FROZEN_TAIL_LIMIT=200;
+function _pskParkFrozenRow(history,row){
+  const meta=_pskMeta(row), ctx=_pskContext(row);
+  if(!history||!meta||ctx?.cid!==history.conn_id||meta.wire!==row._pskHistoryWire) return;
+  let rows=_pskFrozenTails.get(history);
+  if(!rows) _pskFrozenTails.set(history,rows=[]);
+  if(_pskReconcileOwner(history.conn_id,history.target,rows,row)) return;
+  if(rows.length>=PSK_FROZEN_TAIL_LIMIT){
+    // Prefer completed decisions over rows which have not spent a receipt.
+    const i=rows.findIndex(m=>_pskMeta(m)?.state==='pending');
+    if(i<0||meta.state==='pending') return;
+    _pskParkedOwners.delete(rows.splice(i,1)[0]);
+  }
+  _pskPendingPublication.delete(row);
+  _pskLockRow(row);
+  _pskParkedOwners.set(row,history);
+  rows.push(row);
+}
+function _pskTakeFrozenTail(history){
+  const rows=_pskFrozenTails.get(history)||[];
+  _pskFrozenTails.delete(history);
+  for(const row of rows) _pskParkedOwners.delete(row);
+  return rows;
+}
+function _pskRestorePresent(history,buf){
+  const retained=[];
+  for(const row of _pskTakeFrozenTail(history)){
+    if(_isIgnoredLogLine(row)) continue;
+    const owner=_pskReconcileOwner(history.conn_id,history.target,buf,row);
+    if(owner) retained.push(owner);
+    else if(!row.id||!buf.some(m=>m.id===row.id)){buf.push(row);retained.push(row);}
+  }
+  buf.sort((a,b)=>a.ts-b.ts);
+  if(buf.length>2000) buf.splice(0,buf.length-2000);
+  _pskScheduleOwners(buf,retained);
+}
+function _pskLaneTarget(target,from){ return /^[#&+!]/.test(target||'')?target:from||target; }
 // First display of a network line (log/sync/search/echo). Only its ciphertext is
 // trusted input; any server-supplied _psk* fields are discarded.
 async function _pskNetworkRow(target,line,cid,route=null){
@@ -4347,8 +4449,8 @@ async function _pskNetworkRow(target,line,cid,route=null){
     _pskSetMeta(row,wire,{refusal:buffered.refusal,refusalText:buffered.refusalText});
     return _pskShowRefusal(row);
   }
-  if(!window.E2E?.keyReady){
-    const row=pskHistoryRow(base,undefined,false);
+  if(route?.defer||!window.E2E?.keyReady){
+    const row=pskHistoryRow(base,undefined,!!E2E.keyReady);
     row.text=_pskLabel(row,row.text);
     _pskSetMeta(row,wire);
     return row;
@@ -4362,25 +4464,29 @@ async function _pskNetworkRow(target,line,cid,route=null){
 }
 // Re-open a buffered row on unlock/key load: a refusal stays refused; a row this page
 // admitted or sent reopens with its proof; anything else needs durable admission.
-async function _pskReopenRow(target,row,cid){
+async function _pskReopenRow(target,row,cid,eligible){
   const meta=_pskMeta(row), wire=row._pskHistoryWire;
   if(meta?.refusal) return _pskShowRefusal(_pskCarry(row,{...row}));
   const ingress=_pskContext(row)?.ingress;
   const name=_resolveChanKeyName(target,cid);
   const slots=ingress&&(meta?.state!=='published'||e2ePskProofOrigin(meta?.proof)===ingress)?_e2ePskReceiveSlots(ingress):[name];
   let proof=meta?.wire===wire?meta.proof:null;
+  if(!proof&&meta?.state==='pending'&&ingress?.mode==='history'&&_e2ePskIngressCurrent(ingress,cid)){
+    const known=e2ePskKnownProof(wire);
+    if(e2ePskProofPublished(known)) proof=known;
+  }
   if(proof&&!slots.some(slot=>slot&&e2ePskProofValid(proof,wire,slot,cid))) proof=null;
   // A receipt on an unpublished row never migrates to a different ingress or key.
   // A pending row can begin a new attempt only in its original route.
   if((!proof&&(meta?.local||meta?.state==='committed'||meta?.state==='published'))||
      (meta?.state!=='published'&&(!_e2ePskIngressCurrent(ingress,cid)||
-      (proof&&e2ePskProofOrigin(proof)!==ingress)))){
+      (proof&&!e2ePskProofPublished(proof)&&e2ePskProofOrigin(proof)!==ingress)))){
     const kept=pskHistoryRow({...row,reactionRef:null},undefined,!!E2E.keyReady);
     _pskCarry(row,kept);
     kept.text=_pskLabel(kept,kept.text);
     return kept;
   }
-  const opened=await _pskResolve(target,row,cid,{proof});
+  const opened=await _pskResolve(target,row,cid,{proof,eligible});
   const parts=_pskSendParts.get(row);
   if(parts&&parts.length>1&&opened._pskHistoryState==='ready'){
     const texts=[opened.text], checks=[_pskPendingPublication.get(opened)];
@@ -4619,7 +4725,9 @@ async function redecryptChannelHistory(channel){
         if(!m?._pskHistoryWire||!['locked','needs-key'].includes(m._pskHistoryState)) continue;
         const ctx=_pskContext(m);
         const cid=ctx?ctx.cid:k.slice(0,slash), target=ctx?ctx.target:k.slice(slash+1);
-        if((scope&&cid!==scope[1])||!matches(target)||!_resolveChanKeyName(target,cid)) continue;
+        if((scope&&cid!==scope[1])||!matches(target)) continue;
+        const slots=ctx?.ingress?_e2ePskReceiveSlots(ctx.ingress):[_resolveChanKeyName(target,cid)];
+        if(!slots.some(slot=>slot&&E2E.channelKeys[slot])) continue;
         work.push([k,m,target,cid]);
       }
     }
@@ -4628,9 +4736,11 @@ async function redecryptChannelHistory(channel){
       const buf=buffers[k];
       if(!buf?.includes(m)||!['locked','needs-key'].includes(m._pskHistoryState)) continue;
       const previous=m._pskHistoryState;
-      const row=await _pskReopenRow(target,m,cid);
-      // A proof minted by this admission survives a concurrent lock (no 2nd receipt).
-      if(buffers[k]===buf&&buf.includes(m)) _pskCarry(row,m);
+      const eligible=()=>buffers[k]===buf&&buf.includes(m)&&!_pskParkedOwners.has(m)&&m._pskHistoryState===previous;
+      const row=await _e2eEnqueue(cid,_pskLaneTarget(target,m.from),()=>eligible()?_pskReopenRow(target,m,cid,eligible):null);
+      if(!row) continue;
+      // The same owner may have moved to a saved window or a masked live tail.
+      if(buffers[k]?.includes(m)||_pskParkedOwners.has(m)||conversationHistory.get(k)?.rows.includes(m)) _pskCarry(row,m);
       if(!E2E.keyReady||E2E._lockGen!==generation) return;
       staged.push([k,buf,m,row,previous]);
     }
@@ -4746,11 +4856,12 @@ function _stampIdlessRow(idx,key,id,connId,target){
 }
 async function prependLogs(conn_id,target,lines){
   if(target==='status') lines=_splitStatusNickLines(conn_id,lines,false);
+  const key=bk(conn_id,target), windowAtStart=_historyView?.bk===key?_historyView:null;
   const buf=getBuf(conn_id,target);
   const raw=lines;
   const generation=window.E2E?._lockGen;
-  lines=await _decryptLogLines(target,lines,conn_id);
-  if(buf!==getBuf(conn_id,target)) return;
+  lines=await _decryptLogLines(target,lines,conn_id,{deferPsk:true});
+  if(buf!==getBuf(conn_id,target)||windowAtStart!==(_historyView?.bk===key?_historyView:null)) return;
   for(const row of lines) if(row?._pskHistoryWire) _pskCheckPublication(row);
   if(generation===window.E2E?._lockGen) stageLogSignalRecovery(conn_id,target,raw,lines);
   const wasEmpty=buf.length===0;
@@ -4766,8 +4877,11 @@ async function prependLogs(conn_id,target,lines){
   const existingKeys=new Set(buf.map(_historyRowKey));
   const idless=_idlessRowIndex(buf);
   let stamped=false;
+  const pskOwners=new Set();
   const unique=newMsgs.filter(m=>{
     if(_isIgnoredLogLine(m)) return false;   // /ignore also hides history (log replay on reload/switch)
+    const owner=_pskReconcileOwner(conn_id,target,buf,m);
+    if(owner){pskOwners.add(owner); stamped=true; return false;}
     if(m.id>0&&existingIds.has(m.id)) return false;
     // r4 (IRC-H2): an id-less row already shown for this exact line takes the id.
     const rowKey=_historyRowKey(m);
@@ -4799,8 +4913,9 @@ async function prependLogs(conn_id,target,lines){
        trimmed back out. */
     if(buf.length>5000) buf.splice(0,buf.length-5000);
     if(unique.some(m=>m._dmHistoryState==='locked')) void restoreCachedDmHistory(conn_id,target);
-    if(unique.some(m=>m._pskHistoryWire&&m._pskHistoryState!=='ready')) void redecryptChannelHistory(target);
+    for(const row of unique) pskOwners.add(row);
   }
+  const psks=_pskScheduleOwners(buf,pskOwners);
   if(isActive(conn_id,target)){
     const area=document.getElementById('chat-area');
     const key=bk(conn_id,target);
@@ -4830,6 +4945,7 @@ async function prependLogs(conn_id,target,lines){
     // buffer is already on screen. Coalesced so a burst of replies paints once.
     _scheduleMessagesRender();
   }
+  await psks;
 }
 async function appendSyncLines(conn_id,target,lines){
   // Don't graft live tail lines into a HISTORY WINDOW for this target: the
@@ -4854,7 +4970,7 @@ async function appendSyncLines(conn_id,target,lines){
   const buf=getBuf(conn_id,target);
   const raw=lines;
   const generation=window.E2E?._lockGen;
-  lines=await _decryptLogLines(target,lines,conn_id);
+  lines=await _decryptLogLines(target,lines,conn_id,{deferPsk:true});
   // Re-check after the await: decrypt can take seconds, and the user may have
   // jumped into a history window for this target meanwhile — the stale entry
   // check alone would then graft the live tail into the frozen window.
@@ -4866,12 +4982,15 @@ async function appendSyncLines(conn_id,target,lines){
   const existingKeys=new Set(buf.map(_historyRowKey));
   const idless=_idlessRowIndex(buf);
   let added=0;
-  let restoreDm=false, restorePsk=false;
+  let restoreDm=false;
+  const pskOwners=new Set();
   for(const l of lines){
     const id=l.id||0;
     trackMsgId(conn_id,target,id);
     if(l._e2eSetupLine) continue;
     if(_isIgnoredLogLine(l)) continue;   // /ignore also hides synced tail lines
+    const owner=_pskReconcileOwner(conn_id,target,buf,l);
+    if(owner){pskOwners.add(owner);continue;}
     if(id>0&&existingIds.has(id)) continue;
     // Exact fuzzy key — catches the common case where ts/from/text match.
     const fk=_historyRowKey(l);
@@ -4918,12 +5037,11 @@ async function appendSyncLines(conn_id,target,lines){
     if(l._pskHistoryWire) _pskCheckPublication(l,true);
     buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
     restoreDm ||= l._dmHistoryState==='locked';
-    restorePsk ||= !!l._pskHistoryWire&&l._pskHistoryState!=='ready';
+    pskOwners.add(buf[buf.length-1]);
     added++;
   }
   if(added>0){
     if(restoreDm) void restoreCachedDmHistory(conn_id,target);
-    if(restorePsk) void redecryptChannelHistory(target);
     buf.sort((a,b)=>a.ts-b.ts);
     if(buf.length>2000) buf.splice(0,buf.length-2000);
     if(isActive(conn_id,target)){
@@ -4935,6 +5053,7 @@ async function appendSyncLines(conn_id,target,lines){
       if(!(_jumpAnchor && _jumpAnchorBk===bk(conn_id,target))) scrollForce();
     }
   }
+  await _pskScheduleOwners(buf,pskOwners);
 }
 function isActive(c,t){return !!active&&active.conn_id===c&&typeof t==='string'&&active.target.toLowerCase()===t.toLowerCase();}
 
@@ -5200,8 +5319,10 @@ function rememberChatPosition(){
     conversationHistory.set(key,{view:_historyView,rows:buffers[key]});
     if(conversationHistory.size>5)conversationHistory.delete(conversationHistory.keys().next().value);
     buffers[key]=[];
+    const history=_historyView;
     _lastMsgId[key]=0;
     _historyView=null;
+    _pskRestorePresent(history,buffers[key]);
   }
   conversationScroll.delete(key);
   if(position)conversationScroll.set(key,position);
@@ -5268,6 +5389,7 @@ function setActive(conn_id,target,options){
   _lastIrcActive={conn_id,target};
   const savedHistory=conversationHistory.get(key);
   if(savedHistory){
+    for(const row of buffers[key]||[]) if(_pskMeta(row)?.state!=='published') _pskParkFrozenRow(savedHistory.view,row);
     buffers[key]=savedHistory.rows;
     _historyView=savedHistory.view;
     conversationHistory.delete(key);
@@ -21776,6 +21898,11 @@ function jumpToMessage(conn_id,target,ts,from,match){
       _enterHistoryView(conn_id,target);buf.length=0;
       let sent=false;try{sent=wsend({type:'get_logs',conn_id,target,limit:300,before:Math.floor(tsNum)+1});}catch(_){}
       if(!sent){buf.push(...previous);_historyView=history;renderChat();showToast('Not connected — try again');return;}
+      if(history?.bk===_historyView.bk){
+        for(const row of _pskTakeFrozenTail(history)) _pskParkFrozenRow(_historyView,row);
+      }else{
+        for(const row of previous) if(_pskMeta(row)?.state!=='published') _pskParkFrozenRow(_historyView,row);
+      }
       windowLoaded=true;setTimeout(tick,100);return;
     }
     showToast('Message no longer in history');
@@ -21788,11 +21915,12 @@ function jumpToMessage(conn_id,target,ts,from,match){
 // present, and addMessage suppresses live messages from grafting onto the window.
 // State var `_historyView` is declared up near `buffers` to avoid any TDZ.
 function _enterHistoryView(conn_id, target){
-  _historyView = { bk: bk(conn_id, target), conn_id, target };
+  _historyView = {bk:bk(conn_id,target),conn_id,target};
 }
 function _exitHistoryView(){
   if(!_historyView) return;
-  const { conn_id, target } = _historyView;
+  const history=_historyView;
+  const {conn_id,target}=history;
   _historyView = null;
   _jumpAnchor = false;                       // jump-to-present is an intentional
                                              // go-to-bottom; release the anchor so
@@ -21800,8 +21928,10 @@ function _exitHistoryView(){
                                              // bottom (and a mid-decrypt sync merge
                                              // can't strand us near the top).
   conversationScroll.delete(bk(conn_id,target));
-  getBuf(conn_id, target).length = 0;       // drop the historical window
-  _lastMsgId[bk(conn_id, target)] = 0;      // force a fresh present load, not a sync
+  const buf=getBuf(conn_id,target);
+  buf.length=0;                              // drop the historical window
+  _lastMsgId[bk(conn_id, target)] = 0;       // force a fresh present load, not a sync
+  _pskRestorePresent(history,buf);
   if(isActive(conn_id, target)){
     renderChat();                            // clear the stale window + banner now
     wsend({type:'get_logs', conn_id, target, limit:200}); // prependLogs scrolls to bottom
