@@ -1021,7 +1021,11 @@ async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Se
                 daemon.conns.remove(&conn_id);
             }
             daemon.ended.remove(&conn_id);   // r5: a new session replaces the ended one
-            spawn_connection(daemon.clone(), conn_id, *params).await;
+            spawn_connection(
+                daemon.clone(), conn_id, *params,
+                #[cfg(test)]
+                None,
+            ).await;
         }
 
         IpcMessage::RawSend { conn_id, line } => {
@@ -1159,7 +1163,12 @@ async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender
 /// `run_connection` loop. The spawned task removes its own entry from
 /// `conns` when `run_connection` returns (Drop-requested or
 /// auto_reconnect=false) — self-cleanup, no separate reaper needed.
-async fn spawn_connection(daemon: Arc<Daemon>, conn_id: String, params: DialParams) {
+async fn spawn_connection(
+    daemon: Arc<Daemon>,
+    conn_id: String,
+    params: DialParams,
+    #[cfg(test)] fixture_stream: Option<tokio::io::DuplexStream>,
+) {
     use dashmap::mapref::entry::Entry;
     let token = CONN_SEQ.fetch_add(1, Ordering::Relaxed);
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAP); // bounded (web→conn command flood guard)
@@ -1246,7 +1255,11 @@ async fn spawn_connection(daemon: Arc<Daemon>, conn_id: String, params: DialPara
     let web_version = daemon.web_version.clone();
     let run_handle = tokio::spawn(async move {
         let _guard = ConnGuard { daemon: run_daemon, conn_id: run_conn_id.clone(), token, terminal_sent };
-        run_connection(run_conn_id, params, emit, cmd_rx, web_version).await;
+        run_connection(
+            run_conn_id, params, emit, cmd_rx, web_version,
+            #[cfg(test)]
+            fixture_stream,
+        ).await;
     });
 
     // Emit consumer. Holds AbortOnDrop(run_handle): if this consumer ever exits — the
@@ -1837,39 +1850,47 @@ mod tests {
     /// as soon as the control queue closed, losing whatever lines were still queued.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn final_lines_before_close_are_not_lost_or_reordered() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{timeout_at, Instant};
+
+        // This verifies the real read/emit/forward path, not the account dial policy.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let d = Arc::new(Daemon::new());
         let (cl, mut rx) = test_client(5, 4096);
         *d.current_client.lock().await = Some(cl);
         let params: DialParams = serde_json::from_value(serde_json::json!({
-            "server":"127.0.0.1","port":port,"tls":false,"tls_accept_invalid_certs":false,
+            "server":"irc.test","port":6667,"tls":false,"tls_accept_invalid_certs":false,
             "nick":"me","username":"u","realname":"r","password":null,"sasl_plain":null,
             "sasl_external":false,"client_identity":null,"oper_login":null,"oper_pass":null,
             "nickserv_pass":null,"auto_identify":false,"auto_join":[],"channel_keys":{},
             "perform_commands":[],"disabled_caps":[],"label":"efnet-test","auto_reconnect":false
         })).unwrap();
-        spawn_connection(d.clone(), "c1".into(), params).await;
-        // Stall the consumer (it needs the cache lock) so everything below is queued
-        // behind it at once — the interleaving that used to lose the tail.
+        spawn_connection(d.clone(), "c1".into(), params, Some(client)).await;
+        // Stall the consumer until the read task has enqueued its entire tail and the
+        // terminal status. ConnGuard removes the connection only after that emit.
         let cache = d.conns.get("c1").unwrap().cache.clone();
-        let hold = cache.lock().await;
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 512];
-        let _ = timeout(Duration::from_millis(500), sock.read(&mut buf)).await;
+        let hold = timeout_at(deadline, cache.lock()).await.expect("cache lock stalled");
         let mut burst = String::from(":srv 001 me :welcome\r\n");
         for i in 0..20 { burst.push_str(&format!(":peer!u@h PRIVMSG me :line {i}\r\n")); }
-        sock.write_all(burst.as_bytes()).await.unwrap();
-        sock.shutdown().await.unwrap();
-        drop(sock);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        timeout_at(deadline, async {
+            server.write_all(burst.as_bytes()).await.unwrap();
+            server.shutdown().await.unwrap();
+            while d.conns.contains_key("c1") {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("IRC fixture stalled before connection teardown");
+        drop(server);
         drop(hold);
+
         let mut seen: Vec<String> = Vec::new();
         loop {
-            match timeout(Duration::from_secs(5), rx.recv()).await.expect("no terminal event").map(|f| f.msg) {
+            match timeout_at(deadline, rx.recv()).await.expect("no terminal event").map(|f| f.msg) {
                 Some(IpcMessage::RawLine { line, .. }) => seen.push(line),
-                Some(IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { .. }, .. }) => break,
+                Some(IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { reason }, .. }) => {
+                    assert_eq!(reason, "Clean disconnect");
+                    break;
+                }
                 Some(_) => {}
                 None => panic!("client channel closed"),
             }

@@ -670,9 +670,14 @@ pub async fn run_connection<F>(
     emit: F,
     mut cmd_rx: mpsc::Receiver<DaemonCmd>,
     web_version: Arc<WebVersionCell>,
+    #[cfg(test)] mut fixture_stream: Option<tokio::io::DuplexStream>,
 ) where
     F: Fn(IpcMessage) + Send + Sync + Clone + 'static,
 {
+    #[cfg(test)]
+    assert!(fixture_stream.is_none() || (!params.auto_reconnect && !params.tls),
+        "in-memory IRC fixture requires a single plaintext session");
+
     let mut delay = RECONNECT_BASE;
     let mut attempt = 0u32;
     let mut sasl_failures = 0u32;
@@ -735,7 +740,12 @@ pub async fn run_connection<F>(
         // the ~60s dial itself paces the retry, so it never becomes a tight hammer. A real
         // flap dials in milliseconds; a genuine long session is never misread as a flap.
         let attempt_start = Instant::now();
-        let result = do_connect(&conn_id, &params, &emit, &mut cmd_rx, &mut stopped, &mut registered_ok, &mut persistent_channels, &mut learned_keys, &mut user_parted, &mut casemapping, &web_version).await;
+        let result = do_connect(
+            &conn_id, &params, &emit, &mut cmd_rx, &mut stopped, &mut registered_ok,
+            &mut persistent_channels, &mut learned_keys, &mut user_parted, &mut casemapping, &web_version,
+            #[cfg(test)]
+            fixture_stream.take(),
+        ).await;
         let uptime = attempt_start.elapsed();
         // If this attempt reached registration, the connection genuinely worked —
         // reset the SASL-failure counter and re-arm SASL for next time (W5: an
@@ -963,10 +973,18 @@ async fn do_connect<F>(
     user_parted: &mut HashMap<String, String>,
     casemapping: &mut CaseMapping,
     web_version: &Arc<WebVersionCell>,
+    #[cfg(test)] fixture_stream: Option<tokio::io::DuplexStream>,
 ) -> Result<()>
 where
     F: Fn(IpcMessage) + Send + Sync + Clone + 'static,
 {
+    // Only unit tests can supply an already-connected, in-memory stream.
+    #[cfg(test)]
+    if let Some(stream) = fixture_stream {
+        return run_loop(conn_id, params, emit, stream, cmd_rx, stopped, registered_out,
+            persistent_channels, learned_keys, user_parted, casemapping, web_version).await;
+    }
+
     // Keep the configured hostname for TLS rather than substituting the selected IP.
     // Brackets are socket-literal delimiters, not part of an IPv6 TLS identity.
     let host = params.server.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
