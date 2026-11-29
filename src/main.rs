@@ -30,7 +30,7 @@ mod bots;
 mod captcha;
 mod certs;
 mod crypto;
-use crypto::{is_versioned_vault_blob, UserSecretSlot, VaultDomain};
+use crypto::{is_versioned_vault_blob, UserSecretSlot, VaultDomain, VaultWriteFormat};
 mod e2e;
 mod e2e_bridge;
 mod reactions;
@@ -1435,6 +1435,7 @@ fn log_filter(env: Option<&str>) -> tracing_subscriber::EnvFilter {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(log_filter(None)).init();
+    let vault_write_format = VaultWriteFormat::from_env()?;
     let data_dir   = std::env::var("CRYPTIRC_DATA").unwrap_or_else(|_| "./data".into());
     let upload_dir = format!("{}/uploads", data_dir);
     // trim a trailing slash so every `{base_url}/paste/…`, `{base_url}/s/…` and
@@ -1546,7 +1547,7 @@ async fn main() -> Result<()> {
     // Tighten the top-level data dir itself in case it pre-existed at 0755.
     harden_dir_perms(&data_dir);
 
-    let crypto   = Arc::new(CryptoManager::new(&data_dir)?);
+    let crypto   = Arc::new(CryptoManager::new(&data_dir)?.with_vault_write_format(vault_write_format));
     // Migrate legacy shared vault to per-user vaults if needed
     crypto.migrate_legacy_vault().await?;
     create_dir_secure(&format!("{}/vaults", data_dir))?;
@@ -6127,21 +6128,21 @@ fn user_secret_path(state: &AppState, username: &str, slot: UserSecretSlot) -> s
     std::path::Path::new(&state.data_dir).join("users").join(safe_username(username)).join(slot.filename())
 }
 
+fn vault_user_file_lock(username: &str, slot: UserSecretSlot) -> Arc<Mutex<()>> {
+    network_config_lock(username, &format!("\u{1}vault-file/{}", slot.filename()))
+}
+
 async fn write_vault_user_file(crypto: &crypto::CryptoManager, username: &str, slot: UserSecretSlot,
                                path: &std::path::Path, plaintext: &[u8]) -> anyhow::Result<()> {
-    let domain = VaultDomain::UserFile(slot);
-    match tokio::fs::read_to_string(path).await {
-        Ok(enc) if is_versioned_vault_blob(enc.trim()) => {
-            // Cached clients may save after an empty/error load. Don't let a
-            // save overwrite a versioned record this server cannot read.
-            crypto.open_vault_blob(username, domain, enc.trim())
-                .map_err(|e| anyhow::anyhow!("Existing vault file was left unchanged: {e}"))?;
-        }
-        Ok(_) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+    // Hold through rename, including against a reader's legacy quarantine.
+    let lock = vault_user_file_lock(username, slot);
+    let _guard = lock.lock().await;
+    let existing = match tokio::fs::read_to_string(path).await {
+        Ok(enc) => Some(enc),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
-    }
-    let encrypted = crypto.seal_vault_blob(username, domain, plaintext)?;
+    };
+    let encrypted = crypto.seal_vault_blob(username, VaultDomain::UserFile(slot), plaintext, existing.as_deref())?;
     if let Some(dir) = path.parent() { tokio::fs::create_dir_all(dir).await?; }
     write_user_file_atomic(path, encrypted.as_bytes()).await?;
     Ok(())
@@ -6153,6 +6154,8 @@ async fn load_user_secret(state: &AppState, username: &str, slot: UserSecretSlot
 
 async fn read_vault_user_file(crypto: &crypto::CryptoManager, username: &str, slot: UserSecretSlot,
                               path: &std::path::Path) -> UserSecretLoad {
+    let lock = vault_user_file_lock(username, slot);
+    let _guard = lock.lock().await;
     let file = slot.filename();
     let enc = match tokio::fs::read_to_string(path).await {
         Ok(enc) => enc,
@@ -9143,7 +9146,7 @@ async fn handle_command(
                     UserSecretLoad::Locked => send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() }),
                     UserSecretLoad::Missing => {
                         // Read old plaintext preferences without migrating on load.
-                        // A successful preferences save replaces them with the v1 record.
+                        // A successful preferences save replaces them with an encrypted record.
                         let path = user_secret_path(state, username, slot).with_extension("json");
                         match tokio::fs::read_to_string(path).await {
                             Ok(data) => publish(&data),
@@ -11354,9 +11357,32 @@ mod ws_fix_tests {
     }
 
     #[tokio::test]
+    async fn vault_bridge_default_keeps_legacy_user_file_writes_legacy() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-bridge-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let user = "fixture";
+        crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
+        for slot in [UserSecretSlot::Preferences, UserSecretSlot::Notepad,
+                     UserSecretSlot::Passwords, UserSecretSlot::Stats] {
+            let path = dir.join(slot.filename());
+            let historical = crypto.encrypt(user, b"old data").await.unwrap();
+            tokio::fs::write(&path, &historical).await.unwrap();
+            assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                             UserSecretLoad::Plain(text) if text == "old data"));
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), historical);
+            write_vault_user_file(&crypto, user, slot, &path, b"bridge data").await.unwrap();
+            let stored = tokio::fs::read_to_string(&path).await.unwrap();
+            assert!(!stored.starts_with("vault:"), "default save changed the {} format", slot.filename());
+            assert_eq!(crypto.decrypt(user, &stored).await.unwrap(), b"bridge data");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn vault_domain_file_reads_legacy_until_saved_as_v1() {
         let dir = std::env::temp_dir().join(format!("cryptirc-vault-format-{}", Uuid::new_v4()));
-        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap()
+            .with_vault_write_format(VaultWriteFormat::V1);
         let user = "fixture";
         crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
         let slot = UserSecretSlot::Notepad;

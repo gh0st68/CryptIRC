@@ -57,6 +57,12 @@ impl CertStore {
         // r3 C1-10: serialise with any other generate/delete of this cert dir.
         let lock = self.dir_lock(&dir);
         let _guard = lock.lock().await;
+        let key_path = dir.join("key.enc");
+        let existing = match tokio::fs::read_to_string(&key_path).await {
+            Ok(enc) => Some(enc),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         tokio::fs::create_dir_all(&dir).await?;
         // Restrict the cert dir (and its parent) to owner-only (audit #142): the
         // world-traversable data dir must not let other local users enumerate or read
@@ -105,7 +111,7 @@ impl CertStore {
         // files are fully written + fsynced as temp files; then key.enc is renamed into
         // place first and cert.pem right after, all under the per-dir lock.
         let slot = Self::cert_slot(cert_id);
-        let key_enc = self.crypto.seal_vault_blob(username, VaultDomain::CertificateKey(&slot), key_pem.as_bytes());
+        let key_enc = self.crypto.seal_vault_blob(username, VaultDomain::CertificateKey(&slot), key_pem.as_bytes(), existing.as_deref());
         // Scrub the plaintext private-key PEM from memory once encrypted (audit #142).
         key_pem.zeroize();
         let key_enc = key_enc?;
@@ -123,7 +129,6 @@ impl CertStore {
         // Where the kernel/filesystem can't exchange, the two renames are the fallback, with
         // the old key kept as a hard link so a failed second rename puts it back; readers
         // take this dir's lock (read_pair), so they never see the in-between state either.
-        let key_path  = dir.join("key.enc");
         let cert_path = dir.join("cert.pem");
         let tag = uuid::Uuid::new_v4().simple().to_string();
         remove_stale_gen_dirs(&dir).await;
@@ -526,15 +531,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vault_bridge_default_keeps_legacy_certificate_writes_legacy() {
+        let (cs, dir) = store("bridge-default").await;
+        cs.generate("alice", ID, "alice").await.unwrap();
+        let (_, first) = cs.read_pair(ID).await.unwrap();
+        assert!(!first.starts_with("vault:"));
+        cs.generate("alice", ID, "alice").await.unwrap();
+        let (_, second) = cs.read_pair(ID).await.unwrap();
+        assert!(!second.starts_with("vault:"));
+        assert!(cs.crypto.decrypt("alice", &second).await.is_ok());
+        assert!(pair_ok(&cs, ID).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_bridge_regeneration_refuses_unknown_certificate_key_envelope() {
+        let (cs, dir) = store("bridge-future").await;
+        cs.generate("alice", ID, "alice").await.unwrap();
+        let (pem, _) = cs.read_pair(ID).await.unwrap();
+        let future = "vault:v2:reserved-test-format";
+        tokio::fs::write(cs.cert_dir(ID).join("key.enc"), future).await.unwrap();
+        assert!(cs.generate("alice", ID, "new-nick").await.is_err());
+        assert_eq!(cs.read_pair(ID).await.unwrap(), (pem, future.to_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn vault_domain_cert_write_records_version_and_loads_identity() {
-        let (cs, dir) = store("bound-format").await;
+        let (_, dir) = store("bound-format").await;
+        let crypto = Arc::new(CryptoManager::new(&dir).unwrap()
+            .with_vault_write_format(crate::VaultWriteFormat::V1));
+        crypto.unlock("alice", "vault pass for alice").await.unwrap();
+        let cs = CertStore::new(&dir, crypto);
         // The same canonical disk slot is addressed by both forms.
         cs.generate("alice", &format!("{ID}."), "alice").await.unwrap();
         let (_, stored) = cs.read_pair(ID).await.unwrap();
-        let identity_ok = cs.load_identity("alice", ID).await.is_ok();
-        std::fs::remove_dir_all(dir).unwrap();
         assert!(stored.starts_with("vault:v1:"), "certificate writes must use the versioned vault envelope");
-        assert!(identity_ok);
+        assert!(pair_ok(&cs, ID).await);
+        drop(cs);
+
+        // Reopen with the staged/default writer and regenerate the typed pair.
+        let crypto = Arc::new(CryptoManager::new(&dir).unwrap());
+        crypto.unlock("alice", "vault pass for alice").await.unwrap();
+        let cs = CertStore::new(&dir, crypto);
+        assert!(pair_ok(&cs, ID).await);
+        assert_eq!(cs.read_pair(ID).await.unwrap().1, stored);
+        cs.generate("alice", ID, "new-nick").await.unwrap();
+        let (_, replaced) = cs.read_pair(ID).await.unwrap();
+        assert!(replaced.starts_with("vault:v1:"));
+        assert_ne!(replaced, stored);
+        assert!(pair_ok(&cs, ID).await);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

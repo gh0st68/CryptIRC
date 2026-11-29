@@ -124,32 +124,54 @@ Safety rails:
   `deploy-arch.sh`) over an install older than 0.5.8 follows the same rule — and first backs up
   the data directory to `/var/lib/cryptirc-backups/` as update.sh does (`CRYPTIRC_NO_BACKUP=1`
   skips that).
-- **Vault storage format (`vault:v1:`):** only the `cryptirc` web/app server
-  needs updating; `irc_core`, browser/TUI clients, and IPC messages do not change.
-  The new format is used on writes to `users/<user>/{preferences,notepad,passwords,stats,ai_keys}.enc`
-  and certificate generation at `certs/<id>/key.enc`. It authenticates the file
-  type and, for certificate keys, the canonical certificate directory ID. Do not
-  rename a v1 certificate directory to a different ID. Certificate PEM, vault
-  master/salt/canary files, IRC network credentials, logs, and browser E2E stores
-  keep their existing formats.
+- **Vault storage bridge (web-only):** `cryptirc` reads both untagged legacy
+  ciphertext and `vault:v1:` for `users/<user>/{preferences,notepad,passwords,stats,ai_keys}.enc`
+  and `certs/<id>/key.enc`. No change to `irc_core`, IPC, browser/TUI clients, or
+  the formats of certificate PEM, vault master/salt/canary files, IRC network
+  credentials, logs, and browser E2E stores. V1 authenticates the file type and,
+  for private keys, the canonical certificate directory ID; do not rename a v1
+  certificate directory or strip/re-label its envelope. Legacy authentication
+  proves the key, not the slot; verify provenance before saving suspect legacy data.
 
-  Valid legacy records remain readable as-is; reading them does not convert
-  them. They authenticate under the old key but cannot prove their original slot.
-  Check provenance against a trusted backup before saving legacy data if there
-  is any doubt. A feature save (including client autosave) or cert regeneration
-  writes v1; a successful preferences save also retires plaintext
-  `preferences.json`, if present. No automatic migration or downgrade is provided.
+  | Web setting (`CRYPTIRC_VAULT_WRITE_FORMAT`) | New or legacy record on save | Authenticated v1 record on save |
+  | --- | --- | --- |
+  | Unset or `preserve` (first stage) | Legacy | V1 |
+  | `v1` (explicit opt-in) | V1 | V1 |
 
-  For the first rollout, take a consistent pre-upgrade data snapshot and keep
-  users and other write-capable clients off the new app until health checks
-  finish. Older app binaries cannot read v1; do not run mixed app versions
-  against the same writable data directory. The existing 0.5.8 rollback guard
-  does not cover this format transition. If any affected records were written,
-  prefer fixing forward. If reverting to an older binary is required, stop the
-  app, archive the current data separately, and restore the pre-upgrade snapshot
-  with the old binary before serving users. That restores compatibility but does
-  not carry post-snapshot writes back to the old binary. Restore cert pairs
-  together; never strip the envelope or re-label the ciphertext.
+  Set the option only in the web service environment (e.g. its root-owned
+  `EnvironmentFile`). It is read at startup; an invalid value prevents startup.
+  Loads do not convert valid records. There is no bulk migration or downgrade.
+  A save (including client autosave) or certificate regeneration follows the
+  table; a successful preferences save also retires old `preferences.json`.
+  Unknown or unauthenticated typed records are not overwritten on save or
+  regeneration. Deliberate deletion still deletes the record; a later creation
+  uses the new-record rule.
+
+  1. **Stage the bridge with the setting unset or `preserve`.** Keep one web
+     writer at a time, and leave the IRC daemon running unchanged. Retain the
+     exact bridge binary and its configuration as the next rollback target.
+     Close write access until the web health and vault checks pass. A binary-only
+     rollback to a legacy-only build is format-safe **only if all affected
+     records are legacy**; require positive confirmation before designating that
+     fallback. If any typed/unknown record already exists, or the format cannot
+     be verified, do not let a legacy-only build serve this data.
+  2. **Before opting in to `v1`**, rehearse saves and binary rollback on
+     disposable storage using the exact web artifacts. Set the rollback target
+     to the verified dual-reader bridge **before** allowing any v1 writes. The
+     generic updater's 0.5.8 rollback guard does not cover this boundary. Do not
+     use an automatic rollout/rollback path that can restore a legacy-only build
+     onto data with v1 records, even during a health check.
+  3. **Rollback after v1 exposure:** stop the active web writer; restart only
+     the pinned bridge in `preserve` mode on the same storage. Verify the app and
+     vault reads before reopening writes. The bridge can update v1 records
+     without downgrading them. Never roll back below the bridge to a legacy-only
+     reader after v1 writes; legacy code can mistake v1 data for damage. This
+     procedure does not restore data or authorize a daemon restart.
+
+  Rehearsal: run `scripts/test-vault-bridge.py LEGACY_WEB BRIDGE_WEB TYPED_WEB`
+  with Python `websockets` (15+) in an isolated loopback-only network namespace.
+  It starts the web artifacts one at a time against fresh disposable data and
+  never starts `irc_core`.
 - **Going back by hand: never below 0.5.8 once anyone has unlocked their vault on 0.5.8 or
   later.** From then on that user's saved channel keys and perform (on-connect) commands are
   stored encrypted (`enc:…`), and their end-to-end encryption keys in a new format (`e2e2.…`).

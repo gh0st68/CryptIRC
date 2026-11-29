@@ -82,6 +82,30 @@ pub(crate) fn is_versioned_vault_blob(encoded: &str) -> bool {
     encoded.starts_with(VAULT_ENVELOPE)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum VaultWriteFormat {
+    #[default]
+    Preserve,
+    V1,
+}
+
+impl VaultWriteFormat {
+    pub(crate) fn from_env() -> Result<Self> {
+        match std::env::var("CRYPTIRC_VAULT_WRITE_FORMAT") {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Preserve),
+            Ok(value) if value == "preserve" => Ok(Self::Preserve),
+            Ok(value) if value == "v1" => Ok(Self::V1),
+            _ => bail!("CRYPTIRC_VAULT_WRITE_FORMAT must be preserve or v1 (or unset)"),
+        }
+    }
+}
+
+fn open_typed_vault_blob(key: &[u8; KEY_LEN], domain: VaultDomain<'_>, encoded: &str) -> Result<Vec<u8>> {
+    let body = encoded.strip_prefix(VAULT_V1)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported vault blob version"))?;
+    decrypt_with_key_aad(key, body, &domain.v1_aad())
+}
+
 // Argon2id KDF parameters used to derive the passphrase wrapping key. They are
 // persisted inside each vault.mkey bundle (audit #106) so the cost can be raised
 // in a future release without bricking existing vaults: unwrap reads the stored
@@ -126,6 +150,7 @@ async fn set_dir_mode(path: impl AsRef<Path>) {
 
 pub struct CryptoManager {
     data_dir: String,
+    vault_write_format: VaultWriteFormat,
     /// Per-user derived keys. Only populated while user's vault is unlocked.
     keys: DashMap<String, [u8; KEY_LEN]>,
     /// Per-user lock serializing vault writers (unlock-legacy-migration and
@@ -169,10 +194,16 @@ impl CryptoManager {
     pub fn new(data_dir: &str) -> Result<Self> {
         Ok(Self {
             data_dir: data_dir.to_string(),
+            vault_write_format: VaultWriteFormat::default(),
             keys: DashMap::new(),
             vault_locks: DashMap::new(),
             lock_epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    pub(crate) fn with_vault_write_format(mut self, format: VaultWriteFormat) -> Self {
+        self.vault_write_format = format;
+        self
     }
 
     fn epochs(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
@@ -510,20 +541,27 @@ impl CryptoManager {
         decrypt_with_key(entry.value(), encoded)
     }
 
-    pub(crate) fn seal_vault_blob(&self, username: &str, domain: VaultDomain<'_>, plaintext: &[u8]) -> Result<String> {
+    /// Callers must read `existing` and install the replacement under the same
+    /// record lock. A new or legacy slot stays legacy in Preserve mode; a typed
+    /// slot must authenticate in its own domain before it can be replaced as v1.
+    pub(crate) fn seal_vault_blob(&self, username: &str, domain: VaultDomain<'_>, plaintext: &[u8],
+                                  existing: Option<&str>) -> Result<String> {
         let entry = self.keys.get(username).ok_or_else(|| anyhow::anyhow!("Vault locked"))?;
+        if let Some(encoded) = existing.map(str::trim).filter(|value| is_versioned_vault_blob(value)) {
+            let mut previous = open_typed_vault_blob(entry.value(), domain, encoded)
+                .map_err(|e| anyhow::anyhow!("Existing vault record was left unchanged: {e}"))?;
+            previous.zeroize();
+        } else if matches!(self.vault_write_format, VaultWriteFormat::Preserve) {
+            return encrypt_with_key(entry.value(), plaintext);
+        }
         let body = encrypt_with_key_aad(entry.value(), plaintext, &domain.v1_aad())?;
         Ok(format!("{VAULT_V1}{body}"))
     }
 
     pub(crate) fn open_vault_blob(&self, username: &str, domain: VaultDomain<'_>, encoded: &str) -> Result<Vec<u8>> {
         let entry = self.keys.get(username).ok_or_else(|| anyhow::anyhow!("Vault locked"))?;
-        if let Some(body) = encoded.strip_prefix(VAULT_V1) {
-            // A versioned record must authenticate in its expected domain.
-            return decrypt_with_key_aad(entry.value(), body, &domain.v1_aad());
-        }
         if is_versioned_vault_blob(encoded) {
-            bail!("Unsupported vault blob version");
+            return open_typed_vault_blob(entry.value(), domain, encoded);
         }
         // Historical untagged base64. Authentication proves the key only, not
         // which slot created this record. Reads never re-seal legacy data.
@@ -760,7 +798,7 @@ mod vault_domain_tests {
 
     #[test]
     fn vault_domain_user_files_round_trip_with_stable_v1_aad() {
-        let crypto = CryptoManager::new("").unwrap();
+        let crypto = CryptoManager::new("").unwrap().with_vault_write_format(VaultWriteFormat::V1);
         let mut key = [0u8; KEY_LEN];
         OsRng.fill_bytes(&mut key);
         crypto.keys.insert("fixture".into(), key);
@@ -773,7 +811,7 @@ mod vault_domain_tests {
         ] {
             let domain = VaultDomain::UserFile(slot);
             let data = b"disposable test data";
-            let encoded = crypto.seal_vault_blob("fixture", domain, data).unwrap();
+            let encoded = crypto.seal_vault_blob("fixture", domain, data, None).unwrap();
             let body = encoded.strip_prefix("vault:v1:").unwrap();
             assert_eq!(decrypt_with_key_aad(&key, body, aad.as_bytes()).unwrap(), data);
             assert_eq!(crypto.open_vault_blob("fixture", domain, &encoded).unwrap(), data);

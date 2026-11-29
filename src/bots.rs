@@ -2889,6 +2889,7 @@ pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: 
     let _guard = lock.lock().await;
     // Load + decrypt the existing map so we MERGE, never wipe other providers' keys.
     let mut map = serde_json::Map::new();
+    let mut existing = None;
     match tokio::fs::read_to_string(&path).await {
         Ok(enc) => {
             let parsed = match state.crypto.open_vault_blob(username, AI_KEY_DOMAIN, enc.trim()) {
@@ -2899,7 +2900,10 @@ pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: 
                 Err(_) => None,
             };
             match parsed {
-                Some(m) => map = m,
+                Some(m) => {
+                    map = m;
+                    existing = Some(enc);
+                }
                 // A decrypt failure because the vault was locked meanwhile is not damage.
                 None if !state.crypto.is_unlocked(username).await => return Err("unlock your vault first".into()),
                 None if crate::is_versioned_vault_blob(enc.trim()) => {
@@ -2920,7 +2924,8 @@ pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: 
     if key.trim().is_empty() { map.remove(provider); }
     else { map.insert(provider.to_string(), serde_json::Value::String(key.trim().to_string())); }
     let bytes = serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|_| "encode failed".to_string())?;
-    let enc = state.crypto.seal_vault_blob(username, AI_KEY_DOMAIN, &bytes).map_err(|e| format!("encrypt failed: {}", e))?;
+    let enc = state.crypto.seal_vault_blob(username, AI_KEY_DOMAIN, &bytes, existing.as_deref())
+        .map_err(|e| format!("encrypt failed: {}", e))?;
     let dir = path.parent().ok_or_else(|| "bad key path".to_string())?.to_path_buf();
     {
         use std::os::unix::fs::DirBuilderExt;
