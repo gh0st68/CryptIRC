@@ -67,7 +67,7 @@ test('batch recovery stages plaintext until the last opening has completed', () 
   const consume = reopen.indexOf('of staged)',staged);
   const check = reopen.indexOf('_pskCheckPublication(row,true)',consume);
   assert.ok(staged > reopen.indexOf('await _pskReopenRow') && consume > staged && check > consume);
-  assert.ok(reopen.indexOf('Object.assign(m,row)') > check);
+  assert.ok(reopen.indexOf('Object.assign(m,{text,kind,encrypted,_pskHistoryState,reactionRef})') > check);
 });
 
 test('received PSK reactions retain their opening guard through publication and storage', () => {
@@ -85,11 +85,12 @@ test('received PSK reactions retain their opening guard through publication and 
 test('queued live PSK captures recipient and context together before enqueue', () => {
   const start=app.indexOf("case 'irc_message':");
   const live=app.slice(start,app.indexOf("case '",start+15));
-  const capture=live.indexOf('?_e2eCapturePskIngress(ev.conn_id):null');
-  assert.ok(capture>=0 && capture<live.indexOf('_e2eEnqueue('));
-  assert.match(live,/ircRecipient=_isDMTarget\(_realTarget\)\?\(pskIngress\?pskIngress\.nick:/);
-  assert.match(live,/recipient:ircRecipient, pskIngress, resume/);
-  assert.match(source,/pskCurrent = \(\) =>[^;]+_e2ePskIngressCurrent\(ingress,cid\)/);
+  const capture=live.indexOf('?_e2eCapturePskIngress(ev.conn_id,_realTarget,ev.from,String(ev.text)):null');
+  const attempt=live.indexOf('_e2eCapturePskAttempt(pskIngress)');
+  assert.ok(capture>=0 && capture<attempt && attempt<live.indexOf('_e2eEnqueue('));
+  assert.match(live,/ircRecipient=_isDMTarget\(_realTarget\)\?\(pskIngress\?pskIngress\.recipient:/);
+  assert.match(live,/recipient:ircRecipient, pskIngress, pskAttempt, resume/);
+  assert.match(source,/pskCurrent = \(\) => attempt\.origin===ingress && attempt\.current\(\)/);
 });
 
 test('completed history refusal is recorded before checking plaintext eligibility', () => {
@@ -102,7 +103,7 @@ test('an overflow echo uses its original PSK route independent of display', () =
   assert.match(app,/_pskNetworkRow\(_eCryptoTarget,\{text:_eText,from:_eFrom,irc_recipient:_eCryptoTarget,/);
   assert.match(app,/displayTarget:_eTarget,label:_ePre/);
   assert.match(app,/redecryptChannelHistory\(_eCryptoTarget\)/);
-  assert.match(appFunction('_pskNetworkRow'),/_pskSetContext\(base,\{cid,target,label:route\.label\}\)/);
+  assert.match(appFunction('_pskNetworkRow'),/_pskSetContext\(base,\{cid,target,label:route\?\.label,ingress\}\)/);
 });
 
 test('overlapping folded-target reopen batches serialize through publication', () => {
@@ -110,4 +111,22 @@ test('overlapping folded-target reopen batches serialize through publication', (
   assert.ok(reopen.indexOf('_pskReopenLanes.set(fc,turn)')>0);
   assert.ok(reopen.indexOf('await previous;')<reopen.indexOf('await _pskReopenRow'));
   assert.ok(reopen.indexOf('release();')>reopen.indexOf('_pskCheckPublication(row,true)'));
+});
+
+
+test('committed receipts are not entered in the public-history proof cache', () => {
+  assert.match(source,/if \(kind === 'local'\) _e2ePskRememberPublished\(wire,token\)/);
+  assert.match(source,/binding\.origin === opts\.origin/);
+  assert.match(app,/state:kept\?'refused':published\?'published':receipt\?'committed':'pending'/);
+});
+test('original context is checked inside the final admission write callback', () => {
+  assert.match(source,/lastWrite\.onsuccess = \(\) => \{[^}]+if \(!current\(\)\)/);
+  assert.match(body,/opts\.attemptCurrent/);
+  assert.match(body,/_e2ePskIngressCurrent\(opts\.origin,opts\.conn_id\)/);
+});
+test('completed duplicates are classified before live eligibility fallbacks', () => {
+  const begin=source.indexOf('let r = await channelDecryptEx(name, text, from, po)');
+  const path=source.slice(begin,source.indexOf('if (r) {',begin));
+  assert.match(path,/r\?\.replay[^\n]+duplicate: true/);
+  assert.ok(path.indexOf('r?.replay')<path.indexOf('if (!E2E.keyReady'));
 });

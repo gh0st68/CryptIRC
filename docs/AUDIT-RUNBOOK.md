@@ -209,3 +209,15 @@ A refusal (`old` timestamp/clock floor, `storage`/capacity, `duplicate`, older f
 The durable replay clock floor is never decreased or automatically reset. A large forward system-clock step can make first shared-key displays unavailable after clock correction until the stored floor no longer excludes otherwise eligible traffic. This is intentional fail-closed behavior: the current store may already have pruned receipts through that floor, and it does not track enough information to reconstruct them. Do not clear site data as a recovery workaround; correct the device clock and wait, or coordinate a separately reviewed administrative recovery. The receipt cap is per origin; explicit sign-out deletes this browser's E2E database, including its local receipts and floor, so those protections do not carry across that reset boundary.
 
 Unreadable legacy `preferences.json` remains an error, not an empty settings document. The proposed empty-string event would not unblock the current browser (`JSON.parse` rejects it before `_pmInboxPrefsReady`); an empty JSON object would falsely authorize default-based restore. Preserve the existing file and error. Browser and MCP saves must load valid preferences first, and legacy JSON is removed only after a successful vault write. Resolving unavailable preferences without interpreting them as defaults needs a separate client protocol/UI change.
+
+
+Shared-key first display tracks four client-owned states, separately from the row's locked or readable UI:
+
+| State | Allowed transition |
+| --- | --- |
+| Pending network | A new attempt may run only in the immutable original route. Cancelled attempts remain pending; an accepted transaction moves to committed, and a completed refusal moves to refused. |
+| Committed, not published | The row owns a receipt, not a general history capability. It remains withheld until a current attempt reauthenticates the original wire, route and key; only actual buffer, search or local preview publication promotes it. |
+| Published | The exact published proof can reopen authenticated history without another receipt, including for an already published local send. Lock redacts the UI without clearing the provenance. |
+| Refused | Completed duplicate, timestamp, format or storage refusals remain terminal on this retained row. Only the separate explicit archive action can display eligible archived text, without promotion. |
+
+Live, echo and sealed-reaction work capture the route and one-attempt lock, key and socket fence before enqueue. The fence reaches the last IndexedDB request's success callback; revocation there aborts the transaction, including queued pruning and clock changes. Once commit begins, any later context change withholds plaintext independently of the receipt. Receipt proofs that have never been published are not available in the general history-proof cache. Reopen batches publish only the crypto-owned display fields; delivery metadata remains untouched.

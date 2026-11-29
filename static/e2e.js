@@ -4757,10 +4757,16 @@ async function _e2ePskAdmitLive(id, ts, current) {
           count.onsuccess = () => {
             if (!current()) { cancelled = true; s.transaction.abort(); return; }
             // Never evict a still-eligible receipt to make room for new traffic.
-            s.put(now, E2E_PSK_LIVE_CLOCK);
-            if (count.result >= E2E_PSK_LIVE_CAP) { status = 'full'; return; }
-            s.add(1, slot);
-            status = 'accepted';
+            const clockWrite = s.put(now, E2E_PSK_LIVE_CLOCK);
+            const full = count.result >= E2E_PSK_LIVE_CAP;
+            const lastWrite = full ? clockWrite : s.add(1, slot);
+            lastWrite.onsuccess = () => {
+              // IDB is still active here. Abort both pruning and writes if the original
+              // route or this attempt changed before the final request completed.
+              if (!current()) { cancelled = true; s.transaction.abort(); return; }
+              status = full ? 'full' : 'accepted';
+              s.transaction.commit?.();
+            };
           };
         };
       };
@@ -4848,19 +4854,35 @@ function _e2ePskParams(nonce, scope, ts, reaction) {
 // object registered in these WeakMaps. Only ciphertext and frozen metadata are kept.
 const _e2ePskProofs = new WeakMap();
 const _e2ePskKnown = new Map();
+const _e2ePskPublished = new WeakSet();
 const _e2ePskArchiveGrants = new WeakMap();
 const E2E_PSK_KNOWN_CAP = 4096;
-function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser()) {
+function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser(), origin = null) {
   const keyId = _e2ePskIds.get(key);
   if (!account || !keyId || typeof wire !== 'string' || !cid || typeof scope !== 'string') return null;
   const token = Object.freeze(Object.create(null));
-  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid), scope}));
+  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid), scope, origin}));
+  if (kind === 'local') _e2ePskRememberPublished(wire,token);
+  return token;
+}
+function _e2ePskRememberPublished(wire,token) {
+  _e2ePskPublished.add(token);
   _e2ePskKnown.delete(wire);
   _e2ePskKnown.set(wire, token);
   while (_e2ePskKnown.size > E2E_PSK_KNOWN_CAP) _e2ePskKnown.delete(_e2ePskKnown.keys().next().value);
-  return token;
 }
-// A proof previously minted in this page for this exact ciphertext (local send or admission).
+function e2ePskProofOrigin(token) { return _e2ePskProofs.get(token)?.origin || null; }
+function e2ePskProofPublished(token) { return !!token && _e2ePskPublished.has(token); }
+function e2ePskPublishProof(token,origin) {
+  if (!token) return false;
+  if (e2ePskProofPublished(token)) return true;
+  const binding = _e2ePskProofs.get(token);
+  if (!binding?.origin || binding.origin !== origin || !_e2ePskIngressCurrent(origin,origin.cid) ||
+      !e2ePskProofValid(token,binding.wire,binding.slot,origin.cid)) return false;
+  _e2ePskRememberPublished(binding.wire,token);
+  return true;
+}
+// Only a local send or a row this page has actually published may lend a history proof.
 function e2ePskKnownProof(wire) { return _e2ePskKnown.get(wire) || null; }
 // Only this page's channelEncrypt output: the proof minted for a genuine local send.
 function e2ePskLocalProof(wire) {
@@ -4889,7 +4911,10 @@ function _e2ePskTrusted(opts, wire, slot) {
     grant.used = true;
     return 'archive';
   }
-  return opts.proof && e2ePskProofValid(opts.proof, wire, slot, opts.conn_id) ? 'proof' : null;
+  if (!opts.proof || !e2ePskProofValid(opts.proof,wire,slot,opts.conn_id)) return null;
+  if (e2ePskProofPublished(opts.proof)) return 'proof';
+  const binding = _e2ePskProofs.get(opts.proof);
+  return binding.origin && binding.origin === opts.origin && _e2ePskIngressCurrent(opts.origin,opts.conn_id) ? 'committed' : null;
 }
 
 async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = null) {
@@ -4915,6 +4940,10 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const key = E2E.channelKeys[slot], name = _e2eDmNick(slot);
   const scoped = _e2eDmScope(slot);
   if (!key || (scoped && scoped[1] !== _e2eK(opts.conn_id))) return null;
+  const originCurrent = () => !opts.origin || (opts.origin.wire===wire && opts.origin.sender===sender &&
+    opts.origin.recipient===opts.recipient && _e2ePskIngressCurrent(opts.origin,opts.conn_id));
+  const attemptCurrent = () => originCurrent() && (!opts.attemptCurrent || opts.attemptCurrent());
+  if (!attemptCurrent()) return null;
   // Server replay/history labels and history:true are never admission exemptions or scope
   // policy. A locally minted capability (validated proof or archive grant) is.
   const trusted = _e2ePskTrusted(opts, wire, slot);
@@ -4922,11 +4951,13 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   // Historical candidate bindings (a logged network label, the server endpoint, a shared
   // scope since moved) are a capability, not a request flag: only a validated local proof
   // or an explicit archive grant may relax them. A proof is pinned to its own scope.
-  const historical = !!trusted;
-  const pinned = trusted === 'proof' ? _e2ePskProofs.get(opts.proof).scope : null;
+  const historical = trusted === 'proof' || trusted === 'archive';
+  const pinned = trusted === 'proof' || trusted === 'committed' ? _e2ePskProofs.get(opts.proof).scope : null;
   // A network-supplied nick/self label is not proof of local authorship.
   const account = live ? _e2eUser() : '';
-  const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration);
+  let sharedScope = null;
+  const current = () => !_e2eBootStale(generation) && _e2ePskKeyCurrent(slot,key,keyGeneration) && attemptCurrent() &&
+    (!sharedScope || _e2ePskScopeAvailable(slot,sharedScope));
   let env, plaintext, scope, nonce;
   const refused = {bad:true,verified:false};
   try {
@@ -4942,6 +4973,7 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       if (env.a === 1) {
         const shared = _e2ePskScopes.get(key);
         if (!shared || (!historical && !_e2ePskScopeAvailable(slot,shared))) return {authFailed:true};
+        if (!historical) sharedScope = shared;
         bindings.push(['shared',shared]);
       } else {
         if (historical && opts.network) bindings.push(['network',_e2eK(opts.network)]);
@@ -4956,7 +4988,7 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       if (!scopes.size) return {pending:true};
       // A first automatic private-chat display stays in this slot's conversation: one side
       // is the peer this key is held for (a server sender/recipient label cannot move it).
-      if (live && !_e2eIsChan(name)) {
+      if (!historical && !_e2eIsChan(name)) {
         const cm = _e2eRecvCaseMap(cid), peer = _e2eRecvFold(name,cm);
         if (_e2eRecvFold(sender,cm) !== peer && _e2eRecvFold(opts.recipient,cm) !== peer) return {authFailed:true};
       }
@@ -5018,12 +5050,12 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
         // wire and scope so genuine deferred recovery reopens it without a second receipt.
         // It is never valid for another account or key (e2ePskProofValid).
         if (reaction) return null;
-        const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
+        const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin);
         return proof ? {locked:true,proof} : null;
       }
-      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
+      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin);
     }
-    return {...r,pt:new TextDecoder().decode(pt)};
+    return {...r,pt:new TextDecoder().decode(pt),current};
   } finally { pt.fill(0); }
 }
 // Informational only: no key operations, network requests, or trust changes.
@@ -7595,15 +7627,46 @@ async function _e2eOpenResumeEnvelope(key,from,messageId,envelope,opts) {
   });
 }
 
-// Capture on event receipt, before a per-conversation queue can observe a new nick.
-function _e2eCapturePskIngress(cid) {
-  const nick = typeof networks === 'undefined' ? undefined : networks.find(n=>n.config.id===cid)?.nick;
-  return Object.freeze({cid,nick,account:_e2eUser(),cm:_e2eRecvCaseMap(cid),network:_e2ePskNetworkName(cid)});
+// Immutable routing facts, separate from a one-attempt lock/key/socket fence.
+function _e2ePskRouteSnapshot(cid) {
+  const net = typeof networks === 'undefined' ? null : networks.find(n=>n.config.id===cid);
+  return {cid,nick:net?.nick,account:_e2eUser(),cm:_e2eRecvCaseMap(cid),network:_e2ePskNetworkName(cid),
+    server:net?.config.server,port:net?.config.port};
+}
+function _e2ePskRealTarget(target) {
+  return typeof _e2eRealTarget==='function' ? _e2eRealTarget(target) : target;
+}
+function _e2eCapturePskIngress(cid,target,sender,wire,mode='live',recipient=undefined) {
+  const route = _e2ePskRouteSnapshot(cid);
+  target = _e2ePskRealTarget(target);
+  const own = _e2eRecvFold(sender,route.cm)===_e2eRecvFold(route.nick,route.cm);
+  recipient ??= !_e2eIsChan(target) && (mode==='echo' || (mode==='history' && own)) ? target : route.nick;
+  return Object.freeze({...route,target,sender,wire,mode,recipient});
 }
 function _e2ePskIngressCurrent(ingress,cid) {
-  if (ingress.cid!==cid) return false;
-  const now = _e2eCapturePskIngress(cid);
-  return ingress.nick===now.nick && ingress.account===now.account && ingress.cm===now.cm && ingress.network===now.network;
+  if (!ingress || ingress.cid!==cid || !ingress.account || !ingress.target) return false;
+  const now = _e2ePskRouteSnapshot(cid);
+  return ingress.nick===now.nick && ingress.account===now.account && ingress.cm===now.cm && ingress.network===now.network &&
+    ingress.server===now.server && ingress.port===now.port && (_e2eIsChan(ingress.target) || !!ingress.recipient);
+}
+function _e2ePskReceiveSlots(origin) {
+  const {cid,target,sender,mode} = origin;
+  const targetSlot = _e2ePskSlot(_e2eRecvName(target,cid),cid);
+  const primary = mode==='live' && !_e2eIsChan(target) ? _e2ePskSlot(_e2eRecvName(sender,cid),cid) : targetSlot;
+  return primary===targetSlot ? [primary] : [primary,targetSlot];
+}
+function _e2eCapturePskAttempt(origin) {
+  const slots = _e2ePskReceiveSlots(origin);
+  const keys = slots.map(slot=>[E2E.channelKeys[slot],E2E._chanKeyGen[slot]]);
+  const generation = E2E._lockGen, ready = E2E.keyReady;
+  const socket = typeof ws==='undefined' ? undefined : ws;
+  const current = () => {
+    const now = _e2ePskReceiveSlots(origin);
+    return ready && E2E.keyReady && E2E._lockGen===generation && (typeof ws==='undefined' ? undefined : ws)===socket &&
+      _e2ePskIngressCurrent(origin,origin.cid) && now.length===slots.length && slots.every((slot,i)=>
+        now[i]===slot && E2E.channelKeys[slot]===keys[i][0] && E2E._chanKeyGen[slot]===keys[i][1]);
+  };
+  return Object.freeze({origin,slots:Object.freeze(slots),current});
 }
 
 // opts: { conn_id: the connection it arrived on, live: a message arriving now (not
@@ -7626,27 +7689,24 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     // For DMs, the PSK is stored under the sender's nick. r3: resolved under the
     // network's casemapping (the server relays its own spelling of the channel).
     // r4 (SEC-HOOK-W1): receive side → the network's REAL casemapping (_e2eRecvName).
-    const cid = opts.conn_id, ingress = opts.pskIngress ?? _e2eCapturePskIngress(cid);
+    const cid = opts.conn_id;
+    const ingress = opts.pskIngress ?? _e2eCapturePskIngress(cid,target,from,text,'live',opts.recipient);
     const stale = () => opts.reaction ? {plaintext:null,encrypted:false} :
       {plaintext:'🔐 The chat context changed while opening this shared-key message.',encrypted:true,pskStatus:'needs-key'};
-    if (!_e2ePskIngressCurrent(ingress,cid) || (opts.pskIngress && isDM && !ingress.nick)) return stale();
-    const pskTarget = _e2eRecvName(isDM ? from : target, cid);
-    // Always a first network display: admitted durably whether or not the server
-    // labelled it replay (opts.live false) — that label is not authenticated.
-    const recipient = opts.pskIngress && isDM ? ingress.nick : opts.recipient ?? me;
-    const po = {reaction:!!opts.reaction,conn_id:cid,recipient};
+    if (!_e2ePskIngressCurrent(ingress,cid) || ingress.target!==_e2ePskRealTarget(target) ||
+        ingress.sender!==from || ingress.wire!==text) return stale();
+    const attempt = opts.pskAttempt ?? _e2eCapturePskAttempt(ingress);
+    const pskCurrent = () => attempt.origin===ingress && attempt.current();
+    if (!pskCurrent()) return stale();
+    const po = {reaction:!!opts.reaction,conn_id:cid,recipient:ingress.recipient,origin:ingress,attemptCurrent:pskCurrent};
     const generation = E2E._lockGen;
-    const primarySlot = _e2ePskSlot(pskTarget,cid), targetSlot = _e2ePskSlot(target,cid);
-    let name = primarySlot, key = E2E.channelKeys[name], keyGeneration = E2E._chanKeyGen[name];
-    const pskCurrent = () => E2E.keyReady && !_e2eBootStale(generation) && _e2ePskIngressCurrent(ingress,cid) &&
-      _e2ePskSlot(_e2eRecvName(isDM ? from : target,cid),cid)===primarySlot && _e2ePskSlot(target,cid)===targetSlot &&
-      _e2ePskKeyCurrent(name,key,keyGeneration);
+    const [name,targetSlot] = attempt.slots;
     let r = await channelDecryptEx(name, text, from, po);
-    if ((!r || r.authFailed || r.pending) && isDM && targetSlot!==name && E2E.channelKeys[targetSlot] && !_e2eBootStale(generation) && _e2ePskIngressCurrent(ingress,cid)) {
-      name = targetSlot; key = E2E.channelKeys[name]; keyGeneration = E2E._chanKeyGen[name];
-      r = await channelDecryptEx(name, text, from, po);
+    if ((!r || r.authFailed || r.pending) && targetSlot && pskCurrent()) {
+      r = await channelDecryptEx(targetSlot, text, from, po);
     }
     // A completed refusal contains no plaintext and stays a refusal across context changes.
+    if (r?.replay) return opts.reaction ? {plaintext:null,encrypted:false} : {plaintext:null,encrypted:true,duplicate: true};
     if (r?.old || r?.storage || r?.bad) {
       if (opts.reaction) return {plaintext:null,encrypted:false};
       if (r.bad) return {plaintext:_e2ePskShown(r,from),encrypted:false,pskStatus:'refused',...(r.oldFormat?{pskOldFormat:true}:{})};
@@ -7658,13 +7718,12 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     if (!E2E.keyReady || _e2eBootStale(generation)) return opts.reaction ? {plaintext:null,encrypted:false} :
       {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',...held};
     if (r?.locked) return {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',pskProof:r.proof};
-    if (key && !pskCurrent()) return {...stale(),...held};
+    if (!pskCurrent()) return {...stale(),...held};
     if (r) {
-      if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
       if (r.pending || r.authFailed || !r.proof && !opts.reaction)
         return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:'needs-key'};
-      return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof,pskCurrent };
+      return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof,pskCurrent:()=>pskCurrent()&&r.current(),pskOrigin:ingress };
     }
     if (opts.reaction) return { plaintext:null, encrypted:false };
     if (!E2E.keyReady) return { plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]', encrypted:true, pskStatus:'locked' };

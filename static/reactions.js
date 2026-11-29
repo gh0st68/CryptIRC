@@ -470,7 +470,9 @@ async function receiveSealedReaction(ev) {
   const resume=wire.startsWith(E2E_REACTION_DM_PREFIX) && !_e2eIsChan(ev.target) ? e2eLiveResumeCheck(ev.from,ev.conn_id) : null;
   const pin=resume && E2E.trustStore[resume.peer]?.fingerprint;
   if (resume && (!pin || E2E.trustStore[resume.peer].keyChanged || !_e2eAllowHeldDm(ev.conn_id,ev.from,ev.prefix))) return;
-  const options={conn_id:ev.conn_id,live:true,prefix:ev.prefix,kind:'Privmsg',reaction:true,resume};
+  const pskIngress=wire.startsWith(E2E_REACTION_PSK_PREFIX)?_e2eCapturePskIngress(ev.conn_id,ev.target,ev.from,wire):null;
+  const pskAttempt=pskIngress?_e2eCapturePskAttempt(pskIngress):null;
+  const options={conn_id:ev.conn_id,live:true,prefix:ev.prefix,kind:'Privmsg',reaction:true,resume,pskIngress,pskAttempt};
   const approved=()=>!resume || (resume.accepted?.pin===pin && _e2eAcceptedResumeCurrent(resume.peer,ev.from,options));
   const current = () => E2E.keyReady && E2E._lockGen === generation && ws === socket &&
     currentUser === account && reactionEnabled(ev.conn_id);

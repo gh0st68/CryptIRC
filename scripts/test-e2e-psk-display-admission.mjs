@@ -231,7 +231,8 @@ const SETUP = `(async()=>{
   // The irc_message handler's PSK row: the fixed helper when present, otherwise the
   // exact pre-fix shape (3214c2f app.js:2666/2700), so RED shows the original behavior.
   window.liveRow = async(wire, opts={})=>{
-    const dr = await e2eDecryptIncoming(opts.from||'alice','#lab',wire,{conn_id:'lab',live:opts.live!==false,kind:'Privmsg'});
+    const from=opts.from||'alice', ingress=_e2eCapturePskIngress('lab','#lab',from,wire);
+    const dr = await e2eDecryptIncoming(from,'#lab',wire,{conn_id:'lab',live:opts.live!==false,kind:'Privmsg',pskIngress:ingress,pskAttempt:_e2eCapturePskAttempt(ingress)});
     if (dr.duplicate) return {dr,row:null};
     const locked = !!opts.locked;
     const fields = typeof _pskLiveRowFields==='function' ? _pskLiveRowFields(dr,wire,true,locked,null) : (()=>{
@@ -241,11 +242,12 @@ const SETUP = `(async()=>{
     const row = {id:0,ts:Math.floor(Date.now()/1000),from:opts.from||'alice',kind:'privmsg',encrypted:dr.encrypted,
       text:locked&&fields._pskHistoryWire?PSK_HISTORY_LOCKED:dr.plaintext,
       reactionRef:dr.reactionReady&&!locked?await hashChatReactionReference(wire):null,...fields};
-    if (typeof _pskAdoptLive==='function') _pskAdoptLive(row,dr);
+    if (typeof _pskAdoptLive==='function') _pskAdoptLive(row,dr,{cid:'lab',target:'#lab',ingress});
+    _pskCheckPublication(row,true);
     getBuf('lab','#lab').push(row);
     return {dr,row};
   };
-  window.fetchLogs = async(lines)=>_decryptLogLines('#lab',lines,'lab');
+  window.fetchLogs = async(lines)=>(await _decryptLogLines('#lab',lines,'lab')).map(row=>_pskCheckPublication(row,true));
   // The real unlock restore, awaiting the reopen work it starts (no timer polling: the
   // headless main tab is background-throttled). Returns the reopened conversation names.
   window.restoreAll = async()=>{
@@ -663,7 +665,7 @@ test('follow-up F1: private-chat context comes from this buffer and nick, not lo
     const start = await receipts();
     const toBob = await seal('dm to bob','alice',0,{slot:'bob'});      // alice -> bob
     const toCarol = await seal('dm to carol','alice',0,{slot:'carol'}); // same key, alice -> carol
-    const fetch = lines=>_decryptLogLines('alice',lines,'lab');
+    const fetch = async lines=>(await _decryptLogLines('alice',lines,'lab')).map(row=>_pskCheckPublication(row,true));
     const [first] = await fetch([logLine(toBob,'alice',{irc_recipient:'mallory'})]);
     getBuf('lab','alice').push(first);
     const afterFirst = (await receipts())-start;
@@ -857,7 +859,7 @@ test('round 2 source: originating send helpers retain wire + local proof; rerout
   assert.match(body(appSource, '_pskReopenRow'), /_pskSendParts\.get\(/, 'split local sends reopen every piece with its own proof');
   assert.doesNotMatch(body(appSource, '_pskLiveRowFields'), /sameTarget&&/, 'display routing never drops the wire');
   const handler = appSource.slice(appSource.indexOf("case 'irc_message':"), appSource.indexOf("case 'e2e_identity_blob':"));
-  assert.match(handler, /const _pskRoute=\{cid:ev\.conn_id,target:_realTarget,label:_pskOverflowLabel,ingress:_isDMTarget\(_realTarget\)\?pskIngress:null\};/, 'the authenticated conversation is client-owned');
+  assert.match(handler, /const _pskRoute=\{cid:ev\.conn_id,target:_realTarget,label:_pskOverflowLabel,ingress:pskIngress\};/, 'the authenticated conversation is client-owned');
   assert.equal([...handler.matchAll(/_pskAdoptLive\((?:zncMsg|liveMessage),_dr,_pskRoute\)/g)].length, 2);
   assert.doesNotMatch(handler, /redecryptChannelHistory\(ev\.target\)/, 'a rerouted display target is never the crypto context');
   assert.match(body(appSource, '_pskAdoptLive'), /_pskSetContext\(/);
@@ -991,12 +993,14 @@ test('round 2 P2: rerouted incoming rows keep wire, proof/refusal and their auth
     // The irc_message handler sequence for a row shown outside its conversation buffer
     // (private NOTICE rerouted to the active channel/status, or the overflow window).
     const routed = async(wire,display,label='',locked=false)=>{
-      const dr = await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',live:true,kind:'Notice',recipient:'bob'});
+      const ingress=_e2eCapturePskIngress('lab','alice','alice',wire);
+      const dr = await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',live:true,kind:'Notice',recipient:'bob',pskIngress:ingress,pskAttempt:_e2eCapturePskAttempt(ingress)});
       const fields = _pskLiveRowFields(dr,wire,false,locked,'bob');
       const row = {id:0,ts:Math.floor(Date.now()/1000),from:'alice',kind:'notice',encrypted:dr.encrypted,
         text:label+(locked&&fields._pskHistoryWire?PSK_HISTORY_LOCKED:dr.plaintext),
         reactionRef:dr.reactionReady&&!locked?await hashChatReactionReference(wire):null,...fields};
-      _pskAdoptLive(row,dr,{cid:'lab',target:'alice',label});
+      _pskAdoptLive(row,dr,{cid:'lab',target:'alice',label,ingress});
+      _pskCheckPublication(row,true);
       getBuf('lab',display).push(row);
       return row;
     };
@@ -1184,9 +1188,76 @@ test('a queued private message uses the same disposable ingress context for open
     const start=await receipts();
     await installSlot('alice');
     const wire=await seal('disposable queued DM','alice',0,{slot:'bob'});
-    const ingress=_e2eCapturePskIngress('lab');
-    const dr=await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',recipient:ingress.nick,pskIngress:ingress});
+    const ingress=_e2eCapturePskIngress('lab','alice','alice',wire);
+    const dr=await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',recipient:ingress.recipient,pskIngress:ingress,pskAttempt:_e2eCapturePskAttempt(ingress)});
     return {recipient:ingress.nick,text:dr.plaintext,current:!!dr.pskCurrent?.(),proof:!!dr.pskProof,count:(await receipts())-start};
   })()`);
   assert.deepEqual(r,{recipient:'bob',text:'disposable queued DM',current:true,proof:true,count:1});
+});
+
+
+test('a fresh attempt can open the original route after the queued key generation changes', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), wire=await seal('disposable queued generation');
+    const origin=_e2eCapturePskIngress('lab','#lab','alice',wire);
+    const attempt=_e2eCapturePskAttempt(origin);
+    E2E._chanKeyGen['#lab']='disposable-next-generation';
+    const open=a=>e2eDecryptIncoming('alice','#lab',wire,{conn_id:'lab',pskIngress:origin,pskAttempt:a});
+    const first=await open(attempt), before=(await receipts())-start;
+    const recovered=await open(_e2eCapturePskAttempt(origin));
+    return {blocked:first.pskStatus==='needs-key'&&!first.pskProof,before,ready:recovered.plaintext==='disposable queued generation',count:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{blocked:true,before:0,ready:true,count:1});
+});
+
+test('the last IndexedDB request rolls back a cancelled attempt before commit', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), wire=await seal('disposable cancelled receipt');
+    const origin=_e2eCapturePskIngress('lab','#lab','alice',wire);
+    const open=()=>e2eDecryptIncoming('alice','#lab',wire,{conn_id:'lab',pskIngress:origin,pskAttempt:_e2eCapturePskAttempt(origin)});
+    const add=IDBObjectStore.prototype.add;
+    let reached=false;
+    IDBObjectStore.prototype.add=function(value,key){
+      const req=add.call(this,value,key);
+      if(Array.isArray(key)&&key[0]===E2E_PSK_LIVE_PREFIX){
+        reached=true; networks[0].network_name='disposable-change';
+      }
+      return req;
+    };
+    let blocked,before;
+    try {const first=await open(); blocked=first.pskStatus==='needs-key'&&!first.pskProof; before=(await receipts())-start;}
+    finally {IDBObjectStore.prototype.add=add;networks[0].network_name='lab';}
+    const second=await open();
+    return {reached,blocked,before,ready:second.plaintext==='disposable cancelled receipt',count:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{reached:true,blocked:true,before:0,ready:true,count:1});
+});
+
+test('committed first display only publishes in its original context, without a second receipt', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), wire=await seal('disposable committed route');
+    const admit=_e2ePskAdmitLive;
+    window._e2ePskAdmitLive=async(...args)=>{
+      const result=await admit(...args);
+      networks[0].network_name='disposable-new-name';
+      return result;
+    };
+    let row;
+    try {row=(await _decryptLogLines('#lab',[logLine(wire)],'lab'))[0];}
+    finally {window._e2ePskAdmitLive=admit;}
+    const staged={state:_pskMeta(row)?.state,unlisted:!e2ePskKnownProof(wire),masked:!row.text.includes('disposable committed route')};
+    getBuf('lab','#lab').push(row);
+    await redecryptChannelHistory('#lab');
+    const withheld=_pskMeta(row)?.state==='committed'&&row._pskHistoryState!=='ready'&&!e2ePskKnownProof(wire);
+    networks[0].network_name='lab';
+    const ref=hashChatReactionReference;
+    window.hashChatReactionReference=async value=>{row.id=42; row.ts=123; row.sendState='sent'; return ref(value);};
+    try {await redecryptChannelHistory('#lab');} finally {window.hashChatReactionReference=ref;}
+    return {staged,withheld,state:_pskMeta(row)?.state,listed:!!e2ePskKnownProof(wire),ready:row.text==='disposable committed route',
+      metadata:[row.id,row.ts,row.sendState],count:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{staged:{state:'committed',unlisted:true,masked:true},withheld:true,state:'published',listed:true,ready:true,metadata:[42,123,'sent'],count:1});
 });

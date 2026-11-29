@@ -90,7 +90,7 @@ try {
   })()`),{summary:'Troubleshooting',paragraphs:9,safe:true,visible:true});
   assert.equal(await run(`(async()=>{
     window.currentUser = 'disposable';
-    window.networks = [{config:{id:'lab'},network_name:'lab'}];
+    window.networks = [{config:{id:'lab'},network_name:'lab',nick:'bob'}];
     window.getNick = ()=>'bob';
     E2E.keyReady = true;
     const raw = crypto.getRandomValues(new Uint8Array(32));
@@ -110,7 +110,7 @@ try {
 
   await run(`(async()=>{
     window.currentUser = 'disposable';
-    window.networks = [{config:{id:'lab'},network_name:'lab'}];
+    window.networks = [{config:{id:'lab'},network_name:'lab',nick:'bob'}];
     window.getNick = ()=>'bob';
     E2E.keyReady = true;
     const raw = crypto.getRandomValues(new Uint8Array(32));
