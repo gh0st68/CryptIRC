@@ -2537,11 +2537,37 @@ body.no-nicklist #nick-panel{display:none!important}
 // Resolve CSS colors in the browser, then move low-contrast text toward black or
 // white without changing saved preferences. Both boot and runtime use this helper.
 function readableTextColor(color, background, minimum=4.8, underlay){
-  const ctx=readableTextColor._ctx||(readableTextColor._ctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true}));
-  if(!ctx)return color;
-  const rgb=value=>{ctx.clearRect(0,0,1,1);ctx.fillStyle='#000000';ctx.fillStyle=value;ctx.fillRect(0,0,1,1);return [...ctx.getImageData(0,0,1,1).data];};
-  const bg=rgb(background),fg=rgb(color);
-  const beneath=underlay?rgb(underlay):[0,0,0,255];
+  // Resolve CSS colors without pixel readback, which privacy browsers can deny or alter.
+  let probe;
+  const byte=v=>Math.round(Math.max(0,Math.min(255,v)));
+  const rgb=value=>{
+    const hex=/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(value);
+    if(hex){
+      const digits=hex[1].length<5?hex[1].replace(/./g,c=>c+c):hex[1];
+      const channels=digits.match(/../g).map(c=>parseInt(c,16));
+      if(channels.length===3) channels.push(255);
+      return channels;
+    }
+    if(!probe){
+      probe=document.createElement('span');
+      probe.hidden=true;
+      document.head.append(probe);
+    }
+    probe.style.color='';
+    probe.style.color=value;
+    const css=probe.style.color&&getComputedStyle(probe).color;
+    // Legacy RGB uses byte channels; color-mix(in srgb, ...) serializes to unit channels.
+    const legacy=/^rgba?\((.*)\)$/.exec(css);
+    const srgb=/^color\(srgb (.*)\)$/.exec(css);
+    if(!legacy&&!srgb) return [0,0,0,255];
+    const parts=(legacy||srgb)[1].trim().split(/[,\s/]+/).map(v=>v==='none'?0:Number(v));
+    const scale=srgb?255:1;
+    return [byte(parts[0]*scale),byte(parts[1]*scale),byte(parts[2]*scale),byte((parts[3]??1)*255)];
+  };
+  let bg,fg,beneath;
+  try{
+    bg=rgb(background);fg=rgb(color);beneath=underlay?rgb(underlay):[0,0,0,255];
+  }finally{probe?.remove();}
   const base=bg.slice(0,3).map((v,i)=>v*bg[3]/255+beneath[i]*beneath[3]/255*(1-bg[3]/255));
   const start=fg.slice(0,3).map((v,i)=>Math.round(v*fg[3]/255+base[i]*(1-fg[3]/255)));
   const luminance=values=>values.map(v=>{v/=255;return v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4;}).reduce((sum,v,i)=>sum+v*[0.2126,0.7152,0.0722][i],0);

@@ -20,7 +20,8 @@ const server=http.createServer(async(req,res)=>{
   if(file.endsWith('/app.js')){
    const controls=await fs.readFile(path.join(staticRoot,'page-controls.js'),'utf8');
    const reactions=await fs.readFile(path.join(staticRoot,'reactions.js'),'utf8');
-   data=Buffer.from((controls+'\n'+reactions+'\n'+data.toString()).replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test'));
+   const captureBoot="if (window.__captureContrast) window.__bootContrast = window.__captureContrast();\n";
+   data=Buffer.from((captureBoot+controls+'\n'+reactions+'\n'+data.toString()).replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test'));
   }
   res.setHeader('Content-Type',({'.html':'text/html','.js':'application/javascript','.svg':'image/svg+xml','.json':'application/json','.ttf':'font/ttf','.otf':'font/otf'})[path.extname(file)]||'application/octet-stream');res.end(data);
  }catch{res.writeHead(404).end();}
@@ -88,6 +89,77 @@ const shot=async(name)=>{const r=await send('Page.captureScreenshot',{format:'pn
 const geometry=()=>ev(`(()=>{const rect=id=>{const r=document.getElementById(id).getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,right:r.right,bottom:r.bottom};};return {viewport:[innerWidth,innerHeight],pageWidth:document.documentElement.scrollWidth,input:rect('input-inner'),text:rect('msg-input'),send:rect('send-btn'),topbar:rect('topbar'),chat:rect('chat-area'),sidebar:rect('sidebar'),nick:rect('nick-panel')};})()`);
 
 const checks=[];const ok=(name,value)=>{checks.push({name,pass:!!value});if(!value)console.error('FAIL:',name);};
+// Install before inline boot runs; snapshot boot colors before app.js can replace them.
+const privateCanvasPrefs={theme:'light',accent:'rgba(255, 255, 255, .75)',
+ linkColor:'hsl(215, 60%, 87%)',selfNickColor:'lavender',bgMode:'none'};
+let normalCanvas;
+for(const mode of ['normal','throws','altered']){
+ const {identifier}=await send('Page.addScriptToEvaluateOnNewDocument',{source:`(()=>{
+  const prefs=${JSON.stringify(privateCanvasPrefs)};
+  localStorage.setItem('cryptirc_appear',JSON.stringify(prefs));
+  window.__captureContrast=()=>Object.fromEntries(['--bg0','--accent-text','--link','--self-nick','--self-nick-list','--theme-bg-image']
+   .map(key=>[key,document.documentElement.style.getPropertyValue(key)]));
+  const mode=${JSON.stringify(mode)};
+  window.__contrastPixelReads=0;
+  const read=CanvasRenderingContext2D.prototype.getImageData;
+  CanvasRenderingContext2D.prototype.getImageData=function(x,y,w,h,...args){
+   if(w===1&&h===1){
+    window.__contrastPixelReads++;
+    if(mode==='throws')throw new DOMException('Canvas readback denied','SecurityError');
+    if(mode==='altered')return new ImageData(new Uint8ClampedArray([200,4,155,255]),1,1);
+   }
+   return read.call(this,x,y,w,h,...args);
+  };
+ })()`});
+ try{
+  const previousTimeOrigin=await ev('performance.timeOrigin');
+  await send('Page.navigate',{url:'http://127.0.0.1:'+port+'/cryptirc/'});
+  await waitForDocument(previousTimeOrigin);
+  const boot=await ev('window.__bootContrast');
+  if(mode==='normal') normalCanvas={boot};
+  ok('canvas '+mode+': inline boot keeps the saved theme and contrast colors',
+   boot?.['--bg0']==='#f5f5f5' && boot?.['--theme-bg-image']==='none' &&
+   !!boot?.['--accent-text'] && JSON.stringify(boot)===JSON.stringify(normalCanvas?.boot));
+  let runtime;
+  try{
+   runtime=await ev(`(()=>{
+    const prefs=${JSON.stringify(privateCanvasPrefs)};
+    applyThemeCSS({...APPEAR_DEFAULTS,...prefs});
+    const colors=window.__captureContrast();
+    colors.active=document.documentElement.style.getPropertyValue('--sidebar-active-text');
+    colors.samples=[readableTextColor('navy','white'),
+     readableTextColor('white','color-mix(in srgb, black 10%, white)'),
+     readableTextColor('#999','#fff8',4.8,'#111')];
+    colors.saved=JSON.parse(localStorage.getItem('cryptirc_appear')).selfNickColor;
+    return colors;
+   })()`);
+  }catch(error){console.error('Canvas fixture runtime:',error.message);}
+  if(mode==='normal') normalCanvas.runtime=runtime;
+  ok('canvas '+mode+': runtime keeps adjusted colors without changing saved choices',
+   !!runtime?.active && runtime.saved===privateCanvasPrefs.selfNickColor &&
+   JSON.stringify(runtime)===JSON.stringify(normalCanvas?.runtime));
+  ok('canvas '+mode+': named, mixed and translucent colors retain contrast',!!runtime && await ev(`(()=>{
+   const [opaque,mixed,alpha]=${JSON.stringify(runtime?.samples)};
+   const ratio=(fg,bg)=>{
+    const luminance=hex=>hex.slice(1).match(/../g).reduce((sum,v,i)=>{
+     const c=parseInt(v,16)/255;
+     return sum+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4);
+    },0);
+    const a=luminance(fg),b=luminance(bg);
+    return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+   };
+   return opaque==='#000080' && ratio(mixed,'#e6e6e6')>=4.5 && ratio(alpha,'#909090')>=4.5;
+  })()`));
+  ok('canvas '+mode+': contrast does not request pixel readback',await ev('window.__contrastPixelReads===0'));
+ }finally{
+  try{await ev("localStorage.removeItem('cryptirc_appear')");}
+  finally{await send('Page.removeScriptToEvaluateOnNewDocument',{identifier});}
+ }
+}
+
+let themeCount=0;
+let surfaceChecks=0;
+if(!process.argv.includes('--canvas-only')){
 const contrastCode=`window.__ratio=(fg,bg)=>{const numbers=c=>c.match(/[\\d.]+/g).slice(0,3).map(Number),l=c=>numbers(c).map(v=>{v/=255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;}).reduce((s,v,i)=>s+v*[.2126,.7152,.0722][i],0);const a=l(fg),b=l(bg);return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);}`;
 function auditThemeSurfaces() {
  const canvas=document.createElement('canvas');
@@ -220,8 +292,6 @@ function auditThemeSurfaces() {
  noMotion.remove();
  return results;
 }
-let themeCount=0;
-let surfaceChecks=0;
 for(const [w,h,mobile] of [[1440,900,false],[390,844,true]]){
  await load(w,h,mobile);await ev(contrastCode);
  const result=await ev(`(()=>{
@@ -329,7 +399,7 @@ const hoverCheck=async (row,labels)=>{
 await ev('toggleSettingsMenu()');
 await hoverCheck('#settings-menu .settings-menu-item',['']);
 await ev('closeSettingsMenu();E2E.keyReady=true;showEncryptPanel()');
-await hoverCheck('#encrypt-panel-body .encrypt-btn',['','.encrypt-btn-sub']);
+await hoverCheck('#encrypt-panel-body .encrypt-btn[data-encrypt-cmd=keygen]',['','.encrypt-btn-sub']);
 await ev(`(()=>{
  closeEncryptPanel();E2E.keyReady=false;
  const send=wsend;wsend=frame=>frame.type==='list_channels'||send(frame);
@@ -351,9 +421,6 @@ ok('translucent surface contrast accounts for its base color',await ev(`(()=>{
  sample.remove();
  return ratio>=4.5;
 })()`));
-const html=await fs.readFile(path.join(staticRoot,'index.html'),'utf8'),js=await fs.readFile(path.join(staticRoot,'app.js'),'utf8');
-const helper=s=>s.slice(s.indexOf('function readableTextColor('),s.indexOf('\n}',s.indexOf('function readableTextColor('))+2);
-ok('boot and runtime use the identical contrast helper',helper(html)===helper(js));
 if(process.env.COLOR_AUDIT_OUT){
  await fs.mkdir(process.env.COLOR_AUDIT_OUT,{recursive:true});
  for(const [w,h,mobile] of [[1440,900,false],[390,844,true]]){await load(w,h,mobile);await ev(`saveAppearance({...APPEAR_DEFAULTS,theme:'discord',linkColor:'',selfNickColor:''});applyThemeCSS(loadAppearance());addMessage('preview','#dev',{id:400,ts:Math.floor(Date.now()/1000),kind:'privmsg',from:'ghost',text:'Readable links: https://example.test/project and a brighter nickname.'});scrollForce()`);await sleep(100);const image=await send('Page.captureScreenshot',{format:'png'});await fs.writeFile(path.join(process.env.COLOR_AUDIT_OUT,'cryptirc-colors-'+w+'.png'),Buffer.from(image.data,'base64'));
@@ -364,6 +431,10 @@ if(process.env.COLOR_AUDIT_OUT){
  ok(w+'px: nickname toggle responds to pointer input',await ev(`document.getElementById('a-self-nick-default').getAttribute('aria-checked')==='false'`));
  const modal=await send('Page.captureScreenshot',{format:'png'});await fs.writeFile(path.join(process.env.COLOR_AUDIT_OUT,'cryptirc-nickname-settings-'+w+'.png'),Buffer.from(modal.data,'base64'));}
 }
+}
+const html=await fs.readFile(path.join(staticRoot,'index.html'),'utf8'),js=await fs.readFile(path.join(staticRoot,'app.js'),'utf8');
+const helper=s=>s.slice(s.indexOf('function readableTextColor('),s.indexOf('\n}',s.indexOf('function readableTextColor('))+2);
+ok('boot and runtime use the identical contrast helper',helper(html)===helper(js));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,themes:themeCount,surfaceChecks,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}
