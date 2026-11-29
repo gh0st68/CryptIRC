@@ -103,8 +103,8 @@ for(const mode of ['normal','throws','altered']){
   window.__contrastPixelReads=0;
   const read=CanvasRenderingContext2D.prototype.getImageData;
   CanvasRenderingContext2D.prototype.getImageData=function(x,y,w,h,...args){
+   window.__contrastPixelReads++;
    if(w===1&&h===1){
-    window.__contrastPixelReads++;
     if(mode==='throws')throw new DOMException('Canvas readback denied','SecurityError');
     if(mode==='altered')return new ImageData(new Uint8ClampedArray([200,4,155,255]),1,1);
    }
@@ -151,6 +151,17 @@ for(const mode of ['normal','throws','altered']){
    return opaque==='#000080' && ratio(mixed,'#e6e6e6')>=4.5 && ratio(alpha,'#909090')>=4.5;
   })()`));
   ok('canvas '+mode+': contrast does not request pixel readback',await ev('window.__contrastPixelReads===0'));
+  // Check the instrumentation only after asserting zero application reads.
+  ok('canvas '+mode+': counts a larger read without injecting a fault',await ev(`(()=>{
+   const canvas=document.createElement('canvas');
+   canvas.width=2;canvas.height=3;
+   const ctx=canvas.getContext('2d');
+   ctx.fillStyle='#123456';ctx.fillRect(0,0,2,3);
+   const before=window.__contrastPixelReads;
+   const pixels=ctx.getImageData(0,0,2,3);
+   return window.__contrastPixelReads===before+1 && pixels.width===2 && pixels.height===3 &&
+    pixels.data.slice(-4).join(',')==='18,52,86,255';
+  })()`));
  }finally{
   try{await ev("localStorage.removeItem('cryptirc_appear')");}
   finally{await send('Page.removeScriptToEvaluateOnNewDocument',{identifier});}
