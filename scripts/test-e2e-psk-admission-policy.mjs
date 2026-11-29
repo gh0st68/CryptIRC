@@ -80,3 +80,34 @@ test('received PSK reactions retain their opening guard through publication and 
   assert.match(body, /result\.pskCurrent\?\.\(\)/);
   assert.match(reactions,/store=>\s*current\(\) \? \(contents\.length \? store\.put/);
 });
+
+
+test('queued live PSK captures recipient and context together before enqueue', () => {
+  const start=app.indexOf("case 'irc_message':");
+  const live=app.slice(start,app.indexOf("case '",start+15));
+  const capture=live.indexOf('?_e2eCapturePskIngress(ev.conn_id):null');
+  assert.ok(capture>=0 && capture<live.indexOf('_e2eEnqueue('));
+  assert.match(live,/ircRecipient=_isDMTarget\(_realTarget\)\?\(pskIngress\?pskIngress\.nick:/);
+  assert.match(live,/recipient:ircRecipient, pskIngress, resume/);
+  assert.match(source,/pskCurrent = \(\) =>[^;]+_e2ePskIngressCurrent\(ingress,cid\)/);
+});
+
+test('completed history refusal is recorded before checking plaintext eligibility', () => {
+  const resolve=appFunction('_pskResolve');
+  const refused=resolve.indexOf('_pskSetMeta(row,wire,{refusal,');
+  assert.ok(refused>0 && refused<resolve.indexOf('!current()'));
+});
+
+test('an overflow echo uses its original PSK route independent of display', () => {
+  assert.match(app,/_pskNetworkRow\(_eCryptoTarget,\{text:_eText,from:_eFrom,irc_recipient:_eCryptoTarget,/);
+  assert.match(app,/displayTarget:_eTarget,label:_ePre/);
+  assert.match(app,/redecryptChannelHistory\(_eCryptoTarget\)/);
+  assert.match(appFunction('_pskNetworkRow'),/_pskSetContext\(base,\{cid,target,label:route\.label\}\)/);
+});
+
+test('overlapping folded-target reopen batches serialize through publication', () => {
+  const reopen=appFunction('redecryptChannelHistory');
+  assert.ok(reopen.indexOf('_pskReopenLanes.set(fc,turn)')>0);
+  assert.ok(reopen.indexOf('await previous;')<reopen.indexOf('await _pskReopenRow'));
+  assert.ok(reopen.indexOf('release();')>reopen.indexOf('_pskCheckPublication(row,true)'));
+});

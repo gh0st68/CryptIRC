@@ -305,7 +305,7 @@ test('source: live handler keeps refusal provenance and lock does not reclassify
   const handler = appSource.slice(appSource.indexOf("case 'irc_message':"), appSource.indexOf("case 'e2e_identity_blob':"));
   assert.match(handler, /_pskLiveRowFields\(/);
   assert.equal([...handler.matchAll(/_pskAdoptLive\(/g)].length, 2, 'both buffered row objects adopt the live provenance');
-  const echo = appSource.slice(appSource.indexOf('const pskHistory=_isPskHistoryWire(_eText)'), appSource.indexOf("case 'irc_message':"));
+  const echo = appSource.slice(appSource.indexOf('const pskHistory=pskWire?await _pskNetworkRow('), appSource.indexOf("case 'irc_message':"));
   assert.match(echo, /_pskNetworkRow\(/, 'other-device echoes are network rows (local proof or admission)');
   const lock = body(appSource, 'lockCachedDmHistory');
   assert.match(lock, /_pskLockRow\(/, 'lock consults the immutable provenance');
@@ -857,7 +857,7 @@ test('round 2 source: originating send helpers retain wire + local proof; rerout
   assert.match(body(appSource, '_pskReopenRow'), /_pskSendParts\.get\(/, 'split local sends reopen every piece with its own proof');
   assert.doesNotMatch(body(appSource, '_pskLiveRowFields'), /sameTarget&&/, 'display routing never drops the wire');
   const handler = appSource.slice(appSource.indexOf("case 'irc_message':"), appSource.indexOf("case 'e2e_identity_blob':"));
-  assert.match(handler, /const _pskRoute=\{cid:ev\.conn_id,target:_realTarget,label:_pskOverflowLabel\};/, 'the authenticated conversation is client-owned');
+  assert.match(handler, /const _pskRoute=\{cid:ev\.conn_id,target:_realTarget,label:_pskOverflowLabel,ingress:_isDMTarget\(_realTarget\)\?pskIngress:null\};/, 'the authenticated conversation is client-owned');
   assert.equal([...handler.matchAll(/_pskAdoptLive\((?:zncMsg|liveMessage),_dr,_pskRoute\)/g)].length, 2);
   assert.doesNotMatch(handler, /redecryptChannelHistory\(ev\.target\)/, 'a rerouted display target is never the crypto context');
   assert.match(body(appSource, '_pskAdoptLive'), /_pskSetContext\(/);
@@ -1125,4 +1125,68 @@ test('device lock repaints DM inbox previews without fetching logs', async () =>
   assert.match(r.after[0], /Encrypted message hidden on lock/);
   assert.equal(r.after[1], 'disposable ordinary preview');
   assert.equal(r.fetches, 0);
+});
+
+
+test('overlapping reopen requests share one admission for a disposable pending row', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), wire=await seal('disposable concurrent reopen');
+    lockDevice();
+    const row=mergeRow((await fetchLogs([logLine(wire)]))[0]);
+    await installKey();
+    const original=hashChatReactionReference;
+    let release, atHash;
+    const blocked=new Promise(resolve=>{release=resolve;}), ready=new Promise(resolve=>{atHash=resolve;});
+    window.hashChatReactionReference=async value=>{atHash();await blocked;return original(value);};
+    try {
+      const a=redecryptChannelHistory('#LAB');
+      await ready;
+      const b=redecryptChannelHistory('#lab');
+      release(); await Promise.all([a,b]);
+      const first={text:row.text,state:row._pskHistoryState,proof:!!_pskMeta(row)?.proof};
+      lockDevice(); await unlockDevice();
+      return {first,reopened:row.text,count:(await receipts())-start};
+    } finally {release();window.hashChatReactionReference=original;}
+  })()`);
+  assert.deepEqual(r.first,{text:'disposable concurrent reopen',state:'ready',proof:true});
+  assert.equal(r.reopened,r.first.text);
+  assert.equal(r.count,1);
+});
+
+test('an admitted overflow NOTICE keeps its original DM context through lock and reopen', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts();
+    await installSlot('alice');
+    const wire=await seal('disposable other-device notice','bob',0,{slot:'alice'});
+    const merged=await _pskNetworkRow('alice',logLine(wire,'bob',{kind:'notice',irc_recipient:'alice'}),'lab',{displayTarget:'*overflow*',label:'[→ alice] '});
+    _pskCheckPublication(merged,true);
+    const echo=_pskCarry(merged,{...merged});
+    getBuf('lab','*overflow*').push(echo);
+    const before=echo.text, route=_pskContext(echo)?.target;
+    lockDevice(); const locked=echo.text;
+    await installKey(); await installSlot('alice'); await redecryptChannelHistory('alice');
+    return {before,route,locked,after:echo.text,kind:echo.kind,count:(await receipts())-start};
+  })()`);
+  assert.equal(r.before,'[→ alice] disposable other-device notice');
+  assert.equal(r.route,'alice');
+  assert.doesNotMatch(r.locked,/disposable other-device notice/);
+  assert.equal(r.after,r.before);
+  assert.equal(r.kind,'notice');
+  assert.equal(r.count,1);
+});
+
+
+test('a queued private message uses the same disposable ingress context for open and publication', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts();
+    await installSlot('alice');
+    const wire=await seal('disposable queued DM','alice',0,{slot:'bob'});
+    const ingress=_e2eCapturePskIngress('lab');
+    const dr=await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',recipient:ingress.nick,pskIngress:ingress});
+    return {recipient:ingress.nick,text:dr.plaintext,current:!!dr.pskCurrent?.(),proof:!!dr.pskProof,count:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{recipient:'bob',text:'disposable queued DM',current:true,proof:true,count:1});
 });

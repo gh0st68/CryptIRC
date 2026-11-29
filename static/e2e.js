@@ -4735,12 +4735,12 @@ async function _e2ePskAdmitLive(id, ts, current) {
   const expires = ts * 1000 + E2E_PSK_WINDOW_MS;
   const first = [E2E_PSK_LIVE_PREFIX], last = [E2E_PSK_LIVE_PREFIX, []];
   const slot = [...first, expires, id];
-  let status = 'unavailable';
+  let status = 'unavailable', cancelled = false;
   try {
     await _e2eIdbOp('readwrite', s => {
       const clock = s.get(E2E_PSK_LIVE_CLOCK);
       clock.onsuccess = () => {
-        if (!current()) return;
+        if (!current()) { cancelled = true; return; }
         const floor = clock.result;
         if (floor !== undefined && (!Number.isSafeInteger(floor) || floor < 0)) return;
         // Never reopen an expired window (whose receipts may have been pruned)
@@ -4749,13 +4749,13 @@ async function _e2ePskAdmitLive(id, ts, current) {
         if (Math.abs(now - ts * 1000) > E2E_PSK_WINDOW_MS) { status = 'old'; return; }
         const seen = s.getKey(slot);
         seen.onsuccess = () => {
-          if (!current()) return;
+          if (!current()) { cancelled = true; return; }
           if (seen.result !== undefined) { status = 'duplicate'; return; }
           // The short upper array sorts before all entries expiring exactly now.
           s.delete(IDBKeyRange.bound(first, [...first, now], false, true));
           const count = s.count(IDBKeyRange.bound(first, last));
           count.onsuccess = () => {
-            if (!current()) { s.transaction.abort(); return; }
+            if (!current()) { cancelled = true; s.transaction.abort(); return; }
             // Never evict a still-eligible receipt to make room for new traffic.
             s.put(now, E2E_PSK_LIVE_CLOCK);
             if (count.result >= E2E_PSK_LIVE_CAP) { status = 'full'; return; }
@@ -4765,8 +4765,8 @@ async function _e2ePskAdmitLive(id, ts, current) {
         };
       };
     }, E2E_DEVICE_KEY_TIMEOUT_MS, {durability:'strict'});
-    return status; // Only after transaction completion, including any writes.
-  } catch (_) { return 'unavailable'; }
+    return cancelled ? 'cancelled' : status; // Only after transaction completion, including any writes.
+  } catch (_) { return cancelled ? 'cancelled' : 'unavailable'; }
 }
 async function _e2ePskMacKey(key) {
   let mk = E2E._pskMacKeys.get(key);
@@ -5008,18 +5008,19 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
         if (!liveCurrent()) return null;
         status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
       } catch (_) { status = 'unavailable'; }
+      if (status === 'cancelled') return null;
+      if (status === 'duplicate') return {...r,replay:true};
+      if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
+      if (status !== 'accepted') return {storage:status};
       if (!liveCurrent()) {
         // The receipt committed but the device locked, or the account/key changed, before
         // display: no plaintext, but keep the capability bound to the ORIGINAL account, key,
         // wire and scope so genuine deferred recovery reopens it without a second receipt.
         // It is never valid for another account or key (e2ePskProofValid).
-        if (status !== 'accepted' || reaction || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return null;
+        if (reaction) return null;
         const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
         return proof ? {locked:true,proof} : null;
       }
-      if (status === 'duplicate') return {...r,replay:true};
-      if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
-      if (status !== 'accepted') return {storage:status};
       if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account);
     }
     return {...r,pt:new TextDecoder().decode(pt)};
@@ -7594,6 +7595,17 @@ async function _e2eOpenResumeEnvelope(key,from,messageId,envelope,opts) {
   });
 }
 
+// Capture on event receipt, before a per-conversation queue can observe a new nick.
+function _e2eCapturePskIngress(cid) {
+  const nick = typeof networks === 'undefined' ? undefined : networks.find(n=>n.config.id===cid)?.nick;
+  return Object.freeze({cid,nick,account:_e2eUser(),cm:_e2eRecvCaseMap(cid),network:_e2ePskNetworkName(cid)});
+}
+function _e2ePskIngressCurrent(ingress,cid) {
+  if (ingress.cid!==cid) return false;
+  const now = _e2eCapturePskIngress(cid);
+  return ingress.nick===now.nick && ingress.account===now.account && ingress.cm===now.cm && ingress.network===now.network;
+}
+
 // opts: { conn_id: the connection it arrived on, live: a message arriving now (not
 // history / a daemon replay; Signal only — shared-key traffic is always admitted),
 // held: re-processing something held while locked }.
@@ -7614,23 +7626,31 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     // For DMs, the PSK is stored under the sender's nick. r3: resolved under the
     // network's casemapping (the server relays its own spelling of the channel).
     // r4 (SEC-HOOK-W1): receive side → the network's REAL casemapping (_e2eRecvName).
-    const pskTarget = _e2eRecvName(isDM ? from : target, opts.conn_id);
+    const cid = opts.conn_id, ingress = opts.pskIngress ?? _e2eCapturePskIngress(cid);
+    const stale = () => opts.reaction ? {plaintext:null,encrypted:false} :
+      {plaintext:'🔐 The chat context changed while opening this shared-key message.',encrypted:true,pskStatus:'needs-key'};
+    if (!_e2ePskIngressCurrent(ingress,cid) || (opts.pskIngress && isDM && !ingress.nick)) return stale();
+    const pskTarget = _e2eRecvName(isDM ? from : target, cid);
     // Always a first network display: admitted durably whether or not the server
     // labelled it replay (opts.live false) — that label is not authenticated.
-    const po = {self:!!me && fk === me,reaction:!!opts.reaction,conn_id:opts.conn_id,recipient:opts.recipient ?? me};
-    const generation = E2E._lockGen, account = _e2eUser(), cid = opts.conn_id;
-    const cm = _e2eRecvCaseMap(cid), network = _e2ePskNetworkName(cid);
-    const localNick = () => typeof networks === 'undefined' ? undefined : networks.find(n=>n.config.id===cid)?.nick;
-    const nick = localNick();
+    const recipient = opts.pskIngress && isDM ? ingress.nick : opts.recipient ?? me;
+    const po = {reaction:!!opts.reaction,conn_id:cid,recipient};
+    const generation = E2E._lockGen;
     const primarySlot = _e2ePskSlot(pskTarget,cid), targetSlot = _e2ePskSlot(target,cid);
     let name = primarySlot, key = E2E.channelKeys[name], keyGeneration = E2E._chanKeyGen[name];
-    const pskCurrent = () => E2E.keyReady && !_e2eBootStale(generation) && _e2eUser()===account &&
+    const pskCurrent = () => E2E.keyReady && !_e2eBootStale(generation) && _e2ePskIngressCurrent(ingress,cid) &&
       _e2ePskSlot(_e2eRecvName(isDM ? from : target,cid),cid)===primarySlot && _e2ePskSlot(target,cid)===targetSlot &&
-      _e2ePskKeyCurrent(name,key,keyGeneration) && _e2eRecvCaseMap(cid)===cm && _e2ePskNetworkName(cid)===network && localNick()===nick;
+      _e2ePskKeyCurrent(name,key,keyGeneration);
     let r = await channelDecryptEx(name, text, from, po);
-    if ((!r || r.authFailed || r.pending) && isDM && targetSlot!==name && E2E.channelKeys[targetSlot] && !_e2eBootStale(generation)) {
+    if ((!r || r.authFailed || r.pending) && isDM && targetSlot!==name && E2E.channelKeys[targetSlot] && !_e2eBootStale(generation) && _e2ePskIngressCurrent(ingress,cid)) {
       name = targetSlot; key = E2E.channelKeys[name]; keyGeneration = E2E._chanKeyGen[name];
       r = await channelDecryptEx(name, text, from, po);
+    }
+    // A completed refusal contains no plaintext and stays a refusal across context changes.
+    if (r?.old || r?.storage || r?.bad) {
+      if (opts.reaction) return {plaintext:null,encrypted:false};
+      if (r.bad) return {plaintext:_e2ePskShown(r,from),encrypted:false,pskStatus:'refused',...(r.oldFormat?{pskOldFormat:true}:{})};
+      return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:r.old?'old':'storage'};
     }
     // A receipt committed just before a lock/account/key change: forward its capability
     // (bound to the original context) without plaintext so unlock reopens this row.
@@ -7638,13 +7658,10 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     if (!E2E.keyReady || _e2eBootStale(generation)) return opts.reaction ? {plaintext:null,encrypted:false} :
       {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',...held};
     if (r?.locked) return {plaintext:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',encrypted:true,pskStatus:'locked',pskProof:r.proof};
-    if (key && !pskCurrent()) return opts.reaction ? {plaintext:null,encrypted:false} :
-      {plaintext:'🔐 The shared key changed while opening this message. It requires the shared key used when it was sent.',encrypted:true,pskStatus:'needs-key',...held};
+    if (key && !pskCurrent()) return {...stale(),...held};
     if (r) {
       if (r.replay) return { plaintext: null, encrypted: true, duplicate: true };
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
-      if (r.old || r.storage) return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:r.old?'old':'storage'};
-      if (r.bad) return {plaintext:_e2ePskShown(r,from),encrypted:false,pskStatus:'refused',...(r.oldFormat?{pskOldFormat:true}:{})};
       if (r.pending || r.authFailed || !r.proof && !opts.reaction)
         return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:'needs-key'};
       return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof,pskCurrent };
