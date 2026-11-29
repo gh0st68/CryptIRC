@@ -1294,7 +1294,7 @@ async function _e2eKeyringFollows(pin, next, key, user) {
 }
 
 // IndexedDB cache of the NON-EXTRACTABLE master CryptoKey (structured-clonable; script
-// can use it but never read its bytes). Best effort: no IndexedDB → passphrase per load.
+// can use it but never read its bytes). Only an explicit browser opt-in writes a key.
 // Opens (creating/upgrading as needed) the E2E key DB. Robust against a DB that exists
 // without our store (an earlier build, or anything else that created the name): the
 // version is bumped once and every store we need is created in onupgradeneeded. After
@@ -1359,15 +1359,63 @@ async function _e2eIdbOp(mode, fn, timeoutMs, options) {
     db?.close();
   }
 }
-async function _e2eIdbGetKey(user, strict = false) {
+async function _e2eIdbGetKey(user, strict = false, includeUnconsented = false) {
   try {
     const rec = await _e2eIdbOp('readonly', s => s.get('m:' + user), E2E_DEVICE_KEY_TIMEOUT_MS);
     if (rec && !(rec.v === 3 && rec.k) && strict) throw new Error('invalid device key record');
-    return rec && rec.v === 3 && rec.k ? rec : null;
+    return rec?.v === 3 && rec.k && (includeUnconsented || rec.optIn === true) ? rec : null;
   } catch (err) { if (strict) throw err; return null; }
 }
-async function _e2eIdbPutKey(user, keys) {
-  try { await _e2eIdbOp('readwrite', s => s.put({ ...keys, v: 3 }, 'm:' + user), E2E_DEVICE_KEY_TIMEOUT_MS); return true; } catch (_) { return false; }
+// An old cache is not consent. Keep it solely as continuity evidence until the
+// authenticated local state has been checkpointed and the final pin committed.
+async function _e2eRetireUnconsentedKey(user, digest, gen) {
+  let done = false;
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const pin = s.get('pin:' + user);
+      pin.onsuccess = () => {
+        if (pin.result?.digest !== digest || pin.result?.previous !== false) return;
+        const slot = 'm:' + user;
+        const key = s.get(slot);
+        key.onsuccess = () => {
+          if (_e2eBootStale(gen) || _e2eUser() !== user || globalThis._cryptircWiping) return;
+          if (key.result && key.result.optIn !== true) s.delete(slot);
+          done = true;
+        };
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { return false; }
+  return done;
+}
+function _e2eRememberContext() {
+  return !!(E2E._vaultUp && E2E.keyReady && E2E._bootPhase === 'ready' &&
+    !E2E._resyncPending && E2E._rememberPin && E2E.e2eEncKey && _e2eUser() &&
+    !globalThis._cryptircWiping && !(typeof encryptionDeviceLocked === 'function' && encryptionDeviceLocked()));
+}
+async function e2eSetRememberDevice(remember) {
+  if (!_e2eRememberContext()) return false;
+  const user = _e2eUser(), gen = E2E._lockGen, digest = E2E._rememberPin, key = E2E.e2eEncKey;
+  const current = () => !_e2eBootStale(gen) && user === _e2eUser() && digest === E2E._rememberPin &&
+    key === E2E.e2eEncKey && _e2eRememberContext();
+  if (!remember) return _e2eDeleteRememberedKey(user, current);
+  let written = false;
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const pin = s.get('pin:' + user);
+      pin.onsuccess = () => {
+        if (!current() || pin.result?.digest !== digest || pin.result?.previous !== false) return;
+        s.put({ v:3, k:key, optIn:true }, 'm:' + user);
+        written = true;
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { return false; }
+  if (!written || !current()) return false;
+  _e2eBcPost({ t:'key' });
+  return true;
+}
+async function e2eRememberDeviceStatus() {
+  if (!_e2eRememberContext()) return null;
+  return !!await _e2eIdbGetKey(_e2eUser(), true);
 }
 // This non-secret pin survives vault lock / forget-key; logout still wipes the
 // origin's account data. Compare inside a transaction even without Web Locks.
@@ -1398,12 +1446,24 @@ async function _e2eSaveKeyringPin(user, expected, next, checkpoint = null) {
     return true;
   } catch (_) { return false; }
 }
-async function _e2eIdbDelKey(user, timeoutMs) {
-  try { await _e2eIdbOp('readwrite', s => s.delete('m:' + user), timeoutMs); } catch (_) {}
+// Lock/forget revoke opt-in without deleting pins. An unconsented upgrade cache
+// is retired separately after validation; sign-out still wipes all account data.
+async function _e2eDeleteRememberedKey(user, current = () => true) {
+  if (!user) return false;
+  let done = false;
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const slot = 'm:' + user;
+      const key = s.get(slot);
+      key.onsuccess = () => {
+        if (!current()) return;
+        if (key.result?.optIn === true) s.delete(slot);
+        done = true;
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { return false; }
+  return done;
 }
-// Forget this browser's E2E key (vault locked, or explicit). Logout additionally wipes
-// all cryptirc* IndexedDB/localStorage (app.js doLogout).
-async function e2eForgetDevice() { await _e2eIdbDelKey(_e2eUser()); }
 
 // ─── Blob encrypt / decrypt ───────────────────────────────────────────────────
 
@@ -1688,7 +1748,10 @@ async function e2eOnVaultLocked(opts) {
   E2E._bootPhase = 'locked';
   if (E2E._lockReason !== 'continuity') E2E._lockReason = 'vault';
   E2E._lockedNoticeShown = false;
-  if (had) { await e2eForgetDevice(); await _e2eDevSessWipe(user); }
+  if (user && !await _e2eDeleteRememberedKey(user)) {
+    _e2eToast('Could not confirm removal of the remembered encryption key. Retry or clear CryptIRC site data on this browser.');
+  }
+  if (had) await _e2eDevSessWipe(user);
   try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
 }
 // Every key / session / pending request out of memory (vault lock, session end).
@@ -1698,6 +1761,7 @@ function _e2eWipeMemory() {
   E2E.keyReady = false; E2E.identityReady = false;
   if (typeof clearEncryptedChatReactions === 'function') clearEncryptedChatReactions();
   E2E._v2Slots = new Set();
+  E2E._rememberPin = null;
   E2E.e2eEncKey = null; E2E._previousKey = null; E2E._finalKeyring = null; E2E._legacyKey = null; E2E._pepper = null; E2E.identityKeys = null;
   e2eNotePassphrase(null);
   E2E._devicePromptPending = false;
@@ -1887,7 +1951,7 @@ function _e2eContinuityLock(message) {
 async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
   let pin, cached;
   try {
-    [pin, cached] = await Promise.all([_e2eReadKeyringPin(user), _e2eIdbGetKey(user, true)]);
+    [pin, cached] = await Promise.all([_e2eReadKeyringPin(user), _e2eIdbGetKey(user, true, true)]);
   } catch (_) {
     if (!_e2eBootStale(gen)) _e2eContinuityLock('This browser could not read its encryption continuity records.');
     return null;
@@ -1923,13 +1987,13 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     // that exact wrapper, verify its recovery envelope before accepting it.
     const available = E2E.e2eEncKey
       ? { k: E2E.e2eEncKey, previous: E2E._previousKey, finalized: E2E._finalKeyring }
-      : cached;
+      : cached?.optIn === true ? cached : null;
     // After a continuity failure a cached decryption key alone never unlocks
     // the device. Re-entering the code still cannot waive the stored checkpoints.
     if (E2E._lockReason !== 'continuity' && available &&
         (!pin || pin.digest === next.digest || available.finalized === kr.blob)) {
       return { keys: next.previous ? available : { k: available.k }, pin, next,
-        localPrevious: next.previous ? null : available.previous, remember: !next.previous && !!available.previous };
+        localPrevious: next.previous ? null : available.previous || cached?.previous };
     }
     if (!interactive) {
       if (pin && pin.digest !== next.digest) _e2eContinuityLock('Run /encrypt unlock to verify the finalized keyring with your recovery code.');
@@ -1943,7 +2007,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('The recovery code opened a keyring that does not match this browser’s trusted keyring.');
         return null;
       }
-      return { keys, pin, next, localPrevious: next.previous ? null : available?.previous, remember: true };
+      return { keys, pin, next, localPrevious: next.previous ? null : available?.previous || cached?.previous };
     } catch (_) {
       const message = 'That recovery code did not unlock your encrypted chats. Try again.';
       _e2eSys(_e2eStatusTarget(), '🔐 ' + message);
@@ -2019,7 +2083,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     // Serialize creation/upgrade against another tab pinning a v3 keyring.
     const result = await _e2eXLock('keyring-setup', async () => {
       try {
-        if (await _e2eReadKeyringPin(user) || await _e2eIdbGetKey(user, true) || _e2eBootStale(gen)) return null;
+        if (await _e2eReadKeyringPin(user) || await _e2eIdbGetKey(user, true, true) || _e2eBootStale(gen)) return null;
       } catch (_) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not read the browser’s continuity record before setup.');
         return null;
@@ -2050,7 +2114,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     _e2eSys(_e2eStatusTarget(), '🔐 Your saved E2E recovery code is now active.');
     kr.blob = blob;
     kr.migrated = !!result.migrated;
-    return { keys: await _e2eUnwrapKeyring(blob, code, user), pin, next: created, remember: true };
+    return { keys: await _e2eUnwrapKeyring(blob, code, user), pin, next: created };
   } finally {
     if (previous) previous.fill(0);
     if (raw) raw.fill(0);
@@ -2136,12 +2200,7 @@ async function _e2eBoot(vaultPass, interactive = false) {
     E2E.keyReady = true;
     try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
     E2E._recoverySetup = false; E2E._offerRecoverySetup = false;
-    if (opened.remember) {
-      await _e2eIdbPutKey(user, opened.keys);
-      // A lock during the write: the lock's forget may have run before it — remove it.
-      if (_e2eBootStale(gen)) { try { await _e2eIdbDelKey(user); } catch (_) {} _e2eWipeMemory(); return; }
-      _e2eBcPost({ t: 'key' });
-    }
+    let finalPin = opened.next.previous ? null : opened.next.digest;
     _e2eCancelPrompt(true);   // the key arrived while this browser was asking to unlock
     if (!kr.migrated) {
       const ok = await _e2eMigrate(kr);
@@ -2168,12 +2227,20 @@ async function _e2eBoot(vaultPass, interactive = false) {
         E2E._finalKeyring = null;
         E2E._spkBlob = null;
         E2E._sessionCache = Object.create(null);
-        await _e2eIdbPutKey(user, { k: E2E.e2eEncKey });
-        if (_e2eBootStale(gen)) { await _e2eIdbDelKey(user); _e2eWipeMemory(); return; }
+        finalPin = await _e2eSha256Hex(kr.blob);
       } else {
         _e2eContinuityLock('Could not confirm preservation of older encryption data. Run /encrypt unlock to retry the upgrade.');
         return;
       }
+    }
+    if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
+    if (finalPin && kr.migrated) {
+      if (!await _e2eRetireUnconsentedKey(user, finalPin, gen)) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not confirm removal of an older saved encryption key. Unlock again to retry.');
+        return;
+      }
+      if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
+      E2E._rememberPin = finalPin;
     }
     await _e2eLoadIdentity(kr, gen);
     if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }

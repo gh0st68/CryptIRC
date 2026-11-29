@@ -58,6 +58,9 @@ export async function setUpRecovery(browser, waitFor, check) {
   check('recovery code stays out of captured WebSocket frames',
     browser.frames.some(frame => frame.includes('"type":"e2e_store_keyring"')) &&
     !browser.frames.some(frame => frame.includes(code)));
+  // The existing integration scenarios that reopen an enrolled browser exercise
+  // remembered-device behavior. The fresh-device scenario checks the new default.
+  check('fixture explicitly remembers encryption', await browser.evaluate('e2eSetRememberDevice(true)'));
   return code;
 }
 
@@ -1856,9 +1859,9 @@ export async function checkE2eChat({
   `);
   try {
     await clickVisible(freshDevice, panelUnlock);
-    check('a stalled browser key cache falls back to the recovery prompt', await waitFor(
-      () => freshDevice.evaluate(promptOpen + '&&' + promptText + '.includes(' + q(unlockText) + ')'),
-      'recovery prompt after browser key cache timeout', 8000));
+    check('unreadable browser continuity storage keeps encryption locked', await waitFor(
+      () => freshDevice.evaluate(`!E2E.keyReady && E2E._lockReason==='continuity' && !(${promptOpen})`),
+      'continuity read timeout fails closed', 8000));
     check('a late cache open closes its database handle', await freshDevice.evaluate(`(() => {
       const request = window.testStalledIdbOpen;
       let closed = false;
@@ -1887,9 +1890,14 @@ export async function checkE2eChat({
       });
       return request;
     };
-    try { return !await _e2eIdbPutKey(_e2eUser(), {}) && aborted && closed; }
+    try {
+      await _e2eIdbOp('readwrite', store=>store.put({},'disposable-timeout-fixture'), E2E_DEVICE_KEY_TIMEOUT_MS);
+      return false;
+    } catch (_) { return aborted && closed; }
     finally { indexedDB.open = open; }
   })()`));
+  await clickVisible(freshDevice, panelUnlock);
+  await waitPrompt(freshDevice, waitFor, unlockText);
   await freshDevice.evaluate('void customPrompt("Other local dialog")');
   check('replacing the recovery prompt releases the original unlock attempt', await waitFor(
     () => freshDevice.evaluate('!E2E._interactiveUnlock && !document.querySelector(' + q(panelUnlock) + ').disabled'),
@@ -1985,6 +1993,21 @@ export async function checkE2eChat({
   await compose(freshDevice, networkA, other, afterRestore);
   await waitFor(() => row(peer, networkB, owner, afterRestore), 'ratchet resumed on recovered device');
   check('recovered device sends through the restored DM ratchet', true);
+  check('manual recovery defaults to memory-only', await freshDevice.evaluate('e2eRememberDeviceStatus()')===false);
+  await reopen(freshDevice, waitFor, 'window._appShown && E2E._krReceived && !E2E._booting', 'memory-only device reopened');
+  check('reopening a memory-only device leaves encryption locked without an unsolicited prompt',
+    await freshDevice.evaluate(`!E2E.keyReady && !(${promptOpen})`));
+  await freshDevice.evaluate('void e2ePromptDeviceUnlock()');
+  await waitPrompt(freshDevice, waitFor, unlockText);
+  await fillPrompt(freshDevice, ownerCode);
+  await waitFor(() => freshDevice.evaluate("E2E._bootPhase==='ready'&&E2E.identityReady"), 'memory-only device unlocks again');
+  check('memory-only recovery preserves the verified peer pin', await freshDevice.evaluate(
+    `E2E.trustStore[${peerKey}]?.verified===true && E2E.trustStore[${peerKey}].fingerprint===${q(pinnedFingerprint)}`));
+  const rememberButton='#encrypt-panel-body [data-encrypt-cmd="remember-device"]';
+  await freshDevice.evaluate('showEncryptPanel()');
+  await waitFor(() => freshDevice.evaluate(`!!document.querySelector(${q(rememberButton)})`),'explicit remember button is visible');
+  await freshDevice.evaluate(`document.querySelector(${q(rememberButton)}).click()`);
+  await waitFor(() => freshDevice.evaluate('e2eRememberDeviceStatus()'),'the user explicitly remembers encryption');
   await reopen(freshDevice, waitFor, 'window._appShown && E2E._bootPhase==="ready" && E2E.identityReady', 'cached device reopened');
   check('reopening a remembered device restores keys without a popup', !await freshDevice.evaluate(promptOpen));
 

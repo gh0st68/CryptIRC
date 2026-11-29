@@ -178,3 +178,10 @@ Verify each finding yourself. Fix confirmed issues, re-run the affected suites, 
 ## Record the result
 
 In the final summary, give the tested version or commit, the local and testnet results, Claude's findings, and any open issues. If a deployment was requested, also verify the served version, HTTPS and WebSocket access, both service states, and the web service's connection to the IRC core. Record whether the core was restarted and what was observed about IRC reconnects.
+
+
+### Browser encryption key retention
+
+- After setup or manual recovery, encryption is memory-only by default. Reloading requires the recovery code; the account's encrypted settings, state floor, identity fingerprint and verified contacts still apply. When the browser needs those settings to decide whether a reply can safely be sent unencrypted, it fails closed until they can be authenticated.
+- On a private browser, **Encryption → Remember encryption on this browser** opts in for the current account after any keyring migration finishes. This stores only a non-extractable Web Crypto master key, not the recovery code or a raw key. **Forget saved encryption key** removes that cache, not the current tab's unlocked state or continuity records. To remove access from open tabs, lock or sign out instead. Vault/device lock revokes remembering; sign-out and account switch retain their existing broader account-data wipe, including local continuity records.
+- An older build's key cache is not treated as consent. The new client uses it only as continuity evidence, including any previous key still required to authenticate the local checkpoint. It retires that older saved copy only after recovery authenticates the settings and commits the finalized pin. Until that succeeds, do not assume the old key was erased; on a shared device sign out and close other open CryptIRC tabs. Reload all tabs running a prior build before relying on this setting; the former code could still write its cache.

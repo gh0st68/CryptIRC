@@ -12816,7 +12816,8 @@ function showEncryptPanel(){
     title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
     const setup=window.E2E?._recoverySetup;
     body.innerHTML=`<div class="encrypt-status">${setup?'Set up an encryption recovery code':'🔒 Encrypted chats are locked on this device'}</div>
-      <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>`;
+      <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>
+      <div class="encrypt-note">Use Sign Out before leaving a shared browser. If this browser saved a key before this setting was added, unlock with your recovery code to finish removing that saved copy.</div>`;
     const overlay=document.getElementById('encrypt-overlay');
     _overlayOpen('encryptPanel', closeEncryptPanel);
     overlay.classList.add('show');
@@ -12986,6 +12987,26 @@ function showEncryptPanel(){
     e2eUpdateSetupButton(button);
     actions.appendChild(button);body.prepend(actions);
   }
+  if(typeof e2eRememberDeviceStatus==='function'){
+    const actions=document.createElement('div');
+    actions.className='encrypt-actions';
+    const note=document.createElement('div');
+    note.className='encrypt-note';
+    note.textContent='Checking whether this browser remembers encryption…';
+    actions.appendChild(note);body.appendChild(actions);
+    void e2eRememberDeviceStatus().then(remembered=>{
+      if(!actions.isConnected) return;
+      if(remembered===null){note.textContent='Remembering is available after encryption finishes loading or upgrading.';return;}
+      note.textContent=remembered
+        ? 'This browser can reopen encrypted chats without the recovery code. Forgetting removes the saved key, not your current session or verified contacts.'
+        : 'Encryption keys stay in this session unless you choose to save a key for reopening. Use Sign Out on shared browsers.';
+      const button=document.createElement('button');
+      button.type='button';button.className='encrypt-btn';
+      button.dataset.encryptCmd=remembered?'forget-device':'remember-device';
+      button.textContent=remembered?'Forget saved encryption key':'Remember encryption on this browser';
+      actions.appendChild(button);
+    }).catch(()=>{note.textContent='Could not check whether this browser remembers encryption.';});
+  }
   document.getElementById('encrypt-overlay').classList.add('show');
   _overlayOpen('encryptPanel', closeEncryptPanel);
 }
@@ -13018,6 +13039,16 @@ function _bindEncryptDelegation(){
 }
 async function encryptAction(cmd,arg){
   if(cmd==='reload'){location.reload();return;}
+  if(cmd==='remember-device'||cmd==='forget-device'){
+    const button=document.querySelector('#encrypt-panel-body [data-encrypt-cmd="'+cmd+'"]');
+    if(!button||button.disabled||typeof e2eSetRememberDevice!=='function')return;
+    button.disabled=true;
+    const remember=cmd==='remember-device';
+    const ok=await e2eSetRememberDevice(remember);
+    showToast(ok?(remember?'Encryption key saved on this browser.':'Saved encryption key removed.'):'Could not confirm the change to saved encryption on this browser.');
+    if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel();
+    return;
+  }
   if(cmd==='unlock'){
     const button=document.querySelector('#encrypt-panel-body [data-encrypt-cmd="unlock"]');
     const label=button?.textContent;
