@@ -167,7 +167,8 @@ done
 #    all its library versions (ldd: no "not found" — e.g. a build against a newer glibc);
 #  - cryptirc is this checkout's version (Cargo.toml): the binary carries it in its own
 #    "CryptIRC v<version> listening on http://" log line. Neither binary is RUN for this —
-#    cryptirc has no --version and would start a server. irc_core carries no version: it is
+#    legacy cryptirc builds ignore --version and start a server; keep this check static.
+#    irc_core carries no version: it is
 #    run once with an EMPTY environment as nobody, where it refuses to start ("set
 #    CRYPTIRC_IPC_SOCK, CRYPTIRC_DATA, or XDG_RUNTIME_DIR") before binding anything — proof
 #    that it is irc_core and runs here; that it is this checkout's daemon is taken on trust

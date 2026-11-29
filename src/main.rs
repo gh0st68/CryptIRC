@@ -1433,8 +1433,7 @@ fn log_filter(env: Option<&str>) -> tracing_subscriber::EnvFilter {
 }
 
 mod startup;
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     match startup::metadata(std::env::args_os().skip(1)) {
         Ok(Some(text)) => { println!("{text}"); return Ok(()); }
         Ok(None) => {}
@@ -1446,11 +1445,23 @@ async fn main() -> Result<()> {
     // Keep this listener (do not probe and rebind: that reintroduces a race).
     let port: u16 = std::env::var("CRYPTIRC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9001);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
     let data_dir   = std::env::var("CRYPTIRC_DATA").unwrap_or_else(|_| "./data".into());
-    // The guard lives until serve returns. A different-port process sharing the
-    // same store must also be refused before migrations, hardening or IPC.
+    // Keep the guard outside the runtime: even error-path runtime teardown and
+    // blocking-task shutdown must finish before another writer is admitted.
     let _store_guard = startup::StoreGuard::acquire(std::path::Path::new(&data_dir))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        run(listener, data_dir, vault_write_format, addr).await
+    });
+    drop(runtime);
+    result
+}
+
+async fn run(listener: tokio::net::TcpListener, data_dir: String,
+             vault_write_format: VaultWriteFormat, addr: SocketAddr) -> Result<()> {
     let upload_dir = format!("{}/uploads", data_dir);
     // trim a trailing slash so every `{base_url}/paste/…`, `{base_url}/s/…` and
     // email link concatenation can't produce a double slash (`https://host//paste/…`)

@@ -70,7 +70,7 @@ def metadata():
             d=seed(f'meta-{i}-{present}') if present else ROOT/f'absent-{i}'
             before=snapshot(d)
             with Recorder(f'meta-{i}-{present}') as r:
-                e=env(d,fresh_port(),r.path);e['CRYPTIRC_VAULT_WRITE_FORMAT']='invalid';e['CRYPTIRC_PORT']='not-a-port'
+                e=env(d,fresh_port(),r.path);e['CRYPTIRC_VAULT_WRITE_FORMAT']='invalid';e['CRYPTIRC_PORT']='not-a-port';e['TOKIO_WORKER_THREADS']='not-a-number'
                 rc,out,err=invoke(args,e)
                 assert rc==(0 if i<4 else 2),(args,rc,err.decode(errors='replace'))
                 assert (b'0.5.31' in out if i<2 else b'Usage:' in out if i<4 else bool(err)),args
@@ -80,7 +80,7 @@ def metadata():
 def occupied():
     d=seed('occupied');before=snapshot(d)
     with Recorder('occupied') as r,contextlib.closing(port_socket()) as held:
-        rc,_,_=invoke([],env(d,held.getsockname()[1],r.path));assert rc not in (0,-999),rc
+        rc,_,err=invoke([],env(d,held.getsockname()[1],r.path));assert rc==1 and b'Address already in use' in err,(rc,err)
         unchanged(d,before,r)
     print('ok occupied: same-port refusal before mutations or IPC')
 
@@ -92,7 +92,7 @@ def lock():
         for i,path in enumerate([d,alias]):
             before=snapshot(d)
             with Recorder('lock'+str(i)) as r:
-                rc,_,_=invoke([],env(path,fresh_port(),r.path));assert rc not in (0,-999),rc
+                rc,_,err=invoke([],env(path,fresh_port(),r.path));assert rc==1 and b'data-directory lock' in err,(rc,err)
                 unchanged(d,before,r)
     print('ok lock: different-port and symlink-alias refusal without mutation/IPC')
 
@@ -123,7 +123,8 @@ def real_core():
             original.settimeout(3);original.connect(str(ipc));attach(original)
             d=seed('real-core');before=snapshot(d)
             for args in [['--version'],['--help'],[]]:
-                rc,_,_=invoke(args,env(d,held.getsockname()[1],ipc));assert rc==(0 if args else 1),(args,rc)
+                rc,_,err=invoke(args,env(d,held.getsockname()[1],ipc));assert rc==(0 if args else 1),(args,rc)
+                if not args:assert b'Address already in use' in err,err
                 assert snapshot(d)==before,'same-port candidate changed fixture'
                 attach(original) # Same open stream, no reconnect: original remains attached.
             assert core.poll() is None
@@ -147,9 +148,12 @@ def normal():
                     except (OSError,TimeoutError):
                         assert time.monotonic()<deadline,'normal startup timeout';time.sleep(.04)
                 if iteration==0:
-                    time.sleep(.7);before=snapshot(d)
+                    time.sleep(.7)
+                    for rel in ['avatar_remote/primary-sentinel.png','e2e/synthetic/trust.json.corrupt','uploads/synthetic.json.tmp']:
+                        marker=d/rel;marker.parent.mkdir(parents=True,exist_ok=True);marker.write_bytes(b'primary must retain this sentinel')
+                    before=snapshot(d)
                     with Recorder('second') as second:
-                        rc,_,_=invoke([],env(d,fresh_port(),second.path));assert rc not in (0,-999),rc
+                        rc,_,err=invoke([],env(d,fresh_port(),second.path));assert rc==1 and b'data-directory lock' in err,(rc,err)
                         unchanged(d,before,second)
             finally:
                 p.terminate();p.wait(timeout=5);log.close()
