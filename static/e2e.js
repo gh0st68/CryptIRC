@@ -1267,12 +1267,30 @@ async function _e2eUnwrapKeyring(blob, code, user) {
     return { k, previous, finalized };
   } finally { raw.fill(0); }
 }
-async function _e2eKeyringCheck(blob, M, user) {
+async function _e2eMasterMatchesCheck(check, key, user, version = 3) {
+  try {
+    const pt = await _e2eGcmDec(key, base64ToBytes(check), new TextEncoder().encode(user));
+    try { return new TextDecoder().decode(pt) === 'CryptIRC-E2E-KEYCHECK-v' + version; }
+    finally { pt.fill(0); }
+  } catch (_) { return false; }
+}
+async function _e2eKeyringCheck(blob, key, user) {
   try {
     const o = _e2eKringParse(blob);
-    const pt = await _e2eGcmDec(M, base64ToBytes(o.c), new TextEncoder().encode(user));
-    return new TextDecoder().decode(pt) === 'CryptIRC-E2E-KEYCHECK-v' + o.v;
+    return await _e2eMasterMatchesCheck(o.c, key, user, o.v);
   } catch (_) { return false; }
+}
+async function _e2eKeyringPin(blob) {
+  const o = _e2eKringParse(blob);
+  if (o.v !== 3) throw new Error('expected v3 keyring');
+  return { digest: await _e2eSha256Hex(blob), check: o.c, previous: base64ToBytes(o.w).length === 92 };
+}
+async function _e2eKeyringFollows(pin, next, key, user) {
+  if (!await _e2eMasterMatchesCheck(next.check, key, user)) return false;
+  if (!pin || pin.digest === next.digest) return true;
+  // The only supported keyring replacement is dropping the migration key with
+  // the SAME v3 master. The authenticated old check works even after vault lock.
+  return pin.previous === true && !next.previous && await _e2eMasterMatchesCheck(pin.check, key, user);
 }
 
 // IndexedDB cache of the NON-EXTRACTABLE master CryptoKey (structured-clonable; script
@@ -1341,14 +1359,44 @@ async function _e2eIdbOp(mode, fn, timeoutMs) {
     db?.close();
   }
 }
-async function _e2eIdbGetKey(user) {
+async function _e2eIdbGetKey(user, strict = false) {
   try {
     const rec = await _e2eIdbOp('readonly', s => s.get('m:' + user), E2E_DEVICE_KEY_TIMEOUT_MS);
+    if (rec && !(rec.v === 3 && rec.k) && strict) throw new Error('invalid device key record');
     return rec && rec.v === 3 && rec.k ? rec : null;
-  } catch (_) { return null; }
+  } catch (err) { if (strict) throw err; return null; }
 }
 async function _e2eIdbPutKey(user, keys) {
   try { await _e2eIdbOp('readwrite', s => s.put({ ...keys, v: 3 }, 'm:' + user), E2E_DEVICE_KEY_TIMEOUT_MS); return true; } catch (_) { return false; }
+}
+// This non-secret pin survives vault lock / forget-key; logout still wipes the
+// origin's account data. Compare inside a transaction even without Web Locks.
+function _e2eReadKeyringPin(user) {
+  return _e2eIdbOp('readonly', s => s.get('pin:' + user), E2E_DEVICE_KEY_TIMEOUT_MS);
+}
+function _e2eStateCheckpoint(state) {
+  return { idfp: state.idfp, generation: state.idfpGeneration || 0, seq: state.seq };
+}
+function _e2eStateFollows(old, next) {
+  return !old || (next.seq >= old.seq && (next.generation > old.generation ||
+    (next.generation === old.generation && next.idfp === old.idfp)));
+}
+async function _e2eSaveKeyringPin(user, expected, next, checkpoint = null) {
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const slot = 'pin:' + user;
+      const req = s.get(slot);
+      req.onsuccess = () => {
+        const old = req.result;
+        if ((old?.digest !== expected?.digest && old?.digest !== next.digest) ||
+            (checkpoint && !_e2eStateFollows(old?.checkpoint, checkpoint))) s.transaction.abort();
+        else s.put({ ...next, legacy: next.previous || old?.legacy === true || old?.previous === true,
+          checkpoint: checkpoint || old?.checkpoint }, slot);
+      };
+      return req;
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+    return true;
+  } catch (_) { return false; }
 }
 async function _e2eIdbDelKey(user, timeoutMs) {
   try { await _e2eIdbOp('readwrite', s => s.delete('m:' + user), timeoutMs); } catch (_) {}
@@ -1548,23 +1596,27 @@ async function _e2eResync() {
     const user = _e2eUser();
     const kr = await _e2eReq({ type: 'e2e_load_keyring' }, 'e2e_keyring');
     if (_e2eBootStale(gen) || !kr) return;             // no answer: stays blocked, retried
-    if (!kr.blob || !kr.blob.startsWith(E2E_KEYRING_PREFIX) || !_e2eKringValid(kr.blob)) {
-      if (!E2E._resyncBadNotice) { E2E._resyncBadNotice = true; _e2eSys(_e2eStatusTarget(), '⚠️ E2E: the server returned an INVALID E2E keyring after the reconnect — messages stay blocked here until it is fixed (reload to retry).'); }
+    let pin, next;
+    try {
+      pin = await _e2eReadKeyringPin(user);
+      if (kr.blob && _e2eKringValid(kr.blob) && kr.blob.startsWith(E2E_KEYRING_PREFIX)) next = await _e2eKeyringPin(kr.blob);
+    } catch (_) {}
+    if (_e2eBootStale(gen)) return;
+    if (!pin || !next || pin.digest !== next.digest || !await _e2eKeyringFollows(pin, next, E2E.e2eEncKey, user)) {
+      if (!_e2eBootStale(gen)) _e2eContinuityLock('The encryption keyring changed. Run /encrypt unlock to check it with your recovery code.');
       return;
     }
-    if (!(await _e2eKeyringCheck(kr.blob, E2E.e2eEncKey, user))) {
-      // The keyring was replaced elsewhere: this device's key no longer opens it. Same as
-      // a stale cached key at boot — drop it and boot again (asks for the passphrase).
-      if (_e2eBootStale(gen)) return;
-      console.warn('[E2E] the E2E keyring was replaced on another device — re-unlocking');
-      _e2eWipeMemory();
-      // The old key cannot authenticate this replacement keyring, even if the
-      // device cache is unavailable. Continue to discovery if deleting it stalls.
-      await _e2eIdbDelKey(user, E2E_DEVICE_KEY_TIMEOUT_MS);
-      E2E._bootPhase = undefined;
-      E2E._resyncRunning = false;
-      return _e2eBoot(null);
+    if (_e2eBootStale(gen)) return;
+    if (!await _e2eLoadState(gen, pin.checkpoint, kr.has_identity)) {
+      if (!_e2eBootStale(gen)) _e2eContinuityLock('Your saved encryption settings could not be authenticated.');
+      return;
     }
+    if (_e2eBootStale(gen)) return;
+    if (E2E.state.idfp && !await _e2eSaveKeyringPin(user, pin, next, _e2eStateCheckpoint(E2E.state))) {
+      if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not save the verified encryption settings.');
+      return;
+    }
+    if (_e2eBootStale(gen)) return;
     E2E._krReceived = true;
     if (kr.migrated) { E2E._migrated = true; E2E._legacyKey = null; }
     E2E._serverHints = { peers: (kr.peers || []).map(_e2eK), channels: (kr.channels || []).map(_e2eK),
@@ -1576,15 +1628,16 @@ async function _e2eResync() {
     if (!identity?.blob || _e2eBootStale(gen) || keys !== E2E.identityKeys) return;
     const revision = await _e2eSha256Hex(identity.blob);
     if (_e2eBootStale(gen) || keys !== E2E.identityKeys) return;
-    if (_e2eIdentityRevisions.get(keys)!==revision) { _e2eRefreshChangedIdentity(keys); return; }
+    const ownFp = await _e2eOwnIdfp();
+    if (_e2eBootStale(gen) || keys !== E2E.identityKeys) return;
+    if (_e2eIdentityRevisions.get(keys)!==revision || (E2E.state?.idfp && E2E.state.idfp !== ownFp)) {
+      _e2eRefreshChangedIdentity(keys);
+      return;
+    }
     await _e2eRepairPublishedIdentity(identity,keys);
     if (_e2eBootStale(gen) || keys !== E2E.identityKeys) return;
-    // What other devices saved meanwhile (merged the way e2eSaveState merges).
-    const sb = await _e2eFetchSession('__state__');
-    if (_e2eBootStale(gen)) return;
-    const srv = sb ? await _e2eDecodeState(sb) : null;
-    if (_e2eBootStale(gen)) return;
-    if (srv && E2E.state && _e2eMergeStateInto(E2E.state, srv)) _e2eApplyMergedState();
+    if (E2E._stateDirty) await e2eSaveState();
+    if (_e2eBootStale(gen) || keys !== E2E.identityKeys) return;
     for (const s of Object.values(E2E.dmSessions)) { try { await _e2eSessFp(s); } catch (_) {} }   // r7: pin comparison
     // Channel keys: the list (a key missing from it → blocked, see e2e_channel_list), then
     // every listed key, waiting (bounded) until each one was processed.
@@ -1620,7 +1673,7 @@ function _e2eOnBc(m) {
 // app.js 'vault_locked' event / state with vault_unlocked:false: drop every key.
 // r4: opts.deviceOnly — app.js's device-local lock (the server vault stays unlocked).
 async function e2eOnVaultLocked(opts) {
-  const had = E2E.keyReady || E2E.identityReady || E2E._legacyKey;
+  const had = E2E.keyReady || E2E.identityReady || E2E._legacyKey || E2E._lockReason === 'continuity';
   const user = _e2eUser();
   E2E._vaultUp = false;
   E2E._lockGen++;
@@ -1633,7 +1686,7 @@ async function e2eOnVaultLocked(opts) {
   clearTimeout(E2E._stateBootTimer);
   _e2eWipeMemory();
   E2E._bootPhase = 'locked';
-  E2E._lockReason = 'vault';
+  if (E2E._lockReason !== 'continuity') E2E._lockReason = 'vault';
   E2E._lockedNoticeShown = false;
   if (had) { await e2eForgetDevice(); await _e2eDevSessWipe(user); }
   try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
@@ -1690,7 +1743,7 @@ function e2eOnSessionEnd() {
   E2E._sessionTombstones.clear();
   clearTimeout(E2E._stateBootTimer);
   _e2eWipeMemory();
-  E2E._bootPhase = undefined; E2E._krReceived = false; E2E._serverHints = null; E2E._migrated = false;
+  E2E._bootPhase = undefined; E2E._lockReason = null; E2E._krReceived = false; E2E._serverHints = null; E2E._migrated = false;
   E2E._recoverySetup = false; E2E._offerRecoverySetup = false;
   E2E._interactiveUnlock = null;
   E2E._lockedNoticeShown = false; E2E._lockedHold = [];
@@ -1820,25 +1873,78 @@ async function _e2eProveVault(gen, message) {
   E2E._devicePromptPending = true;
   if (wsend({ type: 'unlock_vault', passphrase: pass }) === false) e2eOnVaultError('Connection unavailable');
 }
+function _e2eContinuityLock(message) {
+  E2E._lockGen++;
+  E2E._idAcceptFp = null;
+  E2E._bootPhase = 'locked'; E2E._lockReason = 'continuity';
+  E2E._recoverySetup = false; E2E._offerRecoverySetup = false;
+  _e2eCancelPrompt();
+  _e2eCloseIdentityQuestions();
+  _e2eWipeMemory();
+  _e2eSys(_e2eStatusTarget(), '⚠️ E2E: ' + message + ' Encrypted chats stay locked; existing data was not reset.');
+  _e2eToast(message);
+}
 async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
+  let pin, cached;
+  try {
+    [pin, cached] = await Promise.all([_e2eReadKeyringPin(user), _e2eIdbGetKey(user, true)]);
+  } catch (_) {
+    if (!_e2eBootStale(gen)) _e2eContinuityLock('This browser could not read its encryption continuity records.');
+    return null;
+  }
+  if (_e2eBootStale(gen)) return null;
+  const isV3 = kr.blob?.startsWith(E2E_KEYRING_PREFIX);
+  const dev = _e2eDev();
+  if (!isV3 && (pin || cached || E2E.e2eEncKey || dev.st?.startsWith(E2E_BLOB_PREFIX) ||
+      (!kr.blob && (dev.st || dev.seq || (kr.migrated && (kr.has_identity || kr.peers?.length || kr.channels?.length)))))) {
+    _e2eContinuityLock('The account has a newer encryption keyring than the server returned. Restore access to the existing keyring before retrying.');
+    return null;
+  }
+  const next = isV3 ? await _e2eKeyringPin(kr.blob) : null;
+  if (_e2eBootStale(gen)) return null;
+  if (pin && (!/^[0-9a-f]{64}$/.test(pin.digest) ||
+      (pin.digest !== next.digest && !(pin.previous === true && !next.previous)))) {
+    _e2eContinuityLock('The returned encryption keyring does not match this browser’s trusted keyring.');
+    return null;
+  }
+  // A cache from the previous release is itself evidence of the accepted v3 master.
+  const existingKey = E2E.e2eEncKey || cached?.k;
+  if (isV3 && existingKey && !await _e2eKeyringFollows(pin, next, existingKey, user)) {
+    if (!_e2eBootStale(gen)) _e2eContinuityLock('The returned keyring does not open with this browser’s encryption key.');
+    return null;
+  }
+  if (_e2eBootStale(gen)) return null;
   if (kr.needs_legacy && !E2E._legacyKey) {
     if (interactive) await _e2eProveVault(gen, 'Enter your vault passphrase to unlock your pre-upgrade E2E data.');
     return null;
   }
-  const isV3 = kr.blob && kr.blob.startsWith(E2E_KEYRING_PREFIX);
   if (isV3) {
-    const cached = await _e2eIdbGetKey(user);
-    if (cached && await _e2eKeyringCheck(kr.blob, cached.k, user)) {
-      if (cached.previous && base64ToBytes(_e2eKringParse(kr.blob).w).length === 60) {
-        return { keys: { k: cached.k }, remember: true };
-      }
-      return { keys: cached, remember: false };
+    // A different tab may finalize with a different ciphertext. Unless we made
+    // that exact wrapper, verify its recovery envelope before accepting it.
+    const available = E2E.e2eEncKey
+      ? { k: E2E.e2eEncKey, previous: E2E._previousKey, finalized: E2E._finalKeyring }
+      : cached;
+    // After a continuity failure a cached decryption key alone never unlocks
+    // the device. Re-entering the code still cannot waive the stored checkpoints.
+    if (E2E._lockReason !== 'continuity' && available &&
+        (!pin || pin.digest === next.digest || available.finalized === kr.blob)) {
+      return { keys: next.previous ? available : { k: available.k }, pin, next,
+        localPrevious: next.previous ? null : available.previous, remember: !next.previous && !!available.previous };
     }
-    if (_e2eBootStale(gen) || !interactive) return null;
+    if (!interactive) {
+      if (pin && pin.digest !== next.digest) _e2eContinuityLock('Run /encrypt unlock to verify the finalized keyring with your recovery code.');
+      return null;
+    }
     const code = await _e2ePrompt('Enter your E2E recovery code to unlock encrypted chats on this device.');
     if (!code || _e2eBootStale(gen)) return null;
-    try { return { keys: await _e2eUnwrapKeyring(kr.blob, code, user), remember: true }; }
-    catch (_) {
+    try {
+      const keys = await _e2eUnwrapKeyring(kr.blob, code, user);
+      if (!await _e2eKeyringFollows(pin, next, keys.k, user)) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('The recovery code opened a keyring that does not match this browser’s trusted keyring.');
+        return null;
+      }
+      return { keys, pin, next, localPrevious: next.previous ? null : available?.previous, remember: true };
+    } catch (_) {
       const message = 'That recovery code did not unlock your encrypted chats. Try again.';
       _e2eSys(_e2eStatusTarget(), '🔐 ' + message);
       _e2eToast(message);
@@ -1850,6 +1956,14 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
   // action may open the migration or recovery-code setup prompts.
   if (!interactive) return null;
   const upgrade = !!kr.blob;
+  if (!upgrade && kr.migrated) {
+    const read = await _e2eRequestSession('__state__');
+    if (_e2eBootStale(gen)) return null;
+    if (read?.blob !== '') {
+      _e2eContinuityLock('Could not confirm that this account has no previous encryption settings.');
+      return null;
+    }
+  }
   if (upgrade && !vaultPass) {
     await _e2eProveVault(gen, 'Enter your vault passphrase to upgrade your existing E2E keyring.');
     return null;
@@ -1871,6 +1985,21 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
       }
     }
     if (_e2eBootStale(gen)) return null;
+    if (upgrade) {
+      // Verify readable v2 settings before writing even a transitional keyring.
+      const read = await _e2eRequestSession('__state__');
+      const local = _e2eDev().st;
+      const key = await _e2eImportAesKey(previous);
+      if (typeof read?.blob !== 'string' || (read.blob && !await _e2eDecodeState(read.blob, key, 2)) ||
+          (local && !await _e2eDecodeState(local, key, 2))) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('Your legacy encryption settings could not be authenticated.');
+        return null;
+      }
+      if (_e2eBootStale(gen)) return null;
+      E2E._idDialogClose?.(null);
+      const ok = await _e2eIdentityDialog('Upgrade this older encryption keyring? This preserves encrypted data and your existing identity. The old server could access the legacy identity keys. Rewrapping does not undo that exposure; review identity reset and contact verification separately. Continue?');
+      if (!ok || _e2eBootStale(gen)) return null;
+    }
     const latest = await _e2eReq({ type: 'e2e_load_keyring' }, 'e2e_keyring');
     if (!latest || _e2eBootStale(gen)) return null;
     if (latest.blob !== kr.blob) {
@@ -1885,12 +2014,27 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     if (!code) return null;
     raw = crypto.getRandomValues(new Uint8Array(32));
     const blob = await _e2eWrapKeyring(raw, previous, code, user);
+    const created = await _e2eKeyringPin(blob);
     if (_e2eBootStale(gen)) { _e2eDiscardSetupCode(); return null; }
-    let result = await _e2eStoreKeyring(blob, !!kr.migrated, kr.blob);
-    if (!result && !_e2eBootStale(gen)) {
-      const saved = await _e2eReq({ type: 'e2e_load_keyring' }, 'e2e_keyring');
-      if (saved?.blob === blob) result = { ok: true, migrated: saved.migrated };
-    }
+    // Serialize creation/upgrade against another tab pinning a v3 keyring.
+    const result = await _e2eXLock('keyring-setup', async () => {
+      try {
+        if (await _e2eReadKeyringPin(user) || await _e2eIdbGetKey(user, true) || _e2eBootStale(gen)) return null;
+      } catch (_) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not read the browser’s continuity record before setup.');
+        return null;
+      }
+      let reply = await _e2eStoreKeyring(blob, !!kr.migrated, kr.blob);
+      if (!reply && !_e2eBootStale(gen)) {
+        const saved = await _e2eReq({ type: 'e2e_load_keyring' }, 'e2e_keyring');
+        if (saved?.blob === blob) reply = { ok: true, migrated: saved.migrated };
+      }
+      if (reply?.ok && !await _e2eSaveKeyringPin(user, null, created)) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not record the new keyring. Keep the recovery code and retry unlocking.');
+        return null;
+      }
+      return reply;
+    });
     if (_e2eBootStale(gen)) return null;
     if (!result) {
       _e2eSys(_e2eStatusTarget(), '🔐 Could not confirm setup. Keep the recovery code and run /encrypt unlock to check.');
@@ -1906,7 +2050,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     _e2eSys(_e2eStatusTarget(), '🔐 Your saved E2E recovery code is now active.');
     kr.blob = blob;
     kr.migrated = !!result.migrated;
-    return { keys: await _e2eUnwrapKeyring(blob, code, user), remember: true };
+    return { keys: await _e2eUnwrapKeyring(blob, code, user), pin, next: created, remember: true };
   } finally {
     if (previous) previous.fill(0);
     if (raw) raw.fill(0);
@@ -1942,8 +2086,6 @@ async function _e2eBoot(vaultPass, interactive = false) {
     }
     kr.peers = Array.isArray(kr.peers) ? kr.peers : [];
     kr.channels = Array.isArray(kr.channels) ? kr.channels : [];
-    E2E._krReceived = true;
-    E2E._lockReason = null;
     if (kr.migrated) { E2E._migrated = true; E2E._legacyKey = null; }
     E2E._serverHints = { peers: (kr.peers || []).map(_e2eK), channels: (kr.channels || []).map(_e2eK),
       disabledPsk:(kr.disabled_channels || []).map(_e2eK), hasIdentity: !!kr.has_identity, migrated: !!kr.migrated };
@@ -1951,22 +2093,18 @@ async function _e2eBoot(vaultPass, interactive = false) {
     if (kr.blob && !_e2eKringValid(kr.blob)) {
       // r2: a malformed / tampered keyring is never unwrapped (no KDF run on server-chosen
       // parameters), never replaced, and does not cost this browser its cached key.
-      E2E._bootPhase = 'locked'; E2E._lockReason = 'badkeyring';
-      console.warn('[E2E] refusing an invalid E2E keyring from the server');
-      _e2eSys(_e2eStatusTarget(), '⚠️ E2E: the server returned an INVALID E2E keyring (corrupted or tampered) — it was not used and E2E stays locked on this device. Nothing was changed.');
-      _e2eToast('⚠️ E2E: the server returned an invalid E2E keyring — E2E stays locked on this device');
+      _e2eContinuityLock('The server returned an invalid encryption keyring.');
       try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
       return;
     }
     E2E._recoverySetup = !kr.blob?.startsWith(E2E_KEYRING_PREFIX);
     E2E._offerRecoverySetup = E2E._recoverySetup && !!(kr.blob || kr.has_identity || kr.peers.length || kr.channels.length);
-    const opened = E2E.e2eEncKey
-      ? { keys: { k: E2E.e2eEncKey, previous: E2E._previousKey, finalized: E2E._finalKeyring }, remember: false }
-      : await _e2eOpenKeys(kr, user, gen, vaultPass, interactive);
+    const opened = await _e2eOpenKeys(kr, user, gen, vaultPass, interactive);
     if (_e2eBootStale(gen)) return;
     if (!opened) {
       E2E._bootPhase = 'locked';
-      if (!E2E._lockReason) E2E._lockReason = 'nokey';
+      if (E2E._lockReason !== 'continuity') E2E._lockReason = 'nokey';
+      E2E._krReceived = true;
       if (interactive && (kr.has_identity || kr.blob) && !E2E._lockedNoticeShown) {
         E2E._lockedNoticeShown = true;
         _e2eSys(_e2eStatusTarget(), '🔐 E2E is locked on this device — run /encrypt unlock to enable it');
@@ -1979,6 +2117,22 @@ async function _e2eBoot(vaultPass, interactive = false) {
     E2E._previousKey = opened.keys.previous;
     E2E._finalKeyring = opened.keys.finalized;
     E2E._pepper = null;
+    if (!await _e2eLoadState(gen, opened.pin?.checkpoint,
+        kr.has_identity && kr.migrated && !opened.keys.previous, opened.localPrevious)) {
+      if (!_e2eBootStale(gen)) _e2eContinuityLock('Your saved encryption settings could not be authenticated. Retry with the existing keyring and matching settings backup.');
+      return;
+    }
+    if (_e2eBootStale(gen)) return;
+    const checkpoint = E2E.state.idfp ? _e2eStateCheckpoint(E2E.state) : null;
+    // A newly offered keyring on an existing browser never replaces its pin
+    // until it also authenticates the remembered settings.
+    if (!await _e2eXLock('keyring-setup', () => _e2eSaveKeyringPin(user, opened.pin, opened.next, checkpoint))) {
+      if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not save this browser’s authenticated encryption continuity record.');
+      return;
+    }
+    if (_e2eBootStale(gen)) return;
+    E2E._krReceived = true;
+    E2E._lockReason = null;
     E2E.keyReady = true;
     try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
     E2E._recoverySetup = false; E2E._offerRecoverySetup = false;
@@ -2002,8 +2156,12 @@ async function _e2eBoot(vaultPass, interactive = false) {
         } else if (r && !r.ok) console.warn('[E2E] keyring changed during migration — not marking migrated');
       }
     }
+    if ((opened.next.previous || opened.pin?.legacy) && E2E._v2NoticeUser !== user) {
+      E2E._v2NoticeUser = user;
+      _e2eSys(_e2eStatusTarget(), '⚠️ This device has seen legacy encryption for this account. The old server could access the legacy identity keys; rewrapping preserves them but does not undo that exposure. Review identity reset and contact verification separately.');
+    }
     if (kr.migrated && E2E._previousKey && E2E._finalKeyring) {
-      const done = await _e2eRewrapV2(gen, kr);
+      const done = await _e2eRewrapV2(gen, kr, user, opened.next);
       if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
       if (done) {
         E2E._previousKey = null;
@@ -2013,11 +2171,10 @@ async function _e2eBoot(vaultPass, interactive = false) {
         await _e2eIdbPutKey(user, { k: E2E.e2eEncKey });
         if (_e2eBootStale(gen)) { await _e2eIdbDelKey(user); _e2eWipeMemory(); return; }
       } else {
-        _e2eSys(_e2eStatusTarget(), '🔐 Some E2E data still needs to be upgraded. CryptIRC will retry next time you unlock.');
+        _e2eContinuityLock('Could not confirm preservation of older encryption data. Run /encrypt unlock to retry the upgrade.');
+        return;
       }
     }
-    await _e2eLoadState();
-    if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
     await _e2eLoadIdentity(kr, gen);
     if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
     _e2eWs({ type: 'e2e_list_channel_keys' });
@@ -2132,11 +2289,16 @@ async function _e2eMigrate(kr) {
 
 // Re-encrypt legacy v2 slots under the new master. Exact ciphertext matching lets
 // one device finish the upgrade while another advances a session or rotates a PSK.
-async function _e2eRewrapV2(gen, kr) {
+async function _e2eRewrapV2(gen, kr, user, pin) {
   const rewrap = async (slot, name, ctx, event) => {
     if (!event || _e2eBootStale(gen)) return false;
     const expect = event.blob || '';
-    if (!expect.startsWith(E2E_V2_BLOB)) return !expect || expect.startsWith(E2E_BLOB_PREFIX);
+    if (!expect) return true;
+    if (expect.startsWith(E2E_BLOB_PREFIX)) {
+      try { (await aesDecryptBlob(expect, ctx)).fill(0); return !_e2eBootStale(gen); }
+      catch (_) { return false; }
+    }
+    if (!expect.startsWith(E2E_V2_BLOB)) return false;
     try {
       const pt = await aesDecryptBlob(expect, ctx);
       let blob;
@@ -2149,6 +2311,7 @@ async function _e2eRewrapV2(gen, kr) {
     } catch (_) { return false; }
   };
   const identity = await _e2eReq({ type: 'e2e_load_identity' }, 'e2e_identity_blob');
+  if ((kr.has_identity || E2E.state?.idfp) && !identity?.blob) return false;
   if (!(await rewrap('identity', '', 'identity', identity))) return false;
   const list = await _e2eReq({ type: 'e2e_list_sessions' }, 'e2e_session_list');
   if (!list || _e2eBootStale(gen)) return false;
@@ -2164,16 +2327,16 @@ async function _e2eRewrapV2(gen, kr) {
     if (!(await rewrap('channel', name, _e2eCtxChan(name), event))) return false;
   }
   if (_e2eBootStale(gen)) return false;
-  const result = await _e2eStoreKeyring(E2E._finalKeyring, true, kr.blob);
-  const current = result && !result.ok ? result.blob : E2E._finalKeyring;
-  if (!result || !current || _e2eBootStale(gen)) return false;
-  if (!result.ok) {
-    try {
-      if (base64ToBytes(_e2eKringParse(current).w).length !== 60 ||
-          !(await _e2eKeyringCheck(current, E2E.e2eEncKey, _e2eUser()))) return false;
-    } catch (_) { return false; }
-  }
-  kr.blob = current;
+  // Do not retire the previous key unless the device also has a readable
+  // current-format checkpoint (including any locally newer trust decisions).
+  if (!await _e2eLoadState(gen, pin.checkpoint) || _e2eBootStale(gen)) return false;
+  const final = E2E._finalKeyring;
+  const result = await _e2eStoreKeyring(final, true, kr.blob);
+  if (!result?.ok || !result.migrated || _e2eBootStale(gen)) return false;
+  const next = await _e2eKeyringPin(final);
+  if (!await _e2eKeyringFollows(pin, next, E2E.e2eEncKey, user) || _e2eBootStale(gen) ||
+      !await _e2eSaveKeyringPin(user, pin, next, E2E.state?.idfp ? _e2eStateCheckpoint(E2E.state) : null)) return false;
+  kr.blob = final;
   return true;
 }
 
@@ -2229,15 +2392,18 @@ async function _e2eRefreshAccountState(gen, resume = null) {
 // channels have E2E on, PSK generations, own identity fingerprint, and a sequence
 // number. The latest copy is ALSO kept on this device so the server can't roll it back.
 function _e2eEmptyState() { return { v: 1, seq: 0, idfp: '', trust: {}, dm: {}, ch: {} }; }
-async function _e2eDecodeState(blob, deviceKey = null) {
+async function _e2eDecodeState(blob, deviceKey = null, version = 3) {
   let bytes;
   try {
     const context=_e2eCtxSession('__state__');
-    if(deviceKey&&!blob.startsWith(E2E_BLOB_PREFIX)) return null;
-    bytes=deviceKey ? await _e2eGcmDec(deviceKey,base64ToBytes(blob.slice(E2E_BLOB_PREFIX.length)),_e2eBlobAAD(context)) :
+    const prefix = version === 2 ? E2E_V2_BLOB : E2E_BLOB_PREFIX;
+    if (deviceKey && !blob.startsWith(prefix)) return null;
+    bytes = deviceKey ? await _e2eGcmDec(deviceKey, base64ToBytes(blob.slice(prefix.length)), _e2eBlobAAD(context, version)) :
       await aesDecryptBlob(blob,context);
     const o = JSON.parse(new TextDecoder().decode(bytes));
-    if (!o || o.v !== 1) return null;
+    if (!o || o.v !== 1 || !Number.isSafeInteger(o.seq) || o.seq < 0 || typeof o.idfp !== 'string' ||
+        (o.idfpGeneration !== undefined && (!Number.isSafeInteger(o.idfpGeneration) || o.idfpGeneration < 0)) ||
+        ['trust','dm','ch'].some(k => o[k] && (typeof o[k] !== 'object' || Array.isArray(o[k])))) return null;
     o.trust = o.trust || {}; o.dm = o.dm || {}; o.ch = o.ch || {};
     return o;
   } catch (_) { return null; }
@@ -2318,29 +2484,45 @@ function _e2eStateOp(sec, k, fn, supersededBy = null) {
   (E2E._stateOps = E2E._stateOps || []).push({ sec, k, fn, supersededBy });
   e2eSaveState();
 }
-async function _e2eLoadState() {
-  const srvBlob = await _e2eFetchSession('__state__');
-  const srv = srvBlob ? await _e2eDecodeState(srvBlob) : null;
-  const dev = _e2eDev();
-  const loc = dev.st ? await _e2eDecodeState(dev.st) : null;
+function _e2eMergeLoadedState(srv, loc) {
   const st = _e2eEmptyState();
+  // Prefer the device copy on equal per-entry versions and identity generations.
+  if (loc) _e2eMergeStateInto(st, loc);
   if (srv) _e2eMergeStateInto(st, srv);
-  let upload = false;
-  if (loc) {
-    const grew = _e2eMergeStateInto(st, loc);
-    if (!srv || grew || (loc.seq | 0) > (srv.seq | 0)) {
-      upload = true;
-      if (srv || srvBlob) console.warn('[E2E] this device has E2E state the server copy lacks — merged and re-uploading');
+  return st;
+}
+async function _e2eLoadState(gen, checkpoint, requireIdentity = false, localPrevious = null) {
+  const read = await _e2eRequestSession('__state__');
+  const srvBlob = read?.blob;
+  if (typeof srvBlob !== 'string' || _e2eBootStale(gen)) return false;
+  const srv = srvBlob ? await _e2eDecodeState(srvBlob) : null;
+  if ((srvBlob && !srv) || _e2eBootStale(gen)) return false;
+  return _e2eXLock('state', async () => {
+    const dev = _e2eDev(), localBlob = dev.st;
+    const loc = localBlob ? localPrevious && localBlob.startsWith(E2E_V2_BLOB)
+      ? await _e2eDecodeState(localBlob, localPrevious, 2) : await _e2eDecodeState(localBlob) : null;
+    if (_e2eBootStale(gen) || (localBlob && !loc) || Math.max(srv?.seq || 0, loc?.seq || 0) < dev.seq) return false;
+    const st = _e2eMergeLoadedState(srv, loc);
+    if (((requireIdentity || checkpoint) && !st.idfp) || !_e2eStateFollows(checkpoint, _e2eStateCheckpoint(st))) return false;
+    if (srv || loc) {
+      // This writes only the device checkpoint, not the server slot. Leave
+      // aesEncryptBlob's server-slot version latch untouched during v1 migration.
+      const bytes = new TextEncoder().encode(JSON.stringify(st));
+      let sealed;
+      try {
+        sealed = E2E_BLOB_PREFIX + bytesToBase64(await _e2eGcmEnc(E2E.e2eEncKey, bytes, _e2eBlobAAD(_e2eCtxSession('__state__'))));
+      } finally { bytes.fill(0); }
+      if (_e2eBootStale(gen) || _e2eDev().st !== localBlob) return false;
+      dev.seq = st.seq; dev.st = sealed;
+      _e2eDevSave();
+      if (_e2eLsGet(_e2eDevKey())?.st !== sealed) return false;
     }
-  }
-  E2E.state = st;
-  if ((st.seq | 0) > (dev.seq | 0)) { dev.seq = st.seq | 0; _e2eDevSave(); }
-  for (const [nick, t] of Object.entries(st.trust)) {
-    if (!t || typeof t.fp !== 'string') continue;
-    E2E.trustStore[nick] = { fingerprint: t.fp, verified: !!t.ver, keyChanged: false, pendingFingerprint: null };
-  }
-  _e2eApplyMergedState();
-  if (upload) await e2eSaveState();
+    E2E.state = st;
+    if (loc && (!srv || loc.seq > srv.seq || (loc.idfp && st.idfp !== srv.idfp) ||
+        _e2eMergeStateInto(_e2eMergeLoadedState(srv, null), loc))) E2E._stateDirty = true;
+    _e2eApplyMergedState();
+    return true;
+  });
 }
 async function e2eSaveState() {
   if (!E2E.state || !E2E.keyReady) return;
@@ -2364,9 +2546,11 @@ async function e2eSaveState() {
           if (dev.st) {
             const loc = await _e2eDecodeState(dev.st);
             if (!current()) return;
-            if (loc) grew = _e2eMergeStateInto(st,loc) || grew;
+            if (!loc) return;
+            grew = _e2eMergeStateInto(st,loc) || grew;
           }
-          const sb = await _e2eFetchSession('__state__');
+          const sb = (await _e2eRequestSession('__state__'))?.blob;
+          if (typeof sb !== 'string') return;
           const srv = sb ? await _e2eDecodeState(sb) : null;
           if (!current() || (sb && !srv)) return;
           if (srv) grew = _e2eMergeStateInto(E2E.state, srv) || grew;
@@ -2390,7 +2574,13 @@ async function e2eSaveState() {
           const expect = sb ? await _e2eSha256Hex(sb) : '';
           const blob = await aesEncryptBlob(new TextEncoder().encode(JSON.stringify(E2E.state)), _e2eCtxSession('__state__'));
           if (!current()) return;
+          const user = _e2eUser(), checkpoint = st.idfp ? _e2eStateCheckpoint(st) : null;
+          let pin;
+          try { pin = await _e2eReadKeyringPin(user); } catch (_) { return; }
+          if (!current() || !pin || (pin.checkpoint && (!checkpoint || !_e2eStateFollows(pin.checkpoint, checkpoint)))) return;
           const d2 = _e2eDev(); d2.seq = E2E.state.seq; d2.st = blob; _e2eDevSave();
+          if (_e2eLsGet(_e2eDevKey())?.st !== blob ||
+              (checkpoint && !await _e2eSaveKeyringPin(user, pin, pin, checkpoint)) || !current()) return;
           const req = crypto.randomUUID();
           const reply = await _e2eReq({type:'e2e_store_session',partner:'__state__',blob,expect,req,id_hash:_e2eIdentityRevisions.get(keys)},
             'e2e_session_committed',4000,event=>event.req===req && event.partner==='__state__',1,current);
@@ -2543,7 +2733,8 @@ async function _e2eLoadIdentity(kr, gen) {
       const short = (x) => String(x).slice(0, 19);
       _e2eSys(_e2eStatusTarget(), `⚠️ E2E: the identity the server returned (fingerprint ${short(fp)}…) is NOT the one this account uses now (${short(known)}…). It was not used — answer the question to continue, or run /encrypt reset-identity.`);
       const msg = `⚠️ Your E2E identity changed back?\n\nThe server returned an identity with fingerprint:\n${fp}\n\nbut this account's encrypted state says your current identity is:\n${known}\n\nThis is what an OLD identity restored from a backup — or replayed by a compromised server — looks like. It can also happen if an identity reset on another device did not finish.\n\nUse the identity the server returned?`;
-      _e2eAskDialog(msg).then((ok) => {
+      E2E._idDialogClose?.(null);
+      _e2eIdentityDialog(msg).then((ok) => {
         if (!ok || (gen !== undefined && _e2eBootStale(gen)) || E2E.identityReady) return;
         E2E._idAcceptFp = fp;
         _e2eRun(() => _e2eBoot(null));       // load it now (and the steps that need it)
@@ -6264,6 +6455,10 @@ function _e2eHdrFragment(from, text, cid, fragments = E2E._hdrFrags) {
 // opts: { incoming: checking a message that ARRIVED (no discovery kick / block),
 //         conn_id: the connection the target is on (its CASEMAPPING / STATUSMSG) }.
 function e2eTargetState(target, opts = null) {
+  if (E2E._lockReason === 'continuity' && !opts?.incoming)
+    return { mode:'blocked', reason:'Encryption continuity could not be verified — message not sent. Run /encrypt unlock.' };
+  if (E2E._booting && E2E._bootPhase !== 'ready' && !opts?.incoming)
+    return { mode:'blocked', readiness:'checking', reason:'Checking encryption continuity — try again when encryption is ready.' };
   const t = String(target || '');
   // r2 (codex-p3 HIGH app.js:4917): "bob,carol" is several recipients. Each one keeps
   // its own E2E state; the combined line can only go out in cleartext if NONE of them
@@ -7927,7 +8122,7 @@ function _e2ePlainReplyCurrent(approval,target,cid) {
   const canonical=_e2eCanon(target,cid);
   return !!canonical&&approval.conn_id===cid&&_e2eDmKey(canonical,cid)===approval.key&&
     approval.probe?.noBridge&&_e2eChatProbeCurrent(approval.probe)&&_e2ePlainProofCurrent(approval)&&
-    E2E._vaultUp&&!E2E._serverLocked&&(approval.cold||(E2E.keyReady&&E2E._bootPhase==='ready'&&!!E2E.state))&&
+    E2E._vaultUp&&!E2E._serverLocked&&E2E._lockReason!=='continuity'&&(approval.cold||(E2E.keyReady&&E2E._bootPhase==='ready'&&!!E2E.state))&&
     !E2E.trustStore[approval.key]&&!E2E.state?.trust?.[approval.key]?.fp&&E2E.state?.dm?.[approval.key]?.on!==0&&
     e2eTargetState(target,{conn_id:cid,scopedPlainCheck:true,incoming:approval.cold&&!E2E.keyReady}).mode==='none';
 }
@@ -7954,7 +8149,12 @@ async function e2eCheckPlainReply(approval,target,cid,current) {
   const [answer,device]=await Promise.all([read,approval.cold ?
     (approval.probe.deviceKey||= _e2eIdbGetKey(approval.user)) : null]);
   if(!allowed()||typeof answer?.settings!=='string') return false;
-  if(approval.cold && (!device?.k || !await _e2eKeyringCheck(answer.keyring,device.k,approval.user) || !allowed())) return false;
+  let pin;
+  if (approval.cold) {
+    try { pin = await _e2eReadKeyringPin(approval.user); } catch (_) { return false; }
+    if (!device?.k || !pin || typeof answer.keyring !== 'string' || pin.digest !== await _e2eSha256Hex(answer.keyring) ||
+        !await _e2eKeyringCheck(answer.keyring,device.k,approval.user) || !allowed()) return false;
+  }
   const settings=answer.settings?await _e2eDecodeState(answer.settings,device?.k):null;
   if(!allowed()||(answer.settings&&!settings)) return false;
   let localBlob;
@@ -7962,7 +8162,9 @@ async function e2eCheckPlainReply(approval,target,cid,current) {
     const saved=_e2eDev();
     localBlob=saved.st;
     const local=localBlob?await _e2eDecodeState(localBlob,device.k):null;
+    const merged = _e2eMergeLoadedState(settings, local);
     if(!allowed()||saved.st!==localBlob||(localBlob&&!local)||Math.max(local?.seq||0,settings?.seq||0)<saved.seq||
+        !_e2eStateFollows(pin.checkpoint, _e2eStateCheckpoint(merged))||
         ![settings,local,E2E.state].every(state=>_e2eColdStateAllowsReply(state,target,cid))) return false;
   }else if(settings&&_e2eMergeStateInto(E2E.state,settings)) _e2eApplyMergedState();
   let revision=answer.settings?await _e2eSha256Hex(answer.settings):'';

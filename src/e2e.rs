@@ -1058,6 +1058,12 @@ impl E2EStore {
         Ok((current, floor, unconfigured))
     }
 
+    // Unlike generic session reads, trust state must never treat a storage error
+    // (or an empty file) as an account with no settings.
+    pub(crate) async fn read_account_state(&self, username: &str) -> Result<String> {
+        read_session_revision(&self.user_dir(username).join("sessions"), &slot_name("__state__", partner_is_safe)).await
+    }
+
     pub async fn load_session(&self, username: &str, partner: &str) -> Option<String> {
         load_slot(&self.user_dir(username).join("sessions"), &slot_name(partner, partner_is_safe)).await
     }
@@ -1809,6 +1815,16 @@ mod keyring_tests {
             let o = OneTimePrekey { key_id: i, public_key: format!("opk{i}") };
             std::fs::write(base.join("otpk").join(format!("{i}.json")), serde_json::to_string(&o).unwrap()).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn account_state_read_distinguishes_absence_and_keeps_the_stored_revision() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        assert_eq!(store.read_account_state("alice").await.unwrap(), "");
+        store.store_session("alice", "__state__", "e2e3.fixture").await.unwrap();
+        assert_eq!(store.read_account_state("alice").await.unwrap(), "e2e3.fixture");
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
     #[tokio::test]

@@ -8725,6 +8725,14 @@ async fn handle_command(
                         Err(_) => (String::new(), None, false),
                     }
                 } else { (String::new(), None, false) }
+            } else if partner == "__state__" {
+                match state.e2e_store.read_account_state(username).await {
+                    Ok(blob) => (blob, None, false),
+                    Err(_) => {
+                        send_self(ServerEvent::Error { message: "E2E: could not read the saved encryption settings; retry when storage is available".into() });
+                        return;
+                    }
+                }
             } else { (state.e2e_store.load_session(username, &partner).await.unwrap_or_default(), None, false) };
             send_self(ServerEvent::E2ESession { partner, blob, req, floor_blob, resume_blob, account_unconfigured });
         }
