@@ -2851,16 +2851,13 @@ fn private_query_pace_ok(username: &str) -> bool {
 
 // ── AI bot ───────────────────────────────────────────────────────────────────
 
-/// Path of the vault-encrypted per-provider AI key map for a user.
-fn ai_keys_path(data_dir: &str, username: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(data_dir).join("users").join(crate::safe_username(username)).join("ai_keys.enc")
-}
+const AI_KEY_DOMAIN: crate::VaultDomain<'static> = crate::VaultDomain::UserFile(crate::UserSecretSlot::AiKeys);
 
 /// Decrypt the AI key for `provider` (None if vault locked / no key / not set).
 pub(crate) async fn load_ai_key(state: &AppState, username: &str, provider: &str) -> Option<String> {
     if !state.crypto.is_unlocked(username).await { return None; }
-    let enc = tokio::fs::read_to_string(ai_keys_path(&state.data_dir, username)).await.ok()?;
-    let pt = state.crypto.decrypt(username, enc.trim()).await.ok()?;
+    let enc = tokio::fs::read_to_string(crate::user_secret_path(state, username, crate::UserSecretSlot::AiKeys)).await.ok()?;
+    let pt = state.crypto.open_vault_blob(username, AI_KEY_DOMAIN, enc.trim()).ok()?;
     let map: serde_json::Value = serde_json::from_slice(&pt).ok()?;
     map.get(provider).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string())
 }
@@ -2868,8 +2865,8 @@ pub(crate) async fn load_ai_key(state: &AppState, username: &str, provider: &str
 /// Which providers this user has a key stored for (for the UI's "key set" state).
 pub async fn ai_providers_with_keys(state: &AppState, username: &str) -> Vec<String> {
     if !state.crypto.is_unlocked(username).await { return Vec::new(); }
-    let Ok(enc) = tokio::fs::read_to_string(ai_keys_path(&state.data_dir, username)).await else { return Vec::new() };
-    let Ok(pt) = state.crypto.decrypt(username, enc.trim()).await else { return Vec::new() };
+    let Ok(enc) = tokio::fs::read_to_string(crate::user_secret_path(state, username, crate::UserSecretSlot::AiKeys)).await else { return Vec::new() };
+    let Ok(pt) = state.crypto.open_vault_blob(username, AI_KEY_DOMAIN, enc.trim()) else { return Vec::new() };
     let Ok(map) = serde_json::from_slice::<serde_json::Value>(&pt) else { return Vec::new() };
     map.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
 }
@@ -2882,19 +2879,19 @@ pub async fn ai_providers_with_keys(state: &AppState, username: &str) -> Vec<Str
 /// saving keys for different providers both read the old map and the last write dropped
 /// the other's key, and a crash/ENOSPC mid-write truncated the whole file (every stored
 /// key lost). Now it is serialized per user, written to a unique 0600 temp file that is
-/// fsynced and renamed into place, and an existing file that can't be decrypted is kept
-/// aside as `.corrupt.<ts>` rather than silently replaced by a map holding one key.
+/// fsynced and renamed into place. An unreadable versioned file blocks the save;
+/// unreadable legacy files retain the `.corrupt.<ts>` recovery path.
 pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: &str) -> Result<(), String> {
     if !state.crypto.is_unlocked(username).await { return Err("unlock your vault first".into()); }
     if !valid_provider(provider) && provider != crate::translation::GOOGLE_CLOUD { return Err("unknown provider".into()); }
-    let path = ai_keys_path(&state.data_dir, username);
+    let path = crate::user_secret_path(state, username, crate::UserSecretSlot::AiKeys);
     let lock = save_lock(&format!("ai_keys/{}", crate::safe_username(username)));
     let _guard = lock.lock().await;
     // Load + decrypt the existing map so we MERGE, never wipe other providers' keys.
     let mut map = serde_json::Map::new();
     match tokio::fs::read_to_string(&path).await {
         Ok(enc) => {
-            let parsed = match state.crypto.decrypt(username, enc.trim()).await {
+            let parsed = match state.crypto.open_vault_blob(username, AI_KEY_DOMAIN, enc.trim()) {
                 Ok(pt) => match serde_json::from_slice::<serde_json::Value>(&pt) {
                     Ok(serde_json::Value::Object(m)) => Some(m),
                     _ => None,
@@ -2905,6 +2902,9 @@ pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: 
                 Some(m) => map = m,
                 // A decrypt failure because the vault was locked meanwhile is not damage.
                 None if !state.crypto.is_unlocked(username).await => return Err("unlock your vault first".into()),
+                None if crate::is_versioned_vault_blob(enc.trim()) => {
+                    return Err("stored keys failed authentication or use an unsupported vault format; file left unchanged".into());
+                }
                 None => {
                     let aside = path.with_extension(format!("enc.corrupt.{}", chrono::Utc::now().timestamp()));
                     tracing::warn!("bots: ai_keys for {} unreadable; kept as {}", crate::safe_username(username), aside.display());
@@ -2920,14 +2920,14 @@ pub async fn save_ai_key(state: &AppState, username: &str, provider: &str, key: 
     if key.trim().is_empty() { map.remove(provider); }
     else { map.insert(provider.to_string(), serde_json::Value::String(key.trim().to_string())); }
     let bytes = serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|_| "encode failed".to_string())?;
-    let enc = state.crypto.encrypt(username, &bytes).await.map_err(|e| format!("encrypt failed: {}", e))?;
+    let enc = state.crypto.seal_vault_blob(username, AI_KEY_DOMAIN, &bytes).map_err(|e| format!("encrypt failed: {}", e))?;
     let dir = path.parent().ok_or_else(|| "bad key path".to_string())?.to_path_buf();
     {
         use std::os::unix::fs::DirBuilderExt;
         let d = dir.clone();
         let _ = tokio::task::spawn_blocking(move || std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&d)).await;
     }
-    write_secret_atomic(&dir, &path, "ai_keys.enc", enc.as_bytes()).await
+    write_secret_atomic(&dir, &path, crate::UserSecretSlot::AiKeys.filename(), enc.as_bytes()).await
         .map_err(|e| format!("write failed: {}", e))?;
     Ok(())
 }

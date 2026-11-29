@@ -801,7 +801,7 @@ async fn notepad(state: &AppState, user: &str, args: &Value) -> ToolResult {
         return dispatch(state, user, ClientMessage::SaveNotepad { content }).await;
     }
     use crate::UserSecretLoad::*;
-    match crate::load_user_secret(state, user, "notepad.enc").await {
+    match crate::load_user_secret(state, user, crate::UserSecretSlot::Notepad).await {
         Plain(text) => Ok(json!({"text":text})),
         Missing => Ok(json!({"text":""})),
         Locked => Err(VAULT_LOCKED.into()),

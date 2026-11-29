@@ -23,6 +23,65 @@ const KEY_LEN:   usize = 32;
 const SALT_LEN:  usize = 16;
 const CANARY_PT: &[u8] = b"cryptirc-vault-canary-v1";
 
+// ':' is not in the legacy standard-base64 alphabet. Reserve the whole
+// namespace so unknown versions never fall through to the legacy decoder.
+const VAULT_ENVELOPE: &str = "vault:";
+const VAULT_V1: &str = "vault:v1:";
+
+#[derive(Clone, Copy)]
+pub(crate) enum UserSecretSlot {
+    Preferences,
+    Notepad,
+    Passwords,
+    Stats,
+    AiKeys,
+}
+
+impl UserSecretSlot {
+    pub(crate) fn filename(self) -> &'static str {
+        match self {
+            Self::Preferences => "preferences.enc",
+            Self::Notepad => "notepad.enc",
+            Self::Passwords => "passwords.enc",
+            Self::Stats => "stats.enc",
+            Self::AiKeys => "ai_keys.enc",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Preferences => "preferences",
+            Self::Notepad => "notepad",
+            Self::Passwords => "password safe",
+            Self::Stats => "channel stats",
+            Self::AiKeys => "AI provider keys",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum VaultDomain<'a> {
+    UserFile(UserSecretSlot),
+    // Use the canonical directory component, not the requested ID or full path.
+    CertificateKey(&'a str),
+}
+
+impl VaultDomain<'_> {
+    fn v1_aad(self) -> Vec<u8> {
+        // Stable on-disk protocol: fixed version namespace, distinct type and
+        // a single terminal component. Do not rename these v1 labels.
+        let (kind, slot) = match self {
+            Self::UserFile(slot) => ("user-file:", slot.filename()),
+            Self::CertificateKey(id) => ("certificate-key:", id),
+        };
+        [b"cryptirc:".as_slice(), VAULT_V1.as_bytes(), kind.as_bytes(), slot.as_bytes()].concat()
+    }
+}
+
+pub(crate) fn is_versioned_vault_blob(encoded: &str) -> bool {
+    encoded.starts_with(VAULT_ENVELOPE)
+}
+
 // Argon2id KDF parameters used to derive the passphrase wrapping key. They are
 // persisted inside each vault.mkey bundle (audit #106) so the cost can be raised
 // in a future release without bricking existing vaults: unwrap reads the stored
@@ -451,6 +510,26 @@ impl CryptoManager {
         decrypt_with_key(entry.value(), encoded)
     }
 
+    pub(crate) fn seal_vault_blob(&self, username: &str, domain: VaultDomain<'_>, plaintext: &[u8]) -> Result<String> {
+        let entry = self.keys.get(username).ok_or_else(|| anyhow::anyhow!("Vault locked"))?;
+        let body = encrypt_with_key_aad(entry.value(), plaintext, &domain.v1_aad())?;
+        Ok(format!("{VAULT_V1}{body}"))
+    }
+
+    pub(crate) fn open_vault_blob(&self, username: &str, domain: VaultDomain<'_>, encoded: &str) -> Result<Vec<u8>> {
+        let entry = self.keys.get(username).ok_or_else(|| anyhow::anyhow!("Vault locked"))?;
+        if let Some(body) = encoded.strip_prefix(VAULT_V1) {
+            // A versioned record must authenticate in its expected domain.
+            return decrypt_with_key_aad(entry.value(), body, &domain.v1_aad());
+        }
+        if is_versioned_vault_blob(encoded) {
+            bail!("Unsupported vault blob version");
+        }
+        // Historical untagged base64. Authentication proves the key only, not
+        // which slot created this record. Reads never re-seal legacy data.
+        decrypt_with_key(entry.value(), encoded)
+    }
+
     pub async fn encrypt_aad(&self, username: &str, plaintext: &[u8], aad: &[u8]) -> Result<String> {
         let entry = self.keys.get(username)
             .ok_or_else(|| anyhow::anyhow!("Vault locked"))?;
@@ -553,7 +632,8 @@ impl CryptoManager {
 
 pub fn encrypt_with_key(key_bytes: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<String> {
     // No AAD — byte-for-byte the historical behavior for canary/master-bundle/
-    // prefs/cert blobs. Log lines use encrypt_with_key_aad to bind location (#11).
+    // legacy vault blobs and network credentials. New typed blobs and log lines
+    // use AAD.
     encrypt_with_key_aad(key_bytes, plaintext, &[])
 }
 
@@ -672,6 +752,33 @@ pub fn derive_subkey(master: &[u8; KEY_LEN], info: &[u8]) -> Result<[u8; KEY_LEN
 /// homograph/NFC path collisions impossible on case-insensitive filesystems.
 fn sanitize_username(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+#[cfg(test)]
+mod vault_domain_tests {
+    use super::*;
+
+    #[test]
+    fn vault_domain_user_files_round_trip_with_stable_v1_aad() {
+        let crypto = CryptoManager::new("").unwrap();
+        let mut key = [0u8; KEY_LEN];
+        OsRng.fill_bytes(&mut key);
+        crypto.keys.insert("fixture".into(), key);
+        for (slot, aad) in [
+            (UserSecretSlot::Preferences, "cryptirc:vault:v1:user-file:preferences.enc"),
+            (UserSecretSlot::Notepad, "cryptirc:vault:v1:user-file:notepad.enc"),
+            (UserSecretSlot::Passwords, "cryptirc:vault:v1:user-file:passwords.enc"),
+            (UserSecretSlot::Stats, "cryptirc:vault:v1:user-file:stats.enc"),
+            (UserSecretSlot::AiKeys, "cryptirc:vault:v1:user-file:ai_keys.enc"),
+        ] {
+            let domain = VaultDomain::UserFile(slot);
+            let data = b"disposable test data";
+            let encoded = crypto.seal_vault_blob("fixture", domain, data).unwrap();
+            let body = encoded.strip_prefix("vault:v1:").unwrap();
+            assert_eq!(decrypt_with_key_aad(&key, body, aad.as_bytes()).unwrap(), data);
+            assert_eq!(crypto.open_vault_blob("fixture", domain, &encoded).unwrap(), data);
+        }
+    }
 }
 
 #[cfg(test)]

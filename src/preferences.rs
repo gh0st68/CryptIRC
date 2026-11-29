@@ -7,22 +7,14 @@ const REVISION: &str = "_prefsRevision";
 const VERSIONS: &str = "_prefsFieldVersions";
 
 pub(crate) async fn load(state: &crate::AppState, user: &str) -> Result<Fields, String> {
-    use crate::UserSecretLoad::*;
-    let text = match crate::load_user_secret(state, user, "preferences.enc").await {
+    use crate::{UserSecretLoad::*, UserSecretSlot};
+    let text = match crate::load_user_secret(state, user, UserSecretSlot::Preferences).await {
         Plain(text) => text,
         Locked => return Err(crate::PREFERENCES_VAULT_LOCKED.into()),
         Undecryptable(_) => return Err("Could not decrypt preferences.".into()),
         Missing => {
-            let dir = std::path::Path::new(&state.data_dir)
-                .join("users")
-                .join(crate::safe_username(user));
-            // The shared secret reader also returns Missing on a read error. A
-            // permissions or I/O failure must not turn an existing file into defaults.
-            match tokio::fs::metadata(dir.join("preferences.enc")).await {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return Err("Could not read preferences.".into()),
-            }
-            match tokio::fs::read_to_string(dir.join("preferences.json")).await {
+            let path = crate::user_secret_path(state, user, UserSecretSlot::Preferences).with_extension("json");
+            match tokio::fs::read_to_string(path).await {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Fields::new()),
                 Err(_) => return Err("Could not read preferences.".into()),

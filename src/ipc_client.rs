@@ -1343,13 +1343,13 @@ async fn build_dial_params(state: &AppState, username: &str, cfg: &NetworkConfig
             // r4 F1-3 / V3S-3 (srv-b): the pair is read under the cert dir's lock, so a
             // concurrent regenerate can't hand this dial the new key with the old cert.
             match state.certs.read_pair(cert_id).await {
-                Ok((cert_bytes, key_enc)) => match state.crypto.decrypt(username, key_enc.trim()).await {
+                Ok((cert_bytes, key_enc)) => match state.certs.open_key(username, cert_id, &key_enc) {
                     Ok(key_bytes) => Some(ClientIdentity {
                         cert_pem: String::from_utf8_lossy(&cert_bytes).into_owned(),
                         key_pem: String::from_utf8_lossy(&key_bytes).into_owned(),
                     }),
                     Err(e) => {
-                        warn!("[{}] client cert key decrypt failed (vault locked?): {}", cfg.id, e);
+                        warn!("[{}] client cert key decrypt failed: {}", cfg.id, e);
                         None
                     }
                 },

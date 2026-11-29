@@ -30,6 +30,7 @@ mod bots;
 mod captcha;
 mod certs;
 mod crypto;
+use crypto::{is_versioned_vault_blob, UserSecretSlot, VaultDomain};
 mod e2e;
 mod e2e_bridge;
 mod reactions;
@@ -6115,32 +6116,62 @@ async fn write_user_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io
 enum UserSecretLoad {
     Missing,
     Plain(String),
-    /// The file exists but does not decrypt (torn write from before F8, disk error).
-    /// It has been moved aside to `<name>.corrupt.<unix-ts>` so a later save can't
-    /// destroy whatever is recoverable; the message names the backup.
+    /// The file exists but does not decrypt. Versioned files stay in place;
+    /// unreadable pre-envelope data retains the historical F8 quarantine.
     Undecryptable(String),
     /// The vault was locked underneath us — nothing touched.
     Locked,
 }
 
-async fn load_user_secret(state: &AppState, username: &str, file: &str) -> UserSecretLoad {
-    let path = std::path::PathBuf::from(&state.data_dir).join("users").join(safe_username(username)).join(file);
-    let Ok(enc) = tokio::fs::read_to_string(&path).await else { return UserSecretLoad::Missing };
-    match state.crypto.decrypt(username, enc.trim()).await {
+fn user_secret_path(state: &AppState, username: &str, slot: UserSecretSlot) -> std::path::PathBuf {
+    std::path::Path::new(&state.data_dir).join("users").join(safe_username(username)).join(slot.filename())
+}
+
+async fn write_vault_user_file(crypto: &crypto::CryptoManager, username: &str, slot: UserSecretSlot,
+                               path: &std::path::Path, plaintext: &[u8]) -> anyhow::Result<()> {
+    let domain = VaultDomain::UserFile(slot);
+    match tokio::fs::read_to_string(path).await {
+        Ok(enc) if is_versioned_vault_blob(enc.trim()) => {
+            // Cached clients may save after an empty/error load. Don't let a
+            // save overwrite a versioned record this server cannot read.
+            crypto.open_vault_blob(username, domain, enc.trim())
+                .map_err(|e| anyhow::anyhow!("Existing vault file was left unchanged: {e}"))?;
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let encrypted = crypto.seal_vault_blob(username, domain, plaintext)?;
+    if let Some(dir) = path.parent() { tokio::fs::create_dir_all(dir).await?; }
+    write_user_file_atomic(path, encrypted.as_bytes()).await?;
+    Ok(())
+}
+
+async fn load_user_secret(state: &AppState, username: &str, slot: UserSecretSlot) -> UserSecretLoad {
+    read_vault_user_file(&state.crypto, username, slot, &user_secret_path(state, username, slot)).await
+}
+
+async fn read_vault_user_file(crypto: &crypto::CryptoManager, username: &str, slot: UserSecretSlot,
+                              path: &std::path::Path) -> UserSecretLoad {
+    let file = slot.filename();
+    let enc = match tokio::fs::read_to_string(path).await {
+        Ok(enc) => enc,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return UserSecretLoad::Missing,
+        Err(e) => return UserSecretLoad::Undecryptable(format!("Your saved {} could not be read: {e}", slot.label())),
+    };
+    match crypto.open_vault_blob(username, VaultDomain::UserFile(slot), enc.trim()) {
         Ok(pt) => UserSecretLoad::Plain(String::from_utf8_lossy(&pt).to_string()),
         Err(_) => {
             // A Lock in another tab makes decrypt fail without the file being bad —
             // never quarantine a good file for that.
-            if !state.crypto.is_unlocked(username).await { return UserSecretLoad::Locked; }
-            let label = match file {
-                "notepad.enc" => "notepad",
-                "passwords.enc" => "password safe",
-                "stats.enc" => "channel stats",
-                "preferences.enc" => "preferences",
-                other => other,
-            };
+            if !crypto.is_unlocked(username).await { return UserSecretLoad::Locked; }
+            let label = slot.label();
+            if is_versioned_vault_blob(enc.trim()) {
+                return UserSecretLoad::Undecryptable(format!(
+                    "Your saved {label} could not be authenticated or uses an unsupported vault format. The file was left unchanged."));
+            }
             let backup = path.with_file_name(format!("{}.corrupt.{}", file, chrono::Utc::now().timestamp()));
-            match tokio::fs::rename(&path, &backup).await {
+            match tokio::fs::rename(path, &backup).await {
                 Ok(()) => {
                     warn!("{}: {} did not decrypt — moved aside to {:?}", username, file, backup.file_name().unwrap_or_default());
                     UserSecretLoad::Undecryptable(format!(
@@ -7261,13 +7292,11 @@ async fn save_preferences(state: &AppState, username: &str, stored: preferences:
     let prefs = preferences::browser_json(merged.fields.clone());
     if prefs.len() > 1_000_000 { return Err("Preferences too large (max 1MB) — not saved".into()); }
     let disk = serde_json::to_vec(&merged.fields).map_err(|_| "Could not serialize preferences.")?;
-    let encrypted = state.crypto.encrypt(username, &disk).await
-        .map_err(|e| format!("Prefs encrypt failed: {e}"))?;
-    let dir = std::path::PathBuf::from(&state.data_dir).join("users").join(safe_username(username));
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("Prefs save failed: {e}"))?;
-    write_user_file_atomic(&dir.join("preferences.enc"), encrypted.as_bytes()).await
+    let slot = UserSecretSlot::Preferences;
+    let path = user_secret_path(state, username, slot);
+    write_vault_user_file(&state.crypto, username, slot, &path, &disk).await
         .map_err(|e| format!("Prefs save failed: {e}"))?;
-    let _ = tokio::fs::remove_file(dir.join("preferences.json")).await;
+    let _ = tokio::fs::remove_file(path.with_extension("json")).await;
     if let Some((s, _)) = socket { merged.acknowledge(s); }
     send_bulk_to_user(username, ServerEvent::Preferences { prefs });
     Ok(merged.fields)
@@ -9104,39 +9133,23 @@ async fn handle_command(
                 }
             };
             if state.crypto.is_unlocked(username).await {
-                let dir = std::path::PathBuf::from(&state.data_dir)
-                    .join("users").join(&safe_username(username));
-                let enc_path = dir.join("preferences.enc");
-                // Prefer the encrypted file if present
-                if tokio::fs::metadata(&enc_path).await.is_ok() {
-                    match load_user_secret(state, username, "preferences.enc").await {
-                        UserSecretLoad::Plain(p) => publish(&p),
-                        // F8: an undecryptable file is moved aside (not silently replaced
-                        // by the client's next save) and the user is told; the empty
-                        // payload keeps every client's load flow unchanged.
-                        UserSecretLoad::Undecryptable(msg) => {
-                            send(ServerEvent::Error { message: msg });
-                            send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() });
-                        }
-                        UserSecretLoad::Missing | UserSecretLoad::Locked => send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() }),
+                let slot = UserSecretSlot::Preferences;
+                match load_user_secret(state, username, slot).await {
+                    UserSecretLoad::Plain(p) => publish(&p),
+                    UserSecretLoad::Undecryptable(msg) => {
+                        send(ServerEvent::Error { message: msg });
+                        send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() });
                     }
-                } else {
-                    // Legacy plaintext migration: if an old preferences.json exists
-                    // from before prefs-encryption was added, read it, send it to
-                    // the client, and re-encrypt it on disk. The client will also
-                    // trigger a save on next prefs change which re-writes .enc too.
-                    let legacy = dir.join("preferences.json");
-                    if let Ok(data) = tokio::fs::read_to_string(&legacy).await {
-                        publish(&data);
-                        if let Ok(enc) = state.crypto.encrypt(username, data.as_bytes()).await {
-                            // F8: delete the plaintext only once the encrypted copy is
-                            // durably on disk (a failed write used to lose both).
-                            if write_user_file_atomic(&enc_path, enc.as_bytes()).await.is_ok() {
-                                let _ = tokio::fs::remove_file(&legacy).await;
-                            }
+                    UserSecretLoad::Locked => send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() }),
+                    UserSecretLoad::Missing => {
+                        // Read old plaintext preferences without migrating on load.
+                        // A successful preferences save replaces them with the v1 record.
+                        let path = user_secret_path(state, username, slot).with_extension("json");
+                        match tokio::fs::read_to_string(path).await {
+                            Ok(data) => publish(&data),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => publish("{}"),
+                            Err(e) => send(ServerEvent::Error { message: format!("Could not read preferences: {e}") }),
                         }
-                    } else {
-                        publish("{}");
                     }
                 }
             } else {
@@ -9308,27 +9321,19 @@ async fn handle_command(
         ClientMessage::SaveNotepad { content } => {
             if content.len() > 1_000_000 { send(ServerEvent::Error { message: "Notepad too large (max 1MB)".into() }); }
             else if state.crypto.is_unlocked(username).await {
-                match state.crypto.encrypt(username, content.as_bytes()).await {
-                    Ok(enc) => {
-                        let dir = std::path::PathBuf::from(&state.data_dir).join("users").join(&safe_username(username));
-                        let _ = tokio::fs::create_dir_all(&dir).await;
-                        // F8: crash-safe tmp+fsync+rename (a failed in-place write used to
-                        // truncate the only copy) and the failure is reported, not dropped.
-                        if let Err(e) = write_user_file_atomic(&dir.join("notepad.enc"), enc.as_bytes()).await {
-                            warn!("{}: notepad.enc save failed: {}", username, e);
-                            send(ServerEvent::Error { message: format!("Notepad save failed: {} — your previous copy is unchanged", e) });
-                        }
-                    }
-                    Err(e) => send(ServerEvent::Error { message: format!("Save failed: {}", e) }),
+                let slot = UserSecretSlot::Notepad;
+                let path = user_secret_path(state, username, slot);
+                if let Err(e) = write_vault_user_file(&state.crypto, username, slot, &path, content.as_bytes()).await {
+                    warn!("{}: notepad.enc save failed: {}", username, e);
+                    send(ServerEvent::Error { message: format!("Notepad save failed: {} — your previous copy is unchanged", e) });
                 }
             } else { send(ServerEvent::Error { message: "Vault locked".into() }); }
         }
         ClientMessage::LoadNotepad {} => {
             if state.crypto.is_unlocked(username).await {
-                match load_user_secret(state, username, "notepad.enc").await {
+                match load_user_secret(state, username, UserSecretSlot::Notepad).await {
                     UserSecretLoad::Plain(pt) => send_bulk_to_user(username, ServerEvent::Notepad { content: pt }),
-                    // F8: tell the user (and keep the damaged file aside) instead of
-                    // presenting it as empty; the empty payload keeps old clients' flow.
+                    // Report failure; the empty payload keeps cached clients' load flow unchanged.
                     UserSecretLoad::Undecryptable(msg) => {
                         send(ServerEvent::Error { message: msg });
                         send_bulk_to_user(username, ServerEvent::Notepad { content: String::new() });
@@ -9341,27 +9346,19 @@ async fn handle_command(
         ClientMessage::SaveStats { data } => {
             if data.len() > 2_000_000 { send(ServerEvent::Error { message: "Stats too large (max 2MB)".into() }); }
             else if state.crypto.is_unlocked(username).await {
-                match state.crypto.encrypt(username, data.as_bytes()).await {
-                    Ok(enc) => {
-                        let dir = std::path::PathBuf::from(&state.data_dir).join("users").join(&safe_username(username));
-                        let _ = tokio::fs::create_dir_all(&dir).await;
-                        // F8: crash-safe tmp+fsync+rename (a failed in-place write used to
-                        // truncate the only copy) and the failure is reported, not dropped.
-                        if let Err(e) = write_user_file_atomic(&dir.join("stats.enc"), enc.as_bytes()).await {
-                            warn!("{}: stats.enc save failed: {}", username, e);
-                            send(ServerEvent::Error { message: format!("Stats save failed: {} — your previous copy is unchanged", e) });
-                        }
-                    }
-                    Err(e) => send(ServerEvent::Error { message: format!("Save failed: {}", e) }),
+                let slot = UserSecretSlot::Stats;
+                let path = user_secret_path(state, username, slot);
+                if let Err(e) = write_vault_user_file(&state.crypto, username, slot, &path, data.as_bytes()).await {
+                    warn!("{}: stats.enc save failed: {}", username, e);
+                    send(ServerEvent::Error { message: format!("Stats save failed: {} — your previous copy is unchanged", e) });
                 }
             } else { send(ServerEvent::Error { message: "Vault locked".into() }); }
         }
         ClientMessage::LoadStats {} => {
             if state.crypto.is_unlocked(username).await {
-                match load_user_secret(state, username, "stats.enc").await {
+                match load_user_secret(state, username, UserSecretSlot::Stats).await {
                     UserSecretLoad::Plain(pt) => send_bulk_to_user(username, ServerEvent::StatsData { data: pt }),
-                    // F8: tell the user (and keep the damaged file aside) instead of
-                    // presenting it as empty; the empty payload keeps old clients' flow.
+                    // Report failure; the empty payload keeps cached clients' load flow unchanged.
                     UserSecretLoad::Undecryptable(msg) => {
                         send(ServerEvent::Error { message: msg });
                         send_bulk_to_user(username, ServerEvent::StatsData { data: String::new() });
@@ -9374,27 +9371,19 @@ async fn handle_command(
         ClientMessage::SavePasswords { data } => {
             if data.len() > 1_000_000 { send(ServerEvent::Error { message: "Password safe too large (max 1MB)".into() }); }
             else if state.crypto.is_unlocked(username).await {
-                match state.crypto.encrypt(username, data.as_bytes()).await {
-                    Ok(enc) => {
-                        let dir = std::path::PathBuf::from(&state.data_dir).join("users").join(&safe_username(username));
-                        let _ = tokio::fs::create_dir_all(&dir).await;
-                        // F8: crash-safe tmp+fsync+rename (a failed in-place write used to
-                        // truncate the only copy) and the failure is reported, not dropped.
-                        if let Err(e) = write_user_file_atomic(&dir.join("passwords.enc"), enc.as_bytes()).await {
-                            warn!("{}: passwords.enc save failed: {}", username, e);
-                            send(ServerEvent::Error { message: format!("Password safe save failed: {} — your previous copy is unchanged", e) });
-                        }
-                    }
-                    Err(e) => send(ServerEvent::Error { message: format!("Save failed: {}", e) }),
+                let slot = UserSecretSlot::Passwords;
+                let path = user_secret_path(state, username, slot);
+                if let Err(e) = write_vault_user_file(&state.crypto, username, slot, &path, data.as_bytes()).await {
+                    warn!("{}: passwords.enc save failed: {}", username, e);
+                    send(ServerEvent::Error { message: format!("Password safe save failed: {} — your previous copy is unchanged", e) });
                 }
             } else { send(ServerEvent::Error { message: "Vault locked".into() }); }
         }
         ClientMessage::LoadPasswords {} => {
             if state.crypto.is_unlocked(username).await {
-                match load_user_secret(state, username, "passwords.enc").await {
+                match load_user_secret(state, username, UserSecretSlot::Passwords).await {
                     UserSecretLoad::Plain(pt) => send_bulk_to_user(username, ServerEvent::PasswordSafe { data: pt }),
-                    // F8: tell the user (and keep the damaged file aside) instead of
-                    // presenting it as empty; the empty payload keeps old clients' flow.
+                    // Report failure; the empty payload keeps cached clients' load flow unchanged.
                     UserSecretLoad::Undecryptable(msg) => {
                         send(ServerEvent::Error { message: msg });
                         send_bulk_to_user(username, ServerEvent::PasswordSafe { data: String::new() });
@@ -11362,6 +11351,46 @@ mod ws_fix_tests {
         assert!(!cmd_allows_large_frame(&ClientMessage::E2EStoreIdentity { blob: String::new(), expect: None }));
         // The transport cap must carry the largest handler cap even fully quote-escaped.
         assert!(WS_MAX_FRAME_BYTES >= 2 * 2_000_000);
+    }
+
+    #[tokio::test]
+    async fn vault_domain_file_reads_legacy_until_saved_as_v1() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-format-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let user = "fixture";
+        crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
+        let slot = UserSecretSlot::Notepad;
+        let path = dir.join(slot.filename());
+        let historical = crypto.encrypt(user, b"old notes").await.unwrap();
+        tokio::fs::write(&path, &historical).await.unwrap();
+        assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                         UserSecretLoad::Plain(text) if text == "old notes"));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), historical);
+        write_vault_user_file(&crypto, user, slot, &path, b"new notes").await.unwrap();
+        let stored = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(stored.starts_with("vault:v1:"));
+        assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                         UserSecretLoad::Plain(text) if text == "new notes"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_domain_file_preserves_future_envelope_on_save() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-future-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let user = "fixture";
+        crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
+        let slot = UserSecretSlot::Notepad;
+        let path = dir.join(slot.filename());
+        let future = "vault:v2:reserved-test-format";
+        tokio::fs::write(&path, future).await.unwrap();
+        assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                         UserSecretLoad::Undecryptable(_)));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), future);
+        let err = write_vault_user_file(&crypto, user, slot, &path, b"new notes").await.unwrap_err();
+        assert!(err.to_string().contains("Unsupported vault blob version"));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), future);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

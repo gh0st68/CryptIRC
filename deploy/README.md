@@ -124,6 +124,32 @@ Safety rails:
   `deploy-arch.sh`) over an install older than 0.5.8 follows the same rule — and first backs up
   the data directory to `/var/lib/cryptirc-backups/` as update.sh does (`CRYPTIRC_NO_BACKUP=1`
   skips that).
+- **Vault storage format (`vault:v1:`):** only the `cryptirc` web/app server
+  needs updating; `irc_core`, browser/TUI clients, and IPC messages do not change.
+  The new format is used on writes to `users/<user>/{preferences,notepad,passwords,stats,ai_keys}.enc`
+  and certificate generation at `certs/<id>/key.enc`. It authenticates the file
+  type and, for certificate keys, the canonical certificate directory ID. Do not
+  rename a v1 certificate directory to a different ID. Certificate PEM, vault
+  master/salt/canary files, IRC network credentials, logs, and browser E2E stores
+  keep their existing formats.
+
+  Valid legacy records remain readable as-is; reading them does not convert
+  them. They authenticate under the old key but cannot prove their original slot.
+  Check provenance against a trusted backup before saving legacy data if there
+  is any doubt. A feature save (including client autosave) or cert regeneration
+  writes v1; a successful preferences save also retires plaintext
+  `preferences.json`, if present. No automatic migration or downgrade is provided.
+
+  For the first rollout, take a consistent pre-upgrade data snapshot and keep
+  users and other write-capable clients off the new app until health checks
+  finish. Older app binaries cannot read v1; do not run mixed app versions
+  against the same writable data directory. The existing 0.5.8 rollback guard
+  does not cover this format transition. If any affected records were written,
+  prefer fixing forward. If reverting to an older binary is required, stop the
+  app, archive the current data separately, and restore the pre-upgrade snapshot
+  with the old binary before serving users. That restores compatibility but does
+  not carry post-snapshot writes back to the old binary. Restore cert pairs
+  together; never strip the envelope or re-label the ciphertext.
 - **Going back by hand: never below 0.5.8 once anyone has unlocked their vault on 0.5.8 or
   later.** From then on that user's saved channel keys and perform (on-connect) commands are
   stored encrypted (`enc:…`), and their end-to-end encryption keys in a new format (`e2e2.…`).

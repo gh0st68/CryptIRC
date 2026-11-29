@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroize;
 
-use crate::crypto::CryptoManager;
+use crate::crypto::{CryptoManager, VaultDomain};
 
 /// All information about a stored client certificate.
 #[derive(Debug, Clone)]
@@ -104,7 +104,8 @@ impl CertStore {
         // regenerations could interleave their writes. Now nothing is replaced unless both
         // files are fully written + fsynced as temp files; then key.enc is renamed into
         // place first and cert.pem right after, all under the per-dir lock.
-        let key_enc = self.crypto.encrypt(username, key_pem.as_bytes()).await;
+        let slot = Self::cert_slot(cert_id);
+        let key_enc = self.crypto.seal_vault_blob(username, VaultDomain::CertificateKey(&slot), key_pem.as_bytes());
         // Scrub the plaintext private-key PEM from memory once encrypted (audit #142).
         key_pem.zeroize();
         let key_enc = key_enc?;
@@ -180,6 +181,10 @@ impl CertStore {
         Ok((cert, key))
     }
 
+    pub(crate) fn open_key(&self, username: &str, cert_id: &str, encoded: &str) -> Result<Vec<u8>> {
+        self.crypto.open_vault_blob(username, VaultDomain::CertificateKey(&Self::cert_slot(cert_id)), encoded.trim())
+    }
+
     /// Load a native_tls::Identity (cert + decrypted private key) for TLS handshake.
     pub async fn load_identity(&self, username: &str, cert_id: &str) -> Result<native_tls::Identity> {
         if !self.crypto.is_unlocked(username).await {
@@ -188,7 +193,7 @@ impl CertStore {
         let (cert_bytes, key_enc) = self.read_pair(cert_id).await
             .map_err(|_| anyhow::anyhow!("Certificate not found"))?;
         let cert_pem = String::from_utf8(cert_bytes).map_err(|_| anyhow::anyhow!("Certificate not readable"))?;
-        let key_pem_bytes = self.crypto.decrypt(username, key_enc.trim()).await?;
+        let key_pem_bytes = self.open_key(username, cert_id, &key_enc)?;
         let mut key_pem = String::from_utf8(key_pem_bytes)?;
 
         // native-tls needs PKCS#12; we build it via openssl
@@ -245,6 +250,10 @@ impl CertStore {
     /// is empty (id was all-illegal), fall back to a fixed `_invalid` segment so we never
     /// return the bare base dir.
     pub(crate) fn cert_dir(&self, cert_id: &str) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("certs").join(Self::cert_slot(cert_id))
+    }
+
+    fn cert_slot(cert_id: &str) -> String {
         let mut safe: String = cert_id.chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(64)
@@ -252,7 +261,7 @@ impl CertStore {
         if safe.is_empty() {
             safe.push_str("_invalid");
         }
-        PathBuf::from(&self.data_dir).join("certs").join(safe)
+        safe
     }
 
     // (r4 F1-3: `cert_path_for` is gone — its one caller, the dial path, now reads the
@@ -516,6 +525,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn vault_domain_cert_write_records_version_and_loads_identity() {
+        let (cs, dir) = store("bound-format").await;
+        // The same canonical disk slot is addressed by both forms.
+        cs.generate("alice", &format!("{ID}."), "alice").await.unwrap();
+        let (_, stored) = cs.read_pair(ID).await.unwrap();
+        let identity_ok = cs.load_identity("alice", ID).await.is_ok();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(stored.starts_with("vault:v1:"), "certificate writes must use the versioned vault envelope");
+        assert!(identity_ok);
+    }
+
+    #[tokio::test]
+    async fn vault_domain_cert_legacy_key_stays_readable_and_unchanged() {
+        let (cs, dir) = store("legacy-format").await;
+        cs.generate("alice", ID, "alice").await.unwrap();
+        let (_, stored) = cs.read_pair(ID).await.unwrap();
+        let mut key = cs.open_key("alice", ID, &stored).unwrap();
+        let legacy = cs.crypto.encrypt("alice", &key).await.unwrap();
+        key.zeroize();
+        let path = cs.cert_dir(ID).join("key.enc");
+        tokio::fs::write(&path, &legacy).await.unwrap();
+        assert!(cs.load_identity("alice", ID).await.is_ok());
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), legacy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// r3 C1-10: a regenerate that cannot encrypt the new key (vault locked meanwhile)
     /// must leave the previous cert + key pair untouched. 0d3570d overwrote cert.pem
     /// first, so this left the NEW cert beside the OLD key.
@@ -645,7 +681,7 @@ mod tests {
     /// the identity the daemon will present (openssl refuses a key that isn't the cert's).
     async fn via_dial_path(c: &CertStore) -> Result<()> {
         let (cert_bytes, key_enc) = c.read_pair(ID).await?;
-        let key = c.crypto.decrypt("alice", key_enc.trim()).await?;
+        let key = c.open_key("alice", ID, &key_enc)?;
         let mut key_pem = String::from_utf8(key)?;
         let r = build_identity(&String::from_utf8_lossy(&cert_bytes), &key_pem).map(|_| ());
         key_pem.zeroize();
