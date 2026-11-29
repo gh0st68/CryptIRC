@@ -5593,8 +5593,8 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
   const localSharedKey=`_e2eCanon(${remoteTarget},${localConn})`;
   const peerSharedKey=`_e2eCanon(${q(owner)},${q(remoteNetwork)})`;
   await Promise.all([
-    browser.evaluate(`(async()=>{E2E.channelKeys[${localSharedKey}]=(await generateChannelKey()).key})()`),
-    peer.evaluate(`(async()=>{E2E.channelKeys[${peerSharedKey}]=(await generateChannelKey()).key})()`),
+    browser.evaluate(`(async()=>{const {key,keyB64}=await generateChannelKey();const raw=base64ToBytes(keyB64);try{await _e2eRecordPskKey(key,raw);}finally{raw.fill(0);}E2E.channelKeys[${localSharedKey}]=key})()`),
+    peer.evaluate(`(async()=>{const {key,keyB64}=await generateChannelKey();const raw=base64ToBytes(keyB64);try{await _e2eRecordPskKey(key,raw);}finally{raw.fill(0);}E2E.channelKeys[${peerSharedKey}]=key})()`),
   ]);
   try {
     const wrongKey='shared-key fixture with mismatched keys '+stamp;

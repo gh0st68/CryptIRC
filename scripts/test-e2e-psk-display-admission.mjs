@@ -16,6 +16,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 const e2eSource = await readFile(new URL('../static/e2e.js', import.meta.url), 'utf8');
 const appSource = await readFile(new URL('../static/app.js', import.meta.url), 'utf8');
 const runbook = await readFile(new URL('../docs/AUDIT-RUNBOOK.md', import.meta.url), 'utf8');
+const changes = await readFile(new URL('../docs/CHANGES.md', import.meta.url), 'utf8');
+const troubleshooting = await readFile(new URL('../docs/encryption-troubleshooting.md', import.meta.url), 'utf8');
 
 // ── Source extraction: the real top-level functions, by name ─────────────────
 function extract(source, name) {
@@ -33,9 +35,12 @@ function body(source, name) {
 const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTarget', '_resolveChanKeyName',
   '_isPskHistoryWire', 'pskHistoryRow', 'dmHistoryRow', '_decryptPskHistoryRow', '_decryptLogLines',
   'lockCachedDmHistory', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
-  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory'];
+  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory',
+  // Round 2: the real originating send helpers/callsites, local search and self-row reconcile.
+  '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
 for (const m of appSource.matchAll(/^(?:async )?function (_psk\w+)\(/gm)) appFunctions.push(m[1]);
-const appConsts = ['DM_HISTORY_LOCKED', 'DM_HISTORY_UNAVAILABLE', 'PSK_HISTORY_LOCKED', 'PSK_HISTORY_UNAVAILABLE'];
+const appConsts = ['DM_HISTORY_LOCKED', 'DM_HISTORY_UNAVAILABLE', 'PSK_HISTORY_LOCKED', 'PSK_HISTORY_UNAVAILABLE',
+  '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE'];
 for (const m of appSource.matchAll(/^const ((?:_psk|PSK_)\w+)\b/gm)) if (!appConsts.includes(m[1])) appConsts.push(m[1]);
 const subset = [
   ...appConsts.map(name => appSource.match(new RegExp(`^const ${name}\\b.*$`, 'm'))?.[0]).filter(Boolean),
@@ -47,7 +52,29 @@ var _STATUS_NICK_Q='\\u0000status-query';
 function getNick(){return 'bob';}
 function isActive(c,t){return !!window.__activeKey&&window.__activeKey===bk(c,t);}
 var conversationHistory=new Map();
-function renderChat(){window.__renders=(window.__renders||0)+1;}
+function renderChat(){
+  window.__renders=(window.__renders||0)+1;
+  // Round 2: paint the active buffer into #rows so DOM plaintext is observable.
+  const el=document.getElementById('rows'), k=window.__activeKey;
+  if(el&&k) el.textContent=(buffers[k]||[]).map(m=>m.text).join('\\n');
+}
+// Round 2 stubs for the real send helpers (no socket: payloads are only recorded).
+var _rateQueue=[];
+function _wsReady(){return true;}
+function rateLimitedSend(p){(window.__wire||(window.__wire=[])).push(p);}
+function addMessage(c,t,m){getBuf(c,t).push(m);if(isActive(c,t))renderChat();}
+function playChatEffect(){}
+function setActive(){}
+function _e2eBlockedWarn(){return false;}
+function _signalHeldDraftFor(){return false;}
+function _plainChatPieces(c,v,t,text){return [text];}
+function _rememberQueuedPlain(){}
+function _chatApprovalStillValid(){return true;}
+function renderSearchResults(c,t,q,hits){
+  let el=document.getElementById('search-results');
+  if(!el){el=document.createElement('div');el.id='search-results';document.body.appendChild(el);}
+  el.replaceChildren(...hits.map(m=>{const d=document.createElement('div');d.className='search-result';d.textContent=m.text;return d;}));
+}
 function renderSplitChat(){}
 function reactionEnabled(){return true;}
 async function hashChatReactionReference(wire){return 'ref:'+wire.length+':'+wire.slice(-16);}
@@ -211,6 +238,14 @@ const SETUP = `(async()=>{
     return {dr,row};
   };
   window.fetchLogs = async(lines)=>_decryptLogLines('#lab',lines,'lab');
+  // The real unlock restore, awaiting the reopen work it starts (no timer polling: the
+  // headless main tab is background-throttled). Returns the reopened conversation names.
+  window.restoreAll = async()=>{
+    const original = redecryptChannelHistory, pending = [], names = [];
+    window.redecryptChannelHistory = target=>{ names.push(target); const p = original(target); pending.push(p); return p; };
+    try { restoreCachedPskHistory(); await Promise.all(pending); } finally { window.redecryptChannelHistory = original; }
+    return names;
+  };
   window.logLine = (wire, from='alice', extra={})=>({id:Math.floor(Math.random()*1e9)+1,ts:Math.floor(Date.now()/1000),from,kind:'privmsg',text:wire,...extra});
   // prependLogs/appendSyncLines copy decrypted lines into new buffer rows; this mirrors
   // that copy (with the fixed carry helper when present).
@@ -796,4 +831,268 @@ test('follow-up F4: lock hides saved history-window rows and re-renders visible 
   assert.equal(r.dmKind, 'privmsg');
   assert.ok(r.renders >= 1, 'the visible conversation is re-rendered on lock');
   assert.doesNotMatch(r.search, /visible window/, 'visible decrypted search/history results are cleared on lock');
+});
+
+// ── Round 2 (independent review at febf79c, P2-1): rows without retained ciphertext ──
+test('round 2 source: originating send helpers retain wire + local proof; rerouted rows keep client-owned context; lock fails closed', () => {
+  const queue = body(appSource, '_queueChatSend');
+  assert.match(queue, /_pskAdoptLocalSend\(payload,msg\)/, 'every queued shared-key payload goes through the local-send helper');
+  const adopt = body(appSource, '_pskAdoptLocalSend');
+  assert.match(adopt, /e2ePskLocalProof\(/, 'only a locally minted send proof marks a local send');
+  assert.match(adopt, /e2ePskProofValid\(/, 'the proof is checked for this exact wire/slot/connection/account/key');
+  assert.doesNotMatch(adopt, /getNick|irc_recipient|\.own\b|\.self\b|\.from\b/, 'never own nick or row/server properties');
+  assert.match(body(e2eSource, 'e2ePskLocalProof'), /kind === 'local'/);
+  assert.match(body(appSource, '_queueChatParts'), /for\(const p of part\.payloads\) _queueChatSend\(p,m\);/, 'single-recipient encrypted parts reach the helper');
+  const multi = body(appSource, '_e2eSendToTargets');
+  assert.match(multi, /_queueChatSend\(p,rows\[0\]\)/, 'multi-recipient rows reach the helper');
+  assert.match(multi, /\.\.\.tails\.map\(t=>\(\{type:'send',conn_id:t\.cid\|\|conn_id,raw:t\.raw\}\)\)\],\[tg\],true\);/, 'each encrypted recipient gets its own row and payloads');
+  assert.match(body(appSource, '_pskReopenRow'), /_pskSendParts\.get\(/, 'split local sends reopen every piece with its own proof');
+  assert.doesNotMatch(body(appSource, '_pskLiveRowFields'), /sameTarget&&/, 'display routing never drops the wire');
+  const handler = appSource.slice(appSource.indexOf("case 'irc_message':"), appSource.indexOf("case 'e2e_identity_blob':"));
+  assert.match(handler, /const _pskRoute=\{cid:ev\.conn_id,target:_realTarget,label:_pskOverflowLabel\};/, 'the authenticated conversation is client-owned');
+  assert.equal([...handler.matchAll(/_pskAdoptLive\((?:zncMsg|liveMessage),_dr,_pskRoute\)/g)].length, 2);
+  assert.doesNotMatch(handler, /redecryptChannelHistory\(ev\.target\)/, 'a rerouted display target is never the crypto context');
+  assert.match(body(appSource, '_pskAdoptLive'), /_pskSetContext\(/);
+  assert.match(body(appSource, 'redecryptChannelHistory'), /_pskContext\(/, 'reopen uses the recorded conversation');
+  assert.match(body(appSource, 'restoreCachedPskHistory'), /_pskContext\(/);
+  assert.match(body(appSource, '_pskCarry'), /_pskRowContext/, 'a copy of the same wire keeps its recorded conversation');
+  assert.match(body(appSource, '_pskOpenArchive'), /_pskOpen\(ctx\?\.target\|\|target,row,ctx\?\.cid\|\|connId,/, 'a rerouted archive view uses the recorded conversation');
+  assert.match(body(appSource, 'setActive'), /_pskContext\(m\)\?\.target\|\|target/, 'a restored saved window reopens rerouted rows under their conversation');
+  const lock = body(appSource, 'lockCachedDmHistory');
+  assert.match(lock, /message\.encrypted===true/, 'encrypted rows without known ciphertext are masked on lock');
+  assert.match(lock, /ENCRYPTED_LOCKED_INCOMPLETE/);
+  assert.match(body(appSource, '_reconcileSelfRow'), /m\._pskHistoryWire/, 'shared-key rows correlate by exact wire only');
+});
+test('round 2 docs: refusal durability, refetch scope, older-format wording and no global-erase claim', () => {
+  assert.doesNotMatch(changes, /stay refused across lock, unlock and reload/, 'an in-memory refusal is not durable across reload');
+  assert.match(changes, /fresh durable admission/);
+  assert.match(changes, /survives lock, unlock and refetch of that retained row/);
+  assert.doesNotMatch(runbook, /lock, unlock, key load, reconnect and refetch never reopen it/, 'no blanket refetch claim');
+  assert.match(runbook, /retained row/);
+  assert.doesNotMatch(troubleshooting, /\*\*non-history\*\* envelope/);
+  assert.match(troubleshooting, /regardless of server history labels/);
+  for (const [name, text] of [['changes', changes], ['runbook', runbook], ['troubleshooting', troubleshooting]]) {
+    assert.doesNotMatch(text, /securely (?:erase|wipe)|wipes all|erases all/i, name);
+  }
+  assert.match(runbook, /cannot be reopened/, 'incomplete legacy rows are documented as not reopenable');
+});
+
+test('round 2 P2: single-recipient optimistic shared-key sends keep wire + local proof across lock/unlock (buffer, saved window, DOM, search)', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const key = bk('lab','#lab'), start = await receipts();
+    window.__activeKey = key; window.__wire = [];
+    const part = (...pieces)=>({encrypted:true,rows:[pieces.map(p=>p[0]).join(' ')],
+      payloads:pieces.map(p=>({type:'send',conn_id:'lab',raw:'PRIVMSG #lab :'+p[1]}))});
+    const one = await sealLocal('round two optimistic lambda');
+    const p1 = await sealLocal('round two split piece one'), p2 = await sealLocal('round two split piece two');
+    const sv = await sealLocal('round two saved mu');
+    _queueChatParts('lab','#lab',[part(['round two optimistic lambda',one])],'privmsg');
+    _queueChatParts('lab','#lab',[part(['round two split piece one',p1],['round two split piece two',p2])],'privmsg');
+    _queueChatParts('lab','#lab',[part(['round two saved mu',sv])],'privmsg');
+    const buf = getBuf('lab','#lab'), [single,split,saved] = buf;
+    const proofOk = (row,wire)=>{const m=_pskMeta(row);return !!m&&m.wire===wire&&!!m.proof&&e2ePskProofValid(m.proof,wire,'#lab','lab');};
+    const sent = {single:single._pskHistoryWire===one&&proofOk(single,one),split:split._pskHistoryWire===p1&&proofOk(split,p1),
+      saved:proofOk(saved,sv),payloads:window.__wire.length,singleText:single.text,splitText:split.text};
+    buf.splice(buf.indexOf(saved),1);
+    conversationHistory.set(key,{view:{bk:key},rows:[saved]});
+    renderChat();
+    const domBefore = document.getElementById('rows').textContent;
+    _searchLocal('lab','#lab','round two');
+    const searchBefore = document.getElementById('search-results').textContent;
+    lockDevice();
+    const locked = {single:single.text,split:split.text,saved:saved.text,dom:document.getElementById('rows').textContent,
+      states:[single._pskHistoryState,split._pskHistoryState,saved._pskHistoryState],refs:[single.reactionRef,split.reactionRef]};
+    _searchLocal('lab','#lab','round two');
+    locked.search = document.getElementById('search-results').textContent;
+    await unlockDevice();
+    const opened = {single:single.text,split:split.text,states:[single._pskHistoryState,split._pskHistoryState],
+      ref:!!single.reactionRef,dom:document.getElementById('rows').textContent};
+    // setActive restores the saved window into the buffer and reopens locked rows.
+    conversationHistory.delete(key); buf.push(saved); await redecryptChannelHistory('#lab');
+    opened.saved = saved.text;
+    _searchLocal('lab','#lab','round two');
+    opened.search = document.getElementById('search-results').textContent;
+    // A second cycle and the server's later copy of this device's own send: still no receipt.
+    lockDevice(); await unlockDevice();
+    const [logCopy] = await fetchLogs([logLine(one,'bob')]);
+    window.__activeKey = null;
+    return {sent,domBefore,searchBefore,locked,opened,again:single.text,logCopy:logCopy.text,receipts:(await receipts())-start};
+  })()`);
+  assert.equal(r.sent.single, true, 'the optimistic row retains its actual outgoing wire and local send proof');
+  assert.equal(r.sent.split, true, 'a split send retains its first wire and proof');
+  assert.equal(r.sent.saved, true);
+  assert.equal(r.sent.payloads, 4, 'queueing is unchanged: every piece is sent');
+  assert.equal(r.sent.singleText, 'round two optimistic lambda');
+  assert.match(r.domBefore, /round two optimistic lambda/);
+  assert.match(r.searchBefore, /round two optimistic lambda/);
+  for (const text of [r.locked.single, r.locked.split, r.locked.saved, r.locked.dom, r.locked.search]) {
+    assert.doesNotMatch(text, /round two (?:optimistic|split|saved)/, 'no own shared-key plaintext in buffers, saved windows, DOM or search after lock');
+  }
+  assert.deepEqual(r.locked.states, ['locked', 'locked', 'locked']);
+  assert.deepEqual(r.locked.refs, [null, null]);
+  assert.equal(r.opened.single, 'round two optimistic lambda', 'normal local echo is readable after unlock');
+  assert.equal(r.opened.split, 'round two split piece one round two split piece two', 'every piece of a split send reopens');
+  assert.deepEqual(r.opened.states, ['ready', 'ready']);
+  assert.equal(r.opened.ref, true);
+  assert.match(r.opened.dom, /round two optimistic lambda/);
+  assert.equal(r.opened.saved, 'round two saved mu');
+  assert.match(r.opened.search, /round two optimistic lambda/);
+  assert.equal(r.again, 'round two optimistic lambda');
+  assert.equal(r.logCopy, 'round two optimistic lambda');
+  assert.equal(r.receipts, 0, 'genuine local sends never consume a network receipt');
+});
+
+test('round 2 P2: multi-recipient shared-key sends keep a wire + proof per recipient row through the real send path', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    await installSlot('#lab2');
+    const start = await receipts(), state = window.e2eTargetState, encrypt = window.e2eEncryptOutgoing;
+    window.e2eTargetState = ()=>({mode:'psk'});
+    // The real channelEncrypt (local proof) and piece emitter, per recipient slot.
+    window.e2eEncryptOutgoing = (tg,text,cid,opts)=>_e2eEmitPieces(tg,[text],p=>channelEncrypt(tg,p,'bob',false,cid),cid,opts.verb,opts.defer,null);
+    let ok;
+    try { ok = await _e2eSendToTargets('lab','PRIVMSG','#lab,#lab2','round two multi nu',{approval:{view:null}}); }
+    finally { window.e2eTargetState = state; window.e2eEncryptOutgoing = encrypt; }
+    const a = getBuf('lab','#lab')[0], b = getBuf('lab','#lab2')[0];
+    const proofOk = (row,slot)=>{const m=_pskMeta(row);return !!row?._pskHistoryWire&&!!m?.proof&&e2ePskProofValid(m.proof,row._pskHistoryWire,slot,'lab');};
+    const sent = {ok,a:proofOk(a,'#lab'),b:proofOk(b,'#lab2'),distinct:!!a?._pskHistoryWire&&a._pskHistoryWire!==b?._pskHistoryWire};
+    window.__activeKey = bk('lab','#lab2'); renderChat();
+    lockDevice();
+    const locked = [a.text,b.text,document.getElementById('rows').textContent];
+    _searchLocal('lab','#lab2','multi nu');
+    locked.push(document.getElementById('search-results').textContent);
+    await unlockDevice(); await installSlot('#lab2'); await redecryptChannelHistory('#lab2');
+    const out = {sent,locked,a:a.text,b:b.text,dom:document.getElementById('rows').textContent,receipts:(await receipts())-start};
+    window.__activeKey = null;
+    return out;
+  })()`);
+  assert.deepEqual(r.sent, {ok: true, a: true, b: true, distinct: true});
+  for (const text of r.locked) assert.doesNotMatch(text, /round two multi nu/);
+  assert.equal(r.a, 'round two multi nu');
+  assert.equal(r.b, 'round two multi nu');
+  assert.match(r.dom, /round two multi nu/);
+  assert.equal(r.receipts, 0);
+});
+
+test('round 2 P2: rerouted incoming rows keep wire, proof/refusal and their authenticated conversation; deferred ones recover', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    await installSlot('alice');
+    const start = await receipts();
+    // The irc_message handler sequence for a row shown outside its conversation buffer
+    // (private NOTICE rerouted to the active channel/status, or the overflow window).
+    const routed = async(wire,display,label='',locked=false)=>{
+      const dr = await e2eDecryptIncoming('alice','alice',wire,{conn_id:'lab',live:true,kind:'Notice',recipient:'bob'});
+      const fields = _pskLiveRowFields(dr,wire,false,locked,'bob');
+      const row = {id:0,ts:Math.floor(Date.now()/1000),from:'alice',kind:'notice',encrypted:dr.encrypted,
+        text:label+(locked&&fields._pskHistoryWire?PSK_HISTORY_LOCKED:dr.plaintext),
+        reactionRef:dr.reactionReady&&!locked?await hashChatReactionReference(wire):null,...fields};
+      _pskAdoptLive(row,dr,{cid:'lab',target:'alice',label});
+      getBuf('lab',display).push(row);
+      return row;
+    };
+    const notice = await routed(await seal('rerouted notice pi','alice',0,{slot:'bob'}),'#lab');
+    const overflow = await routed(await seal('overflow rho','alice',0,{slot:'bob'}),'*overflow*','[alice] ');
+    const refused = await routed(await seal('rerouted stale sigma','alice',7200,{slot:'bob'}),'status');
+    const refusedText = refused.text, admitted = (await receipts())-start;
+    const before = {notice:notice.text,overflow:overflow.text,wires:[notice,overflow,refused].map(x=>!!x._pskHistoryWire)};
+    window.__activeKey = bk('lab','#lab'); renderChat();
+    const deferredWire = await seal('deferred overflow tau','alice',0,{slot:'bob'});
+    lockDevice();
+    const deferred = await routed(deferredWire,'*overflow*','[alice] ',true);
+    const locked = {notice:notice.text,overflow:overflow.text,refusedSame:refused.text===refusedText,refusedState:refused._pskHistoryState,
+      dom:document.getElementById('rows').textContent,deferred:deferred.text,deferredState:deferred._pskHistoryState,refs:[notice.reactionRef,overflow.reactionRef]};
+    _searchLocal('lab','#lab','rerouted notice');
+    locked.search = document.getElementById('search-results').textContent;
+    // Unlock reopens the channel '#lab': the rerouted DM row in that buffer is NOT
+    // opened under the display target's channel context.
+    await unlockDevice();
+    const afterChannel = {notice:notice.text,state:notice._pskHistoryState,receipts:(await receipts())-start};
+    await installSlot('alice');
+    const restored = await restoreAll();
+    const opened = {notice:notice.text,overflow:overflow.text,deferred:deferred.text,refused:refused.text===refusedText,refusedState:refused._pskHistoryState,
+      states:[notice._pskHistoryState,overflow._pskHistoryState,deferred._pskHistoryState],ref:!!notice.reactionRef,
+      dom:document.getElementById('rows').textContent,receipts:(await receipts())-start,restored};
+    window.__activeKey = null;
+    return {admitted,before,locked,afterChannel,opened};
+  })()`);
+  assert.equal(r.admitted, 2, 'rerouted first displays are durably admitted once each');
+  assert.equal(r.before.notice, 'rerouted notice pi');
+  assert.equal(r.before.overflow, '[alice] overflow rho');
+  assert.deepEqual(r.before.wires, [true, true, true], 'rerouted rows keep their wire');
+  for (const text of [r.locked.notice, r.locked.overflow, r.locked.dom, r.locked.search, r.locked.deferred]) {
+    assert.doesNotMatch(text, /rerouted notice pi|overflow rho|deferred overflow tau/, 'no rerouted plaintext after lock');
+  }
+  assert.match(r.locked.overflow, /^\[alice\] /, 'the overflow row keeps its client-owned sender label');
+  assert.equal(r.locked.refusedSame, true, 'a refused rerouted row stays refused');
+  assert.equal(r.locked.refusedState, 'old');
+  assert.equal(r.locked.deferredState, 'locked');
+  assert.deepEqual(r.locked.refs, [null, null]);
+  assert.doesNotMatch(r.afterChannel.notice, /rerouted notice pi/, 'the display target is never the crypto context');
+  assert.equal(r.afterChannel.receipts, 2);
+  assert.equal(r.opened.notice, 'rerouted notice pi', 'an admitted rerouted row reopens with its proof');
+  assert.equal(r.opened.overflow, '[alice] overflow rho');
+  assert.equal(r.opened.deferred, '[alice] deferred overflow tau', 'a genuinely deferred rerouted row recovers');
+  assert.deepEqual(r.opened.states, ['ready', 'ready', 'ready']);
+  assert.equal(r.opened.ref, true);
+  assert.equal(r.opened.refused, true, 'refusal unchanged across lock/unlock');
+  assert.equal(r.opened.refusedState, 'old');
+  assert.match(r.opened.dom, /rerouted notice pi/);
+  assert.equal(r.opened.receipts, 3, 'only the deferred first display took a new receipt');
+  assert.ok(r.opened.restored.includes('alice'), 'unlock restore reopens the recorded conversation');
+});
+
+test('round 2 P2: encrypted rows without known ciphertext are masked on lock (fail closed) and not reopened', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const key = bk('lab','#lab'), start = await receipts();
+    const legacy = {id:5,ts:1,from:'alice',kind:'action',text:'legacy cached upsilon',encrypted:true,reactionRef:'ref'};
+    const plain = {id:6,ts:2,from:'alice',kind:'privmsg',text:'plain phi stays'};
+    const savedLegacy = {id:7,ts:3,from:'alice',kind:'privmsg',text:'saved legacy chi',encrypted:true};
+    const status = {id:8,ts:4,from:'alice',kind:'notice',text:'status legacy psi',encrypted:true};
+    getBuf('lab','#lab').push(legacy,plain); getBuf('lab','status').push(status);
+    conversationHistory.set(key,{view:{bk:key},rows:[savedLegacy]});
+    window.__activeKey = key; renderChat();
+    lockDevice();
+    _searchLocal('lab','#lab','legacy');
+    const locked = {texts:[legacy.text,savedLegacy.text,status.text,document.getElementById('rows').textContent,
+      document.getElementById('search-results').textContent],kind:legacy.kind,ref:legacy.reactionRef,plain:plain.text};
+    await unlockDevice(); await restoreAll();
+    const after = [legacy.text,savedLegacy.text,status.text];
+    window.__activeKey = null;
+    return {locked,after,receipts:(await receipts())-start};
+  })()`);
+  for (const text of r.locked.texts) assert.doesNotMatch(text, /legacy cached upsilon|saved legacy chi|status legacy psi/);
+  assert.equal(r.locked.kind, 'privmsg');
+  assert.equal(r.locked.ref, null);
+  assert.equal(r.locked.plain, 'plain phi stays', 'unencrypted rows are unaffected');
+  for (const text of r.after) assert.doesNotMatch(text, /legacy cached upsilon|saved legacy chi|status legacy psi/, 'incomplete rows cannot reopen');
+  assert.equal(r.receipts, 0);
+});
+
+test('round 2 fixture: a shared-key CryptoKey without its derived key ID mints no local proof; the integration fixture registers its synthetic keys', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const bare = await generateChannelKey();
+    E2E.channelKeys['#bare'] = bare.key;                    // the old fixture shape: no _e2eRecordPskKey
+    const bareWire = await channelEncrypt('#bare','bare fixture omega','bob',false,'lab');
+    const registered = await generateChannelKey();
+    const raw = base64ToBytes(registered.keyB64);
+    try { await _e2eRecordPskKey(registered.key,raw); } finally { raw.fill(0); }
+    E2E.channelKeys['#reg'] = registered.key;
+    const regWire = await channelEncrypt('#reg','registered fixture omega','bob',false,'lab');
+    const proof = e2ePskKnownProof(regWire);
+    return {bareProof:e2ePskKnownProof(bareWire)===null,regProof:!!proof&&e2ePskProofValid(proof,regWire,'#reg','lab'),
+      zeroed:raw.every(b=>b===0)};
+  })()`);
+  assert.equal(r.bareProof, true, 'production does not accept a missing key ID: no local proof is minted');
+  assert.equal(r.regProof, true, 'a key registered with its real derived ID gets a valid local send proof');
+  assert.equal(r.zeroed, true);
+  const checks = await readFile(new URL('./e2e-chat-checks.mjs', import.meta.url), 'utf8');
+  const site = checks.slice(checks.indexOf('const peerSharedKey='), checks.indexOf("const wrongKey='shared-key fixture with mismatched keys "));
+  assert.equal([...site.matchAll(/const \{key,keyB64\}=await generateChannelKey\(\);const raw=base64ToBytes\(keyB64\);try\{await _e2eRecordPskKey\(key,raw\);\}finally\{raw\.fill\(0\);\}/g)].length, 2,
+    'both mismatched synthetic keys are registered with their derived ID before installation');
+  assert.doesNotMatch(site, /\(await generateChannelKey\(\)\)\.key/, 'no unregistered key is installed');
+  assert.match(checks, /check\('shared-key history uses the recorded IRC recipient after our nick changes',\n\s+archivedShared\.irc_recipient===owner&&/, 'the recorded-recipient assertion is unchanged');
 });

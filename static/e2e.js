@@ -4862,6 +4862,11 @@ function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser(
 }
 // A proof previously minted in this page for this exact ciphertext (local send or admission).
 function e2ePskKnownProof(wire) { return _e2ePskKnown.get(wire) || null; }
+// Only this page's channelEncrypt output: the proof minted for a genuine local send.
+function e2ePskLocalProof(wire) {
+  const token = _e2ePskKnown.get(wire);
+  return token && _e2ePskProofs.get(token)?.kind === 'local' ? token : null;
+}
 function e2ePskProofValid(token, wire, slot, cid) {
   const binding = token ? _e2ePskProofs.get(token) : null;
   const key = E2E.channelKeys[slot];
