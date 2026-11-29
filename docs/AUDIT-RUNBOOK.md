@@ -2,6 +2,14 @@
 
 Run the local checks, exercise the candidate on the Arch IRC testnet, and then have Claude Code repeat the testnet run and review the changes. Record the commit or worktree diff, the web and core binary hashes, the enabled test groups, and each result.
 
+## Web startup admission (v0.5.31)
+
+The web binary handles `--version`/`-V`, `--help`/`-h`, and rejects unsupported or extra arguments before reading application configuration or initializing state. Server startup reserves and retains its HTTP listener before creating storage, then holds an exclusive nonblocking `flock` on the data-directory inode for its lifetime. Existing directories are neither chmod'ed nor migrated before that lock succeeds. Only a missing directory's private bootstrap creation precedes its lock; no lock file is created. Unsupported lock/filesystem/permission errors fail closed. The lock is separate from the admin-record lock; trusted symlink aliases resolve to the same directory inode. Renaming/replacing a live store or retargeting its alias is not supported.
+
+An early listener protects a **fixed starting binary** from a same-port incumbent. The directory lock excludes cooperating new web binaries sharing that store, including different ports; older binaries never acquire it. Starting a legacy binary can still mutate state before its bind failure. Different stores sharing an explicitly configured IPC socket are also not excluded. Do not run any web/core binary against production configuration for metadata probing. The core's own startup/socket ownership is unchanged and outside this web-only fix. Early reservation may queue connections during initialization; readiness remains an HTTP check, not merely an open port.
+
+Run `python scripts/test-startup-admission.py /disposable/build/cryptirc /disposable/build/irc_core` with `TMPDIR` pointing at a private scratch directory and inside an isolated network namespace. The harness creates synthetic stores/sockets/ports, compares bytes, modes, mtimes and ctimes on refusals, checks zero IPC accepts, and checks one original real-core IPC stream survives metadata/same-port refusals without reconnecting. It also tests real primary/secondary exclusion and SIGTERM/restart lock release. It must not receive live data/configuration. Pair this with the full browser, vault and archived-web/retained-core upgrade gates; passing startup tests is not publication/deployment approval.
+
 ## Review the changes locally
 
 - Trace each reported issue through the real entry point and find where the behavior differs from what users expect. Review browser controls, WebSocket messages, server handlers, and the core separately when the change crosses those boundaries.

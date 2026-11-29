@@ -7,6 +7,7 @@
 - Add a dual-reader vault storage bridge: preserve legacy writes by default and require explicit opt-in to typed v1 writes. Keep typed records typed across bridge rollback.
 - Restrict authenticated IRC dials and reconnects to vetted public addresses. Adoption requires the separately authorized IRC core update; web-only upgrades retain the existing core behavior.
 - Improve legacy encrypted-chat compatibility, private theme-color resolution, and regression coverage.
+- Refuse duplicate web startup before migrations, cache cleanup or IRC-core attachment: metadata/help commands are storage-free, the HTTP listener is reserved early, and a lifetime data-directory lock excludes cooperating same-store processes even on different ports. Older binaries do not take this lock; this does not make legacy binary probes safe or change the IRC core.
 
 ## v0.5.30 (November 2026)
 

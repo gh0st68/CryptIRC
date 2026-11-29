@@ -1432,11 +1432,25 @@ fn log_filter(env: Option<&str>) -> tracing_subscriber::EnvFilter {
         .fold(filter, |filter, directive| filter.add_directive(directive))
 }
 
+mod startup;
 #[tokio::main]
 async fn main() -> Result<()> {
+    match startup::metadata(std::env::args_os().skip(1)) {
+        Ok(Some(text)) => { println!("{text}"); return Ok(()); }
+        Ok(None) => {}
+        Err(message) => { eprintln!("{message}"); std::process::exit(2); }
+    }
     tracing_subscriber::fmt().with_env_filter(log_filter(None)).init();
     let vault_write_format = VaultWriteFormat::from_env()?;
+    // Reserve the endpoint before touching storage or attaching to irc-core.
+    // Keep this listener (do not probe and rebind: that reintroduces a race).
+    let port: u16 = std::env::var("CRYPTIRC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9001);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let data_dir   = std::env::var("CRYPTIRC_DATA").unwrap_or_else(|_| "./data".into());
+    // The guard lives until serve returns. A different-port process sharing the
+    // same store must also be refused before migrations, hardening or IPC.
+    let _store_guard = startup::StoreGuard::acquire(std::path::Path::new(&data_dir))?;
     let upload_dir = format!("{}/uploads", data_dir);
     // trim a trailing slash so every `{base_url}/paste/…`, `{base_url}/s/…` and
     // email link concatenation can't produce a double slash (`https://host//paste/…`)
@@ -1905,12 +1919,10 @@ async fn main() -> Result<()> {
             .with_state(state)
     };
 
-    let port: u16 = std::env::var("CRYPTIRC_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9001);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     info!("CryptIRC v{} listening on http://{}", env!("CARGO_PKG_VERSION"), addr);
     // ConnectInfo gives client_ip_mw the real TCP peer, so forwarding headers are only
     // believed when they come from a trusted proxy (#12).
-    axum::serve(tokio::net::TcpListener::bind(addr).await?, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
