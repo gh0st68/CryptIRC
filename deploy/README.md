@@ -169,6 +169,23 @@ CryptIRC itself (the frequent case) no longer causes a visible part/rejoin on
 any channel. Both processes run as the same unprivileged `cryptirc` user —
 this is a lifecycle split, not a privilege boundary.
 
+IRC networks saved in user accounts (including admin accounts and MCP) can
+only dial public IPs. Each dial and reconnect resolves the server once and
+only tries permitted addresses; nonpublic answers are skipped, and a hostname
+with no public answer will not connect. Saved settings are not rewritten.
+Private/LAN, tailnet private addresses, split DNS with only internal answers,
+and IPv6 translation/transition destinations are not supported for these
+account networks. There is no account setting or global switch that removes
+this restriction. The separate Guest Chat connection explicitly configured
+by the operator via `CRYPTIRC_GUEST_IRC_ADDR` and its existing TLS settings is
+unchanged, as is the fixed public Guest Chat preset.
+
+On an upgrade, the new policy applies to fresh connections, not sockets held
+open by the old `irc-core` process. Restarting `irc-core` when adopting the
+policy closes existing account connections; restarting only the web process
+does not. The IP check is not a substitute for operator-controlled egress
+filtering where otherwise public IP ranges are routed to internal services.
+
 ---
 
 ## Useful commands

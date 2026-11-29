@@ -28,6 +28,7 @@ use crate::ircproto::{
 use anyhow::Result;
 use rand::Rng;
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
@@ -915,6 +916,39 @@ pub async fn run_connection<F>(
     }
 }
 
+// Only the authenticated account-network dialer uses this policy. The separate
+// Guest Chat connector has its own operator-only destination configuration.
+fn public_irc_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !ip.is_loopback() && !ip.is_private() && !ip.is_link_local() && !ip.is_documentation()
+        && a != 0 && a < 224 // excludes multicast and reserved space (including broadcast)
+        && !(a == 100 && (64..=127).contains(&b)) // shared/CGNAT
+        && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99))) // protocol assignments / deprecated 6to4 relay
+        && !(a == 198 && matches!(b, 18 | 19)) // benchmarking
+}
+
+fn public_irc_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    addrs.into_iter().filter(|addr| {
+        addr.port() != 0 && match addr {
+            SocketAddr::V4(v4) => public_irc_ipv4(*v4.ip()),
+            SocketAddr::V6(v6) if v6.scope_id() == 0 => {
+                let ip = v6.ip();
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    return public_irc_ipv4(v4);
+                }
+                // Limit native IPv6 to global unicast; exclude special-use assignments,
+                // documentation, and 6to4. Translation prefixes are not public IRC endpoints.
+                let [a, b, ..] = ip.segments();
+                (a & 0xe000) == 0x2000
+                    && !(a == 0x2001 && (b < 0x0200 || b == 0x0db8))
+                    && a != 0x2002
+                    && !(a == 0x3fff && b < 0x1000)
+            }
+            SocketAddr::V6(_) => false,
+        }
+    }).collect()
+}
+
 /// One connection attempt: dial, TLS (with or without client cert), then run
 /// the registration + read loop. Mirrors `irc::do_connect()`.
 async fn do_connect<F>(
@@ -933,13 +967,21 @@ async fn do_connect<F>(
 where
     F: Fn(IpcMessage) + Send + Sync + Clone + 'static,
 {
-    let addr = format!("{}:{}", params.server, params.port);
-    // TCP connect, bounded + nodelay + keepalive. Connected ONCE per path (the old
-    // code dialed upfront then dropped-and-redialed for the client-cert path, which
-    // re-resolved DNS and could land on a different, dead round-robin address).
+    // Keep the configured hostname for TLS rather than substituting the selected IP.
+    // Brackets are socket-literal delimiters, not part of an IPv6 TLS identity.
+    let host = params.server.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+        .unwrap_or(params.server.as_str());
     let dial_tcp = || async {
-        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
-            .map_err(|_| anyhow::anyhow!("TCP connect timed out"))??;
+        let tcp = timeout(CONNECT_TIMEOUT, async {
+            anyhow::ensure!(params.port != 0, "IRC destination port must not be zero");
+            let answers = tokio::net::lookup_host((host, params.port)).await?;
+            let public = public_irc_candidates(answers);
+            anyhow::ensure!(!public.is_empty(), "IRC destination has no permitted public address");
+            // Dial only vetted numeric candidates. Never pass the hostname back to connect:
+            // that would resolve it again after validation. Reconnects repeat this check.
+            Ok::<_, anyhow::Error>(TcpStream::connect(public.as_slice()).await?)
+        }).await.map_err(|_| anyhow::anyhow!("TCP connect timed out"))??;
         tcp.set_nodelay(true)?;
         enable_keepalive(&tcp);
         Ok::<TcpStream, anyhow::Error>(tcp)
@@ -965,7 +1007,7 @@ where
             unsafe { openssl_sys::SSL_CTX_set_post_handshake_auth(ssl_builder.as_ptr() as *mut _, 1); }
             let connector = ssl_builder.build();
             let tcp = dial_tcp().await?;
-            let ssl = connector.configure()?.into_ssl(&params.server)?;
+            let ssl = connector.configure()?.into_ssl(host)?;
             let mut stream = tokio_openssl::SslStream::new(ssl, tcp)?;
             timeout(CONNECT_TIMEOUT, std::pin::Pin::new(&mut stream).connect()).await
                 .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
@@ -982,7 +1024,7 @@ where
             }
             let tcp = dial_tcp().await?;
             let tls = timeout(CONNECT_TIMEOUT, tokio_native_tls::TlsConnector::from(builder.build()?)
-                .connect(&params.server, tcp)).await
+                .connect(host, tcp)).await
                 .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
             run_loop(conn_id, params, emit, tls, cmd_rx, stopped, registered_out, persistent_channels, learned_keys, user_parted, casemapping, web_version).await
         }
@@ -1959,6 +2001,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_irc_candidates_keep_resolver_order_and_port() {
+        let v4 = "11.22.33.44:6697".parse().unwrap();
+        let v6 = "[2600:1234::42]:6697".parse().unwrap();
+        let mapped = "[::ffff:11.22.33.45]:6697".parse().unwrap();
+        assert_eq!(public_irc_candidates([v6, v4, mapped]), [v6, v4, mapped]);
+    }
+
+    #[test]
+    fn public_irc_candidates_supply_only_public_unscoped_sockets() {
+        // In-memory answers for a dual-stack resolver; no lookup or connection.
+        let answers = [
+            "192.0.2.1:6697", "[fd00::1]:6697", "[::ffff:192.0.2.1]:6697",
+            "[2600:1234::42%2]:6697", "11.22.33.44:0", "[2600:1234::42]:6697",
+        ].map(|s| s.parse().unwrap());
+        assert_eq!(public_irc_candidates(answers), [answers[5]]);
+        assert!(public_irc_candidates([]).is_empty());
+    }
 
     fn worst_registration_facts() -> crate::ipc::RegistrationFacts {
         let mut facts = crate::ipc::RegistrationFacts::default();
