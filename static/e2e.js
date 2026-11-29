@@ -1280,6 +1280,12 @@ async function _e2eKeyringCheck(blob, key, user) {
     return await _e2eMasterMatchesCheck(o.c, key, user, o.v);
   } catch (_) { return false; }
 }
+async function _e2eMatchesV2Master(previous, cached, user) {
+  // Compare non-extractable keys, including old wrappers without a key check.
+  const enc = new TextEncoder();
+  const check = await _e2eGcmEnc(previous, enc.encode('CryptIRC-E2E-KEYCHECK-v2'), enc.encode(user));
+  return _e2eMasterMatchesCheck(bytesToBase64(check), cached, user, 2);
+}
 async function _e2eKeyringPin(blob) {
   const o = _e2eKringParse(blob);
   if (o.v !== 3) throw new Error('expected v3 keyring');
@@ -1362,7 +1368,11 @@ async function _e2eIdbOp(mode, fn, timeoutMs, options) {
 async function _e2eIdbGetKey(user, strict = false, includeUnconsented = false) {
   try {
     const rec = await _e2eIdbOp('readonly', s => s.get('m:' + user), E2E_DEVICE_KEY_TIMEOUT_MS);
-    if (rec && !(rec.v === 3 && rec.k) && strict) throw new Error('invalid device key record');
+    // The V2 client stored its key as v:1. Only continuity reads may see it;
+    // it is neither a V3 master nor remembered-device consent.
+    const legacy = rec?.v === 1 && rec.k && rec.optIn === undefined;
+    if (rec && !(rec.v === 3 && rec.k) && !legacy && strict) throw new Error('invalid device key record');
+    if (legacy) return includeUnconsented ? rec : null;
     return rec?.v === 3 && rec.k && (includeUnconsented || rec.optIn === true) ? rec : null;
   } catch (err) { if (strict) throw err; return null; }
 }
@@ -1438,7 +1448,7 @@ async function _e2eSaveKeyringPin(user, expected, next, checkpoint = null) {
         const old = req.result;
         if ((old?.digest !== expected?.digest && old?.digest !== next.digest) ||
             (checkpoint && !_e2eStateFollows(old?.checkpoint, checkpoint))) s.transaction.abort();
-        else s.put({ ...next, legacy: next.previous || old?.legacy === true || old?.previous === true,
+        else s.put({ ...next, legacy: next.previous || next.legacy === true || old?.legacy === true || old?.previous === true,
           checkpoint: checkpoint || old?.checkpoint }, slot);
       };
       return req;
@@ -1958,8 +1968,10 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
   }
   if (_e2eBootStale(gen)) return null;
   const isV3 = kr.blob?.startsWith(E2E_KEYRING_PREFIX);
+  const isV2 = kr.blob?.startsWith(E2E_V2_KEYRING);
+  const legacyCache = cached?.v === 1 ? cached : null;
   const dev = _e2eDev();
-  if (!isV3 && (pin || cached || E2E.e2eEncKey || dev.st?.startsWith(E2E_BLOB_PREFIX) ||
+  if (!isV3 && (pin || (cached && (!isV2 || !legacyCache)) || E2E.e2eEncKey || dev.st?.startsWith(E2E_BLOB_PREFIX) ||
       (!kr.blob && (dev.st || dev.seq || (kr.migrated && (kr.has_identity || kr.peers?.length || kr.channels?.length)))))) {
     _e2eContinuityLock('The account has a newer encryption keyring than the server returned. Restore access to the existing keyring before retrying.');
     return null;
@@ -1972,7 +1984,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     return null;
   }
   // A cache from the previous release is itself evidence of the accepted v3 master.
-  const existingKey = E2E.e2eEncKey || cached?.k;
+  const existingKey = E2E.e2eEncKey || (cached?.v === 3 ? cached.k : null);
   if (isV3 && existingKey && !await _e2eKeyringFollows(pin, next, existingKey, user)) {
     if (!_e2eBootStale(gen)) _e2eContinuityLock('The returned keyring does not open with this browser’s encryption key.');
     return null;
@@ -2007,7 +2019,14 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('The recovery code opened a keyring that does not match this browser’s trusted keyring.');
         return null;
       }
-      return { keys, pin, next, localPrevious: next.previous ? null : available?.previous || cached?.previous };
+      if (legacyCache && !pin && next.previous && !await _e2eMatchesV2Master(keys.previous, legacyCache.k, user)) {
+        if (!_e2eBootStale(gen)) _e2eContinuityLock('The recovery keyring does not carry this browser’s previous encryption key.');
+        return null;
+      }
+      if (legacyCache) next.legacy = true;
+      return { keys, pin, next,
+        localPrevious: next.previous ? null : available?.previous || cached?.previous || legacyCache?.k,
+        bridgeLegacy: !!(legacyCache && !pin && !next.previous) };
     } catch (_) {
       const message = 'That recovery code did not unlock your encrypted chats. Try again.';
       _e2eSys(_e2eStatusTarget(), '🔐 ' + message);
@@ -2036,6 +2055,7 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
   // The server compares the expected keyring atomically. A tab waiting for its
   // user to save a recovery code must not block another tab's setup prompt.
   let previous = null;
+  let previousKey = null;
   let raw = null;
   try {
     if (upgrade) {
@@ -2052,10 +2072,16 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     if (upgrade) {
       // Verify readable v2 settings before writing even a transitional keyring.
       const read = await _e2eRequestSession('__state__');
-      const local = _e2eDev().st;
-      const key = await _e2eImportAesKey(previous);
-      if (typeof read?.blob !== 'string' || (read.blob && !await _e2eDecodeState(read.blob, key, 2)) ||
-          (local && !await _e2eDecodeState(local, key, 2))) {
+      const { st: local, seq } = _e2eDev();
+      previousKey = await _e2eImportAesKey(previous);
+      const srv = read?.blob ? await _e2eDecodeState(read.blob, previousKey, 2) : null;
+      const loc = local ? await _e2eDecodeState(local, previousKey, 2) : null;
+      const check = _e2eKringParse(kr.blob).c;
+      if ((check !== undefined && !await _e2eKeyringCheck(kr.blob, previousKey, user)) ||
+          (legacyCache && !await _e2eMatchesV2Master(previousKey, legacyCache.k, user)) ||
+          typeof read?.blob !== 'string' || (read.blob && !srv) || (local && !loc) ||
+          Math.max(srv?.seq || 0, loc?.seq || 0) < seq ||
+          ((kr.has_identity || kr.peers?.length || kr.channels?.length || srv || loc) && !srv?.idfp && !loc?.idfp)) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('Your legacy encryption settings could not be authenticated.');
         return null;
       }
@@ -2083,7 +2109,10 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
     // Serialize creation/upgrade against another tab pinning a v3 keyring.
     const result = await _e2eXLock('keyring-setup', async () => {
       try {
-        if (await _e2eReadKeyringPin(user) || await _e2eIdbGetKey(user, true, true) || _e2eBootStale(gen)) return null;
+        if (await _e2eReadKeyringPin(user)) return null;
+        const current = await _e2eIdbGetKey(user, true, true);
+        if ((current && (!upgrade || current.v !== 1 || !await _e2eMatchesV2Master(previousKey, current.k, user))) ||
+            _e2eBootStale(gen)) return null;
       } catch (_) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not read the browser’s continuity record before setup.');
         return null;
@@ -2182,7 +2211,7 @@ async function _e2eBoot(vaultPass, interactive = false) {
     E2E._finalKeyring = opened.keys.finalized;
     E2E._pepper = null;
     if (!await _e2eLoadState(gen, opened.pin?.checkpoint,
-        kr.has_identity && kr.migrated && !opened.keys.previous, opened.localPrevious)) {
+        kr.has_identity && kr.migrated && !opened.keys.previous, opened.localPrevious, opened.bridgeLegacy)) {
       if (!_e2eBootStale(gen)) _e2eContinuityLock('Your saved encryption settings could not be authenticated. Retry with the existing keyring and matching settings backup.');
       return;
     }
@@ -2215,7 +2244,7 @@ async function _e2eBoot(vaultPass, interactive = false) {
         } else if (r && !r.ok) console.warn('[E2E] keyring changed during migration — not marking migrated');
       }
     }
-    if ((opened.next.previous || opened.pin?.legacy) && E2E._v2NoticeUser !== user) {
+    if ((opened.next.previous || opened.next.legacy || opened.pin?.legacy) && E2E._v2NoticeUser !== user) {
       E2E._v2NoticeUser = user;
       _e2eSys(_e2eStatusTarget(), '⚠️ This device has seen legacy encryption for this account. The old server could access the legacy identity keys; rewrapping preserves them but does not undo that exposure. Review identity reset and contact verification separately.');
     }
@@ -2234,7 +2263,9 @@ async function _e2eBoot(vaultPass, interactive = false) {
       }
     }
     if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
-    if (finalPin && kr.migrated) {
+    await _e2eLoadIdentity(kr, gen);
+    if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
+    if (finalPin && kr.migrated && E2E.identityReady) {
       if (!await _e2eRetireUnconsentedKey(user, finalPin, gen)) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('Could not confirm removal of an older saved encryption key. Unlock again to retry.');
         return;
@@ -2242,8 +2273,6 @@ async function _e2eBoot(vaultPass, interactive = false) {
       if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
       E2E._rememberPin = finalPin;
     }
-    await _e2eLoadIdentity(kr, gen);
-    if (_e2eBootStale(gen)) { _e2eWipeMemory(); return; }
     _e2eWs({ type: 'e2e_list_channel_keys' });
     _e2eWs({ type: 'e2e_load_session', partner: '__spk__' });
     await _e2eRestoreSessions(gen);
@@ -2558,7 +2587,7 @@ function _e2eMergeLoadedState(srv, loc) {
   if (srv) _e2eMergeStateInto(st, srv);
   return st;
 }
-async function _e2eLoadState(gen, checkpoint, requireIdentity = false, localPrevious = null) {
+async function _e2eLoadState(gen, checkpoint, requireIdentity = false, localPrevious = null, bridgeLegacy = false) {
   const read = await _e2eRequestSession('__state__');
   const srvBlob = read?.blob;
   if (typeof srvBlob !== 'string' || _e2eBootStale(gen)) return false;
@@ -2569,6 +2598,10 @@ async function _e2eLoadState(gen, checkpoint, requireIdentity = false, localPrev
     const loc = localBlob ? localPrevious && localBlob.startsWith(E2E_V2_BLOB)
       ? await _e2eDecodeState(localBlob, localPrevious, 2) : await _e2eDecodeState(localBlob) : null;
     if (_e2eBootStale(gen) || (localBlob && !loc) || Math.max(srv?.seq || 0, loc?.seq || 0) < dev.seq) return false;
+    // If another browser already dropped V2 from its recovery envelope,
+    // join the two authenticated histories through the known local identity.
+    if (bridgeLegacy && (!loc?.idfp || srv?.idfp !== loc.idfp ||
+        (srv.idfpGeneration || 0) !== (loc.idfpGeneration || 0))) return false;
     const st = _e2eMergeLoadedState(srv, loc);
     if (((requireIdentity || checkpoint) && !st.idfp) || !_e2eStateFollows(checkpoint, _e2eStateCheckpoint(st))) return false;
     if (srv || loc) {

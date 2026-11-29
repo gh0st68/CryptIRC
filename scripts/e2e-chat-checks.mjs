@@ -40,7 +40,7 @@ async function reopen(browser, waitFor, ready, description) {
     document.readyState==='complete' && (${ready})`).catch(()=>false), description);
 }
 
-export async function setUpRecovery(browser, waitFor, check) {
+export async function setUpRecovery(browser, waitFor, check, {remember = true} = {}) {
   try { await waitPrompt(browser, waitFor, setupText); }
   catch(error){
     const state=await browser.evaluate(`({phase:E2E._bootPhase,vault:E2E._vaultUp,socket:_wsReady(),
@@ -60,7 +60,7 @@ export async function setUpRecovery(browser, waitFor, check) {
     !browser.frames.some(frame => frame.includes(code)));
   // The existing integration scenarios that reopen an enrolled browser exercise
   // remembered-device behavior. The fresh-device scenario checks the new default.
-  check('fixture explicitly remembers encryption', await browser.evaluate('e2eSetRememberDevice(true)'));
+  if (remember) check('fixture explicitly remembers encryption', await browser.evaluate('e2eSetRememberDevice(true)'));
   return code;
 }
 
@@ -214,11 +214,20 @@ export async function seedLegacyE2e({browser, waitFor, check, tmp, user, passwor
   return {identity, channelKey};
 }
 
-export async function checkLegacyMigration({browser, waitFor, check, tmp, user, password, vault, channel, legacy}) {
-  await login(browser, user, password, waitFor);
+export async function checkLegacyMigration({browser, waitFor, check, tmp, user, password, vault, channel, legacy, cached = false}) {
+  if (!await browser.evaluate('!!sessionToken && _wsReady()')) await login(browser, user, password, waitFor);
   await unlockVault(browser, vault);
   await waitFor(() => browser.evaluate('!document.getElementById("e2e-setup-offer").hidden'), 'legacy recovery offer');
   check('legacy recovery setup is offered without a passphrase popup', !await browser.evaluate(promptOpen));
+  if (cached) check('old IndexedDB key remains continuity evidence but does not auto-unlock', await browser.evaluate(`(async()=>{
+    const key = await _e2eIdbGetKey(_e2eUser(),true,true);
+    return key?.v===1 && !(await _e2eIdbGetKey(_e2eUser(),true)) && !E2E.keyReady;
+  })()`));
+  const previousState = cached ? await browser.evaluate(`(async()=>{
+    const key = await _e2eIdbGetKey(_e2eUser(),true,true);
+    const s = await _e2eDecodeState(_e2eDev().st,key.k,2);
+    return s && {idfp:s.idfp,seq:s.seq,trust:s.trust};
+  })()`) : null;
   await browser.evaluate("document.querySelector('[data-cryptirc-click=ignoreEncryptionSetup]').click()");
   check('ignoring the offer hides it', await browser.evaluate('document.getElementById("e2e-setup-offer").hidden'));
   await browser.evaluate(openEncryptionSettings);
@@ -228,7 +237,24 @@ export async function checkLegacyMigration({browser, waitFor, check, tmp, user, 
   await browser.evaluate(openEncryptionSettings);
   await waitPrompt(browser, waitFor, 'Enter your vault passphrase');
   await fillPrompt(browser, vault);
-  const code = await setUpRecovery(browser, waitFor, check);
+  await waitFor(() => browser.evaluate(`(()=>{
+    const dialog = document.getElementById('e2e-id-dialog'), button = document.getElementById('e2e-id-accept');
+    if (!dialog?.textContent.includes('Upgrade this older encryption keyring?') || button.disabled) return false;
+    const r = button.getBoundingClientRect();
+    return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)===button;
+  })()`), 'visible legacy migration confirmation');
+  await browser.evaluate("document.getElementById('e2e-id-accept').click()");
+  const code = await setUpRecovery(browser, waitFor, check, {remember:false});
+  check('legacy migration does not remember the new encryption key by default', await browser.evaluate(
+    "_e2eIdbGetKey(_e2eUser(),true,true).then(value=>value===null)"));
+  if (cached) check('the old browser checkpoints its authenticated local state under V3',
+    previousState?.idfp && await browser.evaluate(`(async()=>{
+      const old = ${q(previousState)}, s = await _e2eDecodeState(_e2eDev().st,E2E.e2eEncKey);
+      const pin = await _e2eReadKeyringPin(_e2eUser());
+      return pin?.previous===false && pin.legacy===true && pin.checkpoint?.idfp===old.idfp &&
+        pin.checkpoint.seq>=old.seq && s?.idfp===old.idfp && s.seq>=old.seq &&
+        Object.entries(old.trust).every(([peer,p])=>s.trust[peer]?.fp===p.fp && s.trust[peer]?.ver===p.ver);
+    })()`));
   check('legacy account migrated to a finalized v3 keyring', await waitFor(async () => {
     const stored = await keyringOnDisk(tmp, user);
     if (!stored.blob.startsWith('e2k3.')) return false;

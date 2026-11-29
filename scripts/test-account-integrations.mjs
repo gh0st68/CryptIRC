@@ -730,7 +730,7 @@ async function prepareLegacyHandoff(browser,nick,legacy) {
   await waitFor(()=>legacyRow(peer,sender,first),'genuine encrypted handshake reaches the old peer');
   await checkLegacyDelivery(peer,sender,'archived browser encrypted reply '+stamp);
   for(const device of [sender,peer])device.beforeRestart=device.browser.frames.length;
-  return {sender,peer};
+  return {sender,peer,peerLegacy};
 }
 
 async function stageLegacyHandoff({sender,peer}) {
@@ -852,7 +852,13 @@ async function runIntegration() {
     if(legacyPair)await stageLegacyHandoff(legacyPair);
     const migrationBrowser=await chromium('e2e-migration');
     await checkLegacyMigration({browser:migrationBrowser,waitFor,check,tmp,user:legacyUser,password,vault,channel,legacy});
-    if(legacyPair){await checkMigratedHandoff(legacyPair);return;}
+    if(legacyPair){
+      await checkMigratedHandoff(legacyPair);
+      const cachedBrowser=await legacyPair.peer.browser.relaunch();
+      await checkLegacyMigration({browser:cachedBrowser,waitFor,check,tmp,user:legacyPair.peer.nick,
+        password,vault,channel,legacy:legacyPair.peerLegacy,cached:true});
+      return;
+    }
   }
   for(const username of [owner,other]){
     const res=await request('/auth/register',{method:'POST',body:{username,password}});
