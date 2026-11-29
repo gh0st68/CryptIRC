@@ -430,7 +430,7 @@ async function checkManualEnableDraft({browser,peer,check,waitFor,owner,other,ot
     trial.firstHeld&&trial.retained&&trial.recorded&&trial.local&&!trial.sync&&!trial.synced&&!trial.translated&&!trial.attempt&&!trial.peer&&!trial.irc);
 }
 
-async function clickVisible(browser, selector, touch = false) {
+async function clickVisible(browser, selector, touch = false, beforeTouch) {
   const point = await browser.evaluate(`(() => {
     const el = document.querySelector(${q(selector)});
     if (!el) throw new Error('Missing control: ' + ${q(selector)});
@@ -442,6 +442,7 @@ async function clickVisible(browser, selector, touch = false) {
     return {x, y};
   })()`);
   if (touch) {
+    if (beforeTouch) await beforeTouch(point);
     await browser.send('Input.dispatchTouchEvent', {type:'touchStart',touchPoints:[point]});
     await browser.send('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
     return;
@@ -5635,14 +5636,39 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     await browser.evaluate('closeEncryptPanel()');
     await peer.send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:3,mobile:true});
     await peer.send('Emulation.setTouchEmulationEnabled',{enabled:true});
-    await peer.evaluate(`(document.querySelector('#pwa-banner .pwa-b-x')||document.querySelector('#pwa-banner .pwa-b-btn'))?.click();
+    // Dismiss even a late install prompt in this disposable browser profile.
+    await peer.evaluate(`localStorage.setItem('cryptirc_pwa_dismissed',String(Date.now()));
+      (document.querySelector('#pwa-banner .pwa-b-x')||document.querySelector('#pwa-banner .pwa-b-btn'))?.click();
       setActive(${q(remoteNetwork)},${q(owner)});closeSidebar()`);
     await waitFor(()=>peer.evaluate(`!document.getElementById('pwa-banner')&&
       document.getElementById('sidebar').getBoundingClientRect().right<=2`),'mobile overlays settle before tapping the conversation');
     const reviewButton='#chat-area [data-e2e-method="review"]';
     await waitFor(()=>peer.evaluate(`!!document.querySelector(${q(reviewButton)})`),'recipient can review the Signal suggestion');
-    await clickVisible(peer,reviewButton,true);
-    await clickVisible(peer,choose,true);
+    // Let the real device preference resolve after locating the button but
+    // before touchstart. The async footer must not move another command there.
+    const canDelayRemember=await peer.evaluate(`(()=>{
+      if(typeof e2eRememberDeviceStatus!=='function')return false;
+      const original=e2eRememberDeviceStatus;
+      const pending=new Promise(resolve=>{window.releaseRememberStatus=()=>{
+        e2eRememberDeviceStatus=original;
+        delete window.releaseRememberStatus;
+        resolve(original());
+      }});
+      e2eRememberDeviceStatus=()=>pending;
+      return true;
+    })()`);
+    try {
+      await clickVisible(peer,reviewButton,true);
+      await clickVisible(peer,choose,true,canDelayRemember?async ({x,y})=>{
+        await peer.evaluate('releaseRememberStatus()');
+        await waitFor(()=>peer.evaluate(`!!document.querySelector('#encrypt-panel-body [data-encrypt-cmd="remember-device"], #encrypt-panel-body [data-encrypt-cmd="forget-device"]')`),'device preference loaded in the encryption panel');
+        check('the Signal action keeps its tap target when device status loads',await peer.evaluate(`
+          document.querySelector(${q(choose)}) &&
+          document.elementFromPoint(${x},${y})?.closest(${q(choose)})===document.querySelector(${q(choose)})`));
+      }:undefined);
+    } finally {
+      if(canDelayRemember)await peer.evaluate('window.releaseRememberStatus?.()');
+    }
     await waitFor(()=>peer.evaluate(`!!(${confirmation})`),'Signal switch requires confirmation');
     await peer.evaluate(`(${confirmation}).previousElementSibling.click()`);
     await waitFor(()=>peer.evaluate(`!(${confirmation})`),'Cancel dismissed the encryption confirmation');

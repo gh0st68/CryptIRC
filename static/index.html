@@ -891,6 +891,13 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
   width:100%; max-width:460px; box-shadow:0 20px 60px rgba(0,0,0,.6); overflow:hidden;
   max-height:min(88vh,88dvh); display:flex; flex-direction:column;
 }
+/* Keep touch targets still when the asynchronous device preference adds
+   content below them. Centering the growing box moves every button. */
+@media (max-width:768px), (pointer:coarse) {
+  #encrypt-overlay { align-items:flex-start; padding-block:max(20px,var(--sat)) max(20px,var(--sab)); }
+  #encrypt-overlay .encrypt-box { max-height:min(88vh,88dvh,100%); }
+}
+
 .encrypt-header {
   padding:16px 20px 12px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-shrink:0;
 }

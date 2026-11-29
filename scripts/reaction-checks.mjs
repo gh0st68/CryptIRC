@@ -28,6 +28,8 @@ export async function checkReactionHistory({browser,check,waitFor,otherWs,networ
   otherWs.send({type:'send',conn_id:networkB,raw:`PRIVMSG ${channel} :${text}`});
   await waitFor(()=>browser.evaluate(`(()=>{const row=${reactionRow(text)};return !!row&&!!messageReactionFor(row);})()`),
     'persistent plain reaction anchor');
+  const plainReady=()=>browser.evaluate(`reactionMode(${q(networkA)},${q(channel)})==='none'`);
+  await waitFor(plainReady,'plain reaction policy is ready');
   const choices = ['👍','❤️'];
   for (const emoji of choices) {
     const at=otherWs.events.length;
@@ -57,6 +59,9 @@ export async function checkReactionHistory({browser,check,waitFor,otherWs,networ
       return ${q(choices)}.every(emoji=>[...row?.querySelectorAll('.reaction-count[aria-pressed=true]')||[]]
         .some(chip=>chip.textContent===emoji+' 1'));
     })()`),'reopened Like and Heart'));
+    // Restored reaction chips can paint before the fresh page knows this chat is plaintext.
+    await waitFor(plainReady,'reopened plain reaction policy is ready');
+
     const at=otherWs.events.length;
     check('a reopened reaction can be removed from the original message',await browser.evaluate(reactionButton(text,'❤️')));
     await waitFor(()=>otherWs.events.slice(at).some(e=>e.type==='irc_reaction'&&e.emoji==='❤️'&&e.remove),'plain removal delivered');
