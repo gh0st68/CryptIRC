@@ -73,10 +73,11 @@ function storedReaction(connId,target,msgId,encrypted) {
   return record;
 }
 
-function updateReactionHistory(slot, master, change, clear = false) {
+function updateReactionHistory(slot, master, change, clear = false, publicationCurrent = null) {
   const lane = JSON.stringify(slot);
   const encrypted = slot[2] === 'sealed';
-  const current = () => currentUser === slot[1] && (!master || window.E2E?.e2eEncKey === master);
+  const current = () => currentUser === slot[1] && (!master || window.E2E?.e2eEncKey === master) &&
+    (!publicationCurrent || publicationCurrent());
   const task = (reactionHistoryQueues.get(lane) || Promise.resolve()).then(()=>_e2eXLock('chat-reaction-history:'+slot[2],async()=>{
     if (!current()) return false;
     if (clear || (encrypted && !master)) {
@@ -85,7 +86,7 @@ function updateReactionHistory(slot, master, change, clear = false) {
     }
     // A failed read is not an empty store. Leave earlier reactions intact.
     const records = await readReactionHistory(slot,master);
-    if (change(records) === false) return false;
+    if (!current() || change(records) === false) return false;
     const receipts=[],history=[];
     // Reopen may be days after the IRC server confirmed the click. Keep the
     // outstanding actions bounded by count independently of time spent away.
@@ -102,7 +103,9 @@ function updateReactionHistory(slot, master, change, clear = false) {
       finally { plain.fill(0); }
     }
     if (!current()) return false;
-    await _e2eIdbOp('readwrite',store=>contents.length ? store.put(contents,slot) : store.delete(slot),2000);
+    let skipped=false;
+    await _e2eIdbOp('readwrite',store=>current() ? (contents.length ? store.put(contents,slot) : store.delete(slot)) : (skipped=true,null),2000);
+    if (skipped) return false;
     const cache = reactionHistory.get(encrypted);
     if (current() && cache?.user === slot[1] && cache.master === master) cache.records = records;
     return current();
@@ -353,7 +356,7 @@ function refreshCommittedReaction(cache,connId,target,msgId,reference,encrypted)
   refreshReactionRows(connId,target,reference);
 }
 
-function applyChatReaction(connId, target, reference, emoji, remove, sender, own, encrypted, order = 0) {
+function applyChatReaction(connId, target, reference, emoji, remove, sender, own, encrypted, order = 0, publicationCurrent = null) {
   if (!reactionEnabled(connId) || !reactionAllows(connId,emoji) || !CHAT_REACTIONS.has(emoji) ||
       !(encrypted ? encryptedReactionReference(reference) : reactionReference(reference))) return;
   const key = reactionKey(connId,target,reference,encrypted);
@@ -366,6 +369,7 @@ function applyChatReaction(connId, target, reference, emoji, remove, sender, own
   const cache = message && (encrypted || anchor) && loadReactionHistory(encrypted);
   const actor = own ? '' : reactionFold(connId,sender);
   const display = () => {
+    if (publicationCurrent && !publicationCurrent()) return;
     let state = chatReactions.get(key);
     if (!state) {
       if (chatReactions.size >= 2048) chatReactions.delete(chatReactions.keys().next().value);
@@ -385,7 +389,7 @@ function applyChatReaction(connId, target, reference, emoji, remove, sender, own
       const changed = saveReactionChange(records,historyKey,anchor,reference,emoji,remove,sender,actor,order);
       if (!changed && order) newer = records.get(historyKey);
       return changed;
-    });
+    },false,publicationCurrent);
     if (order) {
       const socket = ws;
       void write.then(committed=>{
@@ -490,14 +494,17 @@ async function receiveSealedReaction(ev) {
       const result = await e2eDecryptIncoming(ev.from,ev.target,wire,options);
       if (!result.encrypted || result.duplicate || typeof result.plaintext !== 'string' ||
           !current() || !approved() || isIgnored(ev.from,ev.prefix)) return;
+      const publicationCurrent = () => current() && approved() &&
+        reactionMode(ev.conn_id,ev.target,true)===mode && !isIgnored(ev.from,ev.prefix) &&
+        (mode!=='psk' || result.pskCurrent?.());
       await loadReactionHistory(true)?.ready;
-      if (!current() || !approved()) return;
+      if (!publicationCurrent()) return;
       const data = JSON.parse(result.plaintext);
       if (data?.v !== 1 || !encryptedReactionReference(data.ref) || !Number.isInteger(data.emoji) ||
           data.emoji < 0 || data.emoji >= CHAT_REACTION_EMOJI.length ||
           (data.remove !== 0 && data.remove !== 1) || !getBuf(ev.conn_id,target).some(m=>m.reactionRef === data.ref ||
             storedReaction(ev.conn_id,target,m.id,true)?.reference === data.ref)) return;
-      applyChatReaction(ev.conn_id,target,data.ref,CHAT_REACTION_EMOJI[data.emoji],data.remove===1,ev.from,false,true);
+      applyChatReaction(ev.conn_id,target,data.ref,CHAT_REACTION_EMOJI[data.emoji],data.remove===1,ev.from,false,true,0,publicationCurrent);
     } catch (_) { /* Ignore invalid reaction payloads. */ }
   });
 }

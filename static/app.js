@@ -2454,8 +2454,16 @@ function handleEvent(ev) {
           const sent=_eb[_ei];
           sent.id=ev.msg_id;
           if(sent.encrypted && reactionEnabled(ev.conn_id)) {
-            void hashChatReactionReference(ev.text).then(reference=>{
-              if(!reference)return;
+            const wire=ev.text, cid=ev.conn_id, target=ev.target;
+            const generation=window.E2E?._lockGen;
+            const psk=_isPskHistoryWire(wire), slot=psk?_resolveChanKeyName(target,cid):null;
+            const key=slot&&E2E.channelKeys[slot], keyGeneration=slot&&E2E._chanKeyGen[slot];
+            const proof=psk?_pskMeta(sent)?.proof:null;
+            void hashChatReactionReference(wire).then(reference=>{
+              if(!reference||!E2E.keyReady||E2E._lockGen!==generation||buffers[bk(cid,target)]!==_eb||!_eb.includes(sent))return;
+              if(psk&&(sent._pskHistoryState!=='ready'||sent._pskHistoryWire!==wire||!slot||
+                  _resolveChanKeyName(target,cid)!==slot||!_e2ePskKeyCurrent(slot,key,keyGeneration)||
+                  !e2ePskProofValid(proof,wire,slot,cid))) return;
               sent.reactionRef=reference;
               refreshReactionRows(ev.conn_id,ev.target,reference);
             });
@@ -4490,7 +4498,7 @@ function lockCachedDmHistory(){
   }
   // The Messages pseudo-view is not the active conversation for any buffer.
   // Repaint its existing previews without issuing preview requests during lock.
-  if(hidden.size&&isMessagesActive()) renderMessagesView({fetchPreviews:false});
+  try{ if(hidden.size&&isMessagesActive()) renderMessagesView({fetchPreviews:false}); }catch(_){}
 }
 
 function applyHeldDmHistory(connId,target,from,wire,plaintext,deviceCopy=false){
@@ -4553,7 +4561,7 @@ async function redecryptChannelHistory(channel){
       work.push([k,m,target,cid]);
     }
   }
-  const changed=new Set();
+  const staged=[];
   for(const [k,m,target,cid] of work){
     const buf=buffers[k];
     if(!buf?.includes(m)||!['locked','needs-key'].includes(m._pskHistoryState)) continue;
@@ -4562,6 +4570,12 @@ async function redecryptChannelHistory(channel){
     // A proof minted by this admission survives a concurrent lock (no 2nd receipt).
     if(buffers[k]===buf&&buf.includes(m)) _pskCarry(row,m);
     if(!E2E.keyReady||E2E._lockGen!==generation) return;
+    staged.push([k,buf,m,row,previous]);
+  }
+  // Buffer insertion and repaint are synchronous as a batch. Do not put an earlier
+  // opening's plaintext in a buffer while another opening is still awaiting crypto.
+  const changed=new Set();
+  for(const [k,buf,m,row,previous] of staged){
     if(buffers[k]!==buf||!buf.includes(m)||m._pskHistoryState!==previous) continue;
     _pskCheckPublication(row,true);
     if(row._pskHistoryState!==previous||row.text!==m.text){Object.assign(m,row);_pskCarry(row,m);changed.add(k);}

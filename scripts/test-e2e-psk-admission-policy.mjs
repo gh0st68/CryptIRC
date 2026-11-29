@@ -59,3 +59,24 @@ test('lock repaints the inbox after clearing message buffers, without log fetche
   assert.ok(scrub >= 0 && lock.indexOf('renderMessagesView({fetchPreviews:false})') > scrub);
   assert.match(appFunction('renderMessagesView'), /if\(fetchPreviews\) for\(const c of convs\)/);
 });
+
+
+test('batch recovery stages plaintext until the last opening has completed', () => {
+  const reopen = appFunction('redecryptChannelHistory');
+  const staged = reopen.indexOf('staged.push(');
+  const consume = reopen.indexOf('of staged)',staged);
+  const check = reopen.indexOf('_pskCheckPublication(row,true)',consume);
+  assert.ok(staged > reopen.indexOf('await _pskReopenRow') && consume > staged && check > consume);
+  assert.ok(reopen.indexOf('Object.assign(m,row)') > check);
+});
+
+test('received PSK reactions retain their opening guard through publication and storage', () => {
+  const reactions = readFileSync(new URL('../static/reactions.js', import.meta.url), 'utf8');
+  const start = reactions.indexOf('async function receiveSealedReaction(');
+  const body = reactions.slice(start, reactions.indexOf('\n}',start));
+  const load = body.indexOf('await loadReactionHistory(true)?.ready');
+  const check = body.indexOf('!publicationCurrent()',load);
+  assert.ok(load >= 0 && check > load && body.indexOf('applyChatReaction(ev.conn_id,target,data.ref') > check);
+  assert.match(body, /result\.pskCurrent\?\.\(\)/);
+  assert.match(reactions,/store=>\s*current\(\) \? \(contents\.length \? store\.put/);
+});
