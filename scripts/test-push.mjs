@@ -18,7 +18,12 @@ const server=http.createServer(async(req,res)=>{
   const file=path.resolve(staticRoot,u.pathname.replace(/^\/cryptirc\//,'')||'index.html');
   if(!file.startsWith(staticRoot+'/')){res.writeHead(403).end();return;}
   let data=await fs.readFile(file);
-  if(file.endsWith('app.js'))data=Buffer.from(data.toString().replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test'));
+  if(file===path.join(staticRoot,'app.js')){
+    // Match the server bundle; CRYPTIRC_TEST_STATIC may point to a prebuilt one.
+    const controls=process.env.CRYPTIRC_TEST_STATIC?'':await fs.readFile(path.join(staticRoot,'page-controls.js'),'utf8');
+    const reactions=process.env.CRYPTIRC_TEST_STATIC?'':await fs.readFile(path.join(staticRoot,'reactions.js'),'utf8');
+    data=Buffer.from([controls,reactions,data.toString()].join('\n').replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test'));
+  }
   res.setHeader('Content-Type',({'.html':'text/html','.js':'application/javascript','.svg':'image/svg+xml','.json':'application/json','.ttf':'font/ttf','.otf':'font/otf'})[path.extname(file)]||'application/octet-stream');res.end(data);
  }catch{res.writeHead(404).end();}
 });
@@ -122,6 +127,73 @@ ok('browsers without Notification API do not throw',true);
 
 await prepare();await ev(`Object.defineProperty(window,'Notification',{configurable:true,value:class Notification{static permission='granted';constructor(title,options){__notifications.push({title,options});}close(){}}});swRegistration.showNotification=async()=>{throw new Error('No active service worker');};`);await ev(pm());await sleep(60);
 ok('desktop notification falls back if service worker is not ready',await ev(`__notifications.length===1`));
+
+// Click the shipped diagnostics using synthetic desktop and browser surfaces.
+await prepare();
+await ev(`(()=>{
+  window.__diag={web:[],native:[],sw:[],sound:[],reads:0,requests:0,permission:'denied'};
+  Object.defineProperty(window,'Notification',{configurable:true,value:class Notification{
+    static get permission(){__diag.reads++;return __diag.permission;}
+    static async requestPermission(){__diag.requests++;return __diag.permission='granted';}
+    constructor(title,options){__diag.web.push({title,options});}
+    close(){}
+  }});
+  swRegistration={showNotification:async(...args)=>__diag.sw.push(args)};
+  window.electronAPI={isElectron:true,showNotification:(...args)=>__diag.native.push(args)};
+  playNotifSound=kind=>__diag.sound.push(kind);
+  previewNotifSound=()=>{};
+  window.__diagClick=async name=>{
+    document.querySelector('[data-cryptirc-click="notifDiagTest'+name+'"]').click();
+    await Promise.resolve();
+    return document.getElementById('notif-diag-log').textContent;
+  };
+})()`);
+ok('desktop diagnostic status names native transport and marks Web Push browser-only',await ev(`(async()=>{
+  await showNotifModal();
+  return document.getElementById('notif-diag-status').textContent.includes('Native notification bridge: available') &&
+    document.getElementById('notif-permission-banner').textContent.includes('Web Push') &&
+    !document.getElementById('notif-permission-banner').textContent.includes('blocked') &&
+    __diag.reads===0;
+})()`));
+ok('desktop Basic and Silent request native popups without promising delivery',await ev(`(async()=>{
+  const basic=await __diagClick('Basic'), silent=await __diagClick('Silent');
+  return __diag.native.length===2 && __diag.native.every(args=>args.length===2&&args[1]==='Test notification from CryptIRC') &&
+    basic.includes('Native notification requested') && basic.includes('check whether a popup appeared') &&
+    silent.includes('Native notifications are always silent') && __diag.web.length===0 && __diag.requests===0;
+})()`));
+ok('desktop diagnostics identify browser-only options without sending another popup',await ev(`(async()=>{
+  const count=__diag.native.length;
+  const logs=[];for(const name of ['Tagged','Sticky','Sw'])logs.push(await __diagClick(name));
+  return logs.every(text=>text.includes('browser-only')&&text.includes('Basic Popup')) &&
+    __diag.native.length===count && __diag.sw.length===0 && __diag.requests===0;
+})()`));
+ok('desktop audio and local-popup settings do not depend on browser permission',await ev(`(async()=>{
+  await __diagClick('SoundPm');await __diagClick('SoundMention');
+  const toggle=document.getElementById('a-desktop-notif');
+  toggle.classList.add('on');toggle.click();await Promise.resolve();
+  const off=loadAppearance().desktopNotif===false;
+  toggle.click();await Promise.resolve();
+  return off&&loadAppearance().desktopNotif===true&&__diag.sound.join(',')==='pm,mention'&&__diag.requests===0&&__diag.reads===0;
+})()`));
+ok('missing desktop bridge is explicit and does not fall back to browser permission',await ev(`(async()=>{
+  const count=__diag.native.length;
+  window.electronAPI={isElectron:true};
+  const text=await __diagClick('Basic');
+  return text.includes('Native notification bridge is unavailable')&&__diag.requests===0&&__diag.web.length===0&&__diag.native.length===count;
+})()`));
+ok('browser keeps permission gate and prompt; tagged and sticky tests retain their options',await ev(`(async()=>{
+  delete window.electronAPI;__diag.permission='denied';__diag.web.length=0;__diag.native.length=0;__diag.requests=0;
+  const denied=await __diagClick('Basic');
+  if(!denied.includes('BLOCKED by browser/OS')||__diag.requests||__diag.web.length)return false;
+  __diag.permission='default';
+  const tag=await __diagClick('Tagged');await __diagClick('Sticky');await __diagClick('Silent');
+  return tag.includes('Permission result: granted')&&__diag.requests===1&&__diag.web.length===3&&
+    __diag.web[0].options.tag.startsWith('diag-tag-')&&__diag.web[1].options.requireInteraction===true&&__diag.web[2].options.silent===true;
+})()`));
+ok('browser service-worker diagnostic still uses the service worker',await ev(`(async()=>{
+  await __diagClick('Sw');
+  return __diag.sw.length===1&&__diag.sw[0][0]==='CryptIRC — SW Test'&&__diag.native.length===0;
+})()`));
 
 // Exercise the actual service worker handlers with synthetic clients and payloads.
 const handlers=new Map(),shown=[],messages=[],focused=[],opened=[];

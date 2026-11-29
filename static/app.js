@@ -21394,17 +21394,15 @@ async function showNotifModal() {
   // Diagnostic status
   const ds=document.getElementById('notif-diag-status');
   if(ds){
-    const perm=typeof Notification!=='undefined'?Notification.permission:'unavailable';
-    const parts=[
-      `API: ${typeof Notification!=='undefined'?'yes':'NO'}`,
-      `Permission: ${perm}`,
-      `SW: ${swRegistration?'yes':'no'}`,
-      `Electron: ${window.electronAPI?.isElectron?'yes':'no'}`,
-      `DND: ${isDndActive()?'ON':'off'}`,
-      `Desktop popups: ${cfg.desktopNotif!==false?'on':'OFF'}`,
-    ];
+    const desktop=window.electronAPI?.isElectron;
+    const native=desktop && typeof window.electronAPI.showNotification==='function';
+    const perm=desktop?'not used':typeof Notification!=='undefined'?Notification.permission:'unavailable';
+    const parts=desktop
+      ? [`Native notification bridge: ${native?'available':'unavailable'}`, 'Browser notification permission: not used']
+      : [`API: ${typeof Notification!=='undefined'?'yes':'NO'}`, `Permission: ${perm}`, `SW: ${swRegistration?'yes':'no'}`];
+    parts.push(`DND: ${isDndActive()?'ON':'off'}`, `Desktop popups: ${cfg.desktopNotif!==false?'on':'OFF'}`);
     ds.textContent=parts.join(' | ');
-    ds.style.color=perm==='granted'?'var(--text3)':'#f87171';
+    ds.style.color=(desktop?native:perm==='granted')?'var(--text3)':'#f87171';
   }
   const dl=document.getElementById('notif-diag-log');if(dl){dl.innerHTML='';dl.style.display='none';}
 }
@@ -21492,13 +21490,17 @@ async function saveNotifPrefs() {
 }
 
 function renderNotifModal() {
-  const perm = Notification?.permission || 'default';
+  const desktop = window.electronAPI?.isElectron;
+  const perm = desktop ? null : window.Notification?.permission || 'default';
   const badge = document.getElementById('notif-status-badge');
   const banner = document.getElementById('notif-permission-banner');
-  badge.className = 'notif-status-badge ' + perm;
-  badge.textContent = perm === 'granted' ? '⬤ Notifications allowed' : perm === 'denied' ? '⬤ Notifications blocked' : '⬤ Permission not yet granted';
+  badge.className = 'notif-status-badge ' + (desktop ? 'default' : perm);
+  badge.textContent = desktop ? '⬤ Web Push is browser-only' : perm === 'granted' ? '⬤ Notifications allowed' : perm === 'denied' ? '⬤ Notifications blocked' : '⬤ Permission not yet granted';
 
-  if (perm === 'denied') {
+  if (desktop) {
+    banner.className = 'notif-permission-banner show';
+    banner.textContent = 'Desktop popups use native notifications. To set up Web Push, open CryptIRC in a browser.';
+  } else if (perm === 'denied') {
     banner.className = 'notif-permission-banner show denied';
     banner.textContent = '🚫 Notifications are blocked in your browser settings. To enable them, open your browser settings and allow notifications for this site.';
   } else if (perm === 'default' && _notifPrefs?.enabled) {
@@ -21578,8 +21580,8 @@ function pickNotifSoundFile(input){
 
 async function toggleDesktopNotif() {
   const on=document.getElementById('a-desktop-notif').classList.contains('on');
-  if(on && Notification?.permission!=='granted'){
-    const perm=await Notification.requestPermission?.();
+  if(on && !window.electronAPI?.isElectron && window.Notification?.permission!=='granted'){
+    const perm=await window.Notification?.requestPermission?.();
     if(perm!=='granted'){
       document.getElementById('a-desktop-notif').classList.remove('on');
       return;
@@ -21761,7 +21763,7 @@ function notifDiagLog(msg,ok){
   el.style.display='block';
   const line=document.createElement('div');
   line.style.color=ok===true?'#4ade80':ok===false?'#f87171':'var(--text3)';
-  line.textContent=(ok===true?'OK ':'ERR ')+msg;
+  line.textContent=(ok===true?'OK ':ok===false?'ERR ':'')+msg;
   el.appendChild(line);
   el.scrollTop=el.scrollHeight;
 }
@@ -21771,23 +21773,42 @@ function notifDiagClear(){
 async function notifDiagTest(type){
   notifDiagClear();
   const log=notifDiagLog;
-  // Status
-  log(`Notification API: ${typeof Notification!=='undefined'?'yes':'NO'}`);
-  if(typeof Notification==='undefined'){log('FATAL: Notification API not available',false);return;}
-  log(`Permission: ${Notification.permission}`,Notification.permission==='granted');
-  if(Notification.permission==='denied'){log('Notifications BLOCKED by browser/OS — go to browser settings to allow',false);return;}
-  if(Notification.permission==='default'){
-    log('Permission not granted — requesting...');
-    try{const r=await Notification.requestPermission();log(`Permission result: ${r}`,r==='granted');if(r!=='granted')return;}catch(e){log(`Request failed: ${e}`,false);return;}
+  const desktop=window.electronAPI?.isElectron;
+  // Browser permissions do not govern the desktop app's native bridge.
+  if(!desktop){
+    log(`Notification API: ${typeof Notification!=='undefined'?'yes':'NO'}`);
+    if(typeof Notification==='undefined'){log('FATAL: Notification API not available',false);return;}
+    log(`Permission: ${Notification.permission}`,Notification.permission==='granted');
+    if(Notification.permission==='denied'){log('Notifications BLOCKED by browser/OS — go to browser settings to allow',false);return;}
+    if(Notification.permission==='default'){
+      log('Permission not granted — requesting...');
+      try{const r=await Notification.requestPermission();log(`Permission result: ${r}`,r==='granted');if(r!=='granted')return;}catch(e){log(`Request failed: ${e}`,false);return;}
+    }
+    log(`SW registered: ${swRegistration?'yes':'no'}`);
   }
-  log(`SW registered: ${swRegistration?'yes':'no'}`);
-  log(`Electron: ${window.electronAPI?.isElectron?'yes':'no'}`);
   log(`DND active: ${isDndActive()}`);
   const cfg=loadAppearance();
   log(`desktopNotif setting: ${cfg.desktopNotif!==false?'on':'OFF'}`,cfg.desktopNotif!==false);
 
   if(type==='sound-pm'){log('Playing PM sound...');_lastSoundAt=0;playNotifSound('pm');log('Sound played',true);return;}
   if(type==='sound-mention'){log('Playing mention sound...');_lastSoundAt=0;playNotifSound('mention');log('Sound played',true);return;}
+
+  if(desktop){
+    if(type!=='basic' && type!=='silent'){
+      log('This test is browser-only. Use Basic Popup to test native desktop notifications.');
+      return;
+    }
+    if(typeof window.electronAPI.showNotification!=='function'){
+      log('Native notification bridge is unavailable in this window.',false);
+      return;
+    }
+    if(type==='silent') log('Native notifications are always silent; this does not test the browser silent option.');
+    try{
+      window.electronAPI.showNotification('CryptIRC — Native Popup Test','Test notification from CryptIRC');
+      log('Native notification requested — check whether a popup appeared.');
+    }catch(e){log(`Electron IPC failed: ${e}`,false);}
+    return;
+  }
 
   if(type==='sw'){
     if(!swRegistration){log('No service worker registration',false);return;}
@@ -21808,16 +21829,6 @@ async function notifDiagTest(type){
 
   log(`Testing: ${label}...`);
   log(`Options: ${JSON.stringify(opts)}`);
-
-  // Electron: use native IPC notification
-  if(window.electronAPI?.isElectron){
-    log('Using Electron native notification via IPC...');
-    try{
-      window.electronAPI.showNotification('CryptIRC — '+label,opts.body);
-      log('IPC sent — check if popup appeared',true);
-    }catch(e){log(`Electron IPC failed: ${e}`,false);}
-    return;
-  }
 
   // Browser: use Web Notification API
   try{
