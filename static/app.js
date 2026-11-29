@@ -2815,7 +2815,7 @@ function handleEvent(ev) {
               if(_zbuf[_zi].ts+'|'+_zbuf[_zi].from+'|'+(_zbuf[_zi].text||'').slice(0,50)===_zfk){_zdup=true;break;}
             }
           }
-          if(!_zdup){_pskCheckPublication(zncMsg,true);_zbuf.push(zncMsg);if(_zbuf.length>2000)_zbuf.splice(0,_zbuf.length-2000);}
+          if(!_zdup){_pskCheckPublication(zncMsg,true);_zbuf.push(zncMsg);_pskTrimOwnedBuffer(displayKey,_zbuf,2000);}
           // Only track stats/seen for non-duplicate playback messages. Previously
           // counted duplicates, which inflated channel stats every time ZNC replayed
           // the same buffered history on reconnect.
@@ -3453,7 +3453,7 @@ function handleEvent(ev) {
       break;
     }
     case 'data_cleared':
-      buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear();
+      buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear(); _pskForgetWindowOwners();
       resetChatReactions();
       forgetSavedReactions();
       if(typeof e2eClearDmHistory==='function') void e2eClearDmHistory();
@@ -3471,6 +3471,8 @@ function handleEvent(ev) {
       // buffer + sync state on every session so reload/resync can't bring
       // the conversation back.
       const k=bk(ev.conn_id,ev.target);
+      _pskForgetWindowOwners(k);
+      if(ev.target==='status') _pskForgetWindowOwners(bk(ev.conn_id,_STATUS_NICK_Q));
       forgetSavedReactions(ev.conn_id,ev.target);
       if(typeof e2eClearDmHistory==='function'){
         void e2eClearDmHistory(ev.conn_id,ev.target);
@@ -3882,7 +3884,7 @@ function addMessage(conn_id,target,msg){
   if(_unsentChat.length && !msg.sendState && !msg.id && (msg.kind==='privmsg'||msg.kind==='action'||msg.kind==='notice') && _isOwnMsg(conn_id,msg) && _claimUnsentChat(conn_id,target)) msg.sendState='failed';
   if(msg?._pskHistoryWire) _pskCheckPublication(msg,true);
   buf.push(msg);
-  if(buf.length>2000)buf.splice(0,buf.length-2000);
+  _pskTrimOwnedBuffer(bk(conn_id,target),buf,2000);
   // Track channel stats and seen database
   if(msg.kind==='privmsg'||msg.kind==='action'){trackStat(conn_id,target,msg.from);trackSeen(msg.from,target,msg.ts);trackLastSpoke(conn_id,target,msg.from,msg.ts);}
   const isDM=target!=='status'&&!target.startsWith('#')&&!target.startsWith('&')&&!target.startsWith('+')&&!target.startsWith('!');
@@ -4374,6 +4376,15 @@ function _pskReconcileOwner(cid,target,buf,row){
   if(!owner||owner===row) return owner;
   if(!owner.id&&row.id&&!buf.some(m=>m.id===row.id)) owner.id=row.id;
   const kept=_pskMeta(owner), incoming=_pskMeta(row), previous=_pskContext(owner);
+  const reservation=_pskWindowOwners.get(row), key=bk(cid,target);
+  if(reservation?.detached&&reservation.key===key&&!_pskWindowOwners.has(owner)&&kept.state==='pending'&&
+     _pskSameOrigin(previous?.ingress,ctx?.ingress)){
+    const index=buf.indexOf(owner);
+    if(!row.id&&owner.id) row.id=owner.id;
+    buf[index]=row;
+    _pskAttachWindowOwner(key,row);
+    return row;
+  }
   if(kept.state==='pending'&&incoming&&_pskSameOrigin(previous?.ingress,ctx?.ingress)&&
      (incoming.refusal||incoming.proof&&e2ePskProofOrigin(incoming.proof)===ctx.ingress)){
     _pskRowContext.set(owner,Object.freeze({...previous,ingress:ctx.ingress}));
@@ -4391,6 +4402,71 @@ function _pskScheduleOwners(buf,rows){
     if(target&&retained.has(row)&&['locked','needs-key'].includes(row._pskHistoryState)) targets.add(target);
   }
   return Promise.all([...targets].map(target=>redecryptChannelHistory(target).catch(()=>{})));
+}
+// Reserve before opening a historical owner, not at the point a window is
+// discarded. No transition may evict an in-flight or completed decision to
+// make room. Detached rows are masked and only considered on exact refetch.
+const _pskWindowOwners=new Map();
+const PSK_WINDOW_OWNER_LIMIT=512;
+function _pskReserveWindowOwner(key,row){
+  let entry=_pskWindowOwners.get(row);
+  if(entry) return entry.key===key?entry:null;
+  if(_pskWindowOwners.size>=PSK_WINDOW_OWNER_LIMIT){
+    // A settled pending row has no receipt or terminal refusal to orphan.
+    for(const [candidate,slot] of _pskWindowOwners){
+      if(slot.detached&&!slot.working&&_pskMeta(candidate)?.state==='pending'){
+        _pskWindowOwners.delete(candidate);
+        break;
+      }
+    }
+    if(_pskWindowOwners.size>=PSK_WINDOW_OWNER_LIMIT) return null;
+  }
+  entry={key,epoch:0,working:false,detached:false};
+  _pskWindowOwners.set(row,entry);
+  return entry;
+}
+function _pskRetireHistoryRows(key,rows){
+  if(!_pskWindowOwners.size) return;
+  for(const row of rows||[]){
+    const entry=_pskWindowOwners.get(row);
+    if(entry?.key!==key) continue;
+    entry.detached=true;
+    entry.epoch++;
+    _pskPendingPublication.delete(row);
+    _pskLockRow(row);
+  }
+}
+function _pskMatchingWindowOwner(cid,target,candidate){
+  const ingress=_pskContext(candidate)?.ingress;
+  if(!ingress||!_pskWindowOwners.size) return null;
+  const key=bk(cid,target);
+  for (const [row,entry] of _pskWindowOwners){
+    if(entry.key===key&&row._pskHistoryWire===candidate._pskHistoryWire&&row.from===candidate.from&&
+       _pskSameOrigin(_pskContext(row)?.ingress,ingress)) return {row,entry};
+  }
+  return null;
+}
+function _pskHistoryRefetch(cid,target,candidate){
+  const held=_pskMatchingWindowOwner(cid,target,candidate);
+  if(!held?.entry.detached) return candidate;
+  if(!held.row.id&&candidate.id) held.row.id=candidate.id;
+  return held.row;
+}
+function _pskAttachWindowOwner(key,row){
+  const entry=_pskWindowOwners.get(row);
+  if(entry?.key!==key) return;
+  entry.detached=false;
+  if(!entry.working&&_pskMeta(row)?.state==='refused') _pskWindowOwners.delete(row);
+}
+function _pskForgetWindowOwners(key=null){
+  if(key===null){_pskWindowOwners.clear();return;}
+  for(const [row,entry] of _pskWindowOwners) if(entry.key===key) _pskWindowOwners.delete(row);
+}
+function _pskTrimOwnedBuffer(key,buf,limit){
+  const count=buf.length-limit;
+  if(count<=0) return;
+  if(_pskWindowOwners.size) _pskRetireHistoryRows(key,buf.slice(0,count));
+  buf.splice(0,count);
 }
 const _pskFrozenTails=new WeakMap();
 const _pskParkedOwners=new WeakMap();
@@ -4427,7 +4503,7 @@ function _pskRestorePresent(history,buf){
     else if(!row.id||!buf.some(m=>m.id===row.id)){buf.push(row);retained.push(row);}
   }
   buf.sort((a,b)=>a.ts-b.ts);
-  if(buf.length>2000) buf.splice(0,buf.length-2000);
+  _pskTrimOwnedBuffer(history.bk,buf,2000);
   _pskScheduleOwners(buf,retained);
 }
 function _pskLaneTarget(target,from){ return /^[#&+!]/.test(target||'')?target:from||target; }
@@ -4449,7 +4525,14 @@ async function _pskNetworkRow(target,line,cid,route=null){
     _pskSetMeta(row,wire,{refusal:buffered.refusal,refusalText:buffered.refusalText});
     return _pskShowRefusal(row);
   }
-  if(route?.defer||!window.E2E?.keyReady){
+  const windowOwner=_pskMatchingWindowOwner(cid,route?.displayTarget??target,base)?.row;
+  const heldMeta=_pskMeta(windowOwner);
+  if(heldMeta?.refusal){
+    const row=pskHistoryRow(base,undefined,true);
+    _pskSetMeta(row,wire,{refusal:heldMeta.refusal,refusalText:heldMeta.refusalText});
+    return _pskShowRefusal(row);
+  }
+  if(route?.defer||(heldMeta&&heldMeta.state!=='published')||!window.E2E?.keyReady){
     const row=pskHistoryRow(base,undefined,!!E2E.keyReady);
     row.text=_pskLabel(row,row.text);
     _pskSetMeta(row,wire);
@@ -4697,7 +4780,7 @@ function requestVisibleDmHistorySync(sourceReady=false){
 const _pskReopenLanes=new Map();
 async function redecryptChannelHistory(channel){
   if(typeof channelDecrypt!=='function'||!window.E2E||!window.E2E.channelKeys) return;
-  const scope=_e2eDmScope(channel);
+  const requested=channel, scope=_e2eDmScope(channel);
   channel=_e2eDmNick(channel);
   const lc=String(channel).toLowerCase();
   // r4 (F3-4): also the buffers of other spellings of this channel (#room{ for a key
@@ -4710,6 +4793,8 @@ async function redecryptChannelHistory(channel){
   let release;
   const turn=new Promise(resolve=>{release=resolve;});
   _pskReopenLanes.set(fc,turn);
+  const reservations=new Map();
+  let retryForCapacity=false;
   try{
     if(previous) await previous;
     const generation=E2E._lockGen;
@@ -4735,20 +4820,43 @@ async function redecryptChannelHistory(channel){
     for(const [k,m,target,cid] of work){
       const buf=buffers[k];
       if(!buf?.includes(m)||!['locked','needs-key'].includes(m._pskHistoryState)) continue;
-      const previous=m._pskHistoryState;
-      const eligible=()=>buffers[k]===buf&&buf.includes(m)&&!_pskParkedOwners.has(m)&&m._pskHistoryState===previous;
-      const row=await _e2eEnqueue(cid,_pskLaneTarget(target,m.from),()=>eligible()?_pskReopenRow(target,m,cid,eligible):null);
+      const previous=m._pskHistoryState, history=_historyView?.bk===k?_historyView:null;
+      let reservation=null, epoch=0;
+      const eligible=()=>buffers[k]===buf&&buf.includes(m)&&!_pskParkedOwners.has(m)&&m._pskHistoryState===previous&&
+        (_historyView?.bk===k?_historyView:null)===history&&(!reservation||
+          _pskWindowOwners.get(m)===reservation&&!reservation.detached&&reservation.epoch===epoch);
+      const row=await _e2eEnqueue(cid,_pskLaneTarget(target,m.from),()=>{
+        if(!eligible()) return null;
+        const held=_pskWindowOwners.get(m);
+        const state=_pskMeta(m)?.state;
+        if(held||(history&&state!=='published'&&state!=='refused')){
+          reservation=_pskReserveWindowOwner(k,m);
+          if(!reservation){retryForCapacity=true;return null;}
+          reservation.working=true;
+          epoch=reservation.epoch;
+          reservations.set(m,reservation);
+        }
+        return _pskReopenRow(target,m,cid,eligible);
+      });
       if(!row) continue;
-      // The same owner may have moved to a saved window or a masked live tail.
-      if(buffers[k]?.includes(m)||_pskParkedOwners.has(m)||conversationHistory.get(k)?.rows.includes(m)) _pskCarry(row,m);
+      // Finish on the original owner even when a window retired while IDB settled.
+      if((reservation&&_pskWindowOwners.get(m)===reservation)||buffers[k]?.includes(m)||
+         _pskParkedOwners.has(m)||conversationHistory.get(k)?.rows.includes(m)){
+        _pskCarry(row,m);
+        if(_pskMeta(m)?.refusal&&!eligible()) _pskLockRow(m);
+      }
       if(!E2E.keyReady||E2E._lockGen!==generation) return;
-      staged.push([k,buf,m,row,previous]);
+      staged.push([k,buf,m,row,previous,eligible]);
     }
     // Buffer insertion and repaint are synchronous as a batch. Do not put an earlier
     // opening's plaintext in a buffer while another opening is still awaiting crypto.
     const changed=new Set();
-    for(const [k,buf,m,row,previous] of staged){
-      if(buffers[k]!==buf||!buf.includes(m)||m._pskHistoryState!==previous) continue;
+    for(const [k,buf,m,row,previous,eligible] of staged){
+      if(!eligible()) continue;
+      if(_pskMeta(m)?.refusal){
+        _pskShowRefusal(m); changed.add(k);
+        continue;
+      }
       _pskCheckPublication(row,true);
       if(row._pskHistoryState!==previous||row.text!==m.text){
         const {text,kind,encrypted,_pskHistoryState,reactionRef}=row;
@@ -4762,8 +4870,21 @@ async function redecryptChannelHistory(channel){
       if(_splitActive&&_splitTarget===k) renderSplitChat();
     }
   }finally{
+    let freed=false;
+    for(const [owner,reservation] of reservations){
+      if(_pskWindowOwners.get(owner)!==reservation) continue;
+      reservation.working=false;
+      if(!reservation.detached&&!buffers[reservation.key]?.includes(owner)&&
+         !conversationHistory.get(reservation.key)?.rows.includes(owner)) _pskRetireHistoryRows(reservation.key,[owner]);
+      const state=_pskMeta(owner)?.state;
+      if(state==='published'||(!reservation.detached&&(state==='pending'||state==='refused'))){
+        _pskWindowOwners.delete(owner);
+        if(state==='published'||state==='refused') freed=true;
+      }
+    }
     if(_pskReopenLanes.get(fc)===turn) _pskReopenLanes.delete(fc);
     release();
+    if(retryForCapacity&&freed&&E2E.keyReady) void redecryptChannelHistory(requested);
   }
 }
 window.redecryptChannelHistory=redecryptChannelHistory;
@@ -4878,7 +4999,7 @@ async function prependLogs(conn_id,target,lines){
   const idless=_idlessRowIndex(buf);
   let stamped=false;
   const pskOwners=new Set();
-  const unique=newMsgs.filter(m=>{
+  const unique=newMsgs.map(m=>_pskHistoryRefetch(conn_id,target,m)).filter(m=>{
     if(_isIgnoredLogLine(m)) return false;   // /ignore also hides history (log replay on reload/switch)
     const owner=_pskReconcileOwner(conn_id,target,buf,m);
     if(owner){pskOwners.add(owner); stamped=true; return false;}
@@ -4911,7 +5032,8 @@ async function prependLogs(conn_id,target,lines){
        reasonable scrollback need, but bounded enough to defend memory. Cap is
        higher than addMessage's 2000 so a single Load-older isn't immediately
        trimmed back out. */
-    if(buf.length>5000) buf.splice(0,buf.length-5000);
+    _pskTrimOwnedBuffer(key,buf,5000);
+    for(const row of unique) if(buf.includes(row)) _pskAttachWindowOwner(key,row);
     if(unique.some(m=>m._dmHistoryState==='locked')) void restoreCachedDmHistory(conn_id,target);
     for(const row of unique) pskOwners.add(row);
   }
@@ -4984,7 +5106,8 @@ async function appendSyncLines(conn_id,target,lines){
   let added=0;
   let restoreDm=false;
   const pskOwners=new Set();
-  for(const l of lines){
+  for(const incoming of lines){
+    const l=_pskHistoryRefetch(conn_id,target,incoming);
     const id=l.id||0;
     trackMsgId(conn_id,target,id);
     if(l._e2eSetupLine) continue;
@@ -5035,7 +5158,9 @@ async function appendSyncLines(conn_id,target,lines){
     if(id>0) existingIds.add(id);
     existingKeys.add(fk);
     if(l._pskHistoryWire) _pskCheckPublication(l,true);
-    buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
+    const key=bk(conn_id,target);
+    if(_pskWindowOwners.get(l)?.detached){buf.push(l);_pskAttachWindowOwner(key,l);}
+    else buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
     restoreDm ||= l._dmHistoryState==='locked';
     pskOwners.add(buf[buf.length-1]);
     added++;
@@ -5043,7 +5168,7 @@ async function appendSyncLines(conn_id,target,lines){
   if(added>0){
     if(restoreDm) void restoreCachedDmHistory(conn_id,target);
     buf.sort((a,b)=>a.ts-b.ts);
-    if(buf.length>2000) buf.splice(0,buf.length-2000);
+    _pskTrimOwnedBuffer(bk(conn_id,target),buf,2000);
     if(isActive(conn_id,target)){
       renderChat();
       // renderChat preserved the anchored position; the explicit follow-up
@@ -5315,9 +5440,14 @@ function rememberChatPosition(){
   if(historical){
     // Save the historical window separately, so inactive conversations return
     // to their ordinary live message handling until the reader comes back.
+    _pskRetireHistoryRows(key,conversationHistory.get(key)?.rows);
     conversationHistory.delete(key);
     conversationHistory.set(key,{view:_historyView,rows:buffers[key]});
-    if(conversationHistory.size>5)conversationHistory.delete(conversationHistory.keys().next().value);
+    if(conversationHistory.size>5){
+      const oldest=conversationHistory.keys().next().value;
+      _pskRetireHistoryRows(oldest,conversationHistory.get(oldest)?.rows);
+      conversationHistory.delete(oldest);
+    }
     buffers[key]=[];
     const history=_historyView;
     _lastMsgId[key]=0;
@@ -5389,7 +5519,8 @@ function setActive(conn_id,target,options){
   _lastIrcActive={conn_id,target};
   const savedHistory=conversationHistory.get(key);
   if(savedHistory){
-    for(const row of buffers[key]||[]) if(_pskMeta(row)?.state!=='published') _pskParkFrozenRow(savedHistory.view,row);
+    _pskRetireHistoryRows(key,buffers[key]);
+    for(const row of buffers[key]||[]) if(!_pskWindowOwners.has(row)&&_pskMeta(row)?.state!=='published') _pskParkFrozenRow(savedHistory.view,row);
     buffers[key]=savedHistory.rows;
     _historyView=savedHistory.view;
     conversationHistory.delete(key);
@@ -9422,7 +9553,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // which wipes the local buffer + msg_id sync state.
         {wsend({type:'clear_target_logs',conn_id,target}); break;}
       case 'CLEARALL':
-        {buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear(); renderChat(); break;}
+        {buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear(); _pskForgetWindowOwners(); renderChat(); break;}
       case 'UPLOAD':
       case 'UPLOADS':
         // Reopen the Uploads channel even after it's been hidden from the
@@ -12867,7 +12998,7 @@ async function pwSafeDelete(idx){
 async function clearAllLogs(){
   if(!(await customConfirm('Clear ALL data? This will delete:\n• Chat history & logs (server + local)\n• Your notepad\n• Your paste posts\n\nKept: your account, networks, Password Safe, uploads, settings, channel stats, AI keys and bot data.\n\nThis cannot be undone.','Clear all')))return;
   // Clear local buffers
-  buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear();
+  buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear(); _pskForgetWindowOwners();
   unread.clear();
   renderChat();
   renderSidebar();
@@ -19492,9 +19623,12 @@ function isFavorite(conn_id,target){return loadFavorites().some(f=>f.key===`${co
 function closeAllPMs(conn_id){
   if(!queryBufs[conn_id])return;
   for(const [lc] of queryBufs[conn_id]){
-    delete buffers[bk(conn_id,lc)];
-    conversationScroll.delete(bk(conn_id,lc));
-    conversationHistory.delete(bk(conn_id,lc));
+    const key=bk(conn_id,lc);
+    _pskRetireHistoryRows(key,buffers[key]);
+    _pskRetireHistoryRows(key,conversationHistory.get(key)?.rows);
+    delete buffers[key];
+    conversationScroll.delete(key);
+    conversationHistory.delete(key);
     adoptUnreadAsOf(bk(conn_id,lc));   // closing = dismissed → horizon must pass the stamp
     unreadClear(bk(conn_id,lc));
     // Removals propagate ONLY via closedQueries under the union queries-sync —
@@ -21894,15 +22028,8 @@ function jumpToMessage(conn_id,target,ts,from,match){
         if((offlineWaited+=100)<6000){setTimeout(tick,100);return;}
         showToast('Not connected — try the notice again');return;
       }
-      const buf=getBuf(conn_id,target), previous=buf.slice(), history=_historyView;
-      _enterHistoryView(conn_id,target);buf.length=0;
-      let sent=false;try{sent=wsend({type:'get_logs',conn_id,target,limit:300,before:Math.floor(tsNum)+1});}catch(_){}
-      if(!sent){buf.push(...previous);_historyView=history;renderChat();showToast('Not connected — try again');return;}
-      if(history?.bk===_historyView.bk){
-        for(const row of _pskTakeFrozenTail(history)) _pskParkFrozenRow(_historyView,row);
-      }else{
-        for(const row of previous) if(_pskMeta(row)?.state!=='published') _pskParkFrozenRow(_historyView,row);
-      }
+      const replaced=_replaceHistoryWindow(conn_id,target,()=>wsend({type:'get_logs',conn_id,target,limit:300,before:Math.floor(tsNum)+1}));
+      if(!replaced){renderChat();showToast('Not connected — try again');return;}
       windowLoaded=true;setTimeout(tick,100);return;
     }
     showToast('Message no longer in history');
@@ -21917,6 +22044,21 @@ function jumpToMessage(conn_id,target,ts,from,match){
 function _enterHistoryView(conn_id, target){
   _historyView = {bk:bk(conn_id,target),conn_id,target};
 }
+function _replaceHistoryWindow(conn_id,target,request){
+  const key=bk(conn_id,target), buf=getBuf(conn_id,target), previous=_historyView;
+  _enterHistoryView(conn_id,target);
+  let sent=false;
+  try{sent=request();}catch(_){}
+  if(!sent){_historyView=previous;return false;}
+  _pskRetireHistoryRows(key,buf);
+  if(previous?.bk===key){
+    for(const row of _pskTakeFrozenTail(previous)) _pskParkFrozenRow(_historyView,row);
+  }else{
+    for(const row of buf) if(!_pskWindowOwners.has(row)&&_pskMeta(row)?.state!=='published') _pskParkFrozenRow(_historyView,row);
+  }
+  buf.length=0;
+  return true;
+}
 function _exitHistoryView(){
   if(!_historyView) return;
   const history=_historyView;
@@ -21929,6 +22071,7 @@ function _exitHistoryView(){
                                              // can't strand us near the top).
   conversationScroll.delete(bk(conn_id,target));
   const buf=getBuf(conn_id,target);
+  _pskRetireHistoryRows(history.bk,buf);
   buf.length=0;                              // drop the historical window
   _lastMsgId[bk(conn_id, target)] = 0;       // force a fresh present load, not a sync
   _pskRestorePresent(history,buf);

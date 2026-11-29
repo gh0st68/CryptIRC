@@ -147,3 +147,12 @@ test('frozen history owns masked PSK rows separately from the displayed past win
   assert.match(appFunction('_exitHistoryView'), /_pskRestorePresent\(history,/);
   assert.doesNotMatch(appFunction('_pskParkFrozenRow'), /e2ePskPublishProof/);
 });
+
+
+test('history owner slots are reserved before opening and both window exits use the same retirement boundary', () => {
+  const reopen=appFunction('redecryptChannelHistory');
+  assert.ok(reopen.indexOf('_pskReserveWindowOwner(')>=0 && reopen.indexOf('_pskReserveWindowOwner(')<reopen.indexOf('_pskReopenRow('));
+  assert.match(appFunction('_exitHistoryView'),/_pskRetireHistoryRows\(history\.bk,buf\)/);
+  assert.match(appFunction('_replaceHistoryWindow'),/_pskRetireHistoryRows\(key,buf\)/);
+  assert.doesNotMatch(appFunction('_pskMatchingWindowOwner'),/e2ePskKnownProof|e2ePskPublishProof/);
+});

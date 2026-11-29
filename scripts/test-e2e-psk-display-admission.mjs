@@ -35,7 +35,7 @@ function body(source, name) {
 const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTarget', '_resolveChanKeyName',
   '_isPskHistoryWire', 'pskHistoryRow', 'dmHistoryRow', '_decryptPskHistoryRow', '_decryptLogLines',
   'lockCachedDmHistory', 'renderMessagesView', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
-  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory', '_e2eEnqueue', '_enterHistoryView', '_exitHistoryView',
+  'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory', '_e2eEnqueue', '_enterHistoryView', '_replaceHistoryWindow', '_exitHistoryView',
   'prependLogs','appendSyncLines','_idlessRowIndex','_stampIdlessRow','addMessage','_isOwnMsg', 'stageLogSignalRecovery',
   // Round 2: the real originating send helpers/callsites, local search and self-row reconcile.
   '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
@@ -211,7 +211,7 @@ async function stopBrowser() {
 const SETUP = `(async()=>{
   window.currentUser = 'disposable-'+crypto.randomUUID();
   window.networks = [{config:{id:'lab',server:'irc.example.invalid',port:6697},network_name:'lab',nick:'bob'}];
-  buffers = {}; conversationHistory.clear(); window.__activeKey = null;
+  buffers = {}; conversationHistory.clear(); _historyView=null; _pskForgetWindowOwners(); window.__activeKey = null;
   E2E.keyReady = true;
   const raw = crypto.getRandomValues(new Uint8Array(32));
   window.__raw = raw;
@@ -1339,4 +1339,84 @@ test('same-origin buffer reconciliation can retain an opaque committed receipt w
     return {withheld,id:kept.id,ready:kept.text==='disposable receipt owner'&&_pskMeta(kept)?.state==='published',total:(await receipts())-start};
   })()`);
   assert.deepEqual(r,{withheld:true,id:104,ready:true,total:1});
+});
+
+
+test('historical window admission retains its original owner through either navigation transition', async () => {
+  for (const transition of ['present','replace','stay']) {
+    await setup();
+    const r=await run(`(async()=>{
+      const transition=${JSON.stringify(transition)};
+      const start=await receipts(), wire=await seal('disposable history window');
+      const line=logLine(wire,'alice',{id:311});
+      _enterHistoryView('lab','#lab');
+      const reference=hashChatReactionReference;
+      let unblock,reached;
+      const held=new Promise(resolve=>{unblock=resolve;}), committed=new Promise(resolve=>{reached=resolve;});
+      window.hashChatReactionReference=async value=>{reached();await held;return reference(value);};
+      const loading=prependLogs('lab','#lab',[line]);
+      let row,origin,reserved,disposition,committedButHidden;
+      try {
+        await committed;
+        row=getBuf('lab','#lab').find(m=>m.id===311);
+        origin=_pskContext(row)?.ingress;
+        reserved=_pskWindowOwners.get(row)?.working===true;
+        if(transition==='present') _exitHistoryView();
+        if(transition==='replace') _replaceHistoryWindow('lab','#lab',()=>true);
+        disposition=transition==='stay'?getBuf('lab','#lab').includes(row):!getBuf('lab','#lab').includes(row);
+        committedButHidden=!(row.text||'').includes('disposable history window')&&!e2ePskKnownProof(wire);
+      } finally {window.hashChatReactionReference=reference;unblock();await loading;}
+      const parked=transition==='stay'?!_pskWindowOwners.has(row):_pskWindowOwners.get(row)?.detached===true&&
+        _pskMeta(row)?.state==='committed'&&!e2ePskKnownProof(wire)&&!row.text.includes('disposable history window');
+      if(transition!=='stay') await prependLogs('lab','#lab',[line]);
+      const visible=getBuf('lab','#lab').find(m=>m.id===311);
+      return {reserved,disposition,committedButHidden,parked,owner:visible===row,origin:_pskContext(row)?.ingress===origin,
+        published:_pskMeta(row)?.state==='published'&&row.text==='disposable history window',released:!_pskWindowOwners.has(row),
+        receipts:(await receipts())-start};
+    })()`);
+    assert.deepEqual(r,{reserved:true,disposition:true,committedButHidden:true,parked:true,owner:true,origin:true,published:true,released:true,receipts:1},transition);
+  }
+});
+
+test('a full history-owner budget withholds a real first open before the receipt boundary', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(), wire=await seal('disposable bounded history');
+    _enterHistoryView('lab','#lab');
+    const key=bk('lab','#lab');
+    for(let i=0;i<PSK_WINDOW_OWNER_LIMIT;i++) _pskReserveWindowOwner(key,{}).working=true;
+    await prependLogs('lab','#lab',[logLine(wire,'alice',{id:312})]);
+    const row=getBuf('lab','#lab').find(m=>m.id===312);
+    const held=_pskMeta(row)?.state==='pending'&&!e2ePskKnownProof(wire), before=(await receipts())-start;
+    const capacity=_pskWindowOwners.size===PSK_WINDOW_OWNER_LIMIT;
+    _pskForgetWindowOwners();
+    await redecryptChannelHistory('#lab');
+    return {held,before,capacity,published:_pskMeta(row)?.state==='published',total:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{held:true,before:0,capacity:true,published:true,total:1});
+});
+
+
+test('a completed historical refusal remains terminal after replacement and exact refetch', async () => {
+  await setup();
+  const r=await run(`(async()=>{
+    const start=await receipts(),wire=await seal('disposable terminal history','alice',7200);
+    const line=logLine(wire,'alice',{id:313});
+    _enterHistoryView('lab','#lab');
+    const open=channelDecryptEx;
+    let unblock,reached;
+    const held=new Promise(resolve=>{unblock=resolve;}), classified=new Promise(resolve=>{reached=resolve;});
+    window.channelDecryptEx=async(...args)=>{const result=await open(...args);if(result?.old){reached();await held;}return result;};
+    const loading=prependLogs('lab','#lab',[line]);
+    let row;
+    try{
+      await classified; row=getBuf('lab','#lab').find(m=>m.id===313);
+      _replaceHistoryWindow('lab','#lab',()=>true);
+    }finally{window.channelDecryptEx=open;unblock();await loading;}
+    const frozen=_pskWindowOwners.get(row)?.detached===true&&_pskMeta(row)?.state==='refused';
+    await prependLogs('lab','#lab',[line]);
+    return {frozen,exact:getBuf('lab','#lab').find(m=>m.id===313)===row,terminal:_pskMeta(row)?.state==='refused'&&row._pskHistoryState==='old',
+      hidden:!row.text.includes('disposable terminal history')&&!e2ePskKnownProof(wire),receipts:(await receipts())-start};
+  })()`);
+  assert.deepEqual(r,{frozen:true,exact:true,terminal:true,hidden:true,receipts:0});
 });
