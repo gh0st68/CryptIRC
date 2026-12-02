@@ -1,5 +1,6 @@
 'use strict';
 const test = require('node:test');
+const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -56,6 +57,30 @@ test('missing pins and legacy migration metadata never create a pin; remembered 
   assert.equal(Object.hasOwn(store, 'autoPin'), false);
 });
 
+test('pin-store recovery distinguishes absence from damaged or unsupported stored trust', (t) => {
+  const file = profile(t);
+  assert.equal(certpin.loadStore(file).kind, 'missing');
+  for (const raw of ['{"pins":', '{"version":2,"pins":{}}', '{"version":1,"pins":[]}',
+    '{"version":1,"pins":{"localhost:443":{}}}']) {
+    fs.writeFileSync(file, raw);
+    assert.equal(certpin.loadStore(file).kind, 'damaged');
+    assert.equal(fs.readFileSync(file, 'utf8'), raw);
+  }
+  fs.writeFileSync(file, '{"version":1,"pins":{"localhost:443":{"sha256":"fixture"}}}');
+  assert.equal(certpin.loadStore(file).kind, 'valid');
+});
+
+test('pin-store decoding rejects malformed UTF-8 without replacing bytes', (t) => {
+  const file = profile(t);
+  const prefix = Buffer.from('{"version":1,"pins":{"localhost:443":{"sha256":"fixture","subject":"');
+  const raw = Buffer.concat([prefix, Buffer.from([0xff]), Buffer.from('"}}}')]);
+  fs.writeFileSync(file, raw);
+  assert.equal(certpin.loadStore(file).kind, 'damaged');
+  assert.deepEqual(fs.readFileSync(file), raw);
+  fs.writeFileSync(file, '{"version":1,"pins":{"localhost:443":{"sha256":"fixture","subject":"Café"}}}');
+  assert.equal(certpin.loadStore(file).pins['localhost:443'].subject, 'Café');
+});
+
 const url = 'https://chat.example.test/cryptirc/';
 const origin = new URL(url).origin;
 const inApp = (candidate) => new URL(candidate).origin === origin;
@@ -92,4 +117,27 @@ test('native notification text and locator are bounded without breaking click me
   assert.equal(unreadCount(0), 0);
   assert.equal(unreadCount('42'), null);
   assert.equal(unreadCount(Infinity), null);
+});
+
+
+test('packaged Linux refuses an unsandboxed launch before opening the profile', () => {
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const exits = [];
+  const app = {
+    isPackaged: true,
+    commandLine: { hasSwitch: (name) => name === 'no-sandbox' },
+    exit: (code) => exits.push(code),
+    getPath: () => assert.fail('The app accessed the profile before refusing launch'),
+  };
+  vm.runInNewContext(`(function(){${main}\n})()`, {
+    require: (name) => { assert.equal(name, 'electron'); return { app }; },
+    process: { platform: 'linux' },
+    console: { error: () => {} },
+  });
+  assert.deepEqual(exits, [1]);
+});
+
+test('Linux AppImage desktop entry does not request sandbox bypass', () => {
+  const manifest = require('../package.json');
+  assert.deepEqual(manifest.build.appImage.executableArgs, []);
 });

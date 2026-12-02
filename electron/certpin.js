@@ -14,6 +14,8 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { TextDecoder } = require('node:util');
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const STORE_VERSION = 1;
 // Certificate-supplied text (subject, issuer) is shown to the user next to the
@@ -79,24 +81,36 @@ function matchPin(pin, id) {
   return !!pin.sha256 && pin.sha256 === id.sha256;
 }
 
-function emptyStore() { return { version: STORE_VERSION, pins: Object.create(null) }; }
+function emptyStore(kind) { return { kind, version: STORE_VERSION, pins: Object.create(null) }; }
 
-// Older profiles may contain migration metadata. Read only remembered pins;
-// an absent or unreadable store never grants trust without a prompt.
+// A damaged or newer store is not a fresh profile. Keep every existing byte
+// for recovery, and never let a partial parse drop another server's pin.
 function loadStore(file) {
-  const out = emptyStore();
-  try {
-    const d = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (d?.version === STORE_VERSION && d.pins && typeof d.pins === 'object' && !Array.isArray(d.pins)) {
-      for (const [key, pin] of Object.entries(d.pins)) {
-        if (!/^\S+:\d+$/.test(key) || !pin || typeof pin !== 'object') continue;
-        if ((typeof pin.spki === 'string' && pin.spki) || (typeof pin.sha256 === 'string' && pin.sha256)) out.pins[key] = pin;
-      }
+  let raw;
+  try { raw = fs.readFileSync(file); } catch (err) {
+    if (err.code === 'ENOENT') {
+      // A dangling symlink is existing data, not an absent store.
+      try { fs.lstatSync(file); }
+      catch (statErr) { if (statErr.code === 'ENOENT') return emptyStore('missing'); }
     }
-  } catch (err) {
-    if (err.code !== 'ENOENT') console.error('[cert] could not read', file, err.code || err.message);
+    return emptyStore('damaged');
   }
-  return out;
+  try {
+    const d = JSON.parse(strictUtf8.decode(raw));
+    if (d?.version !== STORE_VERSION || !d.pins || typeof d.pins !== 'object' || Array.isArray(d.pins)) {
+      return emptyStore('damaged');
+    }
+    const out = emptyStore('valid');
+    for (const [key, pin] of Object.entries(d.pins)) {
+      if (!/^\S+:\d+$/.test(key) || !pin || typeof pin !== 'object' || Array.isArray(pin) ||
+          (pin.spki !== undefined && typeof pin.spki !== 'string') ||
+          (pin.sha256 !== undefined && typeof pin.sha256 !== 'string') || (!pin.spki && !pin.sha256)) {
+        return emptyStore('damaged');
+      }
+      out.pins[key] = pin;
+    }
+    return out;
+  } catch { return emptyStore('damaged'); }
 }
 
 function pinRecord(id) {

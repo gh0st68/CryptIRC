@@ -1,7 +1,10 @@
 # CryptIRC changelog
 
-## v0.5.31 (unreleased)
+## v0.5.31 (December 2026)
 
+- Desktop (Electron 44.10.1): packaged Linux builds refuse to start with the Chromium sandbox disabled, and the AppImage no longer requests a sandbox bypass.
+- Desktop: a damaged or newer-format certificate pin file is never overwritten; CryptIRC shows a recovery page instead of connecting, and re-reads pins after every trust dialog so a stale decision cannot be saved.
+- Desktop: window size and position are saved on quit and on Windows shutdown. A failed save warns once, and a cancelled Windows shutdown keeps close-to-tray working.
 - Guard encrypted conversation sends across composer, device and stored-policy changes, preserving held drafts until the active protection state is authenticated.
 - Default encryption recovery to memory-only, with an explicit per-browser remember option and continuity checks for older saved keys.
 - Add a dual-reader vault storage bridge: preserve legacy writes by default and require explicit opt-in to typed v1 writes. Keep typed records typed across bridge rollback.

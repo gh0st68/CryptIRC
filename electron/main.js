@@ -1,4 +1,11 @@
 const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, Notification, dialog } = require('electron');
+// The AppImage runtime can add this flag on hosts without a working sandbox.
+// Do not load remotely served UI in that case, regardless of the launch path.
+if (process.platform === 'linux' && app.isPackaged && app.commandLine.hasSwitch('no-sandbox')) {
+  console.error('CryptIRC Desktop requires the Chromium sandbox. No server was loaded.');
+  app.exit(1);
+  return;
+}
 const path = require('path');
 const net = require('net');
 const { SERVER_URL_HELP, webUrl, normalizeServerUrl, loadConfig, saveConfig,
@@ -106,6 +113,10 @@ let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let saveBoundsTimer = null;
+let layoutDirty = false;
+let layoutExitAttempted = false;
+let layoutWarningsQuiet = false;
+let layoutSaveFailed = false;
 let connectionGeneration = 0;
 let documentGeneration = 0;
 let setupOpen = false;
@@ -367,14 +378,11 @@ function showErrorPage(failedUrl, desc, code) {
 //    So a link or image in chat pointing at https://192.168.1.1/ is never
 //    accepted, and never prompts; a pin of a server you no longer use is inert;
 //  - only the page itself (a main-frame load) can raise the prompt.
-let pinData;
-function pins() { return pinData || (pinData = certpin.loadStore(PIN_FILE)); }
-function setPin(key, id) {
-  const next = { version: pins().version, pins: Object.assign(Object.create(null), pins().pins) };
-  next.pins[key] = certpin.pinRecord(id);
-  if (!saveConfig(PIN_FILE, next)) return false;
-  pinData = next;
-  return true;
+function setPin(store, key, id) {
+  if (store.kind === 'damaged') return false;
+  const pins = Object.assign(Object.create(null), store.pins);
+  pins[key] = certpin.pinRecord(id);
+  return saveConfig(PIN_FILE, { version: store.version, pins });
 }
 
 // The last certificate problem per host:port, so the failed load it causes shows
@@ -449,47 +457,53 @@ async function checkLanCert(wc, url, error, cert, isMainFrame) {
   const key = certpin.hostKey(url);
   const id = certpin.certIdentity(cert);
   if (!key || !id.sha256) return false;
-  const pin = pins().pins[key];
-  if (pin) {
-    if (certpin.matchPin(pin, id)) {
-      // Same key, re-issued certificate: keep what we show up to date.
-      if (pin.sha256 !== id.sha256) setPin(key, id);
-      return true;
-    }
-    console.error(`[cert] ${key}: certificate changed (pinned ${pin.sha256}, presented ${id.sha256}); refused`);
-    certProblems.set(key, { kind: 'changed', key, pin, id, at: Date.now() });
-    if (!isMainFrame) showChangedForRunningApp(key, url);
+  const store = certpin.loadStore(PIN_FILE);
+  const refuse = (kind, pin) => {
+    certProblems.set(key, { kind, key, id, pin, at: Date.now() });
+    if (!isMainFrame) showCertProblemForRunningApp(key, url);
     return false;
+  };
+  if (store.kind === 'damaged') return refuse('store-damaged');
+  const pin = store.pins[key];
+  if (pin) {
+    // A reissued leaf with the same trusted key is not a new trust decision.
+    if (certpin.matchPin(pin, id)) return true;
+    return refuse('changed', pin);
   }
   if (!isMainFrame) return false;
   const accepted = await askFirstUse(key, id, error);
   if (generation !== connectionGeneration || !isAppContents(wc) || !isAppOriginUrl(url)) return false;
-  if (accepted) {
-    // Another prompt for this host may have pinned a different certificate meanwhile.
-    const now = pins().pins[key];
-    if (now) return certpin.matchPin(now, id);
-    if (setPin(key, id)) return true;
-  }
-  certProblems.set(key, { kind: accepted ? 'save-failed' : 'declined', key, id, at: Date.now() });
-  return false;
+  if (!accepted) return refuse('declined');
+  // Re-read after the dialog in case the user restored pins, or another prompt
+  // saved a pin. Do not replace an unreadable file or a newly remembered key.
+  const current = certpin.loadStore(PIN_FILE);
+  if (current.kind === 'damaged') return refuse('store-damaged');
+  const remembered = current.pins[key];
+  if (remembered) return certpin.matchPin(remembered, id) || refuse('changed', remembered);
+  return setPin(current, key, id) || refuse('save-failed');
 }
 
-// The app is already running and a later request to ITS server (the WebSocket
-// reconnecting, say) met a different certificate: show the explanation instead
-// of an app that silently never reconnects.
-function showChangedForRunningApp(key, url) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (!isAppOriginUrl(url)) return;
-  // One page for a burst of refused requests, and none while it is up.
+// Refusing a subsequent TLS request (for example a reconnect) must leave a
+// useful, local recovery page, but only while the expected app is running.
+function showCertProblemForRunningApp(key, url) {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || !isAppOriginUrl(url) || !trustedAppDocument(win.webContents.getURL())) return;
   const now = Date.now();
-  if (lastRunningAppCertPage.key === key && now - lastRunningAppCertPage.at < 10000) return;
-  if (shownCertChange && shownCertChange.key === key && isLocalPage(mainWindow.webContents, mainWindow.webContents.getURL())) return;
-  lastRunningAppCertPage = { key, at: now };
-  const p = certProblems.get(key);
   const generation = connectionGeneration;
-  if (p) setImmediate(() => { if (generation === connectionGeneration && !ownLoadPending) showCertPage(url, p); });
+  if (lastRunningAppCertPage.key === key && lastRunningAppCertPage.generation === generation &&
+      now - lastRunningAppCertPage.at < 10000) return;
+  lastRunningAppCertPage = { key, generation, at: now };
+  setImmediate(() => {
+    if (generation !== connectionGeneration || mainWindow !== win || win.isDestroyed() ||
+        !isAppOriginUrl(url) || !trustedAppDocument(win.webContents.getURL())) return;
+    const problem = certProblems.get(key);
+    if (problem) {
+      certProblems.delete(key);
+      showCertPage(url, problem);
+    }
+  });
 }
-let lastRunningAppCertPage = { key: '', at: 0 };
+let lastRunningAppCertPage = { key: '', generation: -1, at: 0 };
 
 // The failed main-frame load was caused by a certificate decision: say so.
 // Only for certificate failures (net::ERR_CERT_* is -200…-299; a refused
@@ -510,7 +524,7 @@ function showCertPage(failedUrl, p) {
   documentGeneration++;
   setBadge(0);
   const changed = p.kind === 'changed';
-  shownCertChange = changed ? { key: p.key, pin: p.pin, id: p.id } : null;
+  shownCertChange = changed ? { url: failedUrl, key: p.key, pin: p.pin, id: p.id } : null;
   const body = changed
     ? `<h2>Server certificate changed</h2>
       <p><code>${esc(p.key)}</code> presented a different certificate from the one CryptIRC remembered for it,
@@ -526,6 +540,12 @@ function showCertPage(failedUrl, p) {
       server (e.g. <code>openssl x509 -in /etc/caddy/selfsigned/cert.pem -noout -fingerprint -sha256</code>).
       A server that renews its certificate by itself (Caddy's <code>tls internal</code>) changes it every few hours:
       install its root certificate on this computer instead, and no exception is needed.</p>`
+    : p.kind === 'store-damaged'
+      ? `<h2>Certificate pins could not be read</h2>
+        <p>CryptIRC did not connect or change your saved certificate pins.</p>
+        <p>Restore a known-good copy of <code>${esc(PIN_FILE)}</code>, then retry. You can also use Change Server to connect to an HTTPS server your computer already trusts.</p>`
+    : p.kind === 'stale'
+      ? '<h2>Certificate trust changed while the dialog was open</h2><p>No certificate was saved. Retry to review the current certificate and remembered trust.</p>'
     : p.kind === 'save-failed'
       ? '<h2>Certificate was not saved</h2><p>CryptIRC did not connect. Check that its settings directory is writable, then retry.</p>'
       : `<h2>Certificate not trusted</h2>
@@ -584,9 +604,15 @@ async function retrustFlow(wc) {
       'Only do this if you changed the server\'s certificate yourself and the new fingerprint matches the one on the server.\n\n' +
       `Remembered: ${c.pin.sha256}\nNew: ${c.id.sha256}`,
   }).catch(() => null);
-  if (!r || r.response !== 0 || shownCertChange !== c || pins().pins[c.key] !== c.pin ||
-      wc.isDestroyed() || !isLocalPage(wc, wc.getURL())) return;
-  if (!setPin(c.key, c.id)) {
+  if (!r || r.response !== 0 || shownCertChange !== c || wc.isDestroyed() || !isLocalPage(wc, wc.getURL())) return;
+  const current = certpin.loadStore(PIN_FILE);
+  if (current.kind === 'damaged') { showCertPage(c.url, { kind: 'store-damaged' }); return; }
+  const remembered = current.pins[c.key];
+  if (!remembered || ['spki', 'sha256', 'pinnedAt'].some((field) => remembered[field] !== c.pin[field])) {
+    showCertPage(c.url, { kind: 'stale' });
+    return;
+  }
+  if (!setPin(current, c.key, c.id)) {
     await showBox({ type: 'error', message: 'The new certificate could not be saved. No trust settings were changed.' });
     return;
   }
@@ -737,12 +763,28 @@ function createWindow(settings) {
 
   // Close to tray only where a constructed tray is a usable UI assumption.
   mainWindow.on('close', (e) => {
+    if (isQuitting) flushBoundsBeforeExit();
+    else flushBounds(mainWindow);
     // Linux tray objects do not tell us whether the desktop displays the icon.
     if (!isQuitting && process.platform !== 'linux' && tray && !tray.isDestroyed()) {
-      e.preventDefault(); persistBounds(); mainWindow.hide();
+      e.preventDefault(); mainWindow.hide();
     }
   });
-  if (process.platform === 'win32') mainWindow.on('query-session-end', () => { isQuitting = true; });
+  // A query may be canceled by Windows or another app. Commit to quitting
+  // only when Windows confirms the session is ending.
+  if (process.platform === 'win32') {
+    mainWindow.on('query-session-end', () => {
+      // Electron does not expose a cancellation event. Stay quiet for this
+      // window, but leave normal saves and close-to-tray available if canceled.
+      layoutWarningsQuiet = true;
+      clearTimeout(saveBoundsTimer);
+      saveBoundsTimer = null;
+    });
+    mainWindow.on('session-end', () => {
+      isQuitting = true;
+      flushBoundsBeforeExit();
+    });
+  }
   mainWindow.on('closed', () => { mainWindow = null; });
 
   // Flash + badge on unread/mention via the page title.
@@ -811,17 +853,40 @@ function createWindow(settings) {
 }
 
 function persistBounds() {
+  const win = mainWindow;
+  layoutDirty = true;
   if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
-  saveBoundsTimer = setTimeout(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const settings = readSettings();
-    if (settings.kind !== 'valid') return;
-    const cfg = settings.config;
-    cfg.isMaximized = mainWindow.isMaximized();
-    if (!cfg.isMaximized) cfg.bounds = mainWindow.getBounds();
-    try { cfg.zoomLevel = mainWindow.webContents.getZoomLevel(); } catch {}
-    saveConfig(CONFIG_FILE, cfg);
-  }, 400);
+  saveBoundsTimer = setTimeout(() => flushBounds(win, true), 400);
+}
+
+function flushBoundsBeforeExit() {
+  if (layoutExitAttempted) return;
+  layoutExitAttempted = true;
+  flushBounds(mainWindow);
+}
+
+function flushBounds(win, warn = false) {
+  if (!win || win !== mainWindow || win.isDestroyed()) return;
+  clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = null;
+  if (!layoutDirty) return;
+  const settings = readSettings();
+  if (settings.kind !== 'valid') return;
+  const cfg = settings.config;
+  cfg.isMaximized = win.isMaximized();
+  if (!cfg.isMaximized) cfg.bounds = win.getBounds();
+  try { cfg.zoomLevel = win.webContents.getZoomLevel(); } catch {}
+  if (saveConfig(CONFIG_FILE, cfg)) { layoutDirty = false; layoutSaveFailed = false; return; }
+  // A resize burst must not spawn repeated dialogs. During close/shutdown the
+  // atomic writer logs failures, but nothing blocks the lifecycle for a dialog.
+  if (warn && !layoutSaveFailed && !layoutWarningsQuiet && !isQuitting && win.isVisible()) {
+    layoutSaveFailed = true;
+    dialog.showMessageBox(win, {
+      type: 'warning', title: 'Window layout was not saved',
+      message: 'CryptIRC could not save the window layout.',
+      detail: 'Your existing settings were not replaced. Check that the settings directory is writable.',
+    }).catch(() => {});
+  }
 }
 
 function setBadge(n) {
@@ -997,7 +1062,7 @@ if (!gotLock) {
     }
   });
 
-  app.on('before-quit', () => { isQuitting = true; });
+  app.on('before-quit', () => { isQuitting = true; flushBoundsBeforeExit(); });
   app.on('activate', () => { if (!mainWindow) createWindow(readSettings()); else restoreMainWindow(); });
   app.on('window-all-closed', () => { if (!setupOpen) app.quit(); });
 }
