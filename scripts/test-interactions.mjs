@@ -417,6 +417,30 @@ const signalEcho=await ev(`(async()=>{
  }
 })()`);
 ok('live sibling Signal echo matches only its exact wire',signalEcho[0]&&signalEcho.dedup0);
+// Reactions: opening one message's menu, then tapping a message BELOW it, must open the
+// second menu. Removing the first menu on focus used to shift the tapped row up before its
+// click arrived, so the tap landed elsewhere (phones showed only "sometimes" a menu).
+const reactNet=await ev(`(()=>{const n=networks.find(n=>n.config.id==='preview');const had=n.reactions;n.reactions=true;
+ setActive('preview','#lounge');const base=Math.floor(Date.now()/1000);
+ for(let i=1;i<=4;i++){handleEvent({type:'irc_message',conn_id:'preview',from:'Tapper',target:'#lounge',text:'tap row '+i,ts:base+i,kind:'Privmsg',msg_id:990000+i,replayed:false});
+  handleEvent({type:'reaction_anchor',conn_id:'preview',target:'#lounge',msg_id:990000+i,reference:'TapRef000000'+i});}
+ return had;})()`);
+await sleep(300);
+const clickRow=async(text,touch)=>{const p=await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes(${JSON.stringify(text)}));
+ if(!r)return null;r.scrollIntoView({block:'center'});const b=(r.querySelector('.msg-text')||r).getBoundingClientRect();return {x:b.left+Math.min(40,b.width/2),y:b.top+b.height/2};})()`);
+ if(!p)return;await sleep(100);
+ if(touch){await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]});await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
+ else{await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',...p,button:'left',clickCount:1});}
+ await sleep(250);};
+const menuOn=()=>ev(`(()=>{const m=document.querySelector('.message-actions');const r=m&&m.closest('.msg-row');return r?(r.textContent.match(/tap row (\\d)/)||[])[1]||'other':null;})()`);
+const menuChoices=()=>ev(`[...document.querySelectorAll('.message-actions .reaction-choice')].map(b=>b.dataset.emoji)`);
+await clickRow('tap row 1',false);
+ok('a message menu opens with Like and Heart',await menuOn()==='1'&&(await menuChoices()).includes('👍')&&(await menuChoices()).includes('❤️'));
+await clickRow('tap row 3',false);
+ok('clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
+await clickRow('tap row 2',false);
+ok('clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
+await ev(`closeChatMessageActions();networks.find(n=>n.config.id==='preview').reactions=${JSON.stringify(reactNet)};1`);
 ok('paged Signal history matches only its exact wire',signalEcho[1]&&signalEcho.dedup1);
 ok('synced Signal tail matches only its exact wire',signalEcho[2]&&signalEcho.dedup2);
 ok('only the first tracked Signal chunk stamps its exact row',signalEcho.chunk&&signalEcho.tracked);

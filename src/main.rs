@@ -1093,6 +1093,28 @@ pub struct NetworkState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelState { pub name: String, pub topic: String, pub names: Vec<String> }
 
+/// History rows get the same Like/Heart anchors live rows get: re-adopt each served line's
+/// stored IRC msgid on the connection (so the server accepts the reaction) and hand the browser
+/// a ReactionAnchor for it. Without this, every message shown after a reload, reconnect or web
+/// restart offered only Reply. Channels and private chats only; nothing for the status view.
+async fn restore_reaction_anchors(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine]) -> Vec<ServerEvent> {
+    if lines.is_empty() || target.eq_ignore_ascii_case("status") { return Vec::new(); }
+    let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { return Vec::new() };
+    if !reactions::available(&*conn.lock().await) { return Vec::new(); }
+    let stored = state.logger.reaction_anchors(username, conn_id, target).await;
+    if stored.is_empty() { return Vec::new(); }
+    let mut c = conn.lock().await;
+    let mut events = Vec::new();
+    for line in lines {
+        let Some((reference, encrypted)) = stored.get(&line.id) else { continue };
+        // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
+        if *encrypted || !matches!(line.kind.as_str(), "privmsg" | "action") { continue; }
+        reactions::remember(&mut c, target, reference, false);
+        if let Some(event) = reactions::anchor_event(conn_id, target, line.id, reference) { events.push(event); }
+    }
+    events
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLine {
     pub id: u64, pub ts: i64, pub from: String, pub text: String, pub kind: String,
@@ -7725,7 +7747,7 @@ async fn handle_command(
         }
         ClientMessage::React { conn_id, target, request_id, reaction } => {
             if !reactions::valid_request_id(&request_id) { return; }
-            let result = if state.auth.check_ws_kdf_rate_limit(username, "reactions").is_ok() {
+            let result = if state.auth.check_reaction_rate_limit(username).is_ok() {
                 reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await
             } else {
                 Err("Too many reactions. Try again in a minute.")
@@ -8245,8 +8267,12 @@ async fn handle_command(
                                 });
                                 if is_privmsg {
                                     let reference = reactions::own_local(&mut *conn.lock().await, &display_target, &clean, msg_id);
-                                    if let Some(event) = reference.and_then(|r| reactions::anchor_event(&conn_id, &display_target, msg_id, &r)) {
-                                        state.send_to_user(username, event);
+                                    if let Some(r) = reference {
+                                        if let Some(event) = reactions::anchor_event(&conn_id, &display_target, msg_id, &r) {
+                                            state.send_to_user(username, event);
+                                            reactions::persist_anchor(state, username, &conn_id, &display_target, msg_id, &r,
+                                                reactions::encrypted_wire(&clean));
+                                        }
                                     }
                                 }
                             }
@@ -8428,7 +8454,10 @@ async fn handle_command(
                 // materialising the newest 10,000 decrypted lines to keep the last `lim`.
                 state.logger.read_logs_view(username, &conn_id, &target, lim, view).await.unwrap_or_default()
             };
+            // Inbox previews (limit 1) carry no anchors: they must not crowd the open chat's.
+            let anchors = if lim >= 20 { restore_reaction_anchors(state, username, &conn_id, &target, &lines).await } else { Vec::new() };
             send(ServerEvent::LogLines { conn_id, target, lines });
+            for event in anchors { send(event); }
         }
         ClientMessage::SearchLogs { conn_id, target, query, limit } => {
             if !state.owns_network(username, &conn_id).await { return; }
@@ -8437,13 +8466,17 @@ async fn handle_command(
             // search_logs additionally enforces a min query length + scan ceiling.
             let lim = limit.unwrap_or(500).clamp(1, 1000);
             let lines = state.logger.search_logs(username, &conn_id, &target, &query, lim).await.unwrap_or_default();
+            let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines).await;
             send(ServerEvent::SearchResults { conn_id, target, query, lines });
+            for event in anchors { send(event); }
         }
         ClientMessage::Sync { conn_id, target, after_id, status_view } => {
             if !state.owns_network(username, &conn_id).await { return; }
             let view = status_view_for(&target, status_view.as_deref());
             let lines = state.logger.read_logs_since_view(username, &conn_id, &target, after_id, view).await.unwrap_or_default();
+            let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines).await;
             send(ServerEvent::SyncLines { conn_id, target, lines });
+            for event in anchors { send(event); }
         }
         ClientMessage::GetState {} => {
             send(ServerEvent::State {

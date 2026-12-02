@@ -1957,6 +1957,7 @@ pub async fn dispatch_line(
                             crate::reactions::remember(&mut c, &destination, reference, true);
                             if let Some(event) = crate::reactions::anchor_event(conn_id, &destination, msg_id, reference) {
                                 send(event);
+                                crate::reactions::persist_anchor(state, username, conn_id, &destination, msg_id, reference, true);
                             }
                         }
                     }
@@ -1973,9 +1974,12 @@ pub async fn dispatch_line(
                                 crate::reactions::remember(&mut c, &target, reference, crate::reactions::encrypted_wire(clean));
                             }
                         } else {
-                            if let Some(event) = crate::reactions::own_wire(&mut c, &target, clean, reference)
-                                .and_then(|id| crate::reactions::anchor_event(conn_id, &target, id, reference)) {
-                                send(event);
+                            if let Some(id) = crate::reactions::own_wire(&mut c, &target, clean, reference) {
+                                if let Some(event) = crate::reactions::anchor_event(conn_id, &target, id, reference) {
+                                    send(event);
+                                    crate::reactions::persist_anchor(state, username, conn_id, &target, id, reference,
+                                        crate::reactions::encrypted_wire(clean));
+                                }
                             }
                         }
                     }
@@ -2019,7 +2023,11 @@ pub async fn dispatch_line(
                     let mut c = conn.lock().await;
                     if crate::reactions::available(&c) {
                         crate::reactions::remember(&mut c, &display_target, reference, crate::reactions::encrypted_wire(&clean));
-                        if let Some(event) = crate::reactions::anchor_event(conn_id, &display_target, msg_id, reference) { send(event); }
+                        if let Some(event) = crate::reactions::anchor_event(conn_id, &display_target, msg_id, reference) {
+                            send(event);
+                            crate::reactions::persist_anchor(state, username, conn_id, &display_target, msg_id, reference,
+                                crate::reactions::encrypted_wire(&clean));
+                        }
                     }
                 }
             }

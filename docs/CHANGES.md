@@ -1,5 +1,12 @@
 # CryptIRC changelog
 
+## v0.5.33 (December 2026)
+
+- Reactions on messages loaded from history: Like, Heart and the other reactions are offered again after a page reload, a reconnect or a server restart, for other people's messages and your own. The server keeps each logged message's IRC message ID in an encrypted per-conversation file next to its logs (removed with them) and restores it when history is shown.
+- Tapping a message while another message's menu was open above it no longer loses the tap (the open menu used to close early and shift the tapped message away).
+- A reaction tapped while a chat is still checking its encryption settings (right after opening it) now waits for the check instead of being refused with "React to messages in the current encryption mode."
+- Reactions have their own limit of 30 a minute instead of sharing the 10-a-minute sign-in limit.
+
 ## v0.5.32 (December 2026)
 
 - Fix your own nick change not reaching the server-side session on UnrealIRCd networks: since v0.5.8 a `/nick` left the old nick in place for avatars, highlights, push notifications, bot owner checks and KeepNick until the next reconnect.

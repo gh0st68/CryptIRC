@@ -28,6 +28,7 @@ const SESSION_IDLE_MAX_SECS:   i64   = 60 * 60 * 24 * 14; // 14 days
 const MAX_SESSIONS_PER_USER:   usize = 10;
 const RATE_LIMIT_WINDOW_SECS:  u64   = 60;
 const RATE_LIMIT_MAX_ATTEMPTS: u32   = 10;
+const REACTION_RATE_LIMIT_PER_MINUTE: u32 = 30;
 /// S5: hard cap on rate-limit buckets to prevent unbounded DashMap growth. A2: applied
 /// to each of the two tables separately (per-IP keys and per-account/email keys).
 const RATE_LIMIT_MAX_BUCKETS:  usize = 4096;
@@ -771,6 +772,15 @@ impl AuthManager {
     /// 64-MiB Argon2id KDF, so an authenticated user spamming them over a WebSocket
     /// can exhaust CPU/RAM. Throttle per-username on the WS path the same way the
     /// HTTP auth routes are throttled. Public because it is called from main.rs.
+    /// Reactions are quick, frequent and often toggled (Like, then Heart, then undo), across
+    /// every device of the account. The 10-per-minute auth limit refused ordinary use, so they
+    /// get their own budget: 30 a minute, one every 2 s sustained, well inside IRC flood limits
+    /// (each is one TAGMSG).
+    pub fn check_reaction_rate_limit(&self, username: &str) -> Result<()> {
+        let uname = username.trim().to_lowercase();
+        self.check_rate_limit_with_max(&format!("ws_kdf:reactions:{}", uname), REACTION_RATE_LIMIT_PER_MINUTE)
+    }
+
     pub fn check_ws_kdf_rate_limit(&self, username: &str, action: &str) -> Result<()> {
         let uname = username.trim().to_lowercase();
         self.check_rate_limit(&format!("ws_kdf:{}:{}", action, uname))
@@ -3880,6 +3890,16 @@ mod r6_srv_a_auth_tests {
     /// A table holding only live exhausted buckets never refuses a NEW key (#F16: no global
     /// lockout of resets / re-auth / vault unlock): the bucket closest to expiry goes, and a
     /// freshly exhausted one survives until every older one has been evicted first (A2).
+    #[tokio::test]
+    async fn reactions_have_their_own_per_minute_budget() {
+        let d = tmp("rlreact"); let a = AuthManager::new(&d).unwrap();
+        for i in 0..REACTION_RATE_LIMIT_PER_MINUTE { assert!(a.check_reaction_rate_limit("Alice").is_ok(), "reaction {i}"); }
+        assert!(a.check_reaction_rate_limit("alice").is_err(), "the budget is per account, case-insensitively");
+        assert!(a.check_reaction_rate_limit("bob").is_ok(), "other accounts are unaffected");
+        assert!(REACTION_RATE_LIMIT_PER_MINUTE > RATE_LIMIT_MAX_ATTEMPTS);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[tokio::test]
     async fn full_table_of_exhausted_buckets_admits_new_keys_and_keeps_fresh_ones() {
         let d = tmp("rlfull"); let a = AuthManager::new(&d).unwrap();

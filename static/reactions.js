@@ -515,11 +515,29 @@ function reactionMode(connId, target, receivedReaction=false) {
   return typeof e2eTargetState === 'function' ? e2eTargetState(target,{conn_id:connId,receivedReaction}).mode : 'blocked';
 }
 
+const reactionModeWaits = new Set();
 async function sendChatReaction(connId, target, reference, emoji, remove, encrypted, msgId) {
   if (target==='status' || !reactionEnabled(connId) || !reactionAllows(connId,emoji) || !reactionReference(reference) || !CHAT_REACTIONS.has(emoji)) return;
   if (!Number.isSafeInteger(msgId) || msgId <= 0) { showToast('Wait for the original message to finish sending.'); return; }
   if (!_wsReady()) { showToast('Connect to IRC to react.'); return; }
   const foldedTarget = reactionFold(connId,target);
+  if (pendingChatReactions.size >= 64 || [...pendingChatReactions.values()].some(p =>
+    p.connId === connId && reactionFold(connId,p.target) === foldedTarget && p.reference === reference && p.emoji === emoji)) return;
+  // Right after a chat opens (page reload, reconnect, switching chats) its encryption state
+  // is briefly "checking". A tap in that window used to be refused as "React to messages in
+  // the current encryption mode." Wait for it to settle, as the composer does.
+  const waitKey = JSON.stringify([connId,foldedTarget,reference,emoji]);
+  if (reactionModeWaits.has(waitKey)) return;   // a repeated tap while the first one waits
+  reactionModeWaits.add(waitKey);
+  try {
+    const waitAccount = currentUser, waitSocket = ws;
+    for (let waited = 0; waited < 8000; waited += 200) {
+      const state = typeof e2eTargetState === 'function' ? e2eTargetState(target,{conn_id:connId}) : null;
+      if (!state || state.mode !== 'blocked' || !(state.waitable || ['checking','loading'].includes(state.readiness))) break;
+      await new Promise(resolve => setTimeout(resolve,200));
+      if (waitAccount !== currentUser || waitSocket !== ws || !_wsReady()) return;
+    }
+  } finally { reactionModeWaits.delete(waitKey); }
   if (pendingChatReactions.size >= 64 || [...pendingChatReactions.values()].some(p =>
     p.connId === connId && reactionFold(connId,p.target) === foldedTarget && p.reference === reference && p.emoji === emoji)) return;
   const mode = reactionMode(connId,target);
@@ -633,7 +651,13 @@ document.addEventListener('keydown',event=>{
 },true);
 
 document.addEventListener('focusin',event=>{
-  if (openMessageActions && !openMessageActions.row.contains(event.target)) closeChatMessageActions();
+  if (!openMessageActions || openMessageActions.row.contains(event.target)) return;
+  // A tap/click on another message focuses it before its click is delivered. Removing the
+  // open menu here shifts every message below it up by the menu's height, so the click then
+  // lands on whatever moved under the finger and the tapped message never opens its menu
+  // (seen on phones). That click closes this menu itself (toggle or the document handler).
+  if (event.target.closest?.('.msg-row')?._chatReaction) return;
+  closeChatMessageActions();
 });
 
 document.addEventListener('selectionchange',()=>{

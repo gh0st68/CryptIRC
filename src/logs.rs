@@ -1312,6 +1312,70 @@ impl EncryptedLogger {
         false
     }
 
+    // ── Reaction anchors (message id ↔ IRC msgid) ─────────────────────────────
+    // A Like/Heart addresses the IRC msgid of the message. The live path learns it from the
+    // line's tags, but logged history never carried it, so every message shown after a page
+    // reload, a reconnect or a web restart offered only Reply. This per-conversation sidecar
+    // keeps that mapping, encrypted and AAD-bound like the day logs (domain "reaction-anchors"
+    // can never equal a YYYY-MM-DD date). It lives in the conversation's own directory, so
+    // deleting a conversation, a network or all data removes it too. Readers of older versions
+    // only ever open `*.log`, so they ignore it.
+
+    fn anchor_file(conn_id: &str, target: &str, data_dir: &str) -> Option<(PathBuf, Vec<u8>)> {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let enc_conn = encode_path_component(conn_id).ok()?;
+        let enc_target = encode_path_component(target).ok()?;
+        let path = PathBuf::from(data_dir).join("logs").join(&enc_conn).join(&enc_target).join(ANCHOR_FILE);
+        Some((path, log_aad(&enc_conn, &enc_target, ANCHOR_DOMAIN)))
+    }
+
+    /// Remember which IRC msgid a logged message carries (best effort: a failure only
+    /// means that message cannot be reacted to after a reload).
+    pub async fn append_reaction_anchor(&self, username: &str, conn_id: &str, target: &str,
+                                        msg_id: u64, reference: &str, encrypted: bool) {
+        if msg_id == 0 || reference.is_empty() || !self.crypto.is_unlocked(username).await { return; }
+        let Some((path, aad)) = Self::anchor_file(conn_id, target, &self.data_dir) else { return };
+        let record = serde_json::json!({ "id": msg_id, "ref": reference, "enc": encrypted }).to_string();
+        let Ok(enc) = self.crypto.encrypt_aad(username, record.as_bytes(), &aad).await else { return };
+        let _guard = anchor_write_lock().lock().await;
+        if let Some(parent) = path.parent() {
+            if tokio::fs::create_dir_all(parent).await.is_err() { return; }
+        }
+        let Ok(mut file) = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await else { return };
+        if file.write_all(format!("{}\n", enc).as_bytes()).await.is_err() { return; }
+        let _ = file.flush().await;
+        drop(file);
+        // Bounded: past the size cap keep only the newest ANCHOR_KEEP records (atomic rewrite).
+        if tokio::fs::metadata(&path).await.map_or(false, |m| m.len() > ANCHOR_COMPACT_BYTES) {
+            if let Ok(all) = tokio::fs::read_to_string(&path).await {
+                let lines: Vec<&str> = all.lines().filter(|l| !l.is_empty()).collect();
+                let keep = &lines[lines.len().saturating_sub(ANCHOR_KEEP)..];
+                let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+                if tokio::fs::write(&tmp, format!("{}\n", keep.join("\n"))).await.is_ok() {
+                    if tokio::fs::rename(&tmp, &path).await.is_err() { let _ = tokio::fs::remove_file(&tmp).await; }
+                }
+            }
+        }
+    }
+
+    /// The stored anchors of one conversation: msg_id → (IRC msgid, encrypted). The newest
+    /// record for an id wins.
+    pub async fn reaction_anchors(&self, username: &str, conn_id: &str, target: &str) -> HashMap<u64, (String, bool)> {
+        let mut out = HashMap::new();
+        if !self.crypto.is_unlocked(username).await { return out; }
+        let Some((path, aad)) = Self::anchor_file(conn_id, target, &self.data_dir) else { return out };
+        let Ok(all) = tokio::fs::read_to_string(&path).await else { return out };
+        for line in all.lines().filter(|l| !l.is_empty()) {
+            let Ok(plain) = self.crypto.decrypt_aad(username, line, &aad).await else { continue };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&plain) else { continue };
+            if let (Some(id), Some(reference)) = (v["id"].as_u64(), v["ref"].as_str()) {
+                out.insert(id, (reference.to_string(), v["enc"].as_bool().unwrap_or(false)));
+            }
+        }
+        out
+    }
+
     fn log_path(&self, conn_id: &str, target: &str, ts: i64) -> PathBuf {
         // Write with the disambiguating encoding so distinct targets/conn_ids
         // never collide onto the same directory (#52). encode_path_component is
@@ -1747,6 +1811,16 @@ async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 /// date "YYYY-MM-DD"). Prevents relocating/pasting a ciphertext line between
 /// conn/target/date files and having it still decrypt. Length prefixes make the
 /// concatenation unambiguous.
+/// Per-conversation reaction-anchor sidecar (see EncryptedLogger::append_reaction_anchor).
+const ANCHOR_FILE: &str = "reaction-anchors.idx";
+const ANCHOR_DOMAIN: &str = "reaction-anchors";
+const ANCHOR_KEEP: usize = 4096;
+const ANCHOR_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+fn anchor_write_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn log_aad(enc_conn: &str, enc_target: &str, date: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(12 + enc_conn.len() + enc_target.len() + date.len());
     for part in [enc_conn, enc_target, date] {
@@ -1970,6 +2044,60 @@ mod ws_fix_tests {
     }
 
     const CONN: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// Reactions after a reload: a logged message's IRC msgid comes back with its id, only for
+    /// that conversation and account, is never read as a chat line, and goes with the logs.
+    #[tokio::test]
+    async fn reaction_anchor_sidecar_round_trip_scope_and_cleanup() {
+        let (lg, dir) = setup("anchors", &["alice", "bob"]).await;
+        let id = lg.append("alice", CONN, "#chan", 1_700_000_000, "carol", "hello", "privmsg").await;
+        assert!(id > 0);
+        lg.append_reaction_anchor("alice", CONN, "#chan", id, "Abc123msgid", false).await;
+        lg.append_reaction_anchor("alice", CONN, "#chan", id + 99, "Enc456msgid", true).await;
+        let got = lg.reaction_anchors("alice", CONN, "#chan").await;
+        assert_eq!(got.get(&id), Some(&("Abc123msgid".to_string(), false)));
+        assert_eq!(got.get(&(id + 99)), Some(&("Enc456msgid".to_string(), true)));
+        assert!(lg.reaction_anchors("alice", CONN, "#other").await.is_empty(), "bound to its conversation");
+        assert!(lg.reaction_anchors("bob", CONN, "#chan").await.is_empty(), "another account's key cannot read it");
+        // History readers never return the sidecar as a message.
+        let lines = lg.read_logs("alice", CONN, "#chan", 50).await.unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "hello");
+        // A copy moved to another conversation does not decrypt (AAD-bound).
+        let (src, _) = EncryptedLogger::anchor_file(CONN, "#chan", &lg.data_dir).unwrap();
+        let (dst, _) = EncryptedLogger::anchor_file(CONN, "#moved", &lg.data_dir).unwrap();
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(&src, &dst).unwrap();
+        assert!(lg.reaction_anchors("alice", CONN, "#moved").await.is_empty());
+        // Deleting the conversation removes its anchors too.
+        assert!(lg.delete_target("alice", CONN, "#chan").await.unwrap());
+        assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reaction_anchor_sidecar_is_compacted_to_the_newest_records() {
+        let (lg, dir) = setup("anchorcap", &["alice"]).await;
+        let (path, _) = EncryptedLogger::anchor_file(CONN, "#busy", &lg.data_dir).unwrap();
+        // Pre-fill past the size cap with valid records, then one append triggers compaction.
+        let (_, aad) = EncryptedLogger::anchor_file(CONN, "#busy", &lg.data_dir).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = String::new();
+        let mut n = 0u64;
+        while (body.len() as u64) <= ANCHOR_COMPACT_BYTES {
+            n += 1;
+            let rec = serde_json::json!({"id": n, "ref": format!("ref{n}"), "enc": false}).to_string();
+            body.push_str(&lg.crypto.encrypt_aad("alice", rec.as_bytes(), &aad).await.unwrap());
+            body.push('\n');
+        }
+        std::fs::write(&path, body).unwrap();
+        lg.append_reaction_anchor("alice", CONN, "#busy", n + 1, "newest", false).await;
+        let got = lg.reaction_anchors("alice", CONN, "#busy").await;
+        assert_eq!(got.len(), ANCHOR_KEEP, "only the newest records are kept");
+        assert_eq!(got.get(&(n + 1)).map(|v| v.0.as_str()), Some("newest"));
+        assert!(!got.contains_key(&1), "the oldest went first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Write a day file directly (fast fixture for big histories), AAD-bound exactly
     /// like append() does. Returns the next id.

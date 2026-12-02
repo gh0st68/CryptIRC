@@ -2220,7 +2220,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const previous='ordinary peer text for language detection '+stamp,draft='draft awaiting peer language '+stamp;
     const queued='already paced from the explicitly off chat '+stamp;
     if(beforeCommit){
-      await browser.evaluate('(()=>{const drain=drainRateQueue;drainRateQueue=()=>{};window.releaseOptOutQueue=()=>{drainRateQueue=drain;_kickRateQueue();};})()');
+      await browser.evaluate('(()=>{const drain=drainRateQueue;drainRateQueue=()=>{};if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}window.releaseOptOutQueue=()=>{drainRateQueue=drain;_kickRateQueue();};})()');
       await compose(browser,networkA,remote,queued);
       await waitFor(()=>browser.evaluate(`_rateQueue.some(m=>m.raw==='PRIVMSG '+${nick}+' :'+${q(queued)})`),'an ordinary explicitly off message is waiting for its paced IRC handoff');
     }
@@ -2332,7 +2332,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         if(new URL(resource instanceof Request?resource.url:resource,location.href).pathname!=='/cryptirc/api/translation')return request(resource,opts);
         const {text}=JSON.parse(opts.body);firstContactTranslations.push(text);return Promise.resolve(Response.json({text,source:'en'}));
       };
-      const drain=drainRateQueue;drainRateQueue=()=>{};window.releaseFirstContactQueue=()=>{drainRateQueue=drain;_kickRateQueue();};
+      const drain=drainRateQueue;drainRateQueue=()=>{};if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}window.releaseFirstContactQueue=()=>{drainRateQueue=drain;_kickRateQueue();};
     })()`);
     await compose(browser,networkA,remote,draft);
     const pieces=await waitFor(()=>browser.evaluate(`(()=>{const p=_rateQueue.filter(f=>f.raw?.startsWith('PRIVMSG '+${nick}+' :')).map(f=>f.raw.split(' :')[1]);return p.length>1?p:null})()`),'the plain message is queued in distinct IRC pieces after discovery');
@@ -2434,7 +2434,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     await waitFor(()=>sibling.evaluate('E2E._vaultUp&&E2E._krReceived&&!E2E.keyReady'),'the account is new on both browsers');
     if(await source.evaluate(promptOpen))await source.evaluate(cancelPrompt);
     if(queued)await source.evaluate(`(()=>{
-      const drain=drainRateQueue;drainRateQueue=()=>{};
+      const drain=drainRateQueue;drainRateQueue=()=>{};if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}
       window.releaseFirstClear=()=>{drainRateQueue=drain;_kickRateQueue();};
     })()`);
     else await source.evaluate(`(()=>{
@@ -4508,7 +4508,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         const queued='plain before a sibling enables Signal '+stamp;
         await waitFor(()=>off.evaluate('!_sendLock&&!_rateQueue.length'),'confirmed-off composer has finished');
         await off.evaluate(`(()=>{
-          const drain=drainRateQueue;drainRateQueue=()=>{};
+          const drain=drainRateQueue;drainRateQueue=()=>{};if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}
+          // ^ a drain already scheduled by the previous send holds the ORIGINAL function and
+          // would release the next queued line despite this hold, so it is cancelled too.
           window.releasePlainQueue=()=>{drainRateQueue=drain;_kickRateQueue();};
         })()`);
         const queueAt=off.frames.length,queuePeer=remoteWs.events.length;

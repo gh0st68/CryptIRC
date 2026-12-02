@@ -235,6 +235,21 @@ pub(crate) fn own_wire(
     None
 }
 
+/// Keep a live anchor for later history loads (logs.rs reaction-anchor sidecar), so the
+/// message can still be reacted to after a reload, reconnect or web restart. Detached:
+/// the IRC read loop never waits on the disk.
+pub(crate) fn persist_anchor(state: &AppState, username: &str, conn_id: &str, target: &str,
+                             msg_id: u64, reference: &str, encrypted: bool) {
+    // Encrypted messages react through the sealed path (it addresses the ciphertext and
+    // needs no IRC anchor), so only plaintext anchors are kept.
+    if msg_id == 0 || encrypted || !valid_reference(reference) { return; }
+    let (state, username, conn_id, target, reference) =
+        (state.clone(), username.to_string(), conn_id.to_string(), target.to_string(), reference.to_string());
+    tokio::spawn(async move {
+        state.logger.append_reaction_anchor(&username, &conn_id, &target, msg_id, &reference, encrypted).await;
+    });
+}
+
 pub(crate) fn anchor_event(
     conn_id: &str,
     target: &str,
@@ -642,6 +657,12 @@ pub(crate) async fn send(
         (Some(guard), (channels, peers))
     };
     let protected = crate::match_e2e_target(target, conn_id, channels, peers).is_some();
+    // A plain reaction to a message whose anchor left this process's memory (bounded
+    // per-connection list, or a web restart) is still valid when this account's own log
+    // recorded that msgid for this conversation (logs.rs reaction-anchor sidecar).
+    let stored = if matches!(reaction, ReactionSend::Plain { .. }) && !protected {
+        state.logger.reaction_anchors(username, conn_id, target).await
+    } else { Default::default() };
     let mut c = conn.lock().await;
     let channel_target = incoming_channel_target(&c, target);
     if !available(&c)
@@ -660,7 +681,10 @@ pub(crate) async fn send(
             remove,
         } if !protected && plain_emoji(&c, &emoji) => {
             if !has_plain_anchor(&c, target, &reference) {
-                return Err(REFUSED);
+                if !stored.values().any(|(stored_ref, encrypted)| !*encrypted && *stored_ref == reference) {
+                    return Err(REFUSED);
+                }
+                remember(&mut c, target, &reference, false);
             }
             plain_reaction_tags(&reference, &emoji, remove)
         }
