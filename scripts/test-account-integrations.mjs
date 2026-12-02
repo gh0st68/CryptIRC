@@ -15,6 +15,8 @@ import {checkTranslation, startTranslator} from './translation-checks.mjs';
 import {checkCrossInstanceE2e, checkE2eChat, checkLegacyMigration, login, seedLegacyE2e, setUpRecovery} from './e2e-chat-checks.mjs';
 import {checkChannelList} from './channel-list-checks.mjs';
 import {checkLegacyReactionMenu, checkOrdinaryClientReactions, checkPlainReactions, checkReactionEchoDurability, checkReactionHistory, checkReactionMidpoint} from './reaction-checks.mjs';
+// IRC_HOST: address CryptIRC dials for the testnet (irc_core only dials public IPs since v0.5.31).
+const IRC_HOST=process.env.IRC_HOST||'127.0.0.1';
 
 const {CRYPTIRC_BIN, CRYPTIRC_CORE_BIN, IRC_PORT, IRC_LEAF_PORT, CHROMIUM} = process.env;
 assert(CRYPTIRC_BIN && CRYPTIRC_CORE_BIN && Number(IRC_PORT), 'Set the test binaries and local IRC testnet port');
@@ -669,7 +671,7 @@ async function legacyObserver(nick) {
 async function legacyContact(browser,nick,identity) {
   const observer=await legacyObserver(nick);
   const label='Legacy Signal testnet';
-  observer.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:'127.0.0.1',port:Number(IRC_PORT),
+  observer.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:IRC_HOST,port:Number(IRC_PORT),
     tls:false,tls_accept_invalid_certs:false,nick,username:nick,realname:'Legacy Signal fixture',
     auto_join:[],sasl_external:false,auto_reconnect:false}});
   const state=await observer.wait(e=>e.type==='state'&&e.networks.some(n=>n.config.label===label),'old browser IRC network');
@@ -1032,7 +1034,7 @@ async function runIntegration() {
   }
 
   const network=async (key,nick,port,label)=>{
-    await tool(key,'irc_network',{action:'add',settings:{server:'127.0.0.1',port:Number(port),nick,
+    await tool(key,'irc_network',{action:'add',settings:{server:IRC_HOST,port:Number(port),nick,
       label,tls:false,username:nick,realname:'CryptIRC test',auto_reconnect:false}});
     const state=await tool(key,'irc_state');
     const {id}=state.networks.find(n=>n.label===label);
@@ -1051,9 +1053,9 @@ async function runIntegration() {
     savedNetwork.server==='localhost'&&savedNetwork.realname==='MCP network settings test'&&
     savedNetwork.quit_message==='Testnet disconnect'&&!Object.hasOwn(savedNetwork,'password'));
   check('MCP cannot redirect inherited network credentials',/clear saved credentials/i.test(await tool(token,'irc_network',{
-    action:'update',network:networkA,settings:{server:'127.0.0.1'}
+    action:'update',network:networkA,settings:{server:IRC_HOST}
   },true)));
-  await tool(token,'irc_network',{action:'update',network:networkA,settings:{server:'127.0.0.1',password:null}});
+  await tool(token,'irc_network',{action:'update',network:networkA,settings:{server:IRC_HOST,password:null}});
   check('MCP cannot see a second account’s network',(await tool(token,'irc_state')).networks.every(n=>n.id!==networkB));
   check('MCP cannot read a second account’s history',/unknown network/i.test(await tool(token,'irc_history',{network:networkB,target:channel},true)));
   check('MCP cannot disconnect a second account',/unknown network/i.test(await tool(token,'irc_network',{action:'disconnect',network:networkB},true)));
@@ -1530,7 +1532,7 @@ async function runIntegration() {
         observer.send({type:'unlock_vault',passphrase:vault});
         await observer.wait(e=>e.type==='vault_unlocked','second instance vault');
         const label='Second CryptIRC instance';
-        observer.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:'127.0.0.1',port:peerPort,
+        observer.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:IRC_HOST,port:peerPort,
           tls:false,tls_accept_invalid_certs:false,nick,username:nick,realname:'CryptIRC bridge fixture',
           auto_join:[],sasl_external:false,auto_reconnect:false}});
         const state=await observer.wait(e=>e.type==='state'&&e.networks.some(n=>n.config.label===label),'second instance network');
@@ -1664,7 +1666,7 @@ async function runIntegration() {
   if(process.env.CRYPTIRC_TEST_KEEPNICK==='1'){
     const fallback='pkf'+stamp, label='KeepNick fixture';
     keepNick='pkk'+stamp;
-    const network={id:crypto.randomUUID(),label,server:'127.0.0.1',port:Number(IRC_PORT),
+    const network={id:crypto.randomUUID(),label,server:IRC_HOST,port:Number(IRC_PORT),
       tls:false,tls_accept_invalid_certs:false,nick:fallback,username:fallback,realname:'KeepNick fixture',
       auto_join:[],sasl_external:false,auto_reconnect:false};
     ownerWs.send({type:'add_network',network});

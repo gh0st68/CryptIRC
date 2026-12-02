@@ -5,6 +5,8 @@ import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {acceptIdentity,compose,login,setUpRecovery,unlockVault} from './e2e-chat-checks.mjs';
+// IRC_HOST: address CryptIRC dials for the testnet (irc_core only dials public IPs since v0.5.31).
+const IRC_HOST=process.env.IRC_HOST||'127.0.0.1';
 
 const q=JSON.stringify;
 const assetHash=async url=>createHash('sha256').update(await (await fetch(url+'/e2e.js')).text()).digest('hex');
@@ -58,7 +60,7 @@ export async function checkDivergentWebUpgrade({core,base,env,tmp,owner,other,pa
       '_e2eIdbGetKey(_e2eUser(),true).then(record=>!!record)'));
     await attach(s);
     const label='Archived linked IRC '+s.profile;
-    s.observer.send({type:'add_network',network:{id:randomUUID(),label,server:'127.0.0.1',port:s.port,tls:false,
+    s.observer.send({type:'add_network',network:{id:randomUUID(),label,server:IRC_HOST,port:s.port,tls:false,
       tls_accept_invalid_certs:false,nick:s.nick,username:s.nick,realname:'Synthetic upgrade test',auto_join:[],sasl_external:false,auto_reconnect:false}});
     const st=await s.observer.wait(e=>e.type==='state'&&e.networks.some(n=>n.config.label===label),'old instance saved its linked network');
     s.cid=st.networks.find(n=>n.config.label===label).config.id;s.observer.send({type:'connect',id:s.cid});

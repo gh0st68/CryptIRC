@@ -312,9 +312,12 @@ function testDisclosureAndAppearanceStorage(){
   assert.equal(api.tweetLoadPolicy(pub),'auto');
   store.set('cryptirc_x_policy_v1:alice',JSON.stringify({version:1,load:'auto_public',conversations:{}}));
   assert.equal(api.tweetLoadPolicy(pub),'auto');assert.equal(api.tweetLoadPolicy(encrypted),'manual');assert.equal(api.tweetLoadPolicy(dm),'manual');assert.equal(api.tweetLoadPolicy({}),'manual');
-  for(const [global,override,want] of [['manual','auto','auto'],['auto_public','manual','manual'],['hidden','auto','hidden'],['manual','hidden','hidden']]){
+  for(const [global,override,want] of [['manual','auto','manual'],['auto_public','auto','manual'],['auto_public','manual','manual'],['hidden','auto','hidden'],['manual','hidden','hidden']]){
     store.set('cryptirc_x_policy_v1:alice',JSON.stringify({version:1,load:global,conversations:{'net/#public':{load:override}}}));assert.equal(api.tweetLoadPolicy(encrypted),want);
   }
+  // Encrypted rows never auto-load (INSTALL.md: encrypted messages stay click-to-load); a
+  // per-conversation Auto still applies to that conversation's public unencrypted rows.
+  store.set('cryptirc_x_policy_v1:alice',JSON.stringify({version:1,load:'manual',conversations:{'net/#public':{load:'auto'}}}));assert.equal(api.tweetLoadPolicy(pub),'auto');
   enabled=false;assert.equal(api.tweetLoadPolicy(pub),'hidden');enabled=true;
   vm.runInContext("currentUser='bob'",api);assert.equal(api.tweetLoadPolicy(pub),'auto');
   const bounded=api.normalizeXPolicy({version:1,load:'manual',conversations:Object.fromEntries(Array.from({length:110},(_,i)=>['net/#'+i,{load:'auto'}]))});

@@ -1,5 +1,18 @@
 # CryptIRC changelog
 
+## v0.5.32 (December 2026)
+
+- Fix your own nick change not reaching the server-side session on UnrealIRCd networks: since v0.5.8 a `/nick` left the old nick in place for avatars, highlights, push notifications, bot owner checks and KeepNick until the next reconnect.
+- Saved channels now join on networks that delay JOIN for new connections (UnrealIRCd restrict-commands): the refused join is retried once the server's delay has passed.
+- IRC core: reconnect backoff resets after a stable session, nick-collision retries fit short NICKLEN limits, the rejoin after connecting is batched, a post-login `CAP LS` no longer re-runs SASL, and IPv6/IPv4 addresses are tried alternately.
+- Bots: AI replies in private messages are limited per sender, other people's requests no longer see your other channels or a WHOIS channel list, channel topics no longer reach `/aido` prompts, bot output is paced and capped against flood kills, `/ignore` applies to bots, and AI errors are shown only to you.
+- Uploads: deleting with an empty name no longer clears unfinished uploads (quota bypass); metadata is stripped from more photo and audio/video formats, with cover art and chapters removed; public files are cached privately and briefly; stalled downloads release their slot.
+- Link previews: bounded HTML entity decoding and whitelist checks before DNS. Web push endpoints must use port 443.
+- Security: the rate limiter keeps account and per-IP limits separate so address churn cannot reset them; `CPRIVMSG`, `CNOTICE` and `SQUERY` are covered by the encrypted-conversation guard.
+- Chat: split-pane rows use their own conversation for highlights and prefixes; mIRC formatting supports the 99-colour palette, hex colours, strikethrough and monospace; plaintext in a shared-key channel is flagged; a Signal session survives long message gaps and suggests a restart when it cannot.
+- Desktop: external link opens and downloads are rate-limited, foreign redirects are blocked, and the unused updater dependency was removed. Installer re-runs keep the self-signed key, backups keep the last pre-upgrade archive, and the web service no longer latches into a failed state.
+- Tests: the testnet harnesses accept `IRC_HOST`, bundle the app as the server does and follow the 0.5.27–0.5.31 encryption behaviour.
+
 ## v0.5.31 (December 2026)
 
 - Desktop (Electron 44.10.1): packaged Linux builds refuse to start with the Chromium sandbox disabled, and the AppImage no longer requests a sandbox bypass.

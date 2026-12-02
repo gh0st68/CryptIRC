@@ -4,6 +4,8 @@ import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {promisify} from 'node:util';
 import {checkFirstSignalReaction,checkReactionDuringSignalSetup,checkRestartedSignalReaction,checkSealedReaction,prepareResumeReaction,checkResumeReaction,reactionButton,reactionRow} from './reaction-checks.mjs';
+// IRC_HOST: address CryptIRC dials for the testnet (irc_core only dials public IPs since v0.5.31).
+const IRC_HOST=process.env.IRC_HOST||'127.0.0.1';
 
 const q = JSON.stringify;
 const promptOpen = "document.getElementById('custom-prompt-overlay').classList.contains('open')";
@@ -484,7 +486,14 @@ async function openSetupInvite(device, cid, nick, waitFor, touch = false) {
 }
 
 export async function acceptIdentity(browser, waitFor) {
-  await waitFor(() => browser.evaluate("!!document.querySelector('#e2e-id-accept:not(:disabled)')"), 'identity confirmation');
+  // Since v0.5.27 an unsolicited first-contact request opens its dialog only while that
+  // conversation is in view; elsewhere it posts an "Encryption request received" notice
+  // in the DM. Do what a user does with that notice: open the conversation it names.
+  await waitFor(() => browser.evaluate(`!!document.querySelector('#e2e-id-accept:not(:disabled)')||(()=>{
+    const entry=Object.values(E2E._idAsk||{}).find(e=>e.finish&&!e.done&&e.cid&&E2E._idDisplayed!==e);
+    if(entry&&!document.getElementById('e2e-id-dialog'))setActive(entry.cid,_e2eDmNick(entry.key));
+    return false;
+  })()`), 'identity confirmation');
   await browser.evaluate("document.getElementById('e2e-id-accept').click()");
 }
 
@@ -1556,7 +1565,7 @@ export async function checkE2eChat({
 
   const offFixture='#shared-off-'+stamp;
   const label='Shared-key scope fixture';
-  ownerWs.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:'127.0.0.1',
+  ownerWs.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:IRC_HOST,
     port:Number(process.env.IRC_PORT),tls:false,tls_accept_invalid_certs:false,nick:owner,username:owner,
     realname:label,auto_join:[],sasl_external:false,auto_reconnect:false}});
   const scopedState=await ownerWs.wait(event=>event.type==='state'&&event.networks?.some(net=>net.config.label===label),
@@ -1779,7 +1788,8 @@ export async function checkE2eChat({
     const a='a1a00000-0000-4000-8000-000000000001', b='a1a00000-0000-4000-8000-000000000002';
     const target='#unnamed-fixture', from='FixtureNick';
     const aSlot=_e2eScopedPskSlot(target,a), bSlot=_e2eScopedPskSlot(target,b);
-    const key=(await generateChannelKey()).key, scope=crypto.randomUUID().replace(/-/g,'');
+    const {key,keyB64}=await generateChannelKey(), scope=crypto.randomUUID().replace(/-/g,'');
+    const raw=base64ToBytes(keyB64);try{await _e2eRecordPskKey(key,raw);}finally{raw.fill(0);}
     _e2ePskScopes.set(key,scope);
     networks.push({config:{id:a,server:'one.example.invalid',port:6667}},
       {config:{id:b,server:'two.example.invalid',port:6697}});
@@ -2571,7 +2581,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     await source.evaluate(`(()=>{
       const deliver=e2eHandleEvent, key=_e2eDmKey(${q(target)},${q(conn)});
       e2eHandleEvent=async event=>{
-        if(event.type==='e2e_bundle_missing'&&event.req===E2E._pendingOn?.[key]?.req){
+        // The second draft's own lookup: its answer is no longer tied to _pendingOn (the
+        // plaintext consent path tracks it itself), so hold the first missing-bundle answer.
+        if(event.type==='e2e_bundle_missing'){
           e2eHandleEvent=deliver;
           await new Promise(resolve=>{window.releasePlainLookup=resolve;});
         }
@@ -3393,7 +3405,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const port=Number(process.env.IRC_UNSUPPORTED_PORT);
     const add=async(ws,device,nick,label)=>{
       const at=ws.events.length;
-      ws.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:'127.0.0.1',port,tls:false,tls_accept_invalid_certs:false,
+      ws.send({type:'add_network',network:{id:crypto.randomUUID(),label,server:IRC_HOST,port,tls:false,tls_accept_invalid_certs:false,
         nick,username:nick,realname:'Disposable testnet client',auto_join:[],sasl_external:false,auto_reconnect:false}});
       const cfg=await waitFor(()=>ws.events.slice(at).flatMap(e=>e.networks||[]).find(n=>n.config.label===label)?.config.id,'new independent network config');
       ws.send({type:'connect',id:cfg});
@@ -3663,6 +3675,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const session=`E2E.dmSessions[${key}]`;
     const ready=`window._appShown&&_wsReady()&&E2E.identityReady&&!E2E._resyncPending&&${session}`;
     await waitFor(()=>phone.evaluate(`!!(${ready})`),'audit phone restores the same Signal session');
+    // v0.5.31: a recovery-code unlock is memory-only unless the device opts in; these
+    // scenarios reload the phone and expect it to reopen unlocked, as a remembered device.
+    check('audit phone explicitly remembers encryption',await phone.evaluate('e2eSetRememberDevice(true)'));
     await phone.evaluate(`setActive(${cid},${nick})`);
     if(['identity-adoption','identity-reset','identity-reset-refused'].includes(process.env.CRYPTIRC_TEST_SIGNAL_AUDIT)){
       const peerCid=q(remoteNetwork), own=q(owner), peerKey=`_e2eDmKey(${own},${peerCid})`;
@@ -4205,6 +4220,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       await waitPrompt(stale,waitFor,unlockText);
       await fillPrompt(stale,ownerCode);
       await waitFor(()=>stale.evaluate(`!!(${ready})`),'third device restores the old Signal ratchet');
+      // v0.5.31: a recovery-code unlock is memory-only unless opted in; the cold scenarios
+      // relaunch this device and expect it to reopen unlocked, as a remembered device.
+      check('third device explicitly remembers encryption',await stale.evaluate('e2eSetRememberDevice(true)'));
       const epoch=device=>device.evaluate(`${session}?.epoch`);
       const resumeParent=duplicateCloseTest && process.env.CRYPTIRC_TEST_REACTION_RESUME==='1' &&
         process.env.CRYPTIRC_TEST_INBOUND_RESUME==='1' ? await prepareResumeReaction({stale,peer,networkA,remote,remoteNetwork,owner,stamp,compose,waitFor}) : null;
@@ -4362,6 +4380,8 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         await waitPrompt(fresh,waitFor,unlockText);await fillPrompt(fresh,ownerCode);
         await waitFor(()=>fresh.evaluate("E2E.identityReady&&E2E._bootPhase==='ready'&&!E2E._resyncPending&&_wsReady()"),
           'new profile finishes a normal unlock');
+        // v0.5.31: opt in, so the cold scenario's relaunch of this sibling reopens unlocked.
+        if(mode==='cold-duplicate-close') check('new sibling explicitly remembers encryption',await fresh.evaluate('e2eSetRememberDevice(true)'));
         check('the new profile starts with only the account floor and no per-contact ratchet or marker',
           await fresh.evaluate(`!E2E.dmSessions[${key}]&&!E2E._sessionEpoch[${key}]&&!_e2eDev().ep[${key}]&&E2E.state.dm[${key}]?.on===1`));
         if(onboardingWindowEnds>Date.now()) await new Promise(resolve=>setTimeout(resolve,onboardingWindowEnds-Date.now()));
@@ -4399,6 +4419,10 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
           await waitFor(()=>device.evaluate(`window._appShown&&_wsReady()&&E2E.keyReady&&E2E.identityReady&&
             E2E._krReceived&&!E2E._resyncPending`),'remembered closer reopens already unlocked');
           await device.evaluate(`setActive(${cid},${nick})`);
+          // A just-reopened chat reports "Checking encryption settings…" first; a Send pressed
+          // then only says "Press Send to try again". Send once the check has settled.
+          await waitFor(()=>device.evaluate(`e2eTargetState(${nick},{conn_id:${cid}}).readiness!=='checking'`),
+            'the reopened chat finishes its encryption check');
           return device;
         };
         // Observe the provider boundary without sending test text to an external service.
@@ -4862,6 +4886,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       if(!await browser.evaluate('E2E.identityReady')) await fillPrompt(browser,ownerCode);
       await waitFor(()=>browser.evaluate(`!encryptionDeviceLocked()&&E2E.identityReady&&E2E.state?.dm?.[${k}]?.on===0`),
         'desktop unlock restores the account’s authenticated off setting');
+      // v0.5.31: the device lock above revoked remembering; the user opts back in before
+      // the update reload below, which is expected to reopen unlocked.
+      await waitFor(()=>browser.evaluate('e2eSetRememberDevice(true)'),'desktop remembers encryption again after the lock');
       check('device unlock preserves the edited text in the held composer',
         await browser.evaluate(`document.getElementById('msg-input').value===${q(edited)}`));
       const retryHeld=async label=>{
@@ -4880,8 +4907,14 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       await waitFor(()=>browser.evaluate(`performance.timeOrigin!==${q(desktopPage)}&&window._appShown&&E2E.identityReady&&
         document.getElementById('msg-input').value===${q(edited)}`).catch(()=>false),'update reload restores the held draft',30000);
       const reloadedPage=await browser.evaluate('performance.timeOrigin');
+      // Right after a reload the chat briefly reports "Checking encryption settings…"; a
+      // Send pressed then ends with "Your draft is still here. Press Send to try again."
+      // Press once that check has settled, as the status bar tells the user to.
+      await waitFor(()=>browser.evaluate(`e2eTargetState(${q(contact)},{conn_id:${cid}}).readiness!=='checking'`),
+        'the reloaded chat finishes its encryption check');
       check('updating the client reloads the edits and keeps the same draft off IRC',
-        await retryHeld('post-update')&&await browser.evaluate(`E2E.lastBlockReason?.includes(${q('/encrypt off '+contact)})`)&&
+        await retryHeld('post-update')&&await waitFor(()=>browser.evaluate(`E2E.lastBlockReason?.includes(${q('/encrypt off '+contact)})`),
+          'the held send explains how to continue',5000).catch(()=>false)&&
         !outbound().length&&
         !observer.events.slice(beforeIrc).some(event=>event.type==='irc_message'&&event.from===owner));
       await browser.evaluate("document.getElementById('msg-input').focus()");
@@ -5628,8 +5661,11 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       const line={id:2600,ts:1,from:${remoteTarget},kind:'privmsg',text:${q(wire)}};
       const decoded=await _decryptLogLines(${q(owner)},[line],${q(remoteNetwork)});
       const hiddenAction=pskHistoryRow({...decoded[0],kind:'action'},undefined,false);
-      // Reopen: this page's local-send/admission proof for the wire (no new receipt).
-      const restored=await _pskReopenRow(${q(owner)},hiddenAction,${q(remoteNetwork)});
+      // Reopen: this page's local-send/admission proof for the wire (no new receipt). Since
+      // v0.5.31 that proof lives with the row this page displayed (a history decode or a
+      // spread copy carries none and correctly stays closed), so hide and reopen that row.
+      const shown=getBuf(${q(remoteNetwork)},${q(owner)}).find(m=>m._pskHistoryWire===${q(wire)});
+      const restored=await _pskReopenRow(${q(owner)},pskHistoryRow(shown,undefined,false),${q(remoteNetwork)});
       const ready=E2E.keyReady;
       let locked;
       try{E2E.keyReady=false;locked=await _decryptLogLines(${q(owner)},[line],${q(remoteNetwork)});}

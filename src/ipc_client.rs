@@ -1210,7 +1210,7 @@ async fn ensure_connection_entry(state: &AppState, conn_id: &str) -> Option<(Str
         dial_endpoint,
         statusmsg: None,
         daemon_channels: Vec::new(),
-        user_joins: std::collections::HashSet::new(),
+        user_joins: std::collections::HashSet::new(), join_delay: Default::default(),
         chanmodes: cryptirc::ircproto::ChanModes::default(),
         whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(),
         cfg,

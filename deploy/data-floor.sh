@@ -78,6 +78,46 @@ _user_data_changed() {
     printf '%s' "${moved% }"
 }
 
+# The pre-upgrade archives (<backup dir>/cryptirc-backup-<time>.tar.gz) rotate (the newest few are
+# kept) — but the newest one whose data predates DATA_FLOOR is the only way back below the floor
+# (deploy/README.md, "Going back by hand"), so it must outlive the rotation: a few failed retries
+# after crossing the floor would otherwise prune it. Its name is recorded in <backup dir>/.pre-floor
+# (the data in an archive is the installed version's: .version, read before the upgrade).
+# _note_backup_floor <archive> <installed version|unknown>: record <archive> when its data predates
+# DATA_FLOOR (an unknown version counts as below it, as in _floor_crossed). Archives made before this
+# record existed can't be told apart: the first time it is needed, the OLDEST of them is kept instead
+# (the most likely to predate the floor) — or none, when there is none. Best effort (rc ignored).
+_note_backup_floor() {
+    local dir name note tmp f old="" r=0
+    dir=$(dirname -- "$1"); name=$(basename -- "$1"); note="$dir/.pre-floor"
+    _ver_ge "$2" "$DATA_FLOOR" || r=$?
+    if (( r == 0 )); then
+        [[ -e "$note" || -L "$note" ]] && return 0
+        for f in "$dir"/cryptirc-backup-*.tar.gz; do
+            [[ -f "$f" && ! -L "$f" && "$f" != "$1" ]] || continue
+            [[ -z "$old" || "$f" -ot "$old" ]] && old=$f
+        done
+        name=""; [[ -n "$old" ]] && name=$(basename -- "$old")
+    fi
+    tmp=$(mktemp "$dir/.pre-floor.XXXXXX") || return 0
+    if printf '%s\n' "$name" > "$tmp" && mv -f -- "$tmp" "$note"; then return 0; fi
+    rm -f -- "$tmp"
+    return 0
+}
+# _rotate_backups <backup dir> <keep>: delete all but the newest <keep> archives, except the one
+# recorded in <backup dir>/.pre-floor (see above).
+_rotate_backups() {
+    local dir="$1" keep="$2" pin="" f n=0
+    [[ -f "$dir/.pre-floor" && ! -L "$dir/.pre-floor" ]] && pin=$(head -n 1 -- "$dir/.pre-floor" 2>/dev/null)
+    # shellcheck disable=SC2012  # backup names are fixed-format timestamps
+    while IFS= read -r f; do
+        (( ++n <= keep )) && continue
+        [[ -n "$pin" && "$(basename -- "$f")" == "$pin" ]] && continue
+        rm -f -- "$f" 2>/dev/null
+    done < <(ls -1t "$dir"/cryptirc-backup-*.tar.gz 2>/dev/null)
+    return 0
+}
+
 # _backup_data <data dir, resolved> <archive> <message file>: archive the data dir (as update.sh and the
 # installers back it up before an upgrade) into <archive>, written 0600 by root. A user's directory moved
 # to another disk behind a symlink (e2e/<user> → …) is archived with what it holds (tar --dereference) —

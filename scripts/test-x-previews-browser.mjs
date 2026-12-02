@@ -59,7 +59,7 @@ const server=http.createServer(async(req,res)=>{
     const name=url.pathname.replace(/^\/cryptirc\//,'')||'index.html';
     const file=path.resolve(root,'static',name);if(!file.startsWith(path.join(root,'static')+'/')){res.writeHead(403).end();return;}
     let bytes=await fs.readFile(file);
-    if(file.endsWith('app.js'))bytes=Buffer.from(bytes.toString().replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test').replaceAll('__CRYPTIRC_ASSETS__','test'));
+    if(file.endsWith('app.js'))bytes=Buffer.from((await fs.readFile(path.join(root,'static','page-controls.js'),'utf8')+'\n'+await fs.readFile(path.join(root,'static','reactions.js'),'utf8')+'\n'+bytes.toString()).replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test').replaceAll('__CRYPTIRC_ASSETS__','test'));
     res.setHeader('Content-Type',({'.html':'text/html','.js':'application/javascript','.json':'application/json','.svg':'image/svg+xml'})[path.extname(file)]||'application/octet-stream');res.end(bytes);
   }catch{res.writeHead(404).end();}
 });
@@ -269,8 +269,8 @@ try{
   await ev("setTweetPreviewMode('compact');resetXDisclosure();setXDisclosure('auto_public')");
   const beforeSensitive=counts.preview;await mount('991');await sleep(100);
   ok('auto-public still leaves encrypted messages manual',counts.preview===beforeSensitive&&await ev("!!document.querySelector('.msg-tweet-dormant')"));
-  await ev("setXConversationDisclosure('auto')");await wait("[..._tweetCards].some(s=>s.id==='991'&&s.loaded)");
-  ok('explicit conversation opt-in enables encrypted preview',counts.preview>beforeSensitive);
+  await ev("setXConversationDisclosure('auto')");await mount('991');await sleep(150);
+  ok('conversation Auto override still leaves encrypted messages click-to-load',counts.preview===beforeSensitive&&await ev("!!document.querySelector('.msg-tweet-dormant')"));
   const privacy=await ev("(()=>{const key='cryptirc_x_policy_v1:'+currentUser;const raw=localStorage.getItem(key);return {raw,sync:JSON.stringify(gatherPreferences()),wire:JSON.stringify(window.__wire)};})()");
   ok('disclosure store is absent from preferences and appearance sync',!privacy.sync.includes('auto_public')&&!privacy.wire.includes('cryptirc_x_policy_v1')&&!privacy.wire.includes('conversations'));
   await ev("setXDisclosure('hidden')");ok('revocation disposes previews and purges cache',await ev('_tweetCards.size===0&&_tweetCache.size===0&&_tweetPending.size===0'));

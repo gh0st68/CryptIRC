@@ -58,7 +58,7 @@ const server=http.createServer(async(req,res)=>{
   if(!file.startsWith(path.join(root,'static')+'/')){res.writeHead(403).end();return;}
   let bytes=await fs.readFile(file);
   if(file.endsWith('index.html'))bytes=Buffer.from(bytes.toString().replace('</body>',bootstrap+'</body>'));
-  if(file.endsWith('app.js'))bytes=Buffer.from(bytes.toString().replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test').replaceAll('__CRYPTIRC_ASSETS__','test'));
+  if(file.endsWith('app.js'))bytes=Buffer.from((await fs.readFile(path.join(root,'static','page-controls.js'),'utf8')+'\n'+await fs.readFile(path.join(root,'static','reactions.js'),'utf8')+'\n'+bytes.toString()).replaceAll('__CRYPTIRC_VERSION__','test').replaceAll('__CRYPTIRC_BUILD__','test').replaceAll('__CRYPTIRC_ASSETS__','test'));
   res.setHeader('Content-Security-Policy',"default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self'; img-src 'self' data:; media-src 'self'; font-src 'self' data:;");
   res.setHeader('Content-Type',({'.html':'text/html','.js':'application/javascript','.svg':'image/svg+xml'})[path.extname(file)]||'application/octet-stream');res.end(bytes);
  }catch{res.writeHead(404).end();}

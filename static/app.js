@@ -6215,14 +6215,16 @@ function buildRow(msg,conv,tweetConv){
   // because it lands in innerHTML below and the format string is user/synced input.
   const ts=esc(_fmtMsgTs(msg.ts,'row'));
   const isChat=msg.kind==='privmsg'||msg.kind==='action';
-  const isSelf=isChat&&active&&(msg.from||'').toLowerCase()===getNick(active.conn_id).toLowerCase();
+  // The row's own conversation (split pane) — not whatever the main view shows.
+  const rc=conv||active;
+  const isSelf=isChat&&rc&&(msg.from||'').toLowerCase()===getNick(rc.conn_id).toLowerCase();
   const nc=isChat?(isSelf?'nc-self':`nc${nickHash(msg.from)}`):'';
   const isSys=['system','error','join','part','quit','nick','mode','topic','kick','notice','away','back'].includes(msg.kind)||msg.from==='*';
   // Get user's channel prefix (@, +, ~, &, %) for display
   let userPfx='';
-  if(isChat&&active&&(active.target.startsWith('#')||active.target.startsWith('&'))){
-    const _net=networks.find(n=>n.config.id===active.conn_id);
-    const _ch=_net?.channels?.find(c=>_sameChan(c.name,active.target));
+  if(isChat&&rc&&(rc.target.startsWith('#')||rc.target.startsWith('&'))){
+    const _net=networks.find(n=>n.config.id===rc.conn_id);
+    const _ch=_net?.channels?.find(c=>_sameChan(c.name,rc.target));
     if(_ch){const entry=(_ch.names||[]).find(n=>stripPfx(n)===msg.from);if(entry){let pi=0;while(pi<entry.length&&'~&@%+'.includes(entry[pi]))pi++;if(pi>0)userPfx=entry[0];}}
   }
   const pfxHtml=userPfx?`<span class="nick-pfx${'~&@'.includes(userPfx)?' op':''}">${userPfx}</span>`:'';
@@ -6231,9 +6233,9 @@ function buildRow(msg,conv,tweetConv){
   // anonymous "—" system line, anyone could pass a notice off as a server/services
   // message in whatever window the victim is reading. Server notices (name has a
   // '.') and '*' lines keep the system look.
-  if(msg.kind==='notice'&&msg.from&&msg.from!=='*'&&!String(msg.from).includes('.')){nickHtml=`<span class="msg-nick msg-notice-from" data-nick="${esc(msg.from)}" style="color:var(--notice,var(--text3));cursor:pointer">-${esc(msg.from)}-</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(_ctcpReplyView(msg))}</span>`;}
-  else if(isSys){nickHtml=`<span class="msg-nick" style="color:var(--text3)">—</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(msg)}</span>`;}
-  else if(msg.kind==='action'){nickHtml=`<span class="msg-nick ${nc}">* ${pfxHtml}${esc(msg.from)}</span>`;bodyHtml=`<span class="msg-body">${renderText(msg.text)}</span>`;}
+  if(msg.kind==='notice'&&msg.from&&msg.from!=='*'&&!String(msg.from).includes('.')){nickHtml=`<span class="msg-nick msg-notice-from" data-nick="${esc(msg.from)}" style="color:var(--notice,var(--text3));cursor:pointer">-${esc(msg.from)}-</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(_ctcpReplyView(msg),rc)}</span>`;}
+  else if(isSys){nickHtml=`<span class="msg-nick" style="color:var(--text3)">—</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(msg,rc)}</span>`;}
+  else if(msg.kind==='action'){nickHtml=`<span class="msg-nick ${nc}">* ${pfxHtml}${esc(msg.from)}</span>`;bodyHtml=`<span class="msg-body">${renderText(msg.text,rc)}</span>`;}
   else{
     // SECURITY: the nick is attacker-controlled (IRC prefix, no char validation)
     // so it must NOT be interpolated into an inline event-handler JS-string —
@@ -6242,7 +6244,7 @@ function buildRow(msg,conv,tweetConv){
     // breakout. We store the nick in data-nick and open the menu via the delegated
     // document-level click/contextmenu listener (see below).
     nickHtml=`<span class="msg-nick ${nc}" data-nick="${esc(msg.from)}" style="cursor:pointer">${pfxHtml}${esc(msg.from)}</span>`;
-    bodyHtml=`<span class="msg-body">${renderText(msg.text)}</span>`;
+    bodyHtml=`<span class="msg-body">${renderText(msg.text,rc)}</span>`;
   }
   row.innerHTML=`<span class="msg-ts">${ts}</span>${nickHtml}${bodyHtml}`;
   if(msg.from==='*') _avWhoisRow(row,msg,conv);
@@ -11191,8 +11193,8 @@ function _msgsTotalUnread(){
 }
 // Strip mIRC formatting control codes for a plain-text preview.
 function _msgsPlain(s){
-  // Match parseMircColors: a bare color reset doesn't consume a following comma.
-  return String(s||'').replace(/\x03(?:\d{1,2}(?:,\d{0,2})?)?|[\x02\x1d\x1f\x16\x0f\x04\x11\x12\x13]/g,'');
+  // Match parseMircColors: a colour code only consumes a comma that background digits follow.
+  return String(s||'').replace(/\x03(?:\d{1,2}(?:,\d{1,2})?)?|\x04(?:[\da-f]{6}(?:,[\da-f]{6})?)?|[\x02\x1d\x1e\x1f\x16\x0f\x11\x12\x13]/gi,'');
 }
 function _msgsTime(ts){
   if(!ts) return '';
@@ -25799,6 +25801,14 @@ document.addEventListener('keydown',e=>{
 });
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/\\/g,'&#92;').replace(/`/g,'&#96;');}
 const MIRC_COLORS=['#fff','#000','#00007f','#009300','#ff0000','#7f0000','#9c009c','#fc7f00','#ffff00','#00fc00','#009393','#00ffff','#0000fc','#ff00ff','#7f7f7f','#d2d2d2'];
+// Codes 16–98: the standard extended palette (modern.ircdocs.horse/formatting); 99 = default.
+const MIRC_COLORS_99=MIRC_COLORS.concat(('470000 472100 474700 324700 004700 00472c 004747 002747 000047 2e0047 470047 47002a '+
+  '740000 743a00 747400 517400 007400 007449 007474 004074 000074 4b0074 740074 740045 '+
+  'b50000 b56300 b5b500 7db500 00b500 00b571 00b5b5 0063b5 0000b5 7500b5 b500b5 b5006b '+
+  'ff0000 ff8c00 ffff00 b2ff00 00ff00 00ffa0 00ffff 008cff 0000ff a500ff ff00ff ff0098 '+
+  'ff5959 ffb459 ffff71 cfff60 6fff6f 65ffc9 6dffff 59b4ff 5959ff c459ff ff66ff ff59bc '+
+  'ff9c9c ffd39c ffff9c e2ff9c 9cff9c 9cffdb 9cffff 9cd3ff 9c9cff dc9cff ff9cff ff94d3 '+
+  '000000 131313 282828 363636 4d4d4d 656565 818181 9f9f9f bcbcbc e2e2e2 ffffff').split(' ').map(h=>'#'+h));
 // Grapheme segmenter (cached). Lets parseMircColors iterate by visible
 // glyph instead of UTF-16 code unit, so multi-codepoint emoji — surrogate
 // pairs (💧🌡️🌙), variation selectors (☀️), ZWJ sequences (🤦🏻‍♂️), skin
@@ -25807,11 +25817,14 @@ const MIRC_COLORS=['#fff','#000','#00007f','#009300','#ff0000','#7f0000','#9c009
 const _graphemeSeg=(typeof Intl!=='undefined'&&Intl.Segmenter)
   ? new Intl.Segmenter(undefined,{granularity:'grapheme'}) : null;
 function parseMircColors(s){
-  // Process mIRC formatting: \x03fg[,bg] \x02bold \x1Funderline \x1Ditalic \x0F reset \x16 reverse
-  let out='',bold=false,underline=false,italic=false,fg=null,bg=null;
+  // Process mIRC formatting: \x03fg[,bg] \x04RRGGBB[,RRGGBB] \x02bold \x1Funderline \x1Ditalic
+  // \x1Estrike \x11monospace \x0F reset \x16 reverse. fg/bg hold a palette entry or a '#'+6-hex
+  // string built only from validated hex digits — never raw input.
+  let out='',bold=false,underline=false,italic=false,strike=false,mono=false,fg=null,bg=null;
   // Split into grapheme clusters; control codes are single-char clusters.
   const segs=_graphemeSeg?Array.from(_graphemeSeg.segment(s),x=>x.segment):Array.from(s);
   const isDigit=k=>{const g=segs[k];return g&&g.length===1&&g>='0'&&g<='9';};
+  const hexAt=k=>{let h='';for(let j=k;j<k+6;j++){const g=segs[j];if(!g||!/^[0-9a-fA-F]$/.test(g))return null;h+=g;}return '#'+h.toLowerCase();};
   for(let gi=0;gi<segs.length;gi++){
     const g=segs[gi];
     if(g.length===1){
@@ -25819,26 +25832,35 @@ function parseMircColors(s){
       if(c===0x03){ // color
         let fgStr='',bgStr='';
         if(isDigit(gi+1)){fgStr+=segs[++gi];if(isDigit(gi+1))fgStr+=segs[++gi];}
-        if(fgStr&&segs[gi+1]===','){
+        // The comma belongs to the colour code only when background digits follow it.
+        if(fgStr&&segs[gi+1]===','&&isDigit(gi+2)){
           gi++;
-          if(isDigit(gi+1)){bgStr+=segs[++gi];if(isDigit(gi+1))bgStr+=segs[++gi];}
+          bgStr+=segs[++gi];if(isDigit(gi+1))bgStr+=segs[++gi];
         }
-        if(fgStr){fg=parseInt(fgStr)%16;bg=bgStr?parseInt(bgStr)%16:bg;}else{fg=null;bg=null;}
+        if(fgStr){fg=MIRC_COLORS_99[+fgStr]||null;bg=bgStr?(MIRC_COLORS_99[+bgStr]||null):bg;}else{fg=null;bg=null;}
+        continue;
+      }
+      if(c===0x04){ // hex color
+        const h=hexAt(gi+1);
+        if(h){gi+=6;fg=h;const b=segs[gi+1]===','?hexAt(gi+2):null;if(b){gi+=7;bg=b;}}else{fg=null;bg=null;}
         continue;
       }
       if(c===0x02){bold=!bold;continue;}
       if(c===0x1F){underline=!underline;continue;}
       if(c===0x1D){italic=!italic;continue;}
+      if(c===0x1E){strike=!strike;continue;}
+      if(c===0x11){mono=!mono;continue;}
       if(c===0x16){const t=fg;fg=bg;bg=t;continue;}
-      if(c===0x0F){bold=false;underline=false;italic=false;fg=null;bg=null;continue;}
+      if(c===0x0F){bold=false;underline=false;italic=false;strike=false;mono=false;fg=null;bg=null;continue;}
     }
     // Build styled span if needed
     let styles=[];
-    if(fg!==null)styles.push('color:'+MIRC_COLORS[fg]);
-    if(bg!==null)styles.push('background:'+MIRC_COLORS[bg]);
+    if(fg!==null)styles.push('color:'+fg);
+    if(bg!==null)styles.push('background:'+bg);
     if(bold)styles.push('font-weight:bold');
-    if(underline)styles.push('text-decoration:underline');
+    if(underline||strike)styles.push('text-decoration:'+(underline?'underline':'')+(underline&&strike?' ':'')+(strike?'line-through':''));
     if(italic)styles.push('font-style:italic');
+    if(mono)styles.push('font-family:var(--mono,monospace)');
     // Escape HTML specials PER-CHARACTER, not by whole-grapheme equality: Intl.Segmenter
     // yields one grapheme cluster at a time, so a special fused with a following combining
     // codepoint (e.g. '"' + U+0301) is a length>1 grapheme that whole-grapheme equality
@@ -25851,7 +25873,7 @@ function parseMircColors(s){
   }
   return out;
 }
-function renderText(s){
+function renderText(s,conv){
   // Detect Element-style reply quote: > <nick> text
   const quoteMatch=s.match(/^> <([^>]+)> (.+)/);
   if(quoteMatch){
@@ -25859,7 +25881,7 @@ function renderText(s){
     const qText=esc(quoteMatch[2]);
     return `<span class="msg-reply-quote"><span style="color:var(--accent);font-weight:600">${qNick}</span> ${qText}</span>`;
   }
-  return highlightNicks(linkify(parseMircColors(s)));
+  return highlightNicks(linkify(parseMircColors(s)),conv);
 }
 // Render a status (join/part/quit/nick/mode/kick/away/back) message body. The
 // channel names list is stale at sysMsg time (joins haven't been added yet,
@@ -25891,7 +25913,7 @@ function _ctcpReplyView(msg){
   if(!m) return msg;
   return {...msg,text:'CTCP '+m[1].toUpperCase()+' reply'+(m[2]!=null&&m[2]!==''?': '+m[2]:'')};
 }
-function renderStatusText(msg){
+function renderStatusText(msg,conv){
   let raw=msg.text||'';
   if(document.documentElement.dataset.theme==='mirc'){ const _m=_mircEventText(msg); if(_m!=null) raw=_m; }
   let html=parseMircColors(raw);
@@ -25910,12 +25932,14 @@ function renderStatusText(msg){
       return _outsideEntities(text,run=>run.replace(re,(match)=>{return `<span class="nick-mention nc${nickHash(match)}" data-nick="${match}" style="cursor:pointer;font-weight:600">${match}</span>`;}));
     });
   }
-  return highlightNicks(html);
+  return highlightNicks(html,conv);
 }
-function highlightNicks(html){
-  if(!active)return html;
-  const net=networks.find(n=>n.config.id===active.conn_id);
-  const ch=net?.channels?.find(c=>_sameChan(c.name,active.target));
+// `conv` = the conversation the text is rendered for (defaults to the active one).
+function highlightNicks(html,conv){
+  const cv=conv||active;
+  if(!cv)return html;
+  const net=networks.find(n=>n.config.id===cv.conn_id);
+  const ch=net?.channels?.find(c=>_sameChan(c.name,cv.target));
   if(!ch||!ch.names||!ch.names.length)return html;
   const nicks=ch.names.map(n=>stripPfx(n)).filter(n=>n.length>1);
   if(!nicks.length)return html;

@@ -17,9 +17,12 @@ After=caddy.service
 # it too — ordering only, no Requires=, so a daemon restart/crash never
 # cascade-stops the web service or vice versa. Inert if the unit is absent.
 After=irc-core.service
-# Crash-loop guard ([Unit] is the current location; [Service] StartLimitInterval= is deprecated)
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never latch into a permanent `failed` state after a crash loop (as irc-core.service): with
+# a limit of 5 starts per 60s, RestartSec=5 used the burst up in ~25s and left the web service
+# dead until someone ran `systemctl reset-failed`. =0 disables the start limit (RestartSec still
+# spaces the retries; `systemctl stop` still stops it). [Unit] is the current location;
+# [Service] StartLimitInterval= is the deprecated spelling.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

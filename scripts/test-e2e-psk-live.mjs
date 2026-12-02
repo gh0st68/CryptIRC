@@ -263,6 +263,53 @@ try {
   assert.equal(limits.clockRollback,'old');
   assert.equal(await run(count),limits.cap);
   console.log('PASS: hard cap preserves active entries; expiration restores capacity without reopening a pruned window');
+
+  // E3: a plaintext line in a shared-key channel is flagged like one in an encrypted DM;
+  // ordinary channels, server lines and our own lines are not.
+  const plain = await run(`(async()=>{
+    const r = (from,target,text='plain words',kind='Privmsg')=>e2eDecryptIncoming(from,target,text,{conn_id:'lab',live:true,kind});
+    return {psk:await r('alice','#lab'), ctcp:await r('alice','#lab','\\x01VERSION\\x01'), notice:await r('alice','#lab','hi','Notice'),
+      open:await r('alice','#open'), server:await r('irc.lab.test','#lab','hi','Notice'), star:await r('*','#lab'),
+      self:await r('bob','#lab'), selfCase:await r('BOB','#lab'), stray:await r('alice','#Lab')};
+  })()`);
+  assert.equal(plain.psk.plaintext,'⚠️ [NOT ENCRYPTED] plain words');
+  assert.equal(plain.psk.encrypted,false);
+  assert.equal(plain.ctcp.plaintext,'⚠️ [NOT ENCRYPTED] CTCP VERSION');
+  assert.equal(plain.notice.plaintext,'⚠️ [NOT ENCRYPTED] hi');
+  assert.equal(plain.stray.plaintext,'⚠️ [NOT ENCRYPTED] plain words','channel names fold case');
+  for (const k of ['open','server','star','self','selfCase']) assert.equal(plain[k].plaintext,null,k);
+  console.log('PASS: plaintext in a shared-key channel is flagged; plain channels, server and own lines are not');
+
+  // E4: a long gap of lost Signal lines is skipped (bounded buffer); past the limit the
+  // user gets one clear /encrypt restart hint, then a short line — not repeated errors.
+  const skip = await run(`(async()=>{
+    const ck = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
+    const s = {CKr:ck,Nr:0,DHr:'d'.repeat(44),skipped:{},skippedMeta:{},rgen:0};
+    await skipMessageKeys(s,'alice',1500);
+    let tooMany = null;
+    const t = structuredClone(s);
+    try { await skipMessageKeys(t,'alice',1500+E2E_MAX_CHAIN_SKIP+1); } catch (e) { tooMany = e.name; }
+    const fk = _e2eDmKey(_e2eK('alice'),'lab');
+    E2E.identityReady = true; E2E.identityKeys = E2E.identityKeys || {};
+    E2E.dmSessions[fk] = {...s,RK:ck,connId:'lab',startEph:'e'.repeat(44),recent:{}};
+    const env = n => '[e2edm2]'+btoa(JSON.stringify({h:{d:'d'.repeat(44),p:0,n},c:'c'.repeat(32)}));
+    const lines = [];
+    for (const n of [9000,9001,9002]) lines.push((await e2eDecryptIncoming('alice','bob',env(n),{conn_id:'lab',live:true,kind:'Privmsg'})).plaintext);
+    delete E2E.dmSessions[fk];
+    return {nr:s.Nr,buffered:Object.keys(s.skipped).length,cap:E2E_MAX_SKIP,newest:!!s.skipped['alice/'+'d'.repeat(44)+'/1499'],
+      oldestGone:!s.skipped['alice/'+'d'.repeat(44)+'/0'],untouched:t.Nr===1500,tooMany,lines};
+  })()`);
+  assert.equal(skip.nr,1500);
+  assert.equal(skip.buffered,skip.cap,'skipped keys stay bounded');
+  assert(skip.newest && skip.oldestGone,'the newest skipped keys are kept');
+  assert.equal(skip.untouched,true);
+  assert.equal(skip.tooMany,'E2ETooManySkipped');
+  assert.match(skip.lines[0],/Too many messages from alice were lost.*\/encrypt restart alice/);
+  for (const line of skip.lines.slice(1)) {
+    assert.match(line,/out of step: \/encrypt restart alice/);
+    assert.doesNotMatch(line,/decryption failed|Too many/);
+  }
+  console.log('PASS: Signal skips long gaps with a bounded key buffer; beyond the limit one restart hint is shown');
 } finally {
   await stopBrowser();
   await new Promise(resolve=>server.close(resolve));

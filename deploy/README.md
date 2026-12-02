@@ -376,7 +376,9 @@ sudo mv /var/lib/cryptirc.restore/cryptirc /var/lib/cryptirc && sudo rmdir /var/
 sudo systemctl start irc-core cryptirc
 ```
 `deploy/update.sh` makes the same kind of archive — of the directory the service really uses,
-symlink followed — 0600 in a 0700 `/var/lib/cryptirc-backups/`, before every update.
+symlink followed — 0600 in a 0700 `/var/lib/cryptirc-backups/`, before every update. The newest
+5 are kept, plus the newest one made before the 0.5.8 data floor was crossed (its name is in
+`/var/lib/cryptirc-backups/.pre-floor`): failed retries never rotate that one away.
 
 ---
 

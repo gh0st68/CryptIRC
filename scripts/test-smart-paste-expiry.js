@@ -45,7 +45,8 @@ if (!OPTIONS.length) { console.error('FAIL: #sp-expire has no <option>s'); proce
 
 // ── Extract the shipped smart-paste block verbatim ──────────────────────────
 const start = src.indexOf('// ─── Smart paste ');
-const end = src.indexOf('// ─── KeepNick');
+// The block ends at the next section header (KeepNick's own header was folded in).
+const end = src.indexOf('\n// ─── ', start + 1) + 1;
 if (start < 0 || end < 0 || end < start) {
   console.error('FAIL: could not locate the smart-paste block in app.js'); process.exit(1);
 }
@@ -102,6 +103,8 @@ async function run({ stored, pick, selectPresent = true, options = OPTIONS, encr
     active: { conn_id: 1, target: '#x' },
     _chatAllowsPublicContent: () => !encrypted,
     showToast: m => toasts.push(m),
+    // Lives outside the extracted block; the real one also clears a pending send attempt.
+    _setComposerText: (el, t) => { el.value = t; },
     savePrefsToServer: () => { prefsSaved++; },
     fetch: (url, opts) => {
       sent.push({ url, body: JSON.parse(opts.body) });
@@ -200,6 +203,7 @@ console.log('\n# 4. "Paste as Text" is unaffected');
     document: { getElementById: id => (id === 'msg-input' ? { value: 'pre:' } : { classList: { remove() {} } }) },
     localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) },
     location: { pathname: '/cryptirc/' }, sessionToken: 't', active: {}, showToast() {}, savePrefsToServer() {},
+    _setComposerText: (el, t) => { el.value = t; },
     fetch: () => { throw new Error('smartPasteNo must not hit the network'); },
     JSON, String, Number, RegExp, Object, Array, Promise, parseInt, console,
   };

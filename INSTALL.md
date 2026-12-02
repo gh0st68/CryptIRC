@@ -126,8 +126,7 @@ sudo install -m 644 deploy/irc-core.service /etc/systemd/system/irc-core.service
 Description=CryptIRC - Encrypted IRC Client
 After=network-online.target caddy.service irc-core.service
 Wants=network-online.target
-StartLimitIntervalSec=60
-StartLimitBurst=5
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

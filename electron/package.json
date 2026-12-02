@@ -1,6 +1,6 @@
 {
   "name": "cryptirc",
-  "version": "0.5.31",
+  "version": "0.5.32",
   "description": "CryptIRC — Encrypted IRC Client",
   "main": "main.js",
   "author": "gh0st",
@@ -14,13 +14,17 @@
     "build:mac": "electron-builder --mac",
     "publish": "electron-builder --publish always"
   },
-  "dependencies": {
-    "electron-updater": "^6.8.9"
-  },
   "build": {
     "appId": "com.cryptirc.app",
     "productName": "CryptIRC",
-    "files": ["main.js", "preload.js", "policy.js", "certpin.js", "icons/**", "package.json"],
+    "files": [
+      "main.js",
+      "preload.js",
+      "policy.js",
+      "certpin.js",
+      "icons/**",
+      "package.json"
+    ],
     "directories": {
       "output": "dist"
     },

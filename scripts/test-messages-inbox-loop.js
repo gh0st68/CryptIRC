@@ -43,7 +43,8 @@ const path = require('path');
 const vm = require('vm');
 
 const APP_JS = path.join(__dirname, '..', 'static', 'app.js');
-const SRC = fs.readFileSync(APP_JS, 'utf8');
+// Bundle exactly as the server serves it (src/main.rs concat!): page-controls.js + reactions.js + app.js.
+const SRC = ['page-controls.js', 'reactions.js'].map(f => fs.readFileSync(path.join(__dirname, '..', 'static', f), 'utf8')).join('\n') + '\n' + fs.readFileSync(APP_JS, 'utf8');
 
 /* ─── Minimal permissive DOM stubs ──────────────────────────────────────────── */
 

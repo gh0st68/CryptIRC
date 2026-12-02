@@ -156,17 +156,8 @@ impl PreviewService {
                 anyhow::bail!("No host in URL");
             }
 
-            // (2) Resolve the host ONCE and validate EVERY resolved IP is public.
-            // The returned addrs are what we pin the connection to, so reqwest
-            // cannot re-resolve to a private IP afterwards.
-            let addrs = resolve_and_validate_host(&domain, parsed.port_or_known_default()).await?;
-
-            // Record the host we are actually about to fetch; the last value to survive
-            // validation is the FINAL hop's host used for the reported domain (#10) and
-            // the og:image same-host check (#98).
-            final_domain = domain.clone();
-
-            // (3) Whitelist check on THIS hop's host.
+            // (2) Whitelist check on THIS hop's host. Done before any DNS lookup so a
+            // non-whitelisted host never triggers a resolution (no DNS side channel).
             if settings.mode == "whitelist" {
                 let allowed = settings.whitelist.iter().any(|w| {
                     domain == w.as_str() || domain.ends_with(&format!(".{}", w))
@@ -183,6 +174,16 @@ impl PreviewService {
             } else {
                 anyhow::bail!("Unknown preview mode");
             }
+
+            // (3) Resolve the host ONCE and validate EVERY resolved IP is public.
+            // The returned addrs are what we pin the connection to, so reqwest
+            // cannot re-resolve to a private IP afterwards.
+            let addrs = resolve_and_validate_host(&domain, parsed.port_or_known_default()).await?;
+
+            // Record the host we are actually about to fetch; the last value to survive
+            // validation is the FINAL hop's host used for the reported domain (#10) and
+            // the og:image same-host check (#98).
+            final_domain = domain.clone();
 
             // (4) Build a per-hop client: no auto-redirects, DNS pinned to validated IPs.
             let client = build_pinned_client(&domain, &addrs)?;
@@ -816,13 +817,16 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
             if let Some(idx) = html.to_ascii_lowercase().find(&pat.to_ascii_lowercase()) {
                 // #86: still slice with get() (defensive; offsets are boundaries now).
                 let Some(after) = html.get(idx..) else { continue };
+                // Only look for content= inside THIS tag, so a tag without one can't pick
+                // up the next tag's value (and the search isn't over the rest of the page).
+                let after = &after[..tag_end(after)];
                 // Find content="..."
                 if let Some(ci) = after.to_ascii_lowercase().find("content=") {
                     let Some(rest) = after.get(ci + 8..) else { continue };
                     let quote = if rest.starts_with('"') { '"' } else if rest.starts_with('\'') { '\'' } else { continue };
                     let inner = &rest[1..];
                     if let Some(end) = inner.find(quote) {
-                        let val = html_decode(&inner[..end]);
+                        let val = html_decode(truncate_at_char(&inner[..end], MAX_META_ATTR));
                         if !val.is_empty() { return Some(val); }
                     }
                 }
@@ -830,6 +834,35 @@ fn extract_meta(html: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Longest numeric entity body html_decode scans ("&#x10FFFF;" needs 6, decimal 7).
+const MAX_ENTITY_DIGITS: usize = 10;
+/// Longest meta attribute value decoded; previews show far less (description → 200 chars).
+const MAX_META_ATTR: usize = 2048;
+
+/// Byte offset of the '>' closing the tag `s` is inside (quote-aware, so a '>' within
+/// an attribute value doesn't end it), or `s.len()` if the tag never closes.
+fn tag_end(s: &str) -> usize {
+    let mut quote: Option<u8> = None;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return i,
+            None => {}
+        }
+    }
+    s.len()
+}
+
+/// `s` cut to at most `max` bytes, on a char boundary.
+fn truncate_at_char(s: &str, max: usize) -> &str {
+    if s.len() <= max { return s; }
+    let mut end = max;
+    while !s.is_char_boundary(end) { end -= 1; }
+    &s[..end]
 }
 
 /// Extract content from <title>...</title>
@@ -890,10 +923,12 @@ fn html_decode(s: &str) -> String {
                     (10, i + 2)
                 };
                 let digits_start = j;
-                while j < bytes.len() && bytes[j] != b';' {
+                // Bound the scan: a valid code point needs at most 7 decimal / 6 hex
+                // digits, so a run of "&#" with no ';' can't make this quadratic.
+                while j < bytes.len() && j - digits_start < MAX_ENTITY_DIGITS && bytes[j].is_ascii_alphanumeric() {
                     j += 1;
                 }
-                if j < bytes.len() && j > digits_start {
+                if j < bytes.len() && bytes[j] == b';' && j > digits_start {
                     if let Ok(code) = u32::from_str_radix(&s[digits_start..j], radix) {
                         if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
@@ -1082,6 +1117,55 @@ mod ssrf_tests {
         }
         for a in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "2001:4860:4860::8888"] {
             assert!(!blocked(a), "{} should be allowed", a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod audit_u3_u9_tests {
+    use super::*;
+
+    /// Audit U3: a page full of "&#" with no ';' used to make each one scan to the end of
+    /// the string (quadratic over a 50 KB body). Valid entities still decode.
+    #[test]
+    fn u3_unterminated_numeric_entities_decode_in_linear_time() {
+        let s = "&#".repeat(MAX_BODY / 2);
+        let t = std::time::Instant::now();
+        let out = html_decode(&s);
+        let took = t.elapsed();
+        assert_eq!(out, s);
+        assert!(took < std::time::Duration::from_millis(250), "html_decode took {:?}", took);
+        assert_eq!(html_decode("&#65;&#x42;&#X43;&#128512;&amp;#39;"), "ABC😀&#39;");
+        assert_eq!(html_decode("&#0000000065;"), "A");
+        assert_eq!(html_decode("&#00000000065;"), "&#00000000065;", "over the digit bound");
+        assert_eq!(html_decode("&#65 ;&#;&#x;"), "&#65 ;&#;&#x;");
+    }
+
+    /// Audit U3: content= is only taken from the matched tag (quote-aware end), and an
+    /// over-long value is capped before decoding.
+    #[test]
+    fn u3_meta_content_is_taken_from_the_matched_tag_only() {
+        let html = r#"<meta property="og:title"><meta name="x" content="Wrong">"#;
+        assert_eq!(extract_meta(html, "og:title"), None);
+        let html = r#"<meta property="og:title" data-x='>' content="a > b"><p content="no">"#;
+        assert_eq!(extract_meta(html, "og:title").as_deref(), Some("a > b"));
+        let long = format!(r#"<meta name="description" content="{}">"#, "é".repeat(5000));
+        let v = extract_meta(&long, "description").unwrap();
+        assert!(v.len() <= MAX_META_ATTR && v.chars().all(|c| c == 'é'), "len {}", v.len());
+    }
+
+    /// Audit U9: in whitelist mode a non-whitelisted host is refused before any DNS
+    /// lookup (the internal-name prefilter in the resolver must not be reached).
+    #[tokio::test]
+    async fn u9_whitelist_is_checked_before_resolution() {
+        let fixture = super::tweet_tests::Fixture::new();
+        std::fs::write(
+            fixture.path.join("admin_settings.json"),
+            serde_json::json!({"link_preview_mode": "whitelist", "link_preview_whitelist": ["github.com"]}).to_string(),
+        ).unwrap();
+        for u in ["https://localhost/", "https://printer.local/x", "https://not-listed.example/"] {
+            let e = fixture.service.fetch_preview(u).await.unwrap_err().to_string();
+            assert_eq!(e, "Domain not in whitelist", "{u}");
         }
     }
 }

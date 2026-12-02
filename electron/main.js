@@ -9,7 +9,8 @@ if (process.platform === 'linux' && app.isPackaged && app.commandLine.hasSwitch(
 const path = require('path');
 const net = require('net');
 const { SERVER_URL_HELP, webUrl, normalizeServerUrl, loadConfig, saveConfig,
-  topFrame, appFrameOrigin, allowPermission, notificationInput, unreadCount } = require('./policy');
+  topFrame, appFrameOrigin, allowPermission, notificationInput, unreadCount,
+  rateLimiter, downloadAllowed } = require('./policy');
 const certpin = require('./certpin');
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -59,13 +60,43 @@ function isLocalOrLan(hostname) {
 function openExternalSafe(u) {
   let url;
   try { url = new URL(u); } catch { return; }
-  if (url.protocol === 'http:' || url.protocol === 'https:') { shell.openExternal(url.href).catch(() => {}); return; }
+  if (url.protocol === 'http:' || url.protocol === 'https:') { launchExternal(url.href); return; }
   if (url.protocol === 'mailto:') {
     const addr = url.pathname;
     // one or more plain addresses, no parameters, nothing a shell handler could mis-parse
     if (!addr || addr.length > 320 || !/^[^\s?#&<>"'`\\]+$/.test(addr) || /%[01][0-9a-f]|%7f/i.test(addr)) return;
-    shell.openExternal('mailto:' + addr).catch(() => {});
+    launchExternal('mailto:' + addr);
   }
+}
+
+// A page can hand links to the OS without any click (a window.open or
+// location= loop), and every one launches the default browser. A normal click
+// opens at once; beyond 1 per 2 s / 3 per minute the user confirms the link in
+// one native dialog at a time (anything else meanwhile is dropped), and a
+// Cancel keeps over-limit opens dropped for a minute.
+const externalOpenAllowed = rateLimiter({ minGapMs: 2000, burst: 3, windowMs: 60 * 1000 });
+let externalPromptOpen = false;
+let externalQuietUntil = 0;
+function launchExternal(href) {
+  if (externalOpenAllowed()) { shell.openExternal(href).catch(() => {}); return; }
+  if (externalPromptOpen || Date.now() < externalQuietUntil) {
+    console.error('[links] too many external opens; link dropped');
+    return;
+  }
+  externalPromptOpen = true;
+  showBox({
+    type: 'question',
+    buttons: ['Open in Browser', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: 'Open link?',
+    message: 'Open this link in your browser?',
+    detail: `${certpin.cleanText(href, 300)}\n\nSeveral links were opened in a short time, so CryptIRC is asking first.`,
+  }).then((r) => {
+    if (r && r.response === 0) shell.openExternal(href).catch(() => {});
+    else externalQuietUntil = Date.now() + 60 * 1000;
+  }).catch(() => {}).finally(() => { externalPromptOpen = false; });
 }
 
 // r6 (agy-flash electron/main.js:719): the native context menu can outlive its window
@@ -675,12 +706,35 @@ function hardenContents(wc) {
       });
       return;
     }
-    if (isMainFrame) guardNav(e, navUrl);
+    // Any other main-frame redirect is the server's doing, not a click: a
+    // redirect off the app's origin is blocked, never handed to the OS.
+    if (!isMainFrame || isLocalPage(wc, navUrl) || inApp(navUrl)) return;
+    e.preventDefault();
+    const target = webUrl(navUrl);
+    if (target && appOrigins.has(target.origin)) openExternalSafe(target.href);   // a same-origin paste
   });
   wc.on('did-create-window', (child) => {
     // A window the app opened is the app too (for the LAN certificate check).
     if (appContents.has(wc)) appContents.add(child.webContents);
     hardenContents(child.webContents);
+  });
+}
+
+// Downloads open a save dialog each, so a page could stack them. Only files the
+// configured server serves (every redirect hop included) may download, and at
+// most 3 per 30 seconds, 1 per second; anything else is cancelled.
+const guardedSessions = new WeakSet();
+const downloadAllowedNow = rateLimiter({ minGapMs: 1000, burst: 3, windowMs: 30 * 1000 });
+function guardDownloads(ses) {
+  if (guardedSessions.has(ses)) return;   // createWindow can run again (macOS activate)
+  guardedSessions.add(ses);
+  ses.on('will-download', (e, item) => {
+    let chain;
+    try { chain = item.getURLChain(); } catch { chain = []; }
+    if (!chain || !chain.length) { try { chain = [item.getURL()]; } catch { chain = []; } }
+    if (downloadAllowed(chain, (origin) => appOrigins.has(origin)) && downloadAllowedNow()) return;
+    e.preventDefault();
+    console.error('[download] blocked:', certpin.cleanText(chain.at(-1) || '', 200));
   });
 }
 
@@ -720,6 +774,7 @@ function createWindow(settings) {
     typeof origin === 'string' && allowPermission(sender, expectedContents(), permission, details, trustedAppDocument, origin)
   ));
   wc.session.setDevicePermissionHandler(() => false);
+  guardDownloads(wc.session);
 
   // Connection error → show the error page IN this window (keeps tray/close
   // wiring intact). Ignore subframe failures and benign aborts (ERR_ABORTED).

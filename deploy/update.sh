@@ -436,6 +436,7 @@ if [[ "$SKIP_BACKUP" == "false" && "${CRYPTIRC_UPDATE_HANDOFF:-}" == "1" && -n "
     if [[ "$_hb" == "$BACKUP_DIR"/cryptirc-backup-*.tar.gz && -f "$_hb" && ! -L "$_hb" && -s "$_hb" && -n "$_dr" \
           && "$(_bk_top "$_hb")" == "$(basename "$_dr")" ]]; then
         SKIP_BACKUP=reused
+        _note_backup_floor "$_hb" "$(cat "$INSTALL_DIR/.version" 2>/dev/null || echo "unknown")"
         echo -e "  ${GREEN}✓ Backup:${NC} $_hb ${DIM}(made a moment ago by the copy of update.sh that handed over)${NC}"
     fi
 fi
@@ -499,6 +500,8 @@ if [[ "$SKIP_BACKUP" == "false" ]]; then
     fi
     if [[ "$_bk_ok" == "true" ]]; then
         BACKUP_SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
+        # Whether its data predates the data floor (the rotation below keeps the newest such one).
+        _note_backup_floor "$BACKUP_FILE" "$(cat "$INSTALL_DIR/.version" 2>/dev/null || echo "unknown")"
         echo -e "  ${GREEN}✓ Backup saved:${NC} $BACKUP_FILE (${BACKUP_SIZE})"
         [[ "$tar_rc" -eq 1 ]] && echo -e "  ${DIM}(some files changed while being read — normal on a live server; the backup is still complete)${NC}"
     else
@@ -525,8 +528,8 @@ if [[ "$SKIP_BACKUP" == "false" ]]; then
             rm -f "$_prev_bk" && echo -e "  ${DIM}(replaced $(basename "$_prev_bk"), the backup the previous copy of update.sh made a moment ago)${NC}"
         fi
     fi
-    # Keep only the last 5 backups
-    ls -1t "$BACKUP_DIR"/cryptirc-backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs rm -f 2>/dev/null || true
+    # Keep only the last 5 backups — and the newest one from before the data floor (data-floor.sh)
+    _rotate_backups "$BACKUP_DIR" 5
     BACKUP_COUNT=$(ls -1 "$BACKUP_DIR"/cryptirc-backup-*.tar.gz 2>/dev/null | wc -l)
     echo -e "  ${DIM}(${BACKUP_COUNT} backups kept, older ones pruned)${NC}"
     echo ""
@@ -715,13 +718,25 @@ fi
 if ! command -v cargo &>/dev/null; then
     echo -e "  ${YELLOW}Rust toolchain not found — installing via rustup...${NC}"
     export CARGO_HOME="/root/.cargo" RUSTUP_HOME="/root/.rustup"
+    # Downloaded in full to a private temporary file first, as deploy.sh does, and only run once
+    # the download succeeded: piped straight into sh, a cut-off transfer ran a partial script, and
+    # HTTPS only (no redirect down to plain HTTP).
+    _rustup_init=$(mktemp "${TMPDIR:-/tmp}/rustup-init.XXXXXX")
+    _rustup_ok=true
     if command -v curl &>/dev/null; then
-        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+        curl --proto '=https' --tlsv1.2 -sSf -o "$_rustup_init" https://sh.rustup.rs || _rustup_ok=false
     elif command -v wget &>/dev/null; then
-        wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+        wget -q --https-only -O "$_rustup_init" https://sh.rustup.rs || _rustup_ok=false
     else
+        rm -f "$_rustup_init"
         echo -e "  ${RED}✗ Need curl or wget to install Rust — install one (or Rust) manually.${NC}"; exit 1
     fi
+    if [[ "$_rustup_ok" != true ]]; then
+        rm -f "$_rustup_init"
+        echo -e "  ${RED}✗ Couldn't download the Rust installer from https://sh.rustup.rs (network?). Re-run once it's reachable.${NC}"; exit 1
+    fi
+    sh "$_rustup_init" -y --profile minimal --no-modify-path || true   # checked just below
+    rm -f "$_rustup_init"
     export PATH="/root/.cargo/bin:$PATH"
     command -v cargo &>/dev/null && echo -e "  ${GREEN}✓ Rust installed${NC}" \
         || { echo -e "  ${RED}✗ Rust install failed — see https://rustup.rs${NC}"; exit 1; }

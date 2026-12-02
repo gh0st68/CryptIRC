@@ -78,13 +78,15 @@ const AV_STRIP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Demuxers ffmpeg may use for an uploaded A/V file (`-format_whitelist`). Covers
 /// every A/V extension in `ext_needs_strip` (mp4/mov/m4v/3gp/3g2 → mov family,
-/// webm/mkv → matroska, avi, flv, wmv → asf, mp3, ogg, wav, flac) plus the few
+/// webm/mkv → matroska, avi, flv, wmv → asf, mp3, ogg/opus → ogg, wav, flac, m4a → mov
+/// family, aac; mka/weba → matroska, oga/ogv → ogg, m4b → mov family, wma → asf,
+/// mpg/mpeg → mpeg, mts/m2ts → mpegts, aiff/aif → aiff, caf) plus the few
 /// self-contained containers a mislabelled phone/screen-recorder file can really
 /// be (MPEG-TS/PS, raw AAC), so nothing that stripped before is newly rejected.
 /// Deliberately excludes the demuxers that open OTHER files/URLs (hls, concat,
 /// image2, dash, …).
 const AV_DEMUXER_WHITELIST: &str =
-    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,live_flv,asf,mp3,ogg,wav,w64,flac,mpegts,mpeg,aac";
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,live_flv,asf,mp3,ogg,wav,w64,flac,mpegts,mpeg,aac,aiff,caf";
 
 /// #26: global disk-space floor. On top of the per-user quota (which alone lets
 /// K accounts each fill PER_USER_MAX_TOTAL_BYTES of in-progress chunks and
@@ -185,10 +187,11 @@ fn prune_record_locks() {
 fn ext_needs_strip(ext: &str) -> bool {
     matches!(
         ext,
-        "jpg" | "jpeg" | "png"
+        // jfif/jpe are JPEGs too; m4a/opus/aac carry tags + cover art like mp3 does.
+        "jpg" | "jpeg" | "jfif" | "jpe" | "png"
         | "gif" | "webp" | "avif" | "heic" | "heif" | "tiff" | "tif"
-        | "mp4" | "webm" | "mov" | "avi" | "mkv" | "m4v" | "3gp" | "3g2" | "flv" | "wmv"
-        | "mp3" | "ogg" | "wav" | "flac"
+        | "mp4" | "webm" | "mov" | "avi" | "mkv" | "m4v" | "3gp" | "3g2" | "flv" | "wmv" | "mka" | "ogv" | "weba" | "mpg" | "mpeg" | "mts" | "m2ts"
+        | "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus" | "aac" | "m4b" | "oga" | "wma" | "aiff" | "aif" | "caf"
     )
 }
 
@@ -1359,7 +1362,7 @@ pub async fn finalize_chunked_upload(
         on_disk_len
     } else {
         match ext.as_str() {
-            "jpg" | "jpeg" | "png" => {
+            "jpg" | "jpeg" | "jfif" | "jpe" | "png" => {
                 // #20: strip EXIF/GPS/XMP from EVERY image regardless of size. A
                 // single upload is already bounded by the admin `max_upload_mb`
                 // cap (enforced in route_upload_init / route_upload_chunk), and the
@@ -1392,7 +1395,7 @@ pub async fn finalize_chunked_upload(
                 strip_image_metadata_exiftool_path(&data_path, &final_path, &ext).await?;
                 tokio::fs::metadata(&final_path).await.map(|m| m.len() as usize).unwrap_or(on_disk_len)
             }
-            // A/V (mp4/webm/mov/avi/mkv/m4v/3gp/3g2/flv/wmv/mp3/ogg/wav/flac):
+            // A/V (mp4/webm/mov/avi/mkv/m4v/3gp/3g2/flv/wmv/mp3/ogg/wav/flac/m4a/opus/aac):
             // path-based ffmpeg strip, input is data_path, output is final_path.
             // REJECTS on failure (#30) rather than storing un-stripped data.
             _ => {
@@ -1620,13 +1623,18 @@ pub async fn list_user_uploads(data_dir: &str, username: &str) -> Vec<UploadReco
 
 pub async fn delete_user_upload(data_dir: &str, upload_dir: &str, username: &str, filename: &str) {
     let safe: String = filename.chars().filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-').take(128).collect();
+    // Unfinished records have an empty filename: a name that sanitizes to "" (e.g. "/")
+    // must not match them, or it drops their records while the staged bytes stay behind
+    // outside quota / in-progress accounting. Only finished uploads are deletable here.
+    if safe.is_empty() { return; }
+    let matches = |r: &UploadRecord| r.status == UploadStatus::Done && !r.filename.is_empty() && r.filename == safe;
     // #21: serialize the records read-modify-write behind the per-user lock.
     let lock = user_record_lock(username);
     let _guard = lock.lock().await;
     let path = user_uploads_path(data_dir, username);
     let mut records = load_user_records_for(data_dir, username).await;
-    if records.iter().any(|r| r.filename == safe) {
-        records.retain(|r| r.filename != safe);
+    if records.iter().any(|r| matches(r)) {
+        records.retain(|r| !matches(r));
         // codex P1 upload.rs:821: save first, then unlink — an unsaved removal must not
         // leave a record pointing at a deleted file.
         match write_records_atomic(&path, &records).await {
@@ -1737,7 +1745,7 @@ pub fn is_public_media(filename: &str) -> bool {
 /// corrupt the file). Formats that carry no metadata return their bytes as-is.
 async fn strip_metadata(data: &[u8], ext: &str) -> Result<Vec<u8>> {
     match ext {
-        "jpg" | "jpeg" => {
+        "jpg" | "jpeg" | "jfif" | "jpe" => {
             // #32: bound concurrent in-RAM image strips (see img_strip_semaphore).
             let _permit = img_strip_semaphore().acquire().await
                 .map_err(|_| anyhow::anyhow!("image strip unavailable"))?;
@@ -1750,8 +1758,8 @@ async fn strip_metadata(data: &[u8], ext: &str) -> Result<Vec<u8>> {
         }
         "gif" | "webp" | "avif" | "heic" | "heif" | "tiff" | "tif" =>
             strip_image_metadata_exiftool(data, ext).await,
-        "mp4" | "webm" | "mov" | "avi" | "mkv" | "m4v" | "3gp" | "3g2" | "flv" | "wmv"
-        | "mp3" | "ogg" | "wav" | "flac" =>
+        "mp4" | "webm" | "mov" | "avi" | "mkv" | "m4v" | "3gp" | "3g2" | "flv" | "wmv" | "mka" | "ogv" | "weba" | "mpg" | "mpeg" | "mts" | "m2ts"
+        | "mp3" | "ogg" | "wav" | "flac" | "m4a" | "opus" | "aac" | "m4b" | "oga" | "wma" | "aiff" | "aif" | "caf" =>
             strip_av_metadata(data, ext).await,
         _ => Ok(data.to_vec()),
     }
@@ -1828,6 +1836,11 @@ async fn strip_av_metadata_path(
         "-format_whitelist", AV_DEMUXER_WHITELIST,
         "-i", in_str,
         "-map_metadata", "-1",  // strip all metadata
+        "-map_chapters", "-1",  // chapters carry their own titles/timestamps
+        // Keep only real video ("V" excludes attached pictures: a cover image is a
+        // whole JPEG/PNG with its own EXIF, copied verbatim by -c copy), audio and
+        // subtitles; data streams (timecode, GoPro GPS telemetry, …) are dropped.
+        "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-dn",
         "-c", "copy",           // copy streams without re-encoding
         "-threads", "1",
         out_str,
@@ -2981,6 +2994,36 @@ mod r2_srv_a_upload_tests {
         assert!(!std::path::Path::new(&format!("{}/{}", up, blob)).exists());
         let _ = std::fs::remove_dir_all(&data);
     }
+
+    /// Audit U1: a delete filename that sanitizes to "" (e.g. "/") used to match every
+    /// unfinished record (empty filename) and drop them, leaving their staged bytes
+    /// unaccounted for. It now matches nothing; a real finished file still deletes.
+    #[tokio::test]
+    async fn u1_delete_with_empty_sanitized_name_keeps_unfinished_records() {
+        let (data, up) = tmp_data();
+        let live = "51111111-2222-4333-8444-555555555555";
+        let gone = "61111111-2222-4333-8444-555555555555";
+        init_chunked_upload(&data, "u1", live, "big.bin", 10, "", "").await.unwrap();
+        append_chunk(&data, "u1", live, 0, b"12345").await.unwrap();
+        init_chunked_upload(&data, "u1", gone, "c.bin", 3, "", "").await.unwrap();
+        cancel_chunked_upload(&data, "u1", gone).await.unwrap();
+        for name in ["/", "", "///", "\u{0}"] {
+            delete_user_upload(&data, &up, "u1", name).await;
+        }
+        let live_rec = get_record(&data, "u1", live).await;
+        assert_eq!(live_rec.map(|r| r.status), Some(UploadStatus::Uploading), "in-progress record kept");
+        assert!(get_record(&data, "u1", gone).await.is_some(), "canceled record kept");
+        // A finished upload is still removed by its filename.
+        let done_id = "71111111-2222-4333-8444-555555555555";
+        init_chunked_upload(&data, "u1", done_id, "a.txt", 2, "", "").await.unwrap();
+        append_chunk(&data, "u1", done_id, 0, b"hi").await.unwrap();
+        let done = finalize_chunked_upload(&data, &up, "u1", done_id).await.unwrap();
+        delete_user_upload(&data, &up, "u1", &done.filename).await;
+        assert!(get_record(&data, "u1", done_id).await.is_none());
+        assert!(!std::path::Path::new(&up).join(&done.filename).exists());
+        assert!(get_record(&data, "u1", live).await.is_some());
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }
 
 #[cfg(test)]
@@ -3042,5 +3085,117 @@ mod srv_b_r9_upload_tests {
         assert_eq!(r.size, 5);
         assert!(std::path::Path::new(&d).join(&r.filename).exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod audit_u5_strip_tests {
+    //! Audit U5: jfif/jpe go through the JPEG stripper, m4a/opus/aac through ffmpeg, and
+    //! the ffmpeg strip drops attached cover pictures and chapters.
+    use super::*;
+    use std::process::Command;
+
+    /// Minimal JPEG carrying a COM comment "SECRET".
+    fn jpeg_with_comment() -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x08];
+        v.extend_from_slice(b"SECRET");
+        v.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08, 0, 1, 0, 1, 1, 1, 0x11, 0]); // SOF0
+        v.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]); // SOS
+        v.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+        v
+    }
+
+    #[tokio::test]
+    async fn u5_jpeg_aliases_and_audio_types_are_stripped() {
+        for ext in ["jfif", "jpe", "m4a", "opus", "aac", "m4b", "oga", "mka", "ogv", "weba", "wma", "mpg", "mpeg", "mts", "m2ts", "aiff", "aif", "caf"] {
+            assert!(ext_needs_strip(ext), "{ext} must be stripped");
+        }
+        for ext in ["jfif", "jpe"] {
+            let out = strip_metadata(&jpeg_with_comment(), ext).await.expect("strip");
+            assert!(!out.windows(6).any(|w| w == b"SECRET"), "{ext}: JPEG comment must be stripped");
+            assert_eq!(&out[..2], &[0xFF, 0xD8]);
+        }
+    }
+
+    fn have(tool: &str) -> bool {
+        Command::new(tool).arg("-version").output().map(|o| o.status.success()).unwrap_or(false)
+    }
+    fn ff(args: &[&str]) {
+        let st = Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-y"]).args(args).status().unwrap();
+        assert!(st.success(), "fixture ffmpeg {:?}", args);
+    }
+    /// (codec_type, attached_pic) per stream, and the chapter count.
+    fn probe(p: &std::path::Path) -> (Vec<(String, bool)>, usize) {
+        let o = Command::new("ffprobe").args(["-v", "error", "-show_entries",
+            "stream=codec_type:stream_disposition=attached_pic", "-of", "csv=p=0"]).arg(p).output().unwrap();
+        let streams = String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).map(|l| {
+            let mut it = l.split(',');
+            (it.next().unwrap_or("").to_string(), it.next() == Some("1"))
+        }).collect();
+        let o = Command::new("ffprobe").args(["-v", "error", "-show_chapters", "-of", "csv=p=0"]).arg(p).output().unwrap();
+        (streams, String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).count())
+    }
+
+    #[tokio::test]
+    async fn u5_ffmpeg_strip_drops_cover_art_and_chapters() {
+        if !have("ffmpeg") || !have("ffprobe") {
+            println!("U5: ffmpeg/ffprobe not installed — skipping");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("cryptirc-u5-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = |n: &str| d.join(n).to_str().unwrap().to_string();
+        // Cover image with a marker in a JPEG comment, and a chapter list.
+        ff(&["-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", &p("c0.jpg")]);
+        let c0 = std::fs::read(p("c0.jpg")).unwrap();
+        let mut cover = c0[..2].to_vec();
+        cover.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x0B]);
+        cover.extend_from_slice(b"SECRETPIC");
+        cover.extend_from_slice(&c0[2..]);
+        std::fs::write(p("cover.jpg"), &cover).unwrap();
+        std::fs::write(p("meta.txt"), ";FFMETADATA1\ntitle=SECRETTITLE\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=SECRETCHAP\n").unwrap();
+
+        // Audio with cover art + chapters: only the audio stream survives.
+        for ext in ["mp3", "m4a", "flac"] {
+            let src = p(&format!("in.{ext}"));
+            ff(&["-f", "lavfi", "-i", "sine=d=1", "-i", &p("cover.jpg"), "-i", &p("meta.txt"),
+                 "-map", "0", "-map", "1", "-map_metadata", "2", "-map_chapters", "2",
+                 "-c:v", "copy", "-disposition:v", "attached_pic", &src]);
+            assert!(std::fs::read(&src).unwrap().windows(9).any(|w| w == b"SECRETPIC"), "{ext}: fixture has the cover");
+            let out = d.join(format!("out.{ext}"));
+            strip_av_metadata_path(std::path::Path::new(&src), &out, ext).await.expect(ext);
+            let bytes = std::fs::read(&out).unwrap();
+            let (streams, chapters) = probe(&out);
+            println!("U5 {ext}: streams={:?} chapters={}", streams, chapters);
+            assert!(!bytes.windows(6).any(|w| w == b"SECRET"), "{ext}: cover/tags must be gone");
+            assert_eq!(streams, vec![("audio".to_string(), false)], "{ext}");
+            assert_eq!(chapters, 0, "{ext}");
+        }
+        // Formats already handled (and the new opus/aac) still strip and keep their A/V.
+        for (ext, video) in [("mp4", true), ("webm", true), ("mkv", true), ("mov", true),
+                             ("ogg", false), ("wav", false), ("opus", false), ("aac", false),
+                             // re-audit: these were stored with their tags/metadata
+                             ("mka", false), ("ogv", true), ("mpg", true), ("mts", true), ("m2ts", true),
+                             ("m4b", false), ("oga", false), ("wma", false), ("aiff", false), ("caf", false)] {
+            let src = p(&format!("in.{ext}"));
+            let meta = p("meta.txt");
+            let n = if video { "2" } else { "1" };
+            let mut args = vec![];
+            if video { args.extend(["-f", "lavfi", "-i", "testsrc=d=1:s=64x64:r=25"]); } // 25 fps: MPEG-1 (mpg) rejects 10
+            args.extend(["-f", "lavfi", "-i", "sine=d=1"]);
+            args.extend(["-i", meta.as_str(), "-map_metadata", n, "-map_chapters", n, "-map", "0"]);
+            if video { args.extend(["-map", "1", "-shortest"]); }
+            args.push(src.as_str());
+            ff(&args);
+            let out = d.join(format!("out.{ext}"));
+            strip_av_metadata_path(std::path::Path::new(&src), &out, ext).await.expect(ext);
+            let (streams, chapters) = probe(&out);
+            let kinds: Vec<&str> = streams.iter().map(|(k, _)| k.as_str()).collect();
+            println!("U5 {ext}: streams={:?} chapters={}", kinds, chapters);
+            assert_eq!(kinds.contains(&"video"), video, "{ext}: {:?}", kinds);
+            assert!(kinds.contains(&"audio"), "{ext}: {:?}", kinds);
+            assert_eq!(chapters, 0, "{ext}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

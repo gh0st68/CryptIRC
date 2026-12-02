@@ -1245,6 +1245,11 @@ async fn resolve_and_validate_push_endpoint(endpoint: &str) -> Result<PinnedEndp
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("Push endpoint must not contain credentials");
     }
+    // Real push services listen on 443; any other port would let a user aim blind POSTs
+    // at arbitrary public ports. Checked here, so subscribe AND every send enforce it.
+    if parsed.port_or_known_default() != Some(443) {
+        bail!("Push endpoint must use port 443");
+    }
     let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("Push endpoint has no host"))?;
 
     // Reject obvious internal names outright. Argon P1 notifications.rs:1182: compare the
@@ -1429,6 +1434,22 @@ mod push_filter_tests {
                    "https://printer.local./p", "https://a.localhost./p", "https://LOCALHOST./p"] {
             let e = validate_push_endpoint(ep).await.unwrap_err().to_string();
             assert!(e.contains("not allowed") || e.contains("Invalid push endpoint URL"), "{ep}: {e}");
+        }
+    }
+
+    /// Audit U4: a push endpoint on any port but 443 is refused at subscribe time and
+    /// again on the send path (both go through resolve_and_validate_push_endpoint).
+    #[tokio::test]
+    async fn u4_push_endpoint_must_use_port_443() {
+        for ep in ["https://8.8.8.8:8443/p", "https://8.8.8.8:22/p", "https://[2001:4860:4860::8888]:80/p",
+                   "https://fcm.googleapis.com:8080/fcm/send/x"] {
+            let e = validate_push_endpoint(ep).await.unwrap_err().to_string();
+            assert!(e.contains("port 443"), "{ep}: {e}");
+            let e = resolve_and_validate_push_endpoint(ep).await.err().expect(ep).to_string();
+            assert!(e.contains("port 443"), "{ep}: {e}");
+        }
+        for ep in ["https://8.8.8.8/p", "https://8.8.8.8:443/p", "https://[2001:4860:4860::8888]:443/p"] {
+            assert!(validate_push_endpoint(ep).await.is_ok(), "{ep}");
         }
     }
 

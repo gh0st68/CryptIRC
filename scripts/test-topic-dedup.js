@@ -69,6 +69,7 @@ const sandbox = {
   monitorUpdate() {}, renderSidebar() {}, refreshUserCount() {},
   blinkUserCount() {}, consumeUserJoin() { return false; },
   setActive() {}, updateTopbar() {},
+  avatarForget() {}, // join body drops cached avatars for the joining nick (not asserted here)
 };
 vm.createContext(sandbox);
 vm.runInContext(

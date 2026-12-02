@@ -93,6 +93,9 @@ const E2E_REACTION_AD = new TextEncoder().encode('\nCryptIRC-Reaction-v1');
 const E2E_HDR_PREFIX    = '[e2ex3dh]';  // single-line X3DH header (legacy senders)
 const E2E_HDR_FRAG      = '[e2ex3dh]~'; // H6: fragmented header ([e2ex3dh]~id~i~n~data)
 const E2E_MAX_SKIP      = 100;   // max buffered out-of-order message keys per session
+// Max message keys one receive may skip ahead in a chain (lost lines, e.g. a long paste
+// during a disconnect). Only the newest E2E_MAX_SKIP of them stay buffered.
+const E2E_MAX_CHAIN_SKIP = 2000;
 const OTPK_REFILL_BELOW = 10;   // replenish when server reports fewer than this (L5)
 const OTPK_BATCH_SIZE   = 20;   // keys generated per replenishment batch
 // C1: blob / keyring format + browser KDF.
@@ -4621,7 +4624,7 @@ async function dhRatchetStep(session, theirNewDHPub) {
 
 async function skipMessageKeys(session, nick, until) {
   if (session.Nr >= until) return;
-  if (until - session.Nr > E2E_MAX_SKIP) throw new Error('Too many skipped messages');
+  if (until - session.Nr > E2E_MAX_CHAIN_SKIP) throw Object.assign(new Error('Too many skipped messages'),{name:'E2ETooManySkipped'});
   if (!session.CKr) return;
 
   // #39: stamp each buffered key with its (generation, n) so eviction below is by true
@@ -7669,6 +7672,8 @@ function _e2eCapturePskAttempt(origin) {
   return Object.freeze({origin,slots:Object.freeze(slots),current});
 }
 
+const _e2eSkipHinted = new Map();   // peer key → session mark the "too many lost" hint was shown for
+
 // opts: { conn_id: the connection it arrived on, live: a message arriving now (not
 // history / a daemon replay; Signal only — shared-key traffic is always admitted),
 // held: re-processing something held while locked }.
@@ -7998,6 +8003,15 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
         return { plaintext:`🔐 ${from} started Signal encryption with a key this account no longer has. Ask them to restart the Signal session.`, encrypted:true,
           historyPending:!!_e2eDmHistoryWires.get(envelope)?.receiptPending };
       }
+      // More lines were lost than the chain can skip: every later line fails the same way
+      // until the session is restarted. Say so once per session, then keep it short.
+      if (e.name === 'E2ETooManySkipped') {
+        const s = E2E.dmSessions[fk], mark = `${s?.startEph}|${s?.DHr}`;
+        if (_e2eSkipHinted.get(fk) === mark) return { plaintext:`🔐 [not decrypted — Signal session with ${from} is out of step: /encrypt restart ${from}]`, encrypted:true };
+        _e2eSkipHinted.delete(fk); _e2eSkipHinted.set(fk, mark);
+        if (_e2eSkipHinted.size > 256) _e2eSkipHinted.delete(_e2eSkipHinted.keys().next().value);
+        return { plaintext:`🔐 Too many messages from ${from} were lost (over ${E2E_MAX_CHAIN_SKIP}) for this Signal session to catch up, so new messages from ${from} cannot be decrypted. Run /encrypt restart ${from} (or Restart Signal Session in this chat’s encryption menu) to set up a new session.`, encrypted:true };
+      }
       if (e.name === 'OperationError') {
         if (!remapped && (opts.recovering || (!envelope.x3dh_header && _e2eHoldDm(fk,envelope,opts.conn_id)))) {
           return { plaintext:'🔐 Signal message could not be authenticated yet. CryptIRC will retry if the key exchange arrives. You can also restart the Signal session from Encryption.', encrypted:true,historyPending:true };
@@ -8014,7 +8028,12 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
   // the flag and was shown (delimiters invisible) like encrypted chat. It is flagged and
   // shown as what it is ("CTCP PING: …", "CTCP VERSION reply: …"); the CTCP replies
   // themselves are produced server-side and are not affected.
-  if (isDM && text && fromNick !== me && e2eTargetState(from, { incoming: true, incomingPlain: true, conn_id: opts.conn_id }).mode !== 'none') {
+  // Same for a shared-key channel: a member without the key posts a plaintext line, which
+  // otherwise only lacked the small lock icon. Server ('*' / a name with a '.') lines and
+  // our own are not flagged; a channel with no encryption state is mode 'none'.
+  const chanPlain = !isDM && !opts.reaction && from && from !== '*' && !String(from).includes('.');
+  if ((isDM || chanPlain) && text && fromNick !== me &&
+      e2eTargetState(isDM ? from : target, { incoming: true, incomingPlain: true, conn_id: opts.conn_id }).mode !== 'none') {
     if (text.startsWith('\x01')) {
       const m = /^\x01([A-Za-z0-9_-]{1,32})(?:[ ]([^\x01]*))?\x01?$/.exec(text);
       const reply = String(opts.kind || '').toLowerCase() === 'notice';

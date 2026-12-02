@@ -1113,8 +1113,10 @@ if [[ "$FLOOR_ON" == true && "${CRYPTIRC_NO_BACKUP:-}" != 1 && -d "$DATA_DIR" ]]
         die "Backing up $DATA_DIR before the 0.5.8 upgrade failed (exit $_bk_rc${_bk_why:+; see above}) — nothing was changed.
   Check free space (df -h $BACKUP_DIR), or skip the backup this once: CRYPTIRC_NO_BACKUP=1"
     fi
-    # shellcheck disable=SC2012  # backup names are fixed-format timestamps
-    ls -1t "$BACKUP_DIR"/cryptirc-backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f 2>/dev/null || true
+    # Made from PREV_VER's data, below the floor: recorded, so update.sh's and this rotation (last 5
+    # kept) never prune it, however many retries follow (data-floor.sh).
+    _note_backup_floor "$_bk" "$PREV_VER"
+    _rotate_backups "$BACKUP_DIR" 5
     ok "Upgrading ${PREV_NAME} to v${VERSION} (past 0.5.8): users' data backed up to $_bk"
     [[ -n "$_bk_why" ]] && printf '%s\n' "$_bk_why"
 fi
@@ -1376,9 +1378,19 @@ if [[ "$SELF_SIGNED" == true ]]; then
         # validate or the run stops before that (see restore_cert): Caddy, and every desktop app
         # that pinned that certificate, keep the identity they know.
         SS_NEW="$(mktemp -d "$SS_DIR/.new.XXXXXXXX")"
-        run "Generating self-signed certificate" openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$SS_NEW/key.pem" -out "$SS_NEW/cert.pem" -days 3650 \
-            -subj "/CN=$HOSTADDR" -addext "subjectAltName=$SAN"
+        # A usable existing key is kept and only the certificate is re-issued (new address,
+        # renewal): desktop apps pin the PUBLIC KEY, so a new key would show every one of them
+        # a "certificate changed" warning. A missing or unreadable key gets a new one.
+        if [[ -f "$SS_DIR/key.pem" ]] && openssl pkey -in "$SS_DIR/key.pem" -noout >/dev/null 2>&1 \
+            && cp "$SS_DIR/key.pem" "$SS_NEW/key.pem"; then
+            run "Re-issuing the self-signed certificate (same key)" openssl req -x509 -key "$SS_NEW/key.pem" \
+                -out "$SS_NEW/cert.pem" -days 3650 \
+                -subj "/CN=$HOSTADDR" -addext "subjectAltName=$SAN"
+        else
+            run "Generating self-signed certificate" openssl req -x509 -newkey rsa:2048 -nodes \
+                -keyout "$SS_NEW/key.pem" -out "$SS_NEW/cert.pem" -days 3650 \
+                -subj "/CN=$HOSTADDR" -addext "subjectAltName=$SAN"
+        fi
         chown caddy:caddy "$SS_NEW/key.pem" "$SS_NEW/cert.pem" 2>/dev/null || true
         chmod 640 "$SS_NEW/key.pem"; chmod 644 "$SS_NEW/cert.pem"
         if [[ -f "$SS_DIR/key.pem" || -f "$SS_DIR/cert.pem" ]]; then
@@ -2031,10 +2043,10 @@ cat > "$_w" <<UNIT
 Description=CryptIRC — Encrypted IRC Client
 After=network-online.target caddy.service irc-core.service
 Wants=network-online.target
-# Crash-loop guard. The correct location in modern systemd is [Unit]; the
-# legacy [Service] StartLimitInterval=/StartLimitBurst= spelling is deprecated.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never latch into a permanent 'failed' state after a crash loop (as irc-core.service):
+# =0 disables the start limit, RestartSec spaces the retries. [Unit] is the current location;
+# the legacy [Service] StartLimitInterval= spelling is deprecated.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

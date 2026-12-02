@@ -2031,8 +2031,13 @@ async fn serve_file_public(Path(name): Path<String>, headers: HeaderMap, State(s
     if upload::is_reserved_upload_name(&name) { return StatusCode::NOT_FOUND.into_response(); }
     let path = std::path::PathBuf::from(&state.upload_dir).join(&name);
     let inline = upload::is_public_media(&name) || name.to_lowercase().ends_with(".pdf");
-    stream_upload_file(&path, &name, &headers, "public, max-age=86400", inline).await
+    stream_upload_file(&path, &name, &headers, PUB_CACHE_CONTROL, inline).await
 }
+
+/// /pub responses: browser-only and short-lived. `public, max-age=86400` let a shared
+/// cache / CDN keep serving an upload for a day after its owner deleted it; ten minutes
+/// of private caching is plenty for re-renders and media seeking.
+const PUB_CACHE_CONTROL: &str = "private, max-age=600";
 
 async fn serve_file(Path(name): Path<String>, headers: HeaderMap, State(state): State<AppState>) -> impl IntoResponse {
     let token = headers.get(header::COOKIE)
@@ -2073,6 +2078,13 @@ const FILE_SERVE_MAX_PER_IP: usize = 32;
 const FILE_SERVE_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Read size per body chunk (bounded RAM per in-flight response).
 const FILE_SERVE_CHUNK: usize = 64 * 1024;
+/// A client that accepts no data for this long loses its slot (a paused <video> that
+/// stopped reading just re-requests with Range: when it resumes).
+const FILE_SERVE_IDLE_TIMEOUT: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_millis(400) } else { std::time::Duration::from_secs(60) };
+/// Hard cap on one response's lifetime, so a trickling reader can't keep a slot forever.
+const FILE_SERVE_MAX_DURATION: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_secs(2) } else { std::time::Duration::from_secs(3600) };
 
 fn file_serve_sem() -> &'static Arc<Semaphore> {
     static SEM: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
@@ -2209,22 +2221,55 @@ async fn stream_upload_file(path: &std::path::Path, name: &str, headers: &Header
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    let reader = file.take(count);
-    let stream = futures_util::stream::unfold(Some((reader, guard)), |st| async move {
-        let (mut r, g) = st?;
-        let mut buf = vec![0u8; FILE_SERVE_CHUNK];
-        match r.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => { buf.truncate(n); Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), Some((r, g)))) }
-            Err(e) => Some((Err(e), None)),
-        }
-    });
     let mut b = base(Response::builder().status(status)).header(header::CONTENT_LENGTH, count);
     if status == StatusCode::PARTIAL_CONTENT {
         b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, start + count - 1, len));
     }
-    b.body(Body::from_stream(stream))
+    b.body(file_pump_body(file.take(count), guard))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Stream `reader` to the client through a spawned pump that owns the file and the
+/// serving slot. Like `media_pump_body`: the body used to be read only when the client
+/// polled it, so a reader that stopped reading held its global + per-IP slot (and the
+/// open file) for as long as the connection lived. The pump gives up after
+/// FILE_SERVE_IDLE_TIMEOUT without the client taking data, or at FILE_SERVE_MAX_DURATION,
+/// releasing both; the body then ends short of Content-Length and the connection closes.
+fn file_pump_body<R>(mut reader: R, guard: FileServeGuard) -> Body
+where R: tokio::io::AsyncRead + Unpin + Send + 'static {
+    use tokio::io::AsyncReadExt;
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(4);
+    let pump = tokio::spawn(async move {
+        let _guard = guard;
+        let deadline = tokio::time::sleep(FILE_SERVE_MAX_DURATION);
+        tokio::pin!(deadline);
+        loop {
+            let mut buf = vec![0u8; FILE_SERVE_CHUNK];
+            let read = tokio::select! {
+                _ = &mut deadline => break,
+                read = reader.read(&mut buf) => read,
+            };
+            let (item, last) = match read {
+                Ok(0) => break,
+                Ok(n) => { buf.truncate(n); (Ok(axum::body::Bytes::from(buf)), false) }
+                Err(e) => (Err(e), true),
+            };
+            let sent = tokio::select! {
+                _ = &mut deadline => false,
+                sent = tokio::time::timeout(FILE_SERVE_IDLE_TIMEOUT, tx.send(item)) => matches!(sent, Ok(Ok(()))),
+            };
+            if !sent || last {
+                break; // client gone, not reading for the idle bound, or a read error
+            }
+        }
+        // Dropping `_guard` frees the slots and `reader` closes the file; dropping `tx`
+        // ends the client body.
+    });
+    let body = futures_util::stream::unfold((rx, AbortPump(pump)), |(mut rx, pump)| async move {
+        let item = rx.recv().await?;
+        Some((item, (rx, pump)))
+    });
+    Body::from_stream(body)
 }
 
 #[cfg(test)]
@@ -2249,6 +2294,76 @@ mod file_serve_tests {
         assert_eq!(parse_byte_range(Some("bytes=a-b"), 100), ByteRange::Full);
         assert_eq!(parse_byte_range(Some("bytes=+1-2"), 100), ByteRange::Full);
         assert_eq!(parse_byte_range(Some("bytes=99999999999999999999999-"), 100), ByteRange::Full);
+    }
+
+    fn served_file(bytes: usize) -> (std::path::PathBuf, String) {
+        let d = std::env::temp_dir().join(format!("cryptirc-serve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let name = "93d1a2b4-1c2d-4e5f-8a9b-0c1d2e3f4a5b.mp4".to_string();
+        std::fs::write(d.join(&name), vec![7u8; bytes]).unwrap();
+        (d, name)
+    }
+    fn from_ip(ip: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(HeaderName::from_static(CLIENT_KEY_HEADER), HeaderValue::from_str(ip).unwrap());
+        h
+    }
+    /// Per-IP slots currently held by `ip` (0 once its semaphore was reaped).
+    fn ip_slots_held(ip: &str) -> usize {
+        file_serve_ip_sems().get(ip).map_or(0, |s| FILE_SERVE_MAX_PER_IP - s.available_permits())
+    }
+
+    /// Audit U6: /pub is not cacheable by shared caches, and only briefly by the browser.
+    #[tokio::test]
+    async fn u6_pub_responses_are_private_and_short_lived() {
+        let (d, name) = served_file(10);
+        let r = stream_upload_file(&d.join(&name), &name, &from_ip("198.51.100.6"), PUB_CACHE_CONTROL, true).await;
+        let cc = r.headers()[header::CACHE_CONTROL].to_str().unwrap().to_string();
+        assert!(cc.starts_with("private") && !cc.contains("public"), "{cc}");
+        let max_age: u64 = cc.split("max-age=").nth(1).and_then(|v| v.split(',').next()).unwrap().trim().parse().unwrap();
+        assert!(max_age <= 3600, "{cc}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Audit U7: a client that never reads the body used to keep its serving slot for as
+    /// long as the connection lived; it is now released after the idle bound.
+    #[tokio::test]
+    async fn u7_stalled_reader_releases_its_slot() {
+        let ip = "198.51.100.7";
+        let (d, name) = served_file(4 * 1024 * 1024);
+        let held = stream_upload_file(&d.join(&name), &name, &from_ip(ip), PUB_CACHE_CONTROL, true).await;
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(ip_slots_held(ip), 1, "the response holds a per-IP slot");
+        tokio::time::sleep(FILE_SERVE_IDLE_TIMEOUT * 3).await;
+        assert_eq!(ip_slots_held(ip), 0, "slot released after the idle bound");
+        drop(held);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Audit U7: a reader that keeps taking a chunk now and then (never idle) is cut off
+    /// at the total deadline; a normal reader still gets the whole file.
+    #[tokio::test]
+    async fn u7_trickling_reader_is_cut_off_at_the_deadline() {
+        use futures_util::StreamExt;
+        let ip = "198.51.100.8";
+        let len = 4 * 1024 * 1024;
+        let (d, name) = served_file(len);
+        let r = stream_upload_file(&d.join(&name), &name, &from_ip(ip), PUB_CACHE_CONTROL, true).await;
+        let mut body = r.into_body().into_data_stream();
+        let started = std::time::Instant::now();
+        let mut got = 0usize;
+        while let Some(Ok(chunk)) = body.next().await {
+            got += chunk.len();
+            tokio::time::sleep(FILE_SERVE_IDLE_TIMEOUT / 2).await;
+            assert!(started.elapsed() < FILE_SERVE_MAX_DURATION * 3, "body still running past the deadline");
+        }
+        assert!(got < len, "trickling reader got the whole file ({got} bytes)");
+        assert_eq!(ip_slots_held(ip), 0, "slot released at the deadline");
+        // A normal reader still gets every byte.
+        let r = stream_upload_file(&d.join(&name), &name, &from_ip(ip), PUB_CACHE_CONTROL, true).await;
+        let all = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(all.len(), len);
+        let _ = std::fs::remove_dir_all(d);
     }
 }
 
@@ -2574,6 +2689,14 @@ fn resolve_client_key(peer: Option<std::net::IpAddr>, headers: &HeaderMap, cfg: 
 /// different untrusted clients (one of them is forged; see resolve_client_key).
 const AMBIGUOUS_FWD_KEY: &str = "ambiguous-fwd";
 
+/// A5: the IP-dimension key DeleteAccount's password check passes to AuthManager::login
+/// (the WebSocket path has no client IP). The `user:` namespace keeps it apart from every
+/// client key ("noip", AMBIGUOUS_FWD_KEY, an IPv4 address or an IPv6 prefix): a username
+/// is [A-Za-z0-9_-] only, and no client key starts with "user:".
+fn delete_account_rate_key(username: &str) -> String {
+    format!("user:{username}")
+}
+
 /// NEW-6 (verify v-srv-a): behind a CDN / load balancer that is NOT listed in
 /// CRYPTIRC_TRUSTED_PROXIES, every request reaches us with the edge's address in both
 /// X-Real-IP and X-Forwarded-For, so every user silently shares ONE rate-limit bucket
@@ -2838,6 +2961,34 @@ mod client_ip_tests {
         // a client prepending junk can't move its bucket
         let h = hdrs(&[("x-real-ip", "198.18.0.5"), ("x-forwarded-for", "6.6.6.6, 203.0.113.9, 198.18.0.5")]);
         assert_eq!(resolve_client_key(ip("127.0.0.1"), &h, &c).as_deref(), Some("203.0.113.9"));
+    }
+
+    /// A5: DeleteAccount's password check never shares a client bucket, even for an
+    /// account named like one of the shared client keys.
+    #[test]
+    fn delete_account_rate_key_is_namespaced() {
+        for name in ["noip", "ambiguous-fwd", "alice"] {
+            let k = delete_account_rate_key(name);
+            assert_ne!(k, "noip");
+            assert_ne!(k, AMBIGUOUS_FWD_KEY);
+            assert_eq!(k, format!("user:{name}"));
+        }
+        for addr in ["203.0.113.9", "2001:db8:1:2::77"] {
+            assert!(!client_bucket_key(addr.parse().unwrap()).starts_with("user:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_account_check_of_user_named_noip_ignores_the_noip_bucket() {
+        let dir = std::env::temp_dir().join(format!("a5-noip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = AuthManager::new(dir.to_str().unwrap()).unwrap();
+        auth.register("noip", "", "Correct1!horse", Some("192.0.2.1"), false).await.unwrap();
+        // Clients without a resolvable IP exhaust the shared ip:login:noip bucket …
+        while auth.check_ip_rate_limit("login", None).is_ok() {}
+        // … which the account named `noip` no longer shares for its DeleteAccount check.
+        assert!(auth.login("noip", "Correct1!horse", Some(&delete_account_rate_key("noip"))).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4600,7 +4751,10 @@ async fn render_paste(state: &AppState, id: &str, headers: &HeaderMap, pw: &str)
                 }
             }
             let escaped = html_escape(&paste.content);
-            let id_esc = html_escape(id);
+            // The stored id, not the request path: get() sanitizes the requested id
+            // (dropping '/', '?', '.' …), so the raw path could differ and turn the
+            // iframe src / form actions below into a different same-origin URL.
+            let id_esc = html_escape(&paste.id);
             let lang = html_escape(&paste.language);
             let created = chrono::DateTime::from_timestamp(paste.created_at, 0)
                 .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
@@ -6720,18 +6874,18 @@ fn e2e_blob_version(blob: &str) -> u32 {
     else { 1 }
 }
 
-/// r2: split an outgoing IRC line into (VERB, targets, text) for PRIVMSG / NOTICE —
-/// skipping an IRCv3 `@tags` prefix and a `:source` prefix. None for anything else.
+/// r2: split an outgoing IRC line into (VERB, targets, text) for the lines that can carry
+/// content or client tags to a conversation — skipping an IRCv3 `@tags` prefix and a
+/// `:source` prefix. None for anything else.
 /// r3 (codex-p1 HIGH main.rs:5178 / agy-P1 HIGH main.rs:5127): parameters are separated
 /// by RUNS of spaces, as IRC servers parse them — splitting on single spaces read
 /// `PRIVMSG  #chan :x` as an empty target (and `PRIVMSG #chan  :x` as text " :x"), so
 /// the outdated-tab guard let such a line through to the server in cleartext.
-fn e2e_split_chat_line(raw: &str) -> Option<(String, String, String)> {
-    e2e_chat_line(raw).filter(|(verb, _, _)| verb != "TAGMSG")
-}
-
-/// e2e_split_chat_line, and also TAGMSG (text "") — the lines that can carry content or
-/// client tags to a conversation.
+/// PRIVMSG / NOTICE (targets, text), TAGMSG (targets, text ""), and (A4) the chat verbs
+/// that deliver to their FIRST parameter just the same: CPRIVMSG / CNOTICE
+/// (`<nick> <channel> :text` — the channel only vouches for the shared membership, the
+/// nick receives the text) and SQUERY (`<service> :text`). Those used to read as "not
+/// chat", so `CPRIVMSG alice #chan :secret` reached an E2E-protected peer in cleartext.
 fn e2e_chat_line(raw: &str) -> Option<(String, String, String)> {
     // One space-delimited token, and the rest after the spaces that follow it.
     fn token(s: &str) -> (&str, &str) {
@@ -6746,8 +6900,10 @@ fn e2e_chat_line(raw: &str) -> Option<(String, String, String)> {
     if rest.starts_with(':') { rest = token(rest).1; }
     let (verb, rest) = token(rest);
     let verb = verb.to_ascii_uppercase();
-    if verb != "PRIVMSG" && verb != "NOTICE" && verb != "TAGMSG" { return None; }
+    if !matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY") { return None; }
     let (targets, tail) = token(rest);
+    // CPRIVMSG / CNOTICE: skip the channel parameter between the nick and the text.
+    let tail = if matches!(verb.as_str(), "CPRIVMSG" | "CNOTICE") { token(tail).1 } else { tail };
     // TAGMSG has no text: its target may be written as the trailing parameter.
     let targets = if verb == "TAGMSG" { targets.strip_prefix(':').unwrap_or(targets) } else { targets };
     if targets.is_empty() { return None; }
@@ -6938,16 +7094,17 @@ fn e2e_ctcp_discovery_request(text: &str) -> bool {
 
 /// The targets of an outgoing line that must not reach an E2E-protected conversation
 /// in this form, or None when the line may go anywhere. One policy for every sender:
-/// PRIVMSG / NOTICE (any text, CTCP included) and TAGMSG (client tags such as typing
-/// notices are metadata of the protected conversation) are guarded. The browser
-/// (`strict == false`) may still send E2E wire and payload-free CTCP discovery
-/// requests; MCP, which cannot encrypt, sends neither. IRC discovery and other
+/// PRIVMSG / NOTICE (any text, CTCP included), TAGMSG (client tags such as typing
+/// notices are metadata of the protected conversation) and CPRIVMSG / CNOTICE / SQUERY
+/// (A4) are guarded. The browser (`strict == false`) may still send E2E wire and
+/// payload-free CTCP discovery requests as PRIVMSG / NOTICE (it never sends the other
+/// verbs, so those always take the check); MCP, which cannot encrypt, sends neither. IRC discovery and other
 /// commands (NAMES, WHO, MODE, TOPIC, ...) are not chat lines. Native reactions do not
 /// use this path: they go through `reactions::send`, which applies the same protected
 /// names (plain only where unprotected, sealed only where protected).
 fn e2e_guarded_targets(raw: &str, strict: bool) -> Option<String> {
     let (verb, targets, text) = e2e_chat_line(raw)?;
-    let allowed = verb != "TAGMSG" && !strict
+    let allowed = matches!(verb.as_str(), "PRIVMSG" | "NOTICE") && !strict
         && (text.is_empty() || e2e_wire_structure_ok(&text) || (verb == "PRIVMSG" && e2e_ctcp_discovery_request(&text)));
     (!allowed).then_some(targets)
 }
@@ -9546,11 +9703,13 @@ async fn handle_command(
         }
         ClientMessage::DeleteAccount { password } => {
             // Verify password before deleting (login creates a session, so logout it immediately)
-            // Pass the authenticated username as the IP-dimension key so this password
-            // verification uses an isolated ip:login:<username> bucket, not the single
-            // shared ip:login:noip bucket (ip=None collapses to "noip"). Otherwise one
-            // user's repeated DeleteAccount attempts fill the shared bucket and block
-            // every other user's self-service deletion for the rest of the window.
+            // Pass a per-account key as the IP dimension so this password verification uses
+            // an isolated ip:login:user:<username> bucket, not the single shared
+            // ip:login:noip bucket (ip=None collapses to "noip"). Otherwise one user's
+            // repeated DeleteAccount attempts fill the shared bucket and block every other
+            // user's self-service deletion for the rest of the window. A5: namespaced
+            // (delete_account_rate_key), so an account named `noip` / `ambiguous-fwd` does
+            // not share the bucket of unresolved / disagreeing-proxy clients.
             // rust-http #3: the Argon2 verify inside login() ran directly on the async
             // worker with no concurrency cap — run it on the blocking pool behind the
             // process-wide KDF cap. Busy → an `error` event (NOT auth_failed: the client
@@ -9558,7 +9717,7 @@ async fn handle_command(
             let login_res = {
                 let auth = state.auth.clone();
                 let (uname, pw) = (username.to_string(), password.clone());
-                crate::run_auth_kdf(move || async move { auth.login(&uname, &pw, Some(&uname)).await }).await
+                crate::run_auth_kdf(move || async move { auth.login(&uname, &pw, Some(&delete_account_rate_key(&uname))).await }).await
             };
             let Some(login_res) = login_res else {
                 send(ServerEvent::Error { message: "Server busy — please try again in a moment.".into() });
@@ -11614,10 +11773,10 @@ mod e2e_r2_protocol_tests {
 
     #[test]
     fn legacy_gate_line_classification() {
-        assert_eq!(e2e_split_chat_line("PRIVMSG #a,bob :hi there"), Some(("PRIVMSG".into(), "#a,bob".into(), "hi there".into())));
-        assert_eq!(e2e_split_chat_line("@+typing=active TAGMSG bob"), None);
-        assert_eq!(e2e_split_chat_line("@t=1 notice bob :x"), Some(("NOTICE".into(), "bob".into(), "x".into())));
-        assert_eq!(e2e_split_chat_line("JOIN #a"), None);
+        assert_eq!(e2e_chat_line("PRIVMSG #a,bob :hi there"), Some(("PRIVMSG".into(), "#a,bob".into(), "hi there".into())));
+        assert_eq!(e2e_chat_line("@+typing=active TAGMSG bob"), Some(("TAGMSG".into(), "bob".into(), String::new())));
+        assert_eq!(e2e_chat_line("@t=1 notice bob :x"), Some(("NOTICE".into(), "bob".into(), "x".into())));
+        assert_eq!(e2e_chat_line("JOIN #a"), None);
         assert!(e2e_text_is_cleartext("hello"));
         assert!(e2e_text_is_cleartext("\u{1}ACTION waves\u{1}"));          // /me carries user text
         assert!(!e2e_text_is_cleartext("\u{1}VERSION CryptIRC\u{1}"));    // automatic CTCP reply
@@ -11630,11 +11789,11 @@ mod e2e_r2_protocol_tests {
     #[test]
     fn r3_legacy_gate_spacing_casefold_and_target_forms() {
         // runs of spaces separate parameters, as servers parse them
-        assert_eq!(e2e_split_chat_line("PRIVMSG  #chan :secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
-        assert_eq!(e2e_split_chat_line("PRIVMSG #chan  :secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
-        assert_eq!(e2e_split_chat_line("  @a=b   :me!u@h   privmsg   bob   :x y"), Some(("PRIVMSG".into(), "bob".into(), "x y".into())));
-        assert_eq!(e2e_split_chat_line("PRIVMSG #chan secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
-        assert_eq!(e2e_split_chat_line("PRIVMSG   "), None);
+        assert_eq!(e2e_chat_line("PRIVMSG  #chan :secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
+        assert_eq!(e2e_chat_line("PRIVMSG #chan  :secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
+        assert_eq!(e2e_chat_line("  @a=b   :me!u@h   privmsg   bob   :x y"), Some(("PRIVMSG".into(), "bob".into(), "x y".into())));
+        assert_eq!(e2e_chat_line("PRIVMSG #chan secret"), Some(("PRIVMSG".into(), "#chan".into(), "secret".into())));
+        assert_eq!(e2e_chat_line("PRIVMSG   "), None);
         // widest case-fold: RFC1459 specials and case
         assert_eq!(e2e_fold_all("#Team[Private]"), e2e_fold_all("#team{private}"));
         assert_eq!(e2e_fold_all("Bob\\^"), e2e_fold_all("bob|~"));
@@ -12507,6 +12666,50 @@ mod e2e_send_policy_tests {
             assert_eq!(guarded("PRIVMSG #enc :hello", strict).as_deref(), Some("#enc"));
             assert_eq!(guarded("PRIVMSG #enc :\u{1}ACTION waves\u{1}", strict).as_deref(), Some("#enc"));
         }
+    }
+
+    /// A4: CPRIVMSG / CNOTICE / SQUERY deliver text to their first parameter, so they are
+    /// chat lines to that target for every guard (browser and MCP strict alike) — and
+    /// never take the PRIVMSG/NOTICE allowances for E2E wire or CTCP discovery.
+    #[test]
+    fn guard_covers_cprivmsg_cnotice_and_squery() {
+        assert_eq!(e2e_chat_line("CPRIVMSG alice #chan :secret"), Some(("CPRIVMSG".into(), "alice".into(), "secret".into())));
+        assert_eq!(e2e_chat_line("@+x=1 :me cnotice  alice  #chan  :a secret"), Some(("CNOTICE".into(), "alice".into(), "a secret".into())));
+        assert_eq!(e2e_chat_line("SQUERY alice :secret"), Some(("SQUERY".into(), "alice".into(), "secret".into())));
+        assert_eq!(e2e_chat_line("CPRIVMSG   "), None);
+        let wire = guard_fixture_shared_key_wire();
+        for strict in [false, true] {
+            for line in ["CPRIVMSG alice #chan :secret", "CNOTICE alice #chan :secret", "SQUERY alice :secret",
+                         "CPRIVMSG alice #chan :\u{1}VERSION\u{1}", "CPRIVMSG alice #chan :"] {
+                assert_eq!(guarded(line, strict).as_deref(), Some("alice"), "{line} strict={strict}");
+            }
+            assert_eq!(guarded(&format!("CPRIVMSG alice #chan :{wire}"), strict).as_deref(), Some("alice"));
+        }
+        // MCP refuses E2E wire sent through them as well.
+        assert!(strict_send_refused(true, &format!("CNOTICE alice #chan :{wire}"), false));
+    }
+
+    #[tokio::test]
+    async fn cprivmsg_cnotice_squery_to_protected_targets_are_refused() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        store.store_channel_key("alice", "#enc", "e2e3.channel").await.unwrap();
+        store.store_session("alice", "carol", "e2e3.session").await.unwrap();
+        for strict in [false, true] {
+            for raw in ["CPRIVMSG #enc #open :secret", "CNOTICE #enc #open :secret", "SQUERY #enc :secret"] {
+                assert_eq!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.err(),
+                    Some(OrdinarySendRefusal::Protected("#enc".into())), "{raw} strict={strict}");
+            }
+            // The auditor's case: an E2E-protected peer (Signal session) reached via CPRIVMSG.
+            for raw in ["CPRIVMSG carol #open :secret", "cnotice Carol #open :secret", "SQUERY carol :secret"] {
+                assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.is_err(), "{raw} strict={strict}");
+            }
+            // The channel parameter only vouches for membership: an unprotected recipient is fine.
+            for raw in ["CPRIVMSG bob #enc :hi", "SQUERY NickServ :help"] {
+                assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.is_ok(), "{raw}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn guard_fixture_wire(prefix: &str, envelope: serde_json::Value) -> String {

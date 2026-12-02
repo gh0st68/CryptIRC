@@ -1454,6 +1454,33 @@ try{
   return !declined&&intact&&await other&&_confirmDialogs.length===count;
  })()`));
 }finally{await send('Target.closeTarget',{targetId:reactionTab});}
+// Split pane rows belong to their own network: own-nick styling, @/+ prefixes and nick
+// highlights come from that conversation, not the one in the main view.
+await load(1280,800,false);
+const split=await ev(`(()=>{
+ setActive('preview','#dev');
+ networks.push({config:{id:'lab2',label:'Other',host:'irc.other.test',port:6697,nickname:'phantom'},nick:'phantom',connected:true,registered:true,
+  channels:[{name:'#ops',names:['@opsy','+phantom','ghost']}]});
+ const ts=Math.floor(Date.now()/1000);
+ for(const [i,from,text] of [[1,'phantom','mine'],[2,'opsy','hi Alex and phantom'],[3,'ghost','same nick as main view']])
+  getBuf('lab2','#ops').push({id:i,ts:ts+i,from,text,kind:'privmsg'});
+ const existing=document.getElementById('split-chat-area');
+ const area=existing||document.body.appendChild(Object.assign(document.createElement('div'),{id:'split-chat-area'}));
+ const saved=_splitTarget;_splitTarget='lab2/#ops';
+ try{
+  renderSplitChat();
+  const rows=[...area.querySelectorAll('.msg-row')];
+  const nick=r=>r.querySelector('.msg-nick');
+  return {count:rows.length,ownSelf:nick(rows[0]).classList.contains('nc-self'),ownPfx:nick(rows[0]).querySelector('.nick-pfx')?.textContent,
+   opPfx:nick(rows[1]).querySelector('.nick-pfx.op')?.textContent,
+   mentions:[...rows[1].querySelectorAll('.msg-body .nick-mention')].map(e=>e.dataset.nick),
+   mainNickSelf:nick(rows[2]).classList.contains('nc-self'),mainNickPfx:!!nick(rows[2]).querySelector('.nick-pfx')};
+ }finally{_splitTarget=saved;if(existing)area.innerHTML='';else area.remove();networks.splice(networks.findIndex(n=>n.config.id==='lab2'),1);}
+})()`);
+ok('split pane rows use their own network for self styling, prefixes and nick highlights',
+ split.count===3&&split.ownSelf&&split.ownPfx==='+'&&split.opPfx==='@'&&!split.mainNickSelf&&!split.mainNickPfx&&
+ JSON.stringify(split.mentions)==='["phantom"]');
+if(checks.at(-1).pass===false)console.error(JSON.stringify(split));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

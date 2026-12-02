@@ -178,6 +178,10 @@ pub struct IrcConnection {
     /// (a server-forced or spoofed self-JOIN) is not exempt from the log-target budget.
     /// Bounded by USER_JOINS_MAX.
     pub user_joins: HashSet<String>,
+    /// A JOIN refused by the server's connect-delay rule (UnrealIRCd restrict-commands:
+    /// "You must be connected for at least N seconds") is retried once that time has
+    /// passed — see `schedule_join_delay_retry`. Reset with the IRC session.
+    pub(crate) join_delay: JoinDelayRetry,
     /// r7 (codex P2 ircproto.rs:490): the server's CHANMODES / PREFIX from its 005 lines —
     /// which mode letters carry a parameter (see ircproto::ChanModes).
     pub chanmodes: ChanModes,
@@ -358,6 +362,7 @@ impl IrcConnection {
         self.connected = false;
         self.registered = false;
         self.list_request = None;
+        self.join_delay = Default::default();
         self.e2e_bridge = Default::default();
         self.reactions = Default::default();
         self.recent_encrypted_targets.clear();
@@ -404,7 +409,7 @@ impl IrcConnection {
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
             casemapping: CaseMapping::default(), server_casemapping: None,
             dial_endpoint: Some((server.to_string(), port)),
-            statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), chanmodes: ChanModes::default(),
+            statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), join_delay: Default::default(), chanmodes: ChanModes::default(),
             whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 1, cap_ls_done: true, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
         }
     }
@@ -418,8 +423,12 @@ impl IrcConnection {
     /// Live lines keep the #30 rule: the source must carry the ident we recorded (or ours is
     /// not known yet). Returns whether the nick changed.
     pub(crate) fn adopt_self_nick(&mut self, old: &str, new: &str, src_userhost: &str, replayed: bool) -> bool {
+        // A bare `:ournick NICK x` source is how the server addresses our own nick change
+        // (UnrealIRCd / Twisted-IRCd send exactly that); another client's line always
+        // carries its relayed nick!user@host, so only a full prefix needs the ident check.
         if replayed || !same_nick(old, &self.nick)
-            || !(self.self_userhost.is_empty() || cryptirc::irc_daemon::same_ident(src_userhost, &self.self_userhost))
+            || !(self.self_userhost.is_empty() || src_userhost.is_empty()
+                 || cryptirc::irc_daemon::same_ident(src_userhost, &self.self_userhost))
         {
             return false;
         }
@@ -1433,6 +1442,80 @@ pub(crate) fn forget_channel_membership(state: &AppState, username: &str, conn_i
 
 // ─── Per-line dispatch (web side of the daemon split) ────────────────────────
 
+
+/// Connect-delay JOIN retries for one IRC session (see `schedule_join_delay_retry`).
+#[derive(Debug, Default)]
+pub(crate) struct JoinDelayRetry { pending: bool, rounds: u8 }
+
+/// At most this many delayed rejoin rounds per IRC session, so a server that keeps
+/// refusing can never make us loop.
+const JOIN_DELAY_MAX_ROUNDS: u8 = 3;
+/// Never wait longer than this for a server-stated delay (a bogus "9999 seconds").
+const JOIN_DELAY_MAX_SECS: u64 = 120;
+/// Bound on JOIN lines sent in one delayed round.
+const JOIN_DELAY_MAX_CHANNELS: usize = 50;
+
+/// The delay in a connect-delay refusal such as UnrealIRCd's
+/// "You must be connected for at least 10 seconds before you can use this command".
+pub(crate) fn join_connect_delay_secs(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let rest = &lower[lower.find("connected for at least ")? + "connected for at least ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).take(6).collect();
+    if digits.is_empty() || !rest[digits.len()..].trim_start().starts_with("second") { return None; }
+    digits.parse::<u64>().ok().filter(|n| *n > 0).map(|n| n.min(JOIN_DELAY_MAX_SECS))
+}
+
+/// The JOIN lines for saved auto-join channels this session is not in yet, with their saved keys.
+pub(crate) fn join_delay_lines(cfg: &NetworkConfig, joined: &HashSet<String>, cm: CaseMapping) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
+    for ch in &cfg.auto_join {
+        let safe = strip_crlf(ch);
+        if !safe.starts_with(['#', '&', '+', '!']) || safe.contains([' ', ',']) { continue; }
+        let k = cm.fold(&safe);
+        if joined.contains(&k) || !seen.insert(k) { continue; }
+        let slot = existing_key_slot(&cfg.channel_keys, &safe, Some(cm));
+        let key = cfg.channel_keys.get(&slot).map(|k| strip_crlf(k)).filter(|k| !k.is_empty() && !k.contains(' '));
+        entries.push((safe, key));
+        if entries.len() >= JOIN_DELAY_MAX_CHANNELS { break; }
+    }
+    // Same comma-batching as irc-core's own rejoin after 001 (no per-channel burst).
+    cryptirc::irc_daemon::rejoin_join_lines(&entries)
+}
+
+/// One delayed rejoin per refusal burst: wait out the server's delay (+1 s), then JOIN the
+/// saved auto-join channels (re-read from storage, so a channel parted meanwhile is skipped)
+/// that this same IRC session still isn't in. A reconnect in between cancels it — irc-core
+/// joins them itself at the next registration.
+async fn schedule_join_delay_retry(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>, secs: u64) {
+    let generation = {
+        let mut c = conn.lock().await;
+        if c.join_delay.pending || c.join_delay.rounds >= JOIN_DELAY_MAX_ROUNDS { return; }
+        c.join_delay.pending = true;
+        c.join_delay.rounds += 1;
+        c.resync_gen
+    };
+    let (state, username, conn_id, conn) = (state.clone(), username.to_string(), conn_id.to_string(), conn.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs + 1)).await;
+        let cfg = state.get_network_config(&conn_id, &username).await;
+        let lines = {
+            let mut c = conn.lock().await;
+            // A reconnect in between reset join_delay for the new session: leave it alone.
+            if c.resync_gen != generation { return; }
+            c.join_delay.pending = false;
+            let Some(cfg) = cfg else { return };
+            if !c.registered || !c.connected { return; }
+            let cm = c.casemapping;
+            let joined: HashSet<String> = c.channels.keys().map(|k| cm.fold(k)).collect();
+            join_delay_lines(&cfg, &joined, cm)
+        };
+        for line in lines {
+            if conn.lock().await.send_raw(&line).await.is_err() { break; }
+        }
+    });
+}
+
 /// Process one inbound IRC line forwarded from the irc-core daemon
 /// (`IpcMessage::RawLine`).
 ///
@@ -1492,6 +1575,15 @@ pub async fn dispatch_line(
             if p.command != "432" { return Ok(()); }
             // A permanent bad-nick refusal is surfaced once in the status tab.
             c.keepnick_retry.pause();
+        }
+    }
+    // A JOIN refused only because this connection is too new (UnrealIRCd restrict-commands
+    // connect-delay; TwistedNET uses 10 s for unknown IPs) is retried once the server's
+    // stated delay has passed — otherwise the saved auto-join channels, which irc-core
+    // sends right at registration, silently never join. The notice is still shown below.
+    if !replayed && p.command == "421" && p.params.get(1).is_some_and(|v| v.eq_ignore_ascii_case("JOIN")) {
+        if let Some(secs) = join_connect_delay_secs(p.params.last().map(String::as_str).unwrap_or("")) {
+            schedule_join_delay_retry(state, username, conn_id, conn, secs).await;
         }
     }
     // Avatars: what this Attach replay says about the irc-core session (avatar::restorable).
@@ -1957,11 +2049,14 @@ pub async fn dispatch_line(
             // a private message either, so the private AI path must not answer it.
             if !replayed && !same_nick(&from, &user_nick) && !is_statusmsg {
                 let full_mask = format!("{}!{}", from, userhost_from_prefix(&p.prefix));
+                // Audit B5: the owner's /ignore list applies to the bots too (cached; only
+                // looked up while this account's bots are on).
+                let ignored = crate::bots::sender_ignored(state, username, &from, &full_mask).await;
                 if display_target.starts_with(['#','&','+','!']) {
-                    crate::bots::maybe_trigger(state, username, conn_id, conn, &display_target, &from, &full_mask, &clean);
+                    crate::bots::maybe_trigger(state, username, conn_id, conn, &display_target, &from, &full_mask, &clean, ignored);
                 } else {
                     // A private message TO us — let the AI bot answer in PM if enabled.
-                    crate::bots::maybe_ai_pm(state, username, conn_id, conn, &from, &full_mask, &clean);
+                    crate::bots::maybe_ai_pm(state, username, conn_id, conn, &from, &full_mask, &clean, ignored);
                 }
             }
         }
@@ -2224,11 +2319,11 @@ pub async fn dispatch_line(
                 let mut c = conn.lock().await;
                 let chans: Vec<String> = c.channels.iter().filter(|(_, ch)| ch.names.iter().any(|n| strip_pfx(n).eq_ignore_ascii_case(&old))).map(|(_, ch)| ch.name.clone()).collect();
                 // #30: only adopt a self-NICK into our authoritative nick when the
-                // source identifies us — it carries the ident of the user@host we recorded
+                // source identifies us — it is the server's bare `:ournick` form, or it carries the ident of the user@host we recorded
                 // (from self-JOIN/CHGHOST). Before we have learned our own user@host
                 // (pre-JOIN) fall back to the legacy accept so a genuine early self-NICK
-                // still lands. This blocks a forged `:<ournick> NICK <x>` (bare or another
-                // user's prefix) from corrupting self-echo suppression and the nick-retry
+                // still lands. This blocks a forged `:<ournick> NICK <x>` carrying another
+                // user's prefix from corrupting self-echo suppression and the nick-retry
                 // base. The host is not compared (same rule as irc-core): a vhost/cloak can
                 // change it without a CHGHOST, and since a snapshot no longer pre-applies
                 // the nick (agy P2 #30 bypass), rejecting our own NICK would desync us.
@@ -3219,6 +3314,54 @@ mod tests {
         assert_eq!(new_target_budget("r5-cap-test-other", "flood1"), Ok(()), "per connection");
     }
 
+    /// UnrealIRCd announces our own nick change as `:old NICK :new` (no user@host). After
+    /// our user@host is known, that genuine change must still be adopted (it was refused
+    /// since v0.5.8), while a full prefix from another ident stays refused.
+    #[test]
+    fn bare_self_nick_from_the_server_is_adopted() {
+        let mut c = IrcConnection::for_test("c", "me", "irc.example.org", 6697);
+        c.self_userhost = "~me@Twisted-5CD9BEAE".into();
+        assert!(c.adopt_self_nick("me", "me2", "", false), "server's bare self-NICK");
+        assert_eq!(c.nick, "me2");
+        assert_eq!(c.self_userhost, "~me@Twisted-5CD9BEAE", "a bare source never clears our user@host");
+        assert!(!c.adopt_self_nick("me2", "evil", "x@elsewhere", false), "another ident's prefix");
+        assert!(!c.adopt_self_nick("me2", "evil", "", true), "replayed lines never rewrite our identity");
+        assert!(!c.adopt_self_nick("other", "evil", "", false), "not our nick");
+        assert!(c.adopt_self_nick("me2", "me3", "~me@cloak.example", false), "same ident, new host");
+        assert_eq!(c.nick, "me3");
+    }
+
+    #[test]
+    fn join_connect_delay_refusal_is_parsed() {
+        assert_eq!(join_connect_delay_secs("You must be connected for at least 10 seconds before you can use this command"), Some(10));
+        assert_eq!(join_connect_delay_secs("you must be CONNECTED for at least 1 second"), Some(1));
+        assert_eq!(join_connect_delay_secs("You must be connected for at least 99999 seconds"), Some(JOIN_DELAY_MAX_SECS));
+        for text in ["Unknown command", "You must be connected for at least seconds", "connected for at least 0 seconds",
+                     "connected for at least 10 minutes", "connected for at least 1234567 seconds", ""] {
+            assert_eq!(join_connect_delay_secs(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn join_delay_lines_cover_unjoined_saved_channels_with_keys() {
+        let mut cfg = IrcConnection::for_test("c", "me", "irc.example.org", 6697).cfg;
+        cfg.auto_join = vec!["#Already".into(), "#keyed".into(), "#open".into(), "#OPEN".into(), "nochan".into(),
+                             "#bad chan".into(), "#x\r\nQUIT".into()];
+        cfg.channel_keys.insert("#keyed".into(), "s3cret".into());
+        let cm = CaseMapping::default();
+        let joined: HashSet<String> = [cm.fold("#already")].into_iter().collect();
+        let lines = join_delay_lines(&cfg, &joined, cm);
+        assert!(lines.contains(&"JOIN #keyed s3cret\r\n".to_string()), "{lines:?}");
+        assert!(lines.contains(&"JOIN #open,#xQUIT\r\n".to_string()), "comma-batched, CR/LF stripped: {lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().all(|l| l.matches("\r\n").count() == 1 && l.ends_with("\r\n")), "{lines:?}");
+        cfg.auto_join = (0..200).map(|i| format!("#c{i}")).collect();
+        let many = join_delay_lines(&cfg, &HashSet::new(), cm);
+        let chans: usize = many.iter().map(|l| l.trim_end().trim_start_matches("JOIN ").split(',').count()).sum();
+        assert_eq!(chans, JOIN_DELAY_MAX_CHANNELS);
+        assert!(many.len() < JOIN_DELAY_MAX_CHANNELS && many.iter().all(|l| l.len() <= 512), "batched, not one line per channel");
+    }
+
     /// r6 (codex P2 irc.rs:366): only a channel the user chose is exempt from the log-target
     /// budget — one this web sent a JOIN for (any spelling, list form, tags) or on the saved
     /// auto-join list; a server-forced self-JOIN is not.
@@ -3327,7 +3470,7 @@ mod tests {
             names_buf: HashMap::new(), who_pending: HashSet::new(), who_away: HashMap::new(),
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
             casemapping: CaseMapping::default(), server_casemapping: None, dial_endpoint: None,
-            statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), chanmodes: ChanModes::default(),
+            statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), join_delay: Default::default(), chanmodes: ChanModes::default(),
             whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
         }
     }

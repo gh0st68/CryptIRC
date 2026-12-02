@@ -576,7 +576,9 @@ async fn irc_command(state: &AppState, user: &str, args: &Value) -> ToolResult {
     {
         return Err("Enter a single IRC command.".into());
     }
-    if matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG") {
+    // A4: CPRIVMSG / CNOTICE (`<nick> <channel> :text`) and SQUERY deliver to their first
+    // parameter just like PRIVMSG / NOTICE (the send handler's strict check covers them too).
+    if matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY") {
         let target = command
             .params
             .first()

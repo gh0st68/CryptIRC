@@ -2,7 +2,7 @@
 //!
 //! Fixes this pass:
 //!   S1 — write-through create_new handle (no empty-file window)
-//!   S5 — rate_limits DashMap capped + TTL sweep to prevent memory exhaustion
+//!   S5 — rate-limit DashMaps capped + TTL sweep to prevent memory exhaustion
 
 use anyhow::{bail, Result};
 use argon2::{
@@ -28,8 +28,12 @@ const SESSION_IDLE_MAX_SECS:   i64   = 60 * 60 * 24 * 14; // 14 days
 const MAX_SESSIONS_PER_USER:   usize = 10;
 const RATE_LIMIT_WINDOW_SECS:  u64   = 60;
 const RATE_LIMIT_MAX_ATTEMPTS: u32   = 10;
-/// S5: hard cap on total rate-limit buckets to prevent unbounded DashMap growth
+/// S5: hard cap on rate-limit buckets to prevent unbounded DashMap growth. A2: applied
+/// to each of the two tables separately (per-IP keys and per-account/email keys).
 const RATE_LIMIT_MAX_BUCKETS:  usize = 4096;
+/// The per-account/per-email table is larger so per-IP churn and floods of fresh account
+/// keys take far longer to push a live exhausted bucket out (see check_bucket).
+const ACCOUNT_RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
 /// After this many failed logins from one IP within LOGIN_FAIL_WINDOW_SECS, the login
 /// route requires a captcha until a successful login resets the counter.
 const LOGIN_FAIL_CAPTCHA_THRESHOLD: u32 = 3;
@@ -195,12 +199,41 @@ pub struct Session {
 struct RateBucket {
     attempts:     u32,
     window_start: Instant,
+    /// The limit this key is checked against (A2: lets eviction tell an exhausted
+    /// bucket — one that is refusing its key right now — from one with budget left).
+    max_attempts: u32,
+}
+
+impl RateBucket {
+    fn live(&self, now: Instant) -> bool {
+        now.duration_since(self.window_start) <= Duration::from_secs(RATE_LIMIT_WINDOW_SECS)
+    }
+    /// A2: over (or at) its limit inside a live window — evicting it would hand its key a
+    /// fresh budget, so the full-table path never does that to a per-account/email key.
+    fn exhausted(&self, now: Instant) -> bool {
+        self.live(now) && self.attempts >= self.max_attempts
+    }
+}
+
+/// Which bucket table a key lives in (A2).
+#[derive(Clone, Copy, PartialEq)]
+enum RateTable {
+    /// Keys an attacker mints by rotating source addresses (ip:<action>:<ip>,
+    /// login:<ip>:<account>).
+    Ip,
+    /// Per-account / per-email keys (reset:<email>, regemail:, reauth:<user>, chpass:,
+    /// ws_kdf:, mcp:, …) — IP churn must never evict (and so reset) these.
+    Account,
 }
 
 pub struct AuthManager {
     pub data_dir: String,
     sessions:     Arc<DashMap<String, Session>>,
+    /// Per-account / per-email rate-limit buckets (RateTable::Account).
     rate_limits:  Arc<DashMap<String, RateBucket>>,
+    /// A2: per-IP buckets (RateTable::Ip), kept apart from `rate_limits` so a client with
+    /// many source prefixes filling this table cannot evict a per-account bucket.
+    ip_rate_limits: Arc<DashMap<String, RateBucket>>,
     /// #22/#63: per-username async mutex serializing read-modify-write of the
     /// user's JSON record and the login session-cap eviction, so concurrent
     /// mutators (admin toggles, password change, verify, reset, login) cannot
@@ -458,6 +491,7 @@ impl AuthManager {
             data_dir:    data_dir.to_string(),
             sessions:    Arc::new(DashMap::new()),
             rate_limits: Arc::new(DashMap::new()),
+            ip_rate_limits: Arc::new(DashMap::new()),
             user_locks:  Arc::new(DashMap::new()),
             email_locks: Arc::new(DashMap::new()),
             login_fails: Arc::new(DashMap::new()),
@@ -641,32 +675,44 @@ impl AuthManager {
     }
 
     fn check_rate_limit_with_max(&self, key: &str, max_attempts: u32) -> Result<()> {
-        // S5: if at cap, sweep expired buckets first.
-        if self.rate_limits.len() >= RATE_LIMIT_MAX_BUCKETS {
-            self.sweep_rate_buckets();
-            // #F16: if the sweep freed nothing (table full of still-active buckets), EVICT
-            // the oldest bucket(s) to admit this key rather than failing EVERY caller with
-            // "Too many attempts" — the old hard-fail turned a full table into a global auth
-            // outage (any per-IP/account/email/create key could fill it and lock out all
-            // auth). Evicting the oldest (smallest window_start) only resets that key's
-            // window; every per-key limit below is unchanged. Bounded: each pass removes one
-            // entry, so the loop makes progress and stops once below the cap.
-            while self.rate_limits.len() >= RATE_LIMIT_MAX_BUCKETS {
-                let oldest = self.rate_limits.iter()
-                    .min_by_key(|b| b.window_start)
-                    .map(|b| b.key().clone());
+        self.check_bucket(RateTable::Account, key, max_attempts)
+    }
+
+    fn rate_table(&self, table: RateTable) -> &DashMap<String, RateBucket> {
+        match table {
+            RateTable::Ip      => &self.ip_rate_limits,
+            RateTable::Account => &self.rate_limits,
+        }
+    }
+
+    fn check_bucket(&self, table: RateTable, key: &str, max_attempts: u32) -> Result<()> {
+        let map = self.rate_table(table);
+        let now = Instant::now();
+        // S5: the table is capped. Only a NEW key needs room; an existing key just counts.
+        let cap = if table == RateTable::Account { ACCOUNT_RATE_LIMIT_MAX_BUCKETS } else { RATE_LIMIT_MAX_BUCKETS };
+        if !map.contains_key(key) {
+            while map.len() >= cap {
+                if Self::evict_one_rate_bucket(map, now) { continue; }
+                // Every bucket is live and exhausted. Refusing the NEW key would let a flood
+                // lock every user out of resets, re-auth and vault unlock (#F16), so evict
+                // the bucket CLOSEST TO EXPIRY instead. A2 still holds: a victim's freshly
+                // exhausted account bucket is only reached after the attacker has filled
+                // the larger account table with that many newer exhausted buckets, and it
+                // would have reset on its own soon anyway. (#F16, IP table: a client with
+                // more exhausted prefixes than the table holds gains nothing from a reset.)
+                let oldest = map.iter().min_by_key(|b| b.window_start).map(|b| b.key().clone());
                 match oldest {
-                    Some(k) => { self.rate_limits.remove(&k); }
+                    Some(k) => { map.remove(&k); }
                     None    => break, // table emptied concurrently — nothing to evict
                 }
             }
         }
 
-        let now = Instant::now();
-        let mut entry = self.rate_limits.entry(key.to_string()).or_insert_with(|| {
-            RateBucket { attempts: 0, window_start: now }
+        let mut entry = map.entry(key.to_string()).or_insert_with(|| {
+            RateBucket { attempts: 0, window_start: now, max_attempts }
         });
-        if now.duration_since(entry.window_start) > Duration::from_secs(RATE_LIMIT_WINDOW_SECS) {
+        entry.max_attempts = max_attempts;
+        if !entry.live(now) {
             entry.attempts    = 0;
             entry.window_start = now;
         }
@@ -675,6 +721,24 @@ impl AuthManager {
             bail!("Too many attempts — try again later");
         }
         Ok(())
+    }
+
+    /// Free one slot in a full bucket table. Drops every bucket whose window has expired
+    /// (its next use would reset it anyway); failing that, evicts the least-used bucket
+    /// that still has budget left (fewest attempts, then oldest). Never evicts a live
+    /// exhausted bucket (A2). Returns false when nothing could be freed.
+    fn evict_one_rate_bucket(map: &DashMap<String, RateBucket>, now: Instant) -> bool {
+        let before = map.len();
+        map.retain(|_, b| b.live(now));
+        if map.len() < before { return true; }
+        let victim = map.iter()
+            .filter(|b| !b.exhausted(now))
+            .min_by_key(|b| (b.attempts, b.window_start))
+            .map(|b| b.key().clone());
+        match victim {
+            Some(k) => { map.remove(&k); true }
+            None    => false,
+        }
     }
 
     /// #15: IP-dimension rate limit. The route handlers extract the real client IP
@@ -692,7 +756,7 @@ impl AuthManager {
         // boundary) to avoid an attacker stuffing the bucket table with huge header
         // values; an IP is short, so 64 chars is generous.
         let ip: String = ip.chars().take(64).collect();
-        self.check_rate_limit(&format!("ip:{}:{}", action, ip))
+        self.check_bucket(RateTable::Ip, &format!("ip:{}:{}", action, ip), RATE_LIMIT_MAX_ATTEMPTS)
     }
 
     pub(crate) fn check_mcp_rate_limit(&self, username: &str) -> Result<()> {
@@ -727,11 +791,9 @@ impl AuthManager {
     /// otherwise-unbounded per-key lock maps (#38) + stale login-fail counters.
     pub fn sweep_rate_buckets(&self) {
         let threshold = Duration::from_secs(RATE_LIMIT_WINDOW_SECS * 2);
-        let stale: Vec<String> = self.rate_limits.iter()
-            .filter(|b| b.window_start.elapsed() > threshold)
-            .map(|b| b.key().clone())
-            .collect();
-        for k in stale { self.rate_limits.remove(&k); }
+        for map in [&self.rate_limits, &self.ip_rate_limits] {
+            map.retain(|_, b| b.window_start.elapsed() <= threshold);
+        }
 
         // #38: user_locks / email_locks grow one entry per distinct username/email and
         // were never evicted (an attacker varying the email could grow them slowly).
@@ -1509,7 +1571,9 @@ impl AuthManager {
         // IPs is bounded instead by the per-(IP,account) captcha gate (after 3 fails) + the
         // per-IP "login" gate above + Argon2 + the strong-password policy.
         let ip_seg: String = ip.unwrap_or("noip").chars().take(64).collect();
-        self.check_rate_limit(&format!("login:{}:{}", ip_seg, rl_key))?;
+        // A2: per-(IP, account) keys are minted by rotating source addresses, so they live
+        // in the IP table, where that churn cannot evict per-account/email buckets.
+        self.check_bucket(RateTable::Ip, &format!("login:{}:{}", ip_seg, rl_key), RATE_LIMIT_MAX_ATTEMPTS)?;
 
         // Verify against the real hash if present and verified, otherwise verify
         // against a fixed dummy Argon2 hash so the Argon2 cost is always paid.
@@ -3762,6 +3826,78 @@ mod r6_srv_a_auth_tests {
         a.revocation_recheck = Duration::ZERO;   // the ≤ 1 s window has passed
         set_stamp(&d, "carl", Utc::now().timestamp() + 30);
         assert!(a.validate_session(&re).is_none(), "an admin stamp ahead of time ends it (resetpass rule)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ── A2: rate-limit table eviction ─────────────────────────────────────────
+
+    fn bucket_count(a: &AuthManager) -> (usize, usize) { (a.rate_limits.len(), a.ip_rate_limits.len()) }
+
+    /// The auditor's flood: a reset-email flood exhausts reset:<victim>, then a client with
+    /// thousands of source prefixes keeps both tables full (fresh ip:reset:<prefix> buckets
+    /// and fresh reset:<random-email> buckets). The victim's exhausted bucket survives, so
+    /// no further reset link is minted for the victim inside the window.
+    #[tokio::test]
+    async fn ip_churn_cannot_evict_an_exhausted_reset_bucket() {
+        let d = tmp("rlflood"); let a = AuthManager::new(&d).unwrap();
+        a.register("victim", "victim@example.com", PW, Some("1.1.1.1"), false).await.unwrap();
+        let mut minted = 0;
+        for i in 0..RATE_LIMIT_MAX_ATTEMPTS + 1 {
+            let ip = format!("10.0.0.{i}");
+            if let Ok(Some(_)) = a.request_password_reset("victim@example.com", Some(&ip)).await { minted += 1; }
+        }
+        assert_eq!(minted, RATE_LIMIT_MAX_ATTEMPTS);
+        for i in 0..RATE_LIMIT_MAX_BUCKETS + 500 {
+            let ip = format!("2001:db8:{:x}::/64", i);
+            let _ = a.request_password_reset(&format!("x{i}@example.net"), Some(&ip)).await;
+            let _ = a.check_ip_rate_limit("login", Some(&ip));
+        }
+        let (acct, ip) = bucket_count(&a);
+        assert!(acct <= ACCOUNT_RATE_LIMIT_MAX_BUCKETS && ip <= RATE_LIMIT_MAX_BUCKETS, "tables stay capped");
+        let again = a.request_password_reset("victim@example.com", Some("192.0.2.77")).await;
+        assert!(again.is_err(), "the victim's exhausted reset bucket must survive the flood");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An exhausted per-account key (e.g. reauth:<user> under a password-guessing run with a
+    /// stolen session) stays limited when the account table is full; least-used keys go first,
+    /// so a key part-way to its limit outlives the one-hit filler keys too.
+    #[tokio::test]
+    async fn full_account_table_evicts_least_used_and_keeps_exhausted_keys() {
+        let d = tmp("rlleast"); let a = AuthManager::new(&d).unwrap();
+        for _ in 0..RATE_LIMIT_MAX_ATTEMPTS { a.check_rate_limit("reauth:victim").unwrap(); }
+        assert!(a.check_rate_limit("reauth:victim").is_err());
+        for _ in 0..5 { a.check_rate_limit("chpass:busy").unwrap(); }
+        for i in 0..ACCOUNT_RATE_LIMIT_MAX_BUCKETS * 2 {
+            a.check_rate_limit(&format!("regemail:filler{i}@example.net")).unwrap();
+        }
+        assert!(a.rate_limits.len() <= ACCOUNT_RATE_LIMIT_MAX_BUCKETS);
+        assert!(a.check_rate_limit("reauth:victim").is_err(), "exhausted key still refused");
+        assert_eq!(a.rate_limits.get("chpass:busy").map(|b| b.attempts), Some(5), "part-used key kept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A table holding only live exhausted buckets never refuses a NEW key (#F16: no global
+    /// lockout of resets / re-auth / vault unlock): the bucket closest to expiry goes, and a
+    /// freshly exhausted one survives until every older one has been evicted first (A2).
+    #[tokio::test]
+    async fn full_table_of_exhausted_buckets_admits_new_keys_and_keeps_fresh_ones() {
+        let d = tmp("rlfull"); let a = AuthManager::new(&d).unwrap();
+        let now = Instant::now();
+        let old = now - Duration::from_secs(RATE_LIMIT_WINDOW_SECS / 2);
+        for i in 0..ACCOUNT_RATE_LIMIT_MAX_BUCKETS {
+            a.rate_limits.insert(format!("reset:v{i}@example.com"),
+                RateBucket { attempts: RATE_LIMIT_MAX_ATTEMPTS + 1, window_start: if i == 0 { now } else { old }, max_attempts: RATE_LIMIT_MAX_ATTEMPTS });
+        }
+        for i in 0..RATE_LIMIT_MAX_BUCKETS {
+            a.ip_rate_limits.insert(format!("ip:reset:198.51.{}.{}", i / 256, i % 256),
+                RateBucket { attempts: RATE_LIMIT_MAX_ATTEMPTS + 1, window_start: now, max_attempts: RATE_LIMIT_MAX_ATTEMPTS });
+        }
+        assert!(a.check_rate_limit("ws_kdf:unlock:newcomer").is_ok(), "a new account key is admitted, not refused");
+        assert_eq!(a.rate_limits.len(), ACCOUNT_RATE_LIMIT_MAX_BUCKETS, "table stays capped");
+        assert!(a.check_rate_limit("reset:v0@example.com").is_err(), "the freshly exhausted key survived and stays refused");
+        assert!(a.check_ip_rate_limit("reset", Some("203.0.113.9")).is_ok(), "a new client IP is still admitted");
+        assert_eq!(a.rate_limits.len(), ACCOUNT_RATE_LIMIT_MAX_BUCKETS, "IP admission never evicts account keys");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { normalizeServerUrl, loadConfig, saveConfig, notificationInput, unreadCount,
-  appFrameOrigin, allowPermission } = require('../policy');
+  appFrameOrigin, allowPermission, rateLimiter, downloadOrigin, downloadAllowed } = require('../policy');
 const certpin = require('../certpin');
 
 function profile(t) {
@@ -140,4 +140,37 @@ test('packaged Linux refuses an unsandboxed launch before opening the profile', 
 test('Linux AppImage desktop entry does not request sandbox bypass', () => {
   const manifest = require('../package.json');
   assert.deepEqual(manifest.build.appImage.executableArgs, []);
+});
+
+test('external-open limiter allows a single click, then spaces and caps page-driven opens', () => {
+  let now = 1_000_000;
+  const allow = rateLimiter({ minGapMs: 2000, burst: 3, windowMs: 60000 }, () => now);
+  assert.equal(allow(), true);                      // a normal click opens once
+  assert.equal(allow(), false);                     // an immediate second open (a loop) is refused
+  for (let i = 0; i < 100; i++) assert.equal(allow(), false);
+  now += 2000; assert.equal(allow(), true);
+  now += 2000; assert.equal(allow(), true);
+  now += 2000; assert.equal(allow(), false);        // 3 per minute
+  now += 53999; assert.equal(allow(), false);
+  now += 1; assert.equal(allow(), true);            // the first one left the window
+  now -= 3_600_000; assert.equal(allow(), true);    // a clock step back does not lock it forever
+  assert.equal(allow(), false);
+});
+
+test('downloads are allowed only when every hop is served by the app origin', () => {
+  const app = new Set(['https://chat.example.test']);
+  const isApp = (o) => app.has(o);
+  assert.equal(downloadOrigin('https://chat.example.test/uploads/a.txt'), 'https://chat.example.test');
+  assert.equal(downloadOrigin('blob:https://chat.example.test/5d1c-uuid'), 'https://chat.example.test');
+  for (const raw of ['data:text/plain,hi', 'file:///etc/passwd', 'blob:null/x', 'http://chat.example.test/x', '', null, 7]) {
+    assert.equal(downloadOrigin(raw), null);
+  }
+  assert.equal(downloadAllowed(['https://chat.example.test/uploads/a.txt'], isApp), true);
+  assert.equal(downloadAllowed('blob:https://chat.example.test/x', isApp), true);
+  assert.equal(downloadAllowed(['https://chat.example.test/dl', 'https://evil.example/a.exe'], isApp), false);
+  assert.equal(downloadAllowed(['https://evil.example/a.exe'], isApp), false);
+  assert.equal(downloadAllowed(['https://chat.example.test.evil.example/a'], isApp), false);
+  assert.equal(downloadAllowed([], isApp), false);
+  assert.equal(downloadAllowed(['data:application/octet-stream,AAAA'], isApp), false);
+  assert.equal(downloadAllowed(['https://chat.example.test/x'], () => { throw new Error('boom'); }), false);
 });

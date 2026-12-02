@@ -145,5 +145,38 @@ function unreadCount(value) {
   return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, 9999) : null;
 }
 
+// Limits actions a page can trigger without a user gesture (external opens,
+// downloads): at most `burst` within `windowMs`, and none closer than `minGapMs`
+// to the previous one. Returns a function that records and allows an action, or
+// returns false without recording it.
+function rateLimiter({ minGapMs = 0, burst, windowMs }, now = Date.now) {
+  let times = [];
+  return () => {
+    const t = now();
+    // Entries "in the future" (the clock went back) are dropped, not kept forever.
+    times = times.filter((x) => x <= t && t - x < windowMs);
+    if (times.length >= burst || (times.length && t - times[times.length - 1] < minGapMs)) return false;
+    times.push(t);
+    return true;
+  };
+}
+
+// The web origin a download comes from: an http(s) URL, or a blob: URL minted
+// by an http(s) page. data:, file: and anything else have no trusted origin.
+function downloadOrigin(raw) {
+  if (typeof raw !== 'string') return null;
+  const url = webUrl(/^blob:/i.test(raw) ? raw.slice(5) : raw);
+  return url ? url.origin : null;
+}
+
+// Every hop of the download (redirects included) must be served by the app.
+function downloadAllowed(urls, isAppOrigin) {
+  try {
+    const list = Array.isArray(urls) ? urls : [urls];
+    return list.length > 0 && list.every((u) => { const o = downloadOrigin(u); return !!o && isAppOrigin(o); });
+  } catch { return false; }
+}
+
 module.exports = { SERVER_URL_HELP, webUrl, normalizeServerUrl, loadConfig, saveConfig,
-  topFrame, appFrameOrigin, allowPermission, notificationInput, unreadCount };
+  topFrame, appFrameOrigin, allowPermission, notificationInput, unreadCount,
+  rateLimiter, downloadOrigin, downloadAllowed };

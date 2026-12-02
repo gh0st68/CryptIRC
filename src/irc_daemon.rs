@@ -60,6 +60,9 @@ const MAX_SASL_RETRIES: u32 = 3;
 /// finishes TCP then stalls the handshake must NOT suspend the dial forever
 /// (no reconnect would ever fire). On elapse we fall into the normal backoff.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-address TCP connect budget inside CONNECT_TIMEOUT: a blackholed candidate (often an
+/// unreachable IPv6 address listed first) gives way to the next one instead of using it all.
+const CONNECT_PER_ADDR_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on a single outbound socket write+flush. See `DaemonConn::send_raw` — a
 /// zero-window/stalled peer must never suspend a write forever and freeze the loop.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -293,6 +296,82 @@ fn jitter(d: Duration) -> Duration {
     d.mul_f64(f)
 }
 
+/// Backoff state (delay, attempt) once a connection attempt has ended. An attempt that
+/// REGISTERED and stayed up at least STABLE_CONNECTION proves the network works again, so
+/// an escalation built up by an earlier outage is dropped back to RECONNECT_BASE — on every
+/// exit path (clean close, connection reset, ping/read/write timeout, TLS error), not only
+/// the clean close. Otherwise one long outage left every later drop for the life of the
+/// daemon waiting jitter(RECONNECT_MAX).
+fn backoff_after_session(delay: Duration, attempt: u32, registered: bool, uptime: Duration) -> (Duration, u32) {
+    if registered && uptime >= STABLE_CONNECTION { (RECONNECT_BASE, 0) } else { (delay, attempt) }
+}
+
+/// RFC 2812's minimum NICKLEN. The server's real NICKLEN (005) only arrives after 001, so a
+/// pre-registration retry nick must fit in this: a server with a short NICKLEN (9 on EFnet
+/// ratbox/solanum) would otherwise truncate every `nick_N` back to the same taken nick.
+const RETRY_NICK_MAX_CHARS: usize = 9;
+
+/// The NICK to try after the `retry`-th pre-registration 432/433/436: always built from the
+/// CONFIGURED nick (never the previous attempt, so suffixes don't pile up as nick_1_2_3), its
+/// base truncated so base + `_N` fits RETRY_NICK_MAX_CHARS. CR/LF/NUL are stripped.
+fn nick_retry_candidate(configured: &str, retry: u32) -> String {
+    let suffix = format!("_{}", retry);
+    let room = RETRY_NICK_MAX_CHARS.saturating_sub(suffix.chars().count());
+    format!("{}{}", truncate_chars(&strip_crlf(configured), room), suffix)
+}
+
+/// Longest IRC line without its CRLF (RFC 1459/2812: 512 bytes including CRLF).
+const IRC_LINE_MAX: usize = 510;
+/// Channels per batched rejoin JOIN — conservative for servers that limit targets per command.
+const REJOIN_BATCH_MAX: usize = 10;
+
+/// The post-001 rejoin as comma-batched JOIN lines (each ≤ IRC_LINE_MAX bytes before CRLF,
+/// ≤ REJOIN_BATCH_MAX channels) instead of one JOIN per channel. Keyed and keyless channels
+/// go in separate lines, so every line with keys has exactly one key per channel, paired
+/// positionally. A channel whose name or key cannot sit in a comma list (contains `,` or a
+/// space, or the key starts with `:`) keeps its own line, formatted exactly as before. An
+/// empty key counts as no key.
+pub fn rejoin_join_lines(entries: &[(String, Option<String>)]) -> Vec<String> {
+    fn line(chans: &[&str], keys: &[&str]) -> String {
+        if keys.is_empty() {
+            format!("JOIN {}\r\n", chans.join(","))
+        } else {
+            format!("JOIN {} {}\r\n", chans.join(","), keys.join(","))
+        }
+    }
+    let unlistable = |s: &str| s.contains([',', ' ']) || s.starts_with(':');
+    let mut out = Vec::new();
+    let mut keyed: Vec<(&str, Option<&str>)> = Vec::new();
+    let mut keyless: Vec<(&str, Option<&str>)> = Vec::new();
+    for (chan, key) in entries {
+        if chan.is_empty() { continue; }
+        let key = key.as_deref().filter(|k| !k.is_empty());
+        if unlistable(chan) || key.map_or(false, unlistable) {
+            out.push(line(&[chan.as_str()], key.as_slice()));
+        } else if key.is_some() {
+            keyed.push((chan.as_str(), key));
+        } else {
+            keyless.push((chan.as_str(), None));
+        }
+    }
+    for group in [keyed, keyless] {
+        let (mut chans, mut keys): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+        for (chan, key) in group {
+            chans.push(chan);
+            keys.extend(key);
+            if chans.len() > 1 && (chans.len() > REJOIN_BATCH_MAX || line(&chans, &keys).len() - 2 > IRC_LINE_MAX) {
+                chans.pop();
+                if key.is_some() { keys.pop(); }
+                out.push(line(&chans, &keys));
+                chans = vec![chan];
+                keys = key.into_iter().collect();
+            }
+        }
+        if !chans.is_empty() { out.push(line(&chans, &keys)); }
+    }
+    out
+}
+
 /// Defense-in-depth CRLF sanitization for a web-originated raw line before it hits
 /// the IRC socket. The web is TRUSTED to have stripped interior CR/LF, but the
 /// daemon is the last line of defense and can never be patched — so re-enforce it
@@ -464,12 +543,13 @@ fn prefix_userhost(prefix: &Option<String>) -> &str {
 
 /// A NICK/CHGHOST line is OURS when its source nick is us and its source carries the
 /// user (ident) part of the user@host we learned, or we have not learned one yet (pre-JOIN
-/// legacy accept, as on the web side). A bare `:nick` source (no user@host) never matches
-/// a learned identity. The HOST is deliberately not compared: a server can change it
+/// legacy accept, as on the web side). A bare `:nick` source (no user@host) is the server
+/// addressing us — UnrealIRCd sends our own NICK as `:old NICK :new` — and is accepted;
+/// only a full prefix from another ident is refused. The HOST is deliberately not compared: a server can change it
 /// without a CHGHOST (a services vhost/cloak announced only by numeric 396, or no chghost
 /// cap), and rejecting our own next NICK then would desync our nick from the server's.
 fn self_source_matches(who: &str, src_uh: &str, our_nick: &str, our_uh: &str) -> bool {
-    is_self_nick(who, our_nick) && (our_uh.is_empty() || same_ident(src_uh, our_uh))
+    is_self_nick(who, our_nick) && (our_uh.is_empty() || src_uh.is_empty() || same_ident(src_uh, our_uh))
 }
 
 /// Same ident (the `user` of `user@host`, case-insensitive); an empty source never matches.
@@ -755,6 +835,10 @@ pub async fn run_connection<F>(
             params.sasl_external = original_sasl_external;
             params.sasl_plain = original_sasl_plain.clone();
         }
+        // A registered, stable session resets the backoff before the result is handled, so
+        // the error path (the common real drops) gets a fast reconnect too. The SASL rules
+        // below still adjust `delay` afterwards.
+        (delay, attempt) = backoff_after_session(delay, attempt, registered_ok, uptime);
 
         if stopped {
             info!("[{}] Drop requested, stopping reconnect loop", conn_id);
@@ -959,6 +1043,42 @@ fn public_irc_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<Soc
     }).collect()
 }
 
+/// Alternate address families, keeping the resolver's order within each (RFC 8305 §4):
+/// several dead AAAA answers ahead of the A answers can no longer use up the whole
+/// connect budget before any IPv4 address is tried.
+fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    let (mut a, mut b): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) =
+        addrs.into_iter().partition(|x| x.is_ipv6() == first_v6);
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    loop {
+        match (a.pop_front(), b.pop_front()) {
+            (None, None) => break,
+            (x, y) => { out.extend(x); out.extend(y); }
+        }
+    }
+    out
+}
+
+/// Connect to the first of `addrs` (in order) that answers, giving each its own `per_addr`
+/// timeout (the caller's CONNECT_TIMEOUT still bounds the whole dial). Like
+/// `TcpStream::connect(&[SocketAddr])`, the last failure is returned when none connects.
+async fn connect_each<T, F, Fut>(addrs: &[SocketAddr], per_addr: Duration, mut connect: F) -> Result<T>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut last_err = anyhow::anyhow!("IRC destination has no permitted public address");
+    for &addr in addrs {
+        match timeout(per_addr, connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = e.into(),
+            Err(_) => last_err = anyhow::anyhow!("TCP connect timed out"),
+        }
+    }
+    Err(last_err)
+}
+
 /// One connection attempt: dial, TLS (with or without client cert), then run
 /// the registration + read loop. Mirrors `irc::do_connect()`.
 async fn do_connect<F>(
@@ -998,7 +1118,9 @@ where
             anyhow::ensure!(!public.is_empty(), "IRC destination has no permitted public address");
             // Dial only vetted numeric candidates. Never pass the hostname back to connect:
             // that would resolve it again after validation. Reconnects repeat this check.
-            Ok::<_, anyhow::Error>(TcpStream::connect(public.as_slice()).await?)
+            // Each candidate gets its own CONNECT_PER_ADDR_TIMEOUT, so a blackholed first
+            // address (typically IPv6) can't eat the whole CONNECT_TIMEOUT budget.
+            connect_each(&interleave_families(public), CONNECT_PER_ADDR_TIMEOUT, TcpStream::connect).await
         }).await.map_err(|_| anyhow::anyhow!("TCP connect timed out"))??;
         tcp.set_nodelay(true)?;
         enable_keepalive(&tcp);
@@ -1379,6 +1501,12 @@ where
                             p.params.last().cloned().unwrap_or_default()
                         };
                         match sub {
+                            // A CAP LS after 001 (a user's `/quote CAP LS`, a bouncer relaying
+                            // one) is display-only: the registration logic below would re-send
+                            // CAP REQ :sasl and a full AUTHENTICATE mid-session, or (no `sasl`
+                            // listed) return SASL_RETRY and drop a healthy connection. It is
+                            // just forwarded (below the match).
+                            "LS" if registered => {}
                             "LS" => {
                                 for cap in caps.split_whitespace() {
                                     let cap_name = cap.split('=').next().unwrap_or(cap);
@@ -1699,6 +1827,9 @@ where
                         let cm = *casemapping;
                         let auto_lc: HashSet<String> =
                             params.auto_join.iter().map(|c| cm.fold(c)).collect();
+                        // (channel, key) to re-join, sent as batched JOIN lines below rather
+                        // than one JOIN per channel back-to-back.
+                        let mut rejoin: Vec<(String, Option<String>)> = Vec::new();
                         for ch in &params.auto_join {
                             let safe = strip_crlf(ch);
                             // r4: not a channel the user parted since the Dial.
@@ -1709,12 +1840,7 @@ where
                                 // channel_key_lookup. (A `#Key[X]` used to rejoin keyless.)
                                 let key = learned_keys.get(&cm.fold(&safe))
                                     .or_else(|| channel_key_lookup_cm(&params.channel_keys, &safe, cm));
-                                let cmd = if let Some(key) = key {
-                                    format!("JOIN {} {}\r\n", safe, strip_crlf(key))
-                                } else {
-                                    format!("JOIN {}\r\n", safe)
-                                };
-                                conn.lock().await.send_raw(&cmd).await?;
+                                rejoin.push((safe, key.map(|k| strip_crlf(k))));
                             }
                         }
                         // Re-join channels we were in during the PREVIOUS session that
@@ -1732,11 +1858,9 @@ where
                             // Session-learned key first (newest), then the Dial-time config.
                             let key = learned_keys.get(lc)
                                 .or_else(|| channel_key_lookup_cm(&params.channel_keys, &safe, cm));
-                            let cmd = if let Some(key) = key {
-                                format!("JOIN {} {}\r\n", safe, strip_crlf(key))
-                            } else {
-                                format!("JOIN {}\r\n", safe)
-                            };
+                            rejoin.push((safe, key.map(|k| strip_crlf(k))));
+                        }
+                        for cmd in rejoin_join_lines(&rejoin) {
                             conn.lock().await.send_raw(&cmd).await?;
                         }
                         {
@@ -1753,10 +1877,9 @@ where
                                 return Err(anyhow::anyhow!("Nick collision: exhausted {} retries", MAX_NICK_RETRIES));
                             }
                             let mut c = conn.lock().await;
-                            let base = truncate_chars(&c.nick, 28);
-                            let new_nick = format!("{}_{}", base, nick_retries);
+                            let new_nick = nick_retry_candidate(&params.nick, nick_retries);
                             c.nick = new_nick.clone();
-                            c.send_raw(&format!("NICK {}\r\n", strip_crlf(&new_nick))).await?;
+                            c.send_raw(&format!("NICK {}\r\n", new_nick)).await?;
                         }
                         // Post-registration: no daemon action (a manual /nick
                         // collision is surfaced by the web side re-parsing this
@@ -2126,14 +2249,23 @@ mod tests {
     /// Exercise the actual server-reader/RawSend boundary with an in-memory socket.
     /// Each invocation is a new run_loop, exactly the reset boundary used by reconnect.
     async fn registration_session(lines: &str) -> Vec<IpcMessage> {
+        scripted_session(serde_json::json!({}), lines).await.0
+    }
+
+    /// `registration_session` with DialParams overrides (`patch` fields replace the
+    /// defaults); also returns every line the daemon wrote to the server.
+    async fn scripted_session(patch: serde_json::Value, lines: &str) -> (Vec<IpcMessage>, Vec<String>) {
         use tokio::io::AsyncBufReadExt;
-        let params: DialParams = serde_json::from_value(serde_json::json!({
+        let mut json = serde_json::json!({
             "server":"irc.test", "port":6667, "tls":false, "tls_accept_invalid_certs":false,
             "nick":"me", "username":"me", "realname":"me", "password":null, "sasl_plain":null,
             "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
             "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
             "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":true
-        })).unwrap();
+        });
+        for (k, v) in patch.as_object().unwrap() { json[k] = v.clone(); }
+        let params: DialParams = serde_json::from_value(json).unwrap();
+        let sent = std::sync::Mutex::new(Vec::<String>::new());
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (tx, mut rx) = mpsc::channel(8);
         let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2159,6 +2291,7 @@ mod tests {
             loop {
                 line.clear();
                 assert!(read.read_line(&mut line).await.unwrap() > 0);
+                sent.lock().unwrap().push(line.trim_end().to_string());
                 if line.trim_end() == fake { break; }
             }
             write.write_all(lines.as_bytes()).await.unwrap();
@@ -2167,6 +2300,7 @@ mod tests {
             loop {
                 line.clear();
                 assert!(read.read_line(&mut line).await.unwrap() > 0);
+                sent.lock().unwrap().push(line.trim_end().to_string());
                 if line.trim_end() == "PONG :finished" { break; }
             }
             tx.send(DaemonCmd::Reconnect).await.ok().unwrap();
@@ -2179,7 +2313,7 @@ mod tests {
         timeout(Duration::from_secs(5), async { let (result, ()) = tokio::join!(run, driver); result.unwrap(); }).await.unwrap();
         assert!(!stopped && registered);
         let result = messages.lock().unwrap().clone();
-        result
+        (result, sent.into_inner().unwrap())
     }
 
     #[tokio::test]
@@ -2241,6 +2375,129 @@ mod tests {
         assert!(snapshots.iter().any(|f| f.enabled_caps == ["draft/metadata-2"]));
         let last = snapshots.last().unwrap();
         assert!(last.enabled_caps.is_empty() && last.caps.is_empty());
+    }
+
+    #[test]
+    fn stable_registered_session_resets_backoff_on_any_exit() {
+        let long = Duration::from_secs(7 * 24 * 3600);
+        // A week-long registered session ends (by error or clean close): back to base.
+        assert_eq!(backoff_after_session(RECONNECT_MAX, 9, true, long), (RECONNECT_BASE, 0));
+        assert_eq!(backoff_after_session(RECONNECT_MAX, 9, true, STABLE_CONNECTION), (RECONNECT_BASE, 0));
+        // A flap (registered but brief) or a never-registered attempt keeps escalating.
+        assert_eq!(backoff_after_session(RECONNECT_MAX, 9, true, Duration::from_secs(59)), (RECONNECT_MAX, 9));
+        assert_eq!(backoff_after_session(Duration::from_secs(40), 3, false, long), (Duration::from_secs(40), 3));
+    }
+
+    #[test]
+    fn nick_retry_candidates_come_from_the_configured_nick_and_fit_nicklen_9() {
+        assert_eq!(nick_retry_candidate("me", 1), "me_1");
+        assert_eq!(nick_retry_candidate("me", 2), "me_2", "no suffix pile-up");
+        assert_eq!(nick_retry_candidate("abcdefghi", 1), "abcdefg_1");
+        assert_eq!(nick_retry_candidate("averyveryverylongnickname", MAX_NICK_RETRIES), "averyve_5");
+        assert_eq!(nick_retry_candidate("ab\r\ncd", 3), "abcd_3");
+        for n in 1..=MAX_NICK_RETRIES {
+            assert!(nick_retry_candidate("ÄÖÜäöüßxyz", n).chars().count() <= RETRY_NICK_MAX_CHARS);
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_registration_nick_retries_do_not_pile_up_suffixes() {
+        let lines = ":irc 433 * abcdefghi :Nickname is already in use\r\n\
+                     :irc 432 * abcdefg_1 :Erroneous nickname\r\n\
+                     :irc 433 * abcdefg_2 :Nickname is already in use\r\n\
+                     :irc 001 abcdefg_3 :hi\r\n";
+        let (messages, sent) = scripted_session(serde_json::json!({"nick": "abcdefghi"}), lines).await;
+        let nicks: Vec<_> = sent.iter().filter(|l| l.starts_with("NICK ")).map(String::as_str).collect();
+        assert_eq!(nicks, ["NICK abcdefghi", "NICK abcdefg_1", "NICK abcdefg_2", "NICK abcdefg_3"]);
+        let nick = messages.iter().rev().find_map(|m| match m { IpcMessage::SessionSync { nick, .. } => Some(nick.clone()), _ => None });
+        assert_eq!(nick.as_deref(), Some("abcdefg_3"));
+    }
+
+    #[tokio::test]
+    async fn post_registration_cap_ls_neither_reauthenticates_nor_drops() {
+        // SASL EXTERNAL completes, then a user's `/quote CAP LS` is answered twice: once
+        // listing sasl (must not re-REQ / re-AUTHENTICATE) and once without it (must not
+        // drop the healthy connection with SASL_RETRY — scripted_session asserts Ok).
+        let lines = ":irc CAP * LS :sasl\r\n:irc CAP me ACK :sasl\r\nAUTHENTICATE +\r\n\
+                     :irc 903 me :SASL authentication successful\r\n:irc 001 me :hi\r\n\
+                     :irc CAP me LS :sasl server-time\r\n:irc CAP me LS :multi-prefix\r\n";
+        let (messages, sent) = scripted_session(serde_json::json!({"sasl_external": true}), lines).await;
+        let count = |want: &str| sent.iter().filter(|l| l.starts_with(want)).count();
+        assert_eq!(count("CAP REQ"), 1);
+        assert_eq!(count("AUTHENTICATE EXTERNAL"), 1);
+        assert_eq!(count("CAP END"), 1);
+        let forwarded: Vec<_> = messages.iter().filter_map(|m| match m { IpcMessage::RawLine { line, .. } => Some(line.as_str()), _ => None }).collect();
+        assert!(forwarded.contains(&":irc CAP me LS :sasl server-time"));
+        assert!(forwarded.contains(&":irc CAP me LS :multi-prefix"));
+    }
+
+    #[test]
+    fn rejoin_lines_batch_with_positional_keys() {
+        let e = |c: &str, k: Option<&str>| (c.to_string(), k.map(str::to_string));
+        let lines = rejoin_join_lines(&[
+            e("#a", None), e("#k1", Some("one")), e("#b", None), e("#k2", Some("two")),
+            e("#empty", Some("")), e("#odd", Some("has space")), e("#c,#d", None), e("", None),
+        ]);
+        assert_eq!(lines, [
+            "JOIN #odd has space\r\n", "JOIN #c,#d\r\n",
+            "JOIN #k1,#k2 one,two\r\n", "JOIN #a,#b,#empty\r\n",
+        ]);
+
+        // Many channels: every line within 510 bytes + CRLF and REJOIN_BATCH_MAX channels,
+        // every keyed line has one key per channel, and nothing is lost or duplicated.
+        let mut many = Vec::new();
+        for i in 0..60 { many.push(e(&format!("#{}{}", "c".repeat(60), i), if i % 3 == 0 { Some("k") } else { None })); }
+        many.push(e(&format!("#{}", "x".repeat(480)), Some(&"y".repeat(20))));
+        let lines = rejoin_join_lines(&many);
+        let mut seen = Vec::new();
+        for l in &lines {
+            assert!(l.len() <= IRC_LINE_MAX + 2 && l.ends_with("\r\n"), "{l}");
+            let mut parts = l.trim_end().split(' ').skip(1);
+            let chans: Vec<_> = parts.next().unwrap().split(',').collect();
+            assert!(chans.len() <= REJOIN_BATCH_MAX);
+            if let Some(keys) = parts.next() { assert_eq!(keys.split(',').count(), chans.len()); }
+            seen.extend(chans.into_iter().map(str::to_string));
+        }
+        let mut want: Vec<_> = many.iter().map(|(c, _)| c.clone()).collect();
+        want.sort();
+        seen.sort();
+        assert_eq!(seen, want);
+    }
+
+    #[tokio::test]
+    async fn rejoin_after_001_is_batched() {
+        let patch = serde_json::json!({"auto_join": ["#a", "#Key", "#b"], "channel_keys": {"#key": "sekrit"}});
+        let (_, sent) = scripted_session(patch, ":irc 001 me :hi\r\n").await;
+        let joins: Vec<_> = sent.iter().filter(|l| l.starts_with("JOIN ")).map(String::as_str).collect();
+        assert_eq!(joins, ["JOIN #Key sekrit", "JOIN #a,#b"]);
+    }
+
+    #[test]
+    fn dial_order_alternates_families() {
+        let v6 = |n: u16| SocketAddr::from(([0x2600, 0, 0, 0, 0, 0, 0, n], 6697));
+        let v4 = |n: u8| SocketAddr::from(([11, 22, 33, n], 6697));
+        assert_eq!(interleave_families(vec![v6(1), v6(2), v6(3), v4(1), v4(2)]), vec![v6(1), v4(1), v6(2), v4(2), v6(3)]);
+        assert_eq!(interleave_families(vec![v4(1), v6(1)]), vec![v4(1), v6(1)]);
+        assert_eq!(interleave_families(vec![v4(1), v4(2)]), vec![v4(1), v4(2)]);
+        assert!(interleave_families(vec![]).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_each_moves_past_a_blackholed_address() {
+        let v6: SocketAddr = "[2600:1234::42]:6697".parse().unwrap();
+        let v4: SocketAddr = "11.22.33.44:6697".parse().unwrap();
+        let start = Instant::now();
+        let dial = |a: SocketAddr| async move {
+            if a == v6 { std::future::pending::<std::io::Result<SocketAddr>>().await } else { Ok(a) }
+        };
+        assert_eq!(connect_each(&[v6, v4], CONNECT_PER_ADDR_TIMEOUT, dial).await.unwrap(), v4);
+        assert_eq!(start.elapsed(), CONNECT_PER_ADDR_TIMEOUT);
+        // All candidates fail: the last error comes back.
+        let refused = |_: SocketAddr| async { Err::<(), _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)) };
+        let err = connect_each(&[v6, v4], CONNECT_PER_ADDR_TIMEOUT, refused).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::ConnectionRefused);
+        let err = connect_each(&[v4], CONNECT_PER_ADDR_TIMEOUT, |_| std::future::pending::<std::io::Result<()>>()).await.unwrap_err();
+        assert_eq!(err.to_string(), "TCP connect timed out");
     }
 
     #[test]
@@ -2441,7 +2698,7 @@ mod tests {
         assert!(!is_self_nick("", ""));
         assert!(self_source_matches("me", "u@h", "me", "u@h"));
         assert!(self_source_matches("ME", "U@H", "me", "u@h"));
-        assert!(!self_source_matches("me", "", "me", "u@h"), "bare forged prefix");
+        assert!(self_source_matches("me", "", "me", "u@h"), "the server's bare `:me NICK` form for our own change (UnrealIRCd)");
         assert!(!self_source_matches("me", "x@y", "me", "u@h"), "someone else's user@host");
         assert!(self_source_matches("me", "u@cloaked.example", "me", "u@h"), "a host change without CHGHOST (vhost/cloak) is still us");
         assert!(!self_source_matches("me", "@h", "me", "u@h"));
