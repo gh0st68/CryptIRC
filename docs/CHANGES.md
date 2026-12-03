@@ -1,5 +1,12 @@
 # CryptIRC changelog
 
+## v0.5.34 (December 2026)
+
+- People without CryptIRC now see your reactions in words: adding a Like, Heart, Dislike or Haha also sends a /me line such as “* gh0st hearted "blah"” (never for encrypted chats, never for removals). CryptIRC users see the reaction itself; their CryptIRC hides the duplicate line by pairing it with the reaction it follows, which also works on servers that strip reaction tags from messages.
+- Older messages that have no stored IRC message ID (received before v0.5.33) offer Like, Heart, Dislike and Haha again: the reaction is sent as the readable line, which everyone sees, including you.
+- The “Install CryptIRC” banner on phones no longer covers the newest messages: the chat makes room for it, so those messages can still be tapped to react or reply while it shows.
+- Safari on iPhone no longer raises an error about notifications after connecting.
+
 ## v0.5.33 (December 2026)
 
 - Reactions on messages loaded from history: Like, Heart and the other reactions are offered again after a page reload, a reconnect or a server restart, for other people's messages and your own. The server keeps each logged message's IRC message ID in an encrypted per-conversation file next to its logs (removed with them) and restores it when history is shown.

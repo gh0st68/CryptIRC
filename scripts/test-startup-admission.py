@@ -4,10 +4,12 @@ Usage: python scripts/test-startup-admission.py WEB CORE [metadata|occupied|lock
 All state/sockets/ports are created here; no inherited application environment is used.
 """
 import contextlib, fcntl, hashlib, json, os, pathlib, socket, stat, struct
-import subprocess, sys, tempfile, threading, time, urllib.request
+import re, subprocess, sys, tempfile, threading, time, urllib.request
 
 WEB, CORE = map(lambda s: str(pathlib.Path(s).resolve()), sys.argv[1:3])
 CASE = sys.argv[3] if len(sys.argv) > 3 else 'all'
+# The version the binaries report (--version / -V), from this checkout's Cargo.toml.
+VERSION = re.search(r'^version = "([^"]+)"', (pathlib.Path(__file__).resolve().parent.parent / 'Cargo.toml').read_text(), re.M).group(1).encode()
 ROOT = pathlib.Path(tempfile.mkdtemp(prefix='cryptirc-startup-', dir=os.environ['TMPDIR']))
 
 def env(data, port, ipc):
@@ -73,7 +75,7 @@ def metadata():
                 e=env(d,fresh_port(),r.path);e['CRYPTIRC_VAULT_WRITE_FORMAT']='invalid';e['CRYPTIRC_PORT']='not-a-port';e['TOKIO_WORKER_THREADS']='not-a-number'
                 rc,out,err=invoke(args,e)
                 assert rc==(0 if i<4 else 2),(args,rc,err.decode(errors='replace'))
-                assert (b'0.5.31' in out if i<2 else b'Usage:' in out if i<4 else bool(err)),args
+                assert (VERSION in out if i<2 else b'Usage:' in out if i<4 else bool(err)),args
                 unchanged(d,before,r)
     print('ok metadata: native flags/unsupported arguments, absent and seeded store, invalid env bypassed')
 

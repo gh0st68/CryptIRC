@@ -32,6 +32,10 @@ pub(crate) struct Reactions {
     anchors: VecDeque<(String, VecDeque<Anchor>)>,
     local_echoes: VecDeque<PendingEcho<u64>>,
     wire_echoes: VecDeque<PendingEcho<String>>,
+    /// Reactions just received (folded sender, msgid): their readable fallback line follows
+    /// right behind and is hidden (`is_fallback_text`). Servers may strip the reaction tag from
+    /// that PRIVMSG, so the pairing with the TAGMSG is what identifies it.
+    recent_adds: VecDeque<(String, String, std::time::Instant)>,
 }
 
 struct Anchor {
@@ -276,7 +280,18 @@ pub(crate) async fn receive(
     backlog: bool,
     received_at: i64,
 ) -> Option<ServerEvent> {
-    let c = conn.lock().await;
+    let mut c = conn.lock().await;
+    // Pair the readable fallback line that follows (see is_fallback_text) — also for lines the
+    // core replays after a web restart, which are otherwise skipped below.
+    if let (Some(_), Some(reference)) = (line.tags.get(ADD), line.tags.get(REPLY).or_else(|| line.tags.get(LEGACY_REPLY))) {
+        if line.params.len() == 1 && !from.is_empty() && valid_reference(reference) {
+            let sender = c.casemapping.fold(from);
+            let recent = &mut c.reactions.recent_adds;
+            recent.retain(|(_, _, at)| at.elapsed() < FALLBACK_PAIRING);
+            if recent.len() >= 64 { recent.pop_front(); }
+            recent.push_back((sender, reference.clone(), std::time::Instant::now()));
+        }
+    }
     if (replayed && !backlog) || line.tags.contains_key("batch")
         || line.params.len() != 1
         || from == "*"
@@ -353,6 +368,74 @@ pub(crate) async fn receive(
     }
     display.then_some(event)
 }
+
+/// Longest excerpt of the reacted-to message quoted in the readable fallback line.
+const FALLBACK_EXCERPT_CHARS: usize = 60;
+
+/// The verb people without CryptIRC read: "* gh0st liked \"…\"".
+fn reaction_verb(emoji: &str) -> String {
+    match emoji {
+        "👍" => "liked".into(),
+        "👎" => "disliked".into(),
+        "❤️" => "hearted".into(),
+        "😂" => "laughed at".into(),
+        other => format!("reacted {other} to"),
+    }
+}
+
+/// A one-line, control-free excerpt (IRC formatting, CTCP and line breaks removed).
+pub(crate) fn fallback_excerpt(text: &str) -> String {
+    let mut clean = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x03' {
+            // mIRC colour: up to two digits, optionally ",NN"
+            for _ in 0..2 { if chars.peek().is_some_and(|c| c.is_ascii_digit()) { chars.next(); } }
+            if chars.peek() == Some(&',') {
+                let mut look = chars.clone(); look.next();
+                if look.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    chars.next();
+                    for _ in 0..2 { if chars.peek().is_some_and(|c| c.is_ascii_digit()) { chars.next(); } }
+                }
+            }
+            continue;
+        }
+        if ch.is_control() { if ch == '\n' || ch == '\r' || ch == '\t' { clean.push(' '); } continue; }
+        clean.push(ch);
+    }
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= FALLBACK_EXCERPT_CHARS { return clean; }
+    let mut cut: String = clean.chars().take(FALLBACK_EXCERPT_CHARS - 1).collect();
+    cut = cut.trim_end().to_string();
+    cut.push('…');
+    cut
+}
+
+/// The readable line sent alongside a reaction, for people whose client shows no reactions:
+/// an ACTION ("* gh0st hearted \"blah\"") carrying the reaction tags, so CryptIRC (which
+/// shows the reaction itself) recognises and hides it (see `is_fallback_text`).
+pub(crate) fn fallback_line(tags: &str, target: &str, emoji: &str, excerpt: &str) -> Option<String> {
+    let excerpt = fallback_excerpt(excerpt);
+    if excerpt.is_empty() || target.contains([' ', '\r', '\n']) { return None; }
+    Some(format!("@{tags} PRIVMSG {target} :\x01ACTION {} \"{excerpt}\"\x01", reaction_verb(emoji)))
+}
+
+/// A received reaction's readable fallback line: hidden here, because the reaction itself
+/// (the TAGMSG with the same msgid) is what CryptIRC shows.
+pub(crate) fn is_fallback_text(c: &IrcConnection, from: &str, tags: &std::collections::HashMap<String, String>, text: &str) -> bool {
+    let Some(body) = text.strip_prefix("\x01ACTION ") else { return false };
+    let Some(reference) = tags.get(REPLY).or_else(|| tags.get(LEGACY_REPLY)) else { return false };
+    // Only our own wording, so an ordinary /me reply is never hidden.
+    let worded = ["liked \"", "disliked \"", "hearted \"", "laughed at \""].iter().any(|p| body.starts_with(p))
+        || body.strip_prefix("reacted ").and_then(|rest| rest.split_once(" to \"")).is_some_and(|(emoji, _)| EMOJI.contains(&emoji));
+    if !worded { return false; }
+    if tags.contains_key(ADD) { return true; }
+    let sender = c.casemapping.fold(from);
+    c.reactions.recent_adds.iter().any(|(who, r, at)| *who == sender && r == reference && at.elapsed() < FALLBACK_PAIRING)
+}
+
+/// How long after a reaction its readable line is still recognised as its fallback.
+const FALLBACK_PAIRING: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn plain_reaction_tags(reference: &str, emoji: &str, remove: bool) -> String {
     let action = if remove { REMOVE } else { ADD };
@@ -525,6 +608,46 @@ pub(crate) async fn requested_receipts(state: &AppState, username: &str, conn_id
 
 #[cfg(test)]
 mod receipt_tests {
+
+    fn tag_map(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn fallback_line_reads_naturally_and_is_clean() {
+        assert_eq!(fallback_line("+reply=Ab12;+draft/react=❤️", "#chan", "❤️", "pizza tonight?").unwrap(),
+            "@+reply=Ab12;+draft/react=❤️ PRIVMSG #chan :\x01ACTION hearted \"pizza tonight?\"\x01");
+        for (emoji, verb) in [("👍", "liked"), ("👎", "disliked"), ("😂", "laughed at"), ("🔥", "reacted 🔥 to")] {
+            assert!(fallback_line("t", "#c", emoji, "x").unwrap().contains(&format!("ACTION {verb} \"x\"")), "{emoji}");
+        }
+        assert_eq!(fallback_excerpt("\x02bold\x02 \x0304,12red\x03 a\r\nb\x01 \x0312"), "bold red a b");
+        assert_eq!(fallback_excerpt("\x0304,text"), ",text", "a comma without background digits stays");
+        let long = fallback_excerpt(&"word ".repeat(40));
+        assert!(long.ends_with('…') && long.chars().count() <= FALLBACK_EXCERPT_CHARS, "{long}");
+        assert!(fallback_line("t", "#c", "👍", " \x02\x03 ").is_none(), "nothing to quote");
+        assert!(fallback_line("t", "#c d", "👍", "x").is_none(), "no injection through the target");
+        assert!(!fallback_line("t", "#c", "👍", "a\r\nQUIT :bye").unwrap().contains('\n'));
+    }
+
+    #[test]
+    fn fallback_line_is_hidden_only_right_after_its_reaction() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        let line = "\x01ACTION hearted \"pizza\"\x01";
+        let reply = tag_map(&[("+reply", "Ref1")]);
+        assert!(!is_fallback_text(&c, "bob", &reply, line), "no reaction seen yet: shown");
+        c.reactions.recent_adds.push_back(("bob".into(), "Ref1".into(), std::time::Instant::now()));
+        assert!(is_fallback_text(&c, "Bob", &reply, line), "paired with bob's reaction to Ref1 (any nick case)");
+        assert!(!is_fallback_text(&c, "carol", &reply, line), "another sender");
+        assert!(!is_fallback_text(&c, "bob", &tag_map(&[("+reply", "Other")]), line), "another message");
+        assert!(!is_fallback_text(&c, "bob", &reply, "\x01ACTION hugs everyone\x01"), "an ordinary /me reply stays");
+        assert!(!is_fallback_text(&c, "bob", &tag_map(&[]), line), "text-only reactions (no msgid) stay visible");
+        assert!(is_fallback_text(&c, "dave", &tag_map(&[("+reply", "R"), ("+draft/react", "👍")]), "\x01ACTION liked \"x\"\x01"),
+            "a server that keeps the reaction tag on the line");
+        c.reactions.recent_adds.clear();
+        c.reactions.recent_adds.push_back(("bob".into(), "Ref1".into(), std::time::Instant::now() - FALLBACK_PAIRING));
+        assert!(!is_fallback_text(&c, "bob", &reply, line), "too late to be the fallback");
+    }
+
     use super::*;
 
     #[test]
@@ -605,6 +728,15 @@ pub enum ReactionSend {
         reference: String,
         emoji: String,
         remove: bool,
+        /// The reacted-to message's text, for the readable line people without CryptIRC see.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// A message with no known IRC msgid (e.g. logged before anchors were kept): only the
+    /// readable line can be sent, so everyone sees "* nick liked \"…\"".
+    Text {
+        emoji: String,
+        text: String,
     },
     Sealed {
         body: String,
@@ -674,11 +806,28 @@ pub(crate) async fn send(
     {
         return Err(REFUSED);
     }
+    // Text-only reaction (no msgid known): just the readable line, which this sender's own
+    // view also shows (echoed and logged like a typed /me).
+    if let ReactionSend::Text { emoji, text } = &reaction {
+        if protected || !plain_emoji(&c, emoji) { return Err(REFUSED); }
+        let Some(line) = fallback_line(&format!("{ADD}={emoji}"), target, emoji, text) else { return Err(REFUSED) };
+        let action = line.split_once(" :\x01ACTION ").map(|(_, rest)| rest.trim_end_matches('\x01').to_string()).unwrap_or_default();
+        let nick = c.nick.clone();
+        if c.send_raw(&line).await.is_err() { return Err(REFUSED); }
+        drop(c);
+        let ts = chrono::Utc::now().timestamp();
+        let msg_id = crate::irc::log_own_line(state, username, conn_id, target, ts, &nick, &action, "action").await;
+        state.send_to_user(username, crate::ServerEvent::IrcEcho { conn_id: conn_id.into(), from: nick, target: target.into(),
+            text: action, ts, kind: crate::MessageKind::Action, msg_id });
+        return Ok(());
+    }
+    let mut fallback: Option<String> = None;
     let tag = match reaction {
         ReactionSend::Plain {
             reference,
             emoji,
             remove,
+            text,
         } if !protected && plain_emoji(&c, &emoji) => {
             if !has_plain_anchor(&c, target, &reference) {
                 if !stored.values().any(|(stored_ref, encrypted)| !*encrypted && *stored_ref == reference) {
@@ -686,7 +835,10 @@ pub(crate) async fn send(
                 }
                 remember(&mut c, target, &reference, false);
             }
-            plain_reaction_tags(&reference, &emoji, remove)
+            let tags = plain_reaction_tags(&reference, &emoji, remove);
+            // Adding (never removing) also tells people without reaction support, in words.
+            if !remove { fallback = text.as_deref().and_then(|t| fallback_line(&tags, target, &emoji, t)); }
+            tags
         }
         ReactionSend::Sealed { body, .. } if protected && sealed_token(&body) => {
             sealed_reaction_tags(&body)
@@ -726,6 +878,9 @@ pub(crate) async fn send(
         pending.pop();
         let _ = save_outstanding(&path, &pending).await;
         return Err(REFUSED);
+    }
+    if let Some(text_line) = fallback {
+        let _ = c.send_raw(&text_line).await;
     }
     Ok(())
 }

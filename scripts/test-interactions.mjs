@@ -440,6 +440,15 @@ await clickRow('tap row 3',false);
 ok('clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
 await clickRow('tap row 2',false);
 ok('clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
+// Two quick taps on DIFFERENT messages count as a double-click (detail 2) in browsers: the
+// second message must still open; a real double-click on one message leaves its menu alone.
+const quickClick=async(text,count)=>{await ev(`(()=>{getSelection().removeAllRanges();const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes(${JSON.stringify(text)}));
+ (r.querySelector('.msg-text')||r).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,detail:${count}}));return 1;})()`);await sleep(250);};
+await quickClick('tap row 3',2);
+ok('a quick second tap on another message (detail 2) opens that message\'s menu',await menuOn()==='3');
+await quickClick('tap row 3',2);
+ok('a double-click on the same message leaves its menu open',await menuOn()==='3');
+await ev(`getSelection().removeAllRanges();1`);
 await ev(`closeChatMessageActions();networks.find(n=>n.config.id==='preview').reactions=${JSON.stringify(reactNet)};1`);
 ok('paged Signal history matches only its exact wire',signalEcho[1]&&signalEcho.dedup1);
 ok('synced Signal tail matches only its exact wire',signalEcho[2]&&signalEcho.dedup2);

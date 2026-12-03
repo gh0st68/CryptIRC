@@ -1908,6 +1908,10 @@ pub async fn dispatch_line(
                 let learned = { let mut c = conn.lock().await; crate::avatar::remote::learn_from_prefix(&mut c, &state.avatar_remote, p.prefix.as_deref(), v, crate::avatar::remote::Source::Tag, &user_nick) };
                 if let Some(n) = learned { send(ServerEvent::AvatarHint { conn_id: conn_id.to_string(), nicks: vec![n] }); }
             }
+            // A reaction's readable fallback line ("* gh0st liked \"…\"", see
+            // reactions::fallback_line) is for clients without reactions; CryptIRC shows the
+            // reaction itself (its TAGMSG), so the line is neither shown nor logged here.
+            if crate::reactions::is_fallback_text(&*conn.lock().await, &from, &p.tags, &text) { return Ok(()); }
             // echo-message: if server echoes our own PRIVMSG, skip it here —
             // the Send handler already broadcasts IrcEcho for multi-device sync.
             // Suppress regardless of prefix form: a real IRCd echoes the full

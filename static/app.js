@@ -2131,7 +2131,8 @@ function handleEvent(ev) {
       fetchNews();  // pull the live news feed on connect so the "new news" dot can show without opening the tab
       // Re-check push subscription after auth
       setTimeout(async()=>{
-        if(swRegistration && Notification?.permission==='granted'){
+        // Safari on iPhone has no Notification at all outside a Home Screen app.
+        if(swRegistration && typeof Notification!=='undefined' && Notification.permission==='granted'){
           await loadNotifPrefs();
           // Reconcile sidebar channel mutes into the push muted_channels list so
           // mobile push respects channels muted via the sidebar 🔇 (not just the
@@ -25215,7 +25216,15 @@ function _showPwaBanner(){
   }
   document.body.appendChild(b);
   _pwaBannerEl=b;
-  requestAnimationFrame(()=>b.classList.add('show'));
+  requestAnimationFrame(()=>{
+    b.classList.add('show');
+    // The banner floats over the newest messages, so they could not be tapped (to react,
+    // reply…) while it showed. Give the chat that much room so they scroll above it.
+    const chat=document.getElementById('chat-area'), atBottom=chat&&_isNearBottom(chat,40);
+    document.documentElement.style.setProperty('--pwa-banner-h',b.offsetHeight+'px');
+    document.body.classList.add('pwa-banner-open');
+    if(atBottom) chat.scrollTop=chat.scrollHeight;
+  });
 }
 async function _pwaDoInstall(){
   const ev=_bipEvent;
@@ -25236,6 +25245,7 @@ async function _pwaDoInstall(){
 }
 function _hidePwaBanner(){
   const b=_pwaBannerEl; _pwaBannerEl=null;
+  document.body.classList.remove('pwa-banner-open');
   if(!b) return;
   b.classList.remove('show');
   setTimeout(()=>{ try{ b.remove(); }catch(e){} },300);
