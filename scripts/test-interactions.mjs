@@ -450,6 +450,53 @@ const pinnedMenu=await ev(`(()=>{const c=document.getElementById('chat-area');co
 console.log('pinned menu', JSON.stringify(pinnedMenu));
 ok('opening a menu at the bottom keeps the newest messages and the menu in view',pinnedMenu.gap<2&&pinnedMenu.visible);
 await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.setAttribute('style',c.dataset.testStyle);delete c.dataset.testStyle;})();1`);
+// Long encrypted messages: the splitter's pieces fit, carry the continuation marker, and
+// join back to the exact original; the chat shows consecutive pieces as one row.
+const splitCheck=await ev(`(()=>{
+ const strip=p=>p.replace(/\\u2063(\\x01)?$/,'$1');
+ const joinAction=ps=>'\\x01ACTION '+ps.map(p=>strip(p).slice(8,-1)).join('')+'\\x01';
+ const enc=new TextEncoder(); let ok=true, cases=0;
+ const words=['a','link','https://example.com/'+'x/y'.repeat(60),'émoji😀','  ','word','longword'.repeat(30)];
+ let seed=7; const rnd=n=>(seed=(seed*1103515245+12345)%2147483648)%n;
+ for(let t=0;t<200;t++){
+  const text=Array.from({length:5+rnd(60)},()=>words[rnd(words.length)]).join(rnd(3)?' ':'');
+  for(const max of [40,111,200]){
+   const ps=_e2eSplit(text,max); cases++;
+   if(ps.length>1&&(ps.some(p=>enc.encode(p).length>max)||ps.slice(0,-1).some(p=>!p.endsWith('\\u2063'))||ps.at(-1).endsWith('\\u2063')||ps.map(strip).join('')!==text)) ok=false;
+   const act='\\x01ACTION '+text+'\\x01', ap=_e2eSplit(act,max);
+   if(ap.length>1&&(ap.some(p=>!p.startsWith('\\x01ACTION ')||!p.endsWith('\\x01')||enc.encode(p).length>max)||joinAction(ap)!==act)) ok=false;
+  }
+ }
+ return {ok,cases,short:_e2eSplit('short',100).length===1&&_e2eSplit('short',100)[0]==='short'};
+})()`);
+ok('long encrypted messages split into fitting, marked pieces that join back exactly',splitCheck.ok&&splitCheck.short);
+const contCheck=await ev(`(async()=>{
+ const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Date.now()/1000|0,M='\\u2063';
+ const L='https://example.com/'+'abc/'.repeat(40)+'end';
+ const mk=(text,o={})=>({id:0,ts:base+1,from:'Signaler',text,kind:'privmsg',encrypted:true,...o});
+ const parts=[mk('look '+L.slice(0,60)+M,{id:880001}),mk(L.slice(60,120)+M,{id:880002}),mk(L.slice(120)+' done',{id:880003})];
+ setActive(cid,t);
+ const rowsWith=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s));
+ for(const m of parts){buf.push(m);appendMsgRow(m,cid,t);}
+ const live=rowsWith('look https://example.com/');
+ const liveOk=live.length===1&&[...live[0].querySelectorAll('a')].some(a=>a.getAttribute('href')===L||a.textContent===L)&&live[0].textContent.includes(' done');
+ renderChat();
+ const again=rowsWith('look https://example.com/');
+ const renderOk=again.length===1&&again[0].dataset.msgId==='880001'&&!rowsWith(L.slice(60,80)).some(r=>r!==again[0]);
+ // not joined: plaintext pieces, another sender, a gap of minutes, no marker
+ const other=[mk('plain one'+M,{encrypted:false,id:880011}),mk('plain two',{encrypted:false,id:880012}),
+  mk('alice one'+M,{id:880013}),mk('bob two',{id:880014,from:'Bob'}),
+  mk('late one'+M,{id:880015}),mk('late two',{id:880016,ts:base+400}),mk('nomark one',{id:880017}),mk('nomark two',{id:880018})];
+ for(const m of other){buf.push(m);appendMsgRow(m,cid,t);}
+ const sep=['plain one','plain two','alice one','bob two','late one','late two','nomark one','nomark two'].every(s=>rowsWith(s).length===1&&
+  !rowsWith(s)[0].textContent.includes(s==='plain one'?'plain two':s==='alice one'?'bob two':s==='late one'?'late two':s==='nomark one'?'nomark two':'@@'));
+ buf.splice(buf.indexOf(parts[0]),parts.length+other.length);
+ renderChat();
+ return {liveOk,renderOk,sep};
+})()`);
+ok('a long encrypted message arriving in pieces shows as one row with one working link',contCheck.liveOk);
+ok('a full re-render keeps the pieces as one row (reactions attach to the first piece)',contCheck.renderOk);
+ok('plaintext, other senders, late pieces and unmarked lines are never joined',contCheck.sep);
 // Text references (older messages without an IRC msgid): every CryptIRC client must derive
 // exactly the same value, so the hash is pinned here.
 const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'll have some bs like 1 x sata",id:1};

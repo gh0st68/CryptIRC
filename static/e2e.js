@@ -6962,27 +6962,33 @@ function _e2eMaxPlain(kind, budget) {
   for (let L = 480; L >= 8; L--) if (_e2eWireLen(kind, L) <= budget) return L;
   return 8;
 }
+// Every piece of a split message but the last ends with this invisible character, so
+// current CryptIRC shows the pieces as ONE message (app.js _contJoinable) — a long link
+// split across lines stays one working link. Older clients show the pieces as before.
+const E2E_CONTINUED = '\u2063';
 // Split plaintext into UTF-8-safe pieces of ≤ maxBytes (prefer a space near the end;
 // keep a CTCP ACTION wrapper on every piece). Each piece is encrypted separately, so
-// every receiver (old clients included) can decrypt each line on its own.
+// every receiver (old clients included) can decrypt each line on its own. Joining the
+// pieces (markers removed) gives back the exact original text: a cut at a space keeps it.
 function _e2eSplit(text, maxBytes) {
   const enc = new TextEncoder();
   if (enc.encode(text).length <= maxBytes) return [text];
   let pre = '', suf = '';
   if (text.startsWith('\x01ACTION ') && text.endsWith('\x01') && text.length > 9) { pre = '\x01ACTION '; suf = '\x01'; text = text.slice(8, -1); maxBytes -= 9; }
+  maxBytes -= enc.encode(E2E_CONTINUED).length;
   const out = []; let cur = '', curB = 0;
   for (const ch of text) {
     const b = enc.encode(ch).length;
     if (curB + b > maxBytes && cur) {
       const cut = cur.lastIndexOf(' ');
-      if (cut > cur.length * 0.6) { out.push(cur.slice(0, cut)); cur = cur.slice(cut + 1); }
+      if (cut > cur.length * 0.6) { out.push(cur.slice(0, cut + 1)); cur = cur.slice(cut + 1); }
       else { out.push(cur); cur = ''; }
       curB = enc.encode(cur).length;
     }
     cur += ch; curB += b;
   }
   if (cur) out.push(cur);
-  return out.map(p => pre + p + suf);
+  return out.map((p, i) => pre + p + (i < out.length - 1 ? E2E_CONTINUED : '') + suf);
 }
 // Encrypt every piece now (in order); return the FIRST wire line to the caller (which
 // sends it), and send the rest right after the caller's own send — on the connection

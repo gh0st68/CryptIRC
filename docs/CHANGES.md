@@ -1,5 +1,9 @@
 # CryptIRC changelog
 
+## v0.5.36 (December 2026)
+
+- A long link (or any long message) sent in an encrypted chat — Signal private messages and encrypted channels — now shows as one message with one working link. Long encrypted messages still travel as several IRC lines, each encrypted on its own; every line but the last now carries an invisible “continues” marker, and CryptIRC shows the lines as one message, live and in history. Splits at a space keep the space, so the joined text is exactly what was sent. CryptIRC versions before this one show the lines separately, as before.
+
 ## v0.5.35 (December 2026)
 
 - Reacting to an older message (one with no stored IRC message ID) now shows a normal reaction chip for everyone on CryptIRC, you included, instead of a “* gh0st liked …” line. CryptIRC finds the message by its sender and text (every CryptIRC client derives the same reference, shaped like an IRC message ID so servers relay it). People on other IRC clients still read the line. Removing it takes the chip away everywhere and sends no words.

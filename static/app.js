@@ -5746,7 +5746,9 @@ function renderChat(position){
         area.appendChild(buildRow(msg,undefined,_tweetConv));
       }
     } else {
-      area.appendChild(buildRow(msg,undefined,_tweetConv));
+      const [row,last]=_contRow(buf,i,undefined,_tweetConv);
+      area.appendChild(row);
+      i=last;
     }
     i++;
   }
@@ -5915,6 +5917,17 @@ function appendMsgRow(msg,connId,target){
       area.replaceChild(condensed,lastChild);
       scrollBottom();return;
     }
+  }
+  // The next piece of a long encrypted message: rebuild the last row as the whole message.
+  const _lastRow=area.lastElementChild;
+  const _prevParts=_lastRow?.classList?.contains('msg-row')?(_lastRow._contParts||(_lastRow._msgRef?[_lastRow._msgRef]:null)):null;
+  if(_prevParts&&_contJoinable(_prevParts[_prevParts.length-1],msg)){
+    const parts=[..._prevParts,msg];
+    const joined=buildRow(_contMerge(parts),undefined,(typeof connId==='string'&&typeof target==='string')?tweetConversation(connId,target):undefined);
+    joined._contParts=parts;
+    joined.classList.add('no-anim');
+    area.replaceChild(joined,_lastRow);
+    scrollBottom();return;
   }
   // X previews: evidence from the buffer this line was appended to (callers pass it;
   // without it the row has no evidence and X previews stay click-to-load).
@@ -6208,6 +6221,35 @@ function buildCondensedRow(group){
 }
 // r7 (codex-p3 app.js:5215): `conv` = the conversation the row is shown for when that is
 // NOT the active one (the split pane) — its Reply quote belongs there.
+// Long encrypted messages travel as several lines, each encrypted on its own; every piece
+// but the last ends with an invisible marker (e2e.js E2E_CONTINUED). Consecutive pieces
+// from one sender are SHOWN as one message (one row, one working link) — the buffer and
+// logs keep the pieces, so history, reactions and dedup stay per line. Reactions attach to
+// the first piece. Older senders send no marker: their pieces stay separate rows.
+const _CONT_MARK='\u2063';
+const _contReady=m=>(m._dmHistoryState===undefined||m._dmHistoryState==='ready')&&
+  (m._pskHistoryState===undefined||m._pskHistoryState==='ready');
+function _contJoinable(a,b){
+  if(!a||!b||a.encrypted!==true||b.encrypted!==true||!['privmsg','action'].includes(a.kind)||b.kind!==a.kind) return false;
+  if(typeof a.text!=='string'||!a.text.endsWith(_CONT_MARK)||typeof b.text!=='string') return false;
+  if(String(a.from||'').toLowerCase()!==String(b.from||'').toLowerCase()||!_contReady(a)||!_contReady(b)) return false;
+  const gap=(b.ts||0)-(a.ts||0);
+  return gap>=0&&gap<=120;
+}
+function _contMerge(parts){
+  const text=parts.map(p=>p.text.endsWith(_CONT_MARK)?p.text.slice(0,-1):p.text).join('');
+  return {...parts[0],text,_contParts:parts};
+}
+// A row for buf[i] and the pieces that continue it; returns [row, index of the last piece used].
+function _contRow(buf,i,conv,tweetConv){
+  const parts=[buf[i]];
+  while(i+1<buf.length&&_contJoinable(parts[parts.length-1],buf[i+1])) parts.push(buf[++i]);
+  if(parts.length===1) return [buildRow(buf[i],conv,tweetConv),i];
+  const row=buildRow(_contMerge(parts),conv,tweetConv);
+  row._contParts=parts;
+  return [row,i];
+}
+
 function buildRow(msg,conv,tweetConv){
   const row=document.createElement('div'); row.className=`msg-row row-${msg.kind}`; row.dataset.ts=msg.ts; row.dataset.from=msg.from||''; row.dataset.msgId=msg.id||0; row._jumpText=msg.text||''; row.dataset.fp=_msgFp(msg);
   if(msg.self) row.dataset.self='1';

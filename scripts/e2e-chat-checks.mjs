@@ -1224,6 +1224,23 @@ export async function checkE2eChat({
       _e2ePrefersSignal(${receiverKey})&&e2eTargetState(${q(owner)},{conn_id:${q(networkB)}}).mode==='dm'&&
       !!E2E.channelKeys[_e2ePskSlot(_e2eCanon(${q(owner)},${q(networkB)}),${q(networkB)})]`),'reopened method and saved key'));
   }
+  // A long link pasted into a Signal DM is split into several encrypted IRC lines; the
+  // recipient must see ONE message with ONE complete, working link (not broken lines).
+  const longLink='https://example.com/'+Array.from({length:30},(_,i)=>'seg'+i+'-x_y').join('/')+'?ref='+stamp;
+  const linkNote='have a look '+longLink+' thanks';
+  const oneLinkRow=(dev,connection,target)=>dev.evaluate(`(()=>{
+    setActive(${q(connection)},${q(target)});
+    const rows=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes('have a look')&&r.textContent.includes(${q(stamp)}));
+    const link=${q(longLink)};
+    return rows.length===1&&rows[0].textContent.includes(' thanks')&&
+      [...rows[0].querySelectorAll('a')].some(a=>a.getAttribute('href')===link||a.textContent===link);
+  })()`);
+  await compose(browser,networkA,other,linkNote);
+  check('a long link in a Signal DM travels as several encrypted IRC lines',await waitFor(()=>peer.evaluate(`
+    getBuf(${q(networkB)},${q(owner)}).filter(m=>m.encrypted&&m.from===${q(owner)}&&m.text.endsWith('\\u2063')).length>=1`),
+    'continued pieces reach the peer',120000));
+  check('the recipient sees a long Signal-DM link as one message with one working link',
+    await waitFor(()=>oneLinkRow(peer,networkB,owner),'one joined row with the full link',120000));
   const dmAction='ratchet action '+stamp;
   await compose(peer,networkB,owner,'/me '+dmAction);
   await waitFor(()=>row(browser,networkA,other,dmAction,'action'),'initiator decrypted a ratchet action');
@@ -1233,6 +1250,8 @@ export async function checkE2eChat({
     const visible=document.getElementById('chat-area').textContent;
     return visible.includes(${q(dm)})&&visible.includes(${q(reply)});
   })()`),'visible decrypted DM history after reopen'));
+  check('reopened Signal history shows the long link as one message with one working link',
+    await waitFor(()=>oneLinkRow(browser,networkA,other),'sender history joins the pieces',120000));
   check('reopened Signal history preserves an encrypted action',await waitFor(
     ()=>row(browser,networkA,other,dmAction,'action'),'decrypted action after reopen'));
   check('reopened Signal history uses no unlock popup or visible protocol frames',await browser.evaluate(`
@@ -1820,6 +1839,36 @@ export async function checkE2eChat({
   await waitForChannelMessage(notice,beforeNotice,'recipient decrypted notice');
   check('channel actions and notices stay encrypted on IRC',
     !otherWs.events.some(ev => ev.text?.includes(action) || ev.text?.includes(notice)));
+  // A long link (and a long /me) in an encrypted channel: several encrypted lines on IRC,
+  // one message with one working link for the other members.
+  const chanLink='https://example.org/'+Array.from({length:28},(_,i)=>'part'+i+'~q.r').join('/')+'#'+stamp;
+  const chanLinkText='channel link '+chanLink+' end';
+  const chanLongAction='waves for a long time '+Array.from({length:30},(_,i)=>'wave'+i).join(' ')+' '+stamp;
+  const joinedRow=(dev,connection,needle,wantLink,kind)=>dev.evaluate(`(()=>{
+    setActive(${q(connection)},${q(channel)});
+    const rows=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(${q(needle)}));
+    if(rows.length!==1||(${q(kind||'')}&&!rows[0].classList.contains('row-'+${q(kind||'')}))) return false;
+    const link=${q(wantLink||'')};
+    return !link||[...rows[0].querySelectorAll('a')].some(a=>a.getAttribute('href')===link||a.textContent===link);
+  })()`);
+  const beforeLink=otherWs.events.length;
+  await compose(browser, networkA, channel, chanLinkText);
+  // One send at a time: the composer keeps a draft typed while the previous send runs.
+  await waitFor(()=>browser.evaluate("!_sendLock&&document.getElementById('msg-input').value===''"),'the long link has been sent',30000);
+  await compose(browser, networkA, channel, '/me '+chanLongAction);
+  check('the long channel link and action travel as several encrypted lines',await waitFor(()=>peer.evaluate(`
+    getBuf(${q(networkB)},${q(channel)}).filter(m=>m.encrypted&&m.text.endsWith('\\u2063')).length>=2`),'continued channel pieces',120000));
+  check('channel members see a long encrypted link as one message with one working link',
+    await waitFor(()=>joinedRow(peer,networkB,'channel link https://example.org/part0',chanLink),'joined channel link row',120000));
+  const actionStart=Date.now();
+  const actionJoined=await waitFor(()=>peer.evaluate(`[...document.querySelectorAll('#chat-area .msg-row.row-action')].some(r=>r.textContent.includes(${q('waves for a long time')})&&r.textContent.includes(${q('wave29 '+stamp)}))`),
+    'joined channel action row',120000).catch(()=>false);
+  console.log('LONG-ACTION-WAIT '+JSON.stringify({joined:actionJoined,seconds:Math.round((Date.now()-actionStart)/1000),observer:otherWs.events.slice(beforeLink).filter(ev=>ev.target===channel&&/sd8~/.test(ev.text||'')).map(ev=>ev.ts)}));
+  check('channel members see a long encrypted action as one action',
+    actionJoined&&
+    await peer.evaluate(`[...document.querySelectorAll('#chat-area .msg-row.row-action')].some(r=>r.textContent.includes(${q('wave29 '+stamp)}))`));
+  check('the long channel link never reaches IRC in the clear',
+    !otherWs.events.slice(beforeLink).some(ev => ev.text?.includes('example.org') || ev.text?.includes('wave29')));
   check('encrypted composer keeps files and paste contents off the host', await browser.evaluate(`
     (async()=>{
       const originalFetch=window.fetch, composer=document.getElementById('msg-input');
@@ -4963,12 +5012,14 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     }
     if(process.env.CRYPTIRC_TEST_SIGNAL_AUDIT==='long-draft'){
       const size=await browser.evaluate(`_e2eMaxPlain('dm',_e2eWireBudget(${nick},${cid}))`);
-      const pieces=Array.from({length:33},(_,i)=>('piece'+i+'-'+stamp).padEnd(size,'a'));
+      // The splitter's own pieces (each but the last carries the continuation marker).
+      const draft=Array.from({length:33},(_,i)=>('piece'+i+'-'+stamp).padEnd(size,'a')).join('');
+      const pieces=await browser.evaluate(`_e2eSplit(${q(draft)},${size})`);
       await browser.evaluate(`(()=>{setRateLimit(2200); const send=wsend;window.auditDraftSent=[];
         wsend=(message,...rest)=>{if(message?.type==='send' && message.raw?.includes(' :[e2edm2]')) window.auditDraftSent.push(Date.now());
           return send(message,...rest);};})()`);
       const wireAt=remoteWs.events.length,frameAt=browser.frames.length,ownerAt=ownerWs.events.length;
-      await compose(browser,networkA,remote,pieces.join(''));
+      await compose(browser,networkA,remote,draft);
       await waitFor(()=>row(peer,remoteNetwork,owner,pieces[0]),'first piece reaches its recipient',45000);
       const first=Date.now();
       const list=(dev,connection,target)=>dev.evaluate(`getBuf(${q(connection)},${q(target)}).filter(
@@ -4995,7 +5046,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
           elapsed:Math.round((window.auditDraftSent.at(-1)-window.auditDraftSent[0])/1000),rate:getRateLimit(),
           policy:E2E.lastBlockReason,notices:getBuf(${cid},${nick}).filter(m=>m.kind==='error').slice(-2).map(m=>m.text.slice(0,130))})`)}));
       }
-      check('a 33-piece Signal draft stays readable on the passive phone and remote peer at a slow IRC line rate',
+      check(`a ${pieces.length}-piece Signal draft stays readable on the passive phone and remote peer at a slow IRC line rate`,
         Date.now()-first>60000 && remoteWs.events.slice(wireAt).filter(e=>e.type==='irc_message'&&e.from===owner&&
           e.text?.startsWith('[e2edm2]')).length===pieces.length);
       console.log('LONG-DRAFT '+JSON.stringify({pieces:pieces.length,relaySeconds:Math.round((Date.now()-first)/1000),
