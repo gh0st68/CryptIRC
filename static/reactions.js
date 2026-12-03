@@ -17,6 +17,31 @@ const reactionAllows = (id, emoji) => emoji !== '👎' || reactionConnection(id)
 const reactionFold = (id, target) => _chanKeyFold(id)(target);
 const reactionKey = (id, target, reference, encrypted) => JSON.stringify([id, reactionFold(id,target), reference, encrypted]);
 const reactionAnchorKey = (id, msgId) => `${id}/${msgId}`;
+// Older messages have no IRC msgid to react to. Every CryptIRC client derives the same
+// reference from the sender and text instead: "CRt" + 19 base62 characters, the shape of a
+// msgid so the IRC server relays it in +reply (src/reactions.rs is_text_reference).
+const TEXT_REACTION_PREFIX = 'CRt';
+const isTextReactionRef = value => typeof value === 'string' && /^CRt[A-Za-z0-9]{19}$/.test(value);
+function textReactionRef(connId,message) {
+  if (!message || message.encrypted === true || !['privmsg','action'].includes(message.kind) ||
+      typeof message.text !== 'string' || !message.text.trim() || !message.from) return null;
+  const input = `${reactionFold(connId,message.from)}\n${message.kind}\n${message.text}`;
+  // cyrb128: a fast, fixed 128-bit string hash (identical on every client; not a secret).
+  let h1=1779033703,h2=3144134277,h3=1013904242,h4=2773480762;
+  for (let i=0,k; i<input.length; i++) {
+    k=input.charCodeAt(i);
+    h1=h2^Math.imul(h1^k,597399067); h2=h3^Math.imul(h2^k,2869860233);
+    h3=h4^Math.imul(h3^k,951274213); h4=h1^Math.imul(h4^k,2716044179);
+  }
+  h1=Math.imul(h3^(h1>>>18),597399067); h2=Math.imul(h4^(h2>>>22),2869860233);
+  h3=Math.imul(h1^(h3>>>17),951274213); h4=Math.imul(h2^(h4>>>19),2716044179);
+  h1^=(h2^h3^h4); h2^=h1; h3^=h1; h4^=h1;
+  let n=(BigInt(h1>>>0)<<96n)|(BigInt(h2>>>0)<<64n)|(BigInt(h3>>>0)<<32n)|BigInt(h4>>>0);
+  const digits='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  let out='';
+  for (let i=0; i<19; i++) { out+=digits[Number(n%62n)]; n/=62n; }
+  return TEXT_REACTION_PREFIX+out;
+}
 const encryptedReactionReference = value => typeof value === 'string' && /^[a-f0-9]{32}$/.test(value);
 const REACTION_HISTORY_LIMIT = 512;
 const REACTION_RECEIPT_LIMIT = 64;
@@ -424,9 +449,29 @@ function updateReactionActors(entries,emoji,actor,sender,remove) {
   if (!names.size) entries.delete(emoji);
 }
 
+// A reaction by text reference (see textReactionRef): attach it to the newest message here
+// with that sender and text. When this client knows that message's real msgid, use it.
+function resolveTextReaction(ev,target) {
+  const group = reactionAnchorTargets.get(JSON.stringify([ev.conn_id,reactionFold(ev.conn_id,target)]));
+  if (group?.ids.has(ev.reference)) return ev;
+  const message = [...getBuf(ev.conn_id,target)].reverse().find(m =>
+    m.id && textReactionRef(ev.conn_id,m) === ev.reference);
+  if (!message) return null;
+  const known = reactionAnchors.get(reactionAnchorKey(ev.conn_id,message.id))?.reference ||
+    storedReaction(ev.conn_id,target,message.id,false)?.reference;
+  if (known && known !== ev.reference) return {...ev,reference:known};
+  if (!known) rememberReactionAnchor({conn_id:ev.conn_id,target,msg_id:message.id,reference:ev.reference});
+  return ev;
+}
+
 async function receiveChatReaction(ev) {
   if (reactionMode(ev.conn_id,ev.target) !== 'none') return;
   const target = _dmTarget(ev.target);
+  if (isTextReactionRef(ev.reference)) {
+    await loadReactionHistory(false)?.ready;
+    ev = resolveTextReaction(ev,target);
+    if (!ev) return;
+  }
   const account = currentUser, socket = ws;
   await loadReactionHistory(false)?.ready;
   if (currentUser !== account || ws !== socket || reactionMode(ev.conn_id,ev.target) !== 'none') return;
@@ -608,7 +653,6 @@ async function sendChatReaction(connId, target, reference, emoji, remove, encryp
 }
 
 async function receiveReactionResult({request_id,error}) {
-  if (textReactionRequests.delete(request_id)) { if (error) showToast(error); return; }
   if (!error || !reactionReceiptId(reactionReceiptKey(request_id))) return;
   const pending = pendingChatReactions.get(request_id);
   if (pending) {
@@ -742,8 +786,10 @@ function messageReactionFor(row) {
   if (anchor && reactionFold(connId,anchor.target) !== reactionFold(connId,target)) return null;
   // Sealed reactions address the authenticated ciphertext directly. A restored
   // message can have that reference even after its IRC anchor has left memory.
-  if (!anchor && !saved && !(encrypted && message.reactionRef)) return null;
-  const reference = encrypted ? message.reactionRef || saved?.reference : anchor?.reference || saved?.reference;
+  // No msgid known: a plaintext message is still reacted to by its text reference.
+  const textRef = !encrypted && !anchor && !saved && message.id ? textReactionRef(connId,message) : null;
+  if (!anchor && !saved && !textRef && !(encrypted && message.reactionRef)) return null;
+  const reference = encrypted ? message.reactionRef || saved?.reference : anchor?.reference || saved?.reference || textRef;
   if (!reference) return null;
   const state = chatReactions.get(reactionKey(connId,target,reference,encrypted));
   let counts = state?.entries || (saved?.reference === reference ? reactionEntryMap(saved.entries) : undefined);
@@ -759,51 +805,13 @@ function reactToMessage(row,emoji) {
   if (!reaction) return;
   const {connId,target,reference,encrypted,counts} = reaction;
   const message = row._chatReaction.message;
+  // So our own echo (and the saved history) finds this message by its text reference.
+  if (!encrypted && isTextReactionRef(reference) && !reactionAnchors.has(reactionAnchorKey(connId,message.id)))
+    rememberReactionAnchor({conn_id:connId,target,msg_id:message.id,reference});
   void sendChatReaction(connId,target,reference,emoji,counts?.get(emoji)?.has('')===true,encrypted,message.id,
     encrypted ? '' : String(message.text || ''));
 }
 
-// A plaintext message with no known IRC msgid (it arrived before message IDs were kept, or
-// on a reload of such history) cannot carry a reaction, but it can still be answered in words:
-// everyone then reads "* nick liked "…"". Never for encrypted chats or the status window.
-function textReactionFor(row) {
-  const {message,connId,target} = row._chatReaction || {};
-  if (!message || target==='status' || message.encrypted === true || !reactionEnabled(connId)) return null;
-  if (!['privmsg','action'].includes(message.kind) || !String(message.text || '').trim()) return null;
-  if (typeof e2eTargetState === 'function') {
-    const state = e2eTargetState(target,{conn_id:connId});
-    if (state.mode !== 'none' && !(state.mode === 'blocked' && (state.waitable || ['checking','loading'].includes(state.readiness)))) return null;
-  }
-  return {connId,target,text:String(message.text)};
-}
-
-const textReactionRequests = new Set();
-async function sendTextReaction(row, emoji) {
-  const info = textReactionFor(row);
-  if (!info || !CHAT_REACTIONS.has(emoji) || !reactionAllows(info.connId,emoji)) return;
-  if (!_wsReady()) { showToast('Connect to IRC to react.'); return; }
-  const waitKey = JSON.stringify(['text',info.connId,reactionFold(info.connId,info.target),row._chatReaction.message.id||info.text,emoji]);
-  if (reactionModeWaits.has(waitKey)) return;
-  reactionModeWaits.add(waitKey);
-  try {
-    const account = currentUser, socket = ws;
-    for (let waited = 0; waited < 8000; waited += 200) {
-      const state = typeof e2eTargetState === 'function' ? e2eTargetState(info.target,{conn_id:info.connId}) : null;
-      if (!state || state.mode !== 'blocked' || !(state.waitable || ['checking','loading'].includes(state.readiness))) break;
-      await new Promise(resolve => setTimeout(resolve,200));
-      if (account !== currentUser || socket !== ws || !_wsReady()) return;
-    }
-    if (reactionMode(info.connId,info.target) !== 'none') { showToast('React to messages in the current encryption mode.'); return; }
-    const request_id = crypto.randomUUID();
-    textReactionRequests.add(request_id);
-    setTimeout(()=>textReactionRequests.delete(request_id),60000);
-    if (!wsend({type:'react',conn_id:info.connId,target:_e2eRealTarget(info.target),request_id,
-                reaction:{kind:'text',emoji,text:info.text.slice(0,500)}})) {
-      textReactionRequests.delete(request_id);
-      showToast('Connect to IRC to react.');
-    }
-  } finally { reactionModeWaits.delete(waitKey); }
-}
 
 function toggleChatMessageActions(row,keyboard) {
   const wasOpen = openMessageActions?.row === row;
@@ -825,32 +833,20 @@ function toggleChatMessageActions(row,keyboard) {
   };
   menu.append(reply);
   syncMessageReactionChoices(row,menu,messageReactionFor(row));
+  // Reading the newest messages: stay there. The menu would otherwise push them down, under
+  // the input bar or the install banner, where they cannot be seen or tapped.
+  const chat = row.closest('#chat-area, #split-chat-area');
+  const pinned = !!chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
   openMessageActions = {row,menu};
   body.append(menu);
   if (keyboard) reply.focus({preventScroll:true});
-  menu.scrollIntoView({block:'nearest',inline:'nearest'});
+  if (pinned) chat.scrollTop = chat.scrollHeight;
+  else menu.scrollIntoView({block:'nearest',inline:'nearest'});
 }
 
 function syncMessageReactionChoices(row,menu,reaction) {
-  const textOnly = !reaction && textReactionFor(row);
   for (const [emoji,label] of CHAT_MESSAGE_REACTIONS) {
     const existing = [...menu.querySelectorAll('.reaction-choice')].find(button=>button.dataset.emoji===emoji);
-    if (textOnly && reactionAllows(textOnly.connId,emoji)) {
-      if (existing && existing.dataset.textOnly === '1') continue;
-      existing?.remove();
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'reaction-choice';
-      button.dataset.emoji = emoji;
-      button.dataset.textOnly = '1';
-      button.textContent = `${emoji} ${label}`;
-      button.setAttribute('aria-label',label);
-      button.title = 'Older message: this reaction is sent as a line everyone can read, like “* you liked …”.';
-      button.onclick = event => { closeChatMessageActions(event.detail===0); void sendTextReaction(row,emoji); };
-      menu.append(button);
-      continue;
-    }
-    if (existing?.dataset.textOnly === '1') existing.remove();
     if (!reaction || !reactionAllows(reaction.connId,emoji)) { existing?.remove(); continue; }
     const pressed = String(reaction.counts?.get(emoji)?.has('')===true);
     if (existing) { existing.setAttribute('aria-pressed',pressed); continue; }

@@ -440,6 +440,25 @@ await clickRow('tap row 3',false);
 ok('clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
 await clickRow('tap row 2',false);
 ok('clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
+// Opening a menu while reading the newest messages keeps the chat at the bottom (the menu
+// must not push the newest messages under the input bar or the install banner).
+await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.dataset.testStyle=c.getAttribute('style')||'';c.style.flex='none';c.style.height='150px';c.scrollTop=c.scrollHeight;})();1`);
+await sleep(200);
+const pinnedMenu=await ev(`(()=>{const c=document.getElementById('chat-area');const r=[...c.querySelectorAll('.msg-row')].find(r=>r.textContent.includes('tap row 3'));
+ toggleChatMessageActions(r,false);const gap=c.scrollHeight-c.scrollTop-c.clientHeight;const m=document.querySelector('.message-actions')?.getBoundingClientRect();
+ const cr=c.getBoundingClientRect();return {gap,visible:!!m&&m.bottom<=cr.bottom+1&&m.top>=cr.top-1};})()`);
+console.log('pinned menu', JSON.stringify(pinnedMenu));
+ok('opening a menu at the bottom keeps the newest messages and the menu in view',pinnedMenu.gap<2&&pinnedMenu.visible);
+await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.setAttribute('style',c.dataset.testStyle);delete c.dataset.testStyle;})();1`);
+// Text references (older messages without an IRC msgid): every CryptIRC client must derive
+// exactly the same value, so the hash is pinned here.
+const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'll have some bs like 1 x sata",id:1};
+ const a=textReactionRef('preview',m),b=textReactionRef('preview',{...m,from:'lechero'}),c=textReactionRef('preview',{...m,text:m.text+'!'}),
+ d=textReactionRef('preview',{...m,kind:'action'}),e=textReactionRef('preview',{...m,encrypted:true});
+ return {a,same:a===b,diff:a!==c&&a!==d,enc:e===null,shape:/^CRt[A-Za-z0-9]{19}$/.test(a)};})()`);
+console.log('text reference vector', textRef.a);
+ok('a text reference is msgid-shaped, nick-case-insensitive, text- and kind-specific, never for encrypted',textRef.shape&&textRef.same&&textRef.diff&&textRef.enc);
+ok('the text reference hash is stable across versions',textRef.a==='CRt6gCr22ISY6DRmgRDdgG');
 // Two quick taps on DIFFERENT messages count as a double-click (detail 2) in browsers: the
 // second message must still open; a real double-click on one message leaves its menu alone.
 const quickClick=async(text,count)=>{await ev(`(()=>{getSelection().removeAllRanges();const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes(${JSON.stringify(text)}));

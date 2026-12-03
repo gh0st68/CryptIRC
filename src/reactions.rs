@@ -62,6 +62,14 @@ pub(crate) fn valid_request_id(value: &str) -> bool {
     value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
 }
 
+/// A reference CryptIRC derives from a message's sender and text when the message has no IRC
+/// msgid (older history): `CRt` + 19 base62 characters, shaped like a msgid so IRC servers relay
+/// it in `+reply`. Every CryptIRC client computes it the same way (static/reactions.js
+/// `textReactionRef`) and finds the message by it, so the reaction shows as a chip there too.
+pub(crate) fn is_text_reference(value: &str) -> bool {
+    value.len() == 22 && value.starts_with("CRt") && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 fn valid_reference(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 80
@@ -333,7 +341,7 @@ pub(crate) async fn receive(
         (Some(emoji), None, Some(reference), None) | (None, Some(emoji), Some(reference), None)
             if EMOJI.contains(&emoji.as_str()) && valid_reference(reference) =>
         {
-            display &= plain_emoji(&c, emoji) && has_plain_anchor(&c, &target, reference);
+            display &= plain_emoji(&c, emoji) && (has_plain_anchor(&c, &target, reference) || is_text_reference(reference));
             (ServerEvent::IrcReaction {
                 conn_id: c.conn_id.clone(),
                 target: target.clone(),
@@ -630,6 +638,15 @@ mod receipt_tests {
     }
 
     #[test]
+    fn text_references_are_msgid_shaped_and_distinct() {
+        assert!(is_text_reference("CRt0123456789ABCDEFabc"));
+        assert!(!is_text_reference("CRt0123456789ABCDEFab"), "21 characters");
+        assert!(!is_text_reference("CRt0123456789ABCDEFab."), "msgid characters only");
+        assert!(!is_text_reference("LBIzUHw8gHMK47dvK2N9ou"), "an ordinary msgid");
+        assert!(valid_reference("CRt0123456789ABCDEFabc"));
+    }
+
+    #[test]
     fn fallback_line_is_hidden_only_right_after_its_reaction() {
         let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
         let line = "\x01ACTION hearted \"pizza\"\x01";
@@ -829,7 +846,7 @@ pub(crate) async fn send(
             remove,
             text,
         } if !protected && plain_emoji(&c, &emoji) => {
-            if !has_plain_anchor(&c, target, &reference) {
+            if !has_plain_anchor(&c, target, &reference) && !is_text_reference(&reference) {
                 if !stored.values().any(|(stored_ref, encrypted)| !*encrypted && *stored_ref == reference) {
                     return Err(REFUSED);
                 }

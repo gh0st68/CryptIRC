@@ -1,5 +1,11 @@
 # CryptIRC changelog
 
+## v0.5.35 (December 2026)
+
+- Reacting to an older message (one with no stored IRC message ID) now shows a normal reaction chip for everyone on CryptIRC, you included, instead of a “* gh0st liked …” line. CryptIRC finds the message by its sender and text (every CryptIRC client derives the same reference, shaped like an IRC message ID so servers relay it). People on other IRC clients still read the line. Removing it takes the chip away everywhere and sends no words.
+- Chips on older messages survive reloads, like any other reaction.
+- Opening a message's menu while reading the newest messages keeps the chat at the bottom, so the menu no longer pushes the newest messages under the input bar or the “Install CryptIRC” banner (where a tap could not reach them).
+
 ## v0.5.34 (December 2026)
 
 - People without CryptIRC now see your reactions in words: adding a Like, Heart, Dislike or Haha also sends a /me line such as “* gh0st hearted "blah"” (never for encrypted chats, never for removals). CryptIRC users see the reaction itself; their CryptIRC hides the duplicate line by pairing it with the reaction it follows, which also works on servers that strip reaction tags from messages.
