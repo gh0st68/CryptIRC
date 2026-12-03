@@ -813,6 +813,42 @@ function reactToMessage(row,emoji) {
 }
 
 
+// A message's text as people read it: IRC formatting codes (bold, colours, …) and the
+// invisible continuation marker of split encrypted lines removed.
+function plainMessageText(text) {
+  return String(text ?? '')
+    .replace(/\x03(?:\d{1,2}(?:,\d{1,2})?)?/g,'')
+    .replace(/\x04(?:[0-9a-fA-F]{6}(?:,[0-9a-fA-F]{6})?)?/g,'')
+    .replace(/[\x02\x0f\x11\x16\x1d\x1e\x1f⁣]/g,'');
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard?.writeText && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch (_) { /* fall back below */ }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly','');
+  area.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;';
+  document.body.appendChild(area);
+  const focused = document.activeElement;
+  area.focus({preventScroll:true});
+  area.select();
+  area.setSelectionRange(0,area.value.length);
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+  area.remove();
+  focused?.focus?.({preventScroll:true});
+  return copied;
+}
+
+async function copyChatMessage(row) {
+  const message = row?._chatReaction?.message;
+  if (!message) return;
+  const copied = await copyTextToClipboard(plainMessageText(message.text));
+  showToast(copied ? 'Message copied' : 'Could not copy — select the text and copy it instead');
+}
+
 function toggleChatMessageActions(row,keyboard) {
   const wasOpen = openMessageActions?.row === row;
   closeChatMessageActions(wasOpen && keyboard);
@@ -833,6 +869,16 @@ function toggleChatMessageActions(row,keyboard) {
   };
   menu.append(reply);
   syncMessageReactionChoices(row,menu,messageReactionFor(row));
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'message-copy';
+  copy.textContent = '📋 Copy';
+  copy.setAttribute('aria-label','Copy message');
+  copy.onclick = event => {
+    closeChatMessageActions(event.detail===0);
+    void copyChatMessage(row);
+  };
+  menu.append(copy);
   // Reading the newest messages: stay there. The menu would otherwise push them down, under
   // the input bar or the install banner, where they cannot be seen or tapped.
   const chat = row.closest('#chat-area, #split-chat-area');
@@ -861,7 +907,7 @@ function syncMessageReactionChoices(row,menu,reaction) {
       closeChatMessageActions(event.detail===0);
       reactToMessage(row,emoji);
     };
-    menu.append(button);
+    menu.insertBefore(button,menu.querySelector('.message-copy'));
   }
 }
 

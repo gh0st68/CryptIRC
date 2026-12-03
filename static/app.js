@@ -20994,6 +20994,92 @@ function closeNickPanelMobile(){
   const np=document.getElementById('nick-panel');
   if(np&&np.classList.contains('open')){np.classList.remove('open');document.getElementById('sidebar-backdrop').classList.remove('show');}
 }
+// Print the open conversation: load its older history first (page by page, up to what
+// the app keeps per conversation), then print a plain transcript. The transcript is a
+// print-only element of this page (no popup window, which phones block after a wait),
+// built with text nodes only — message text never becomes markup.
+const PRINT_MAX_PAGES=20, PRINT_BUFFER_CAP=2000;
+let _printing=false;
+async function printConversation(connId,target){
+  if(_printing||!active||active.conn_id!==connId||active.target!==target) return;
+  _printing=true;
+  try{
+    const key=connId+'/'+target;
+    const settle=async()=>{const t0=Date.now();
+      while((_pendingLogs.has(key)||_processingLogs.has(key))&&Date.now()-t0<30000) await new Promise(r=>setTimeout(r,150));};
+    showToast('Loading the whole conversation to print…');
+    await settle();
+    for(let page=0;page<PRINT_MAX_PAGES;page++){
+      if(!isActive(connId,target)) return;
+      const before=getBuf(connId,target).length;
+      if(before===0||before>=PRINT_BUFFER_CAP) break;
+      const oldest=getBuf(connId,target)[0];
+      loadOlderMessages();
+      await settle();
+      const now=getBuf(connId,target);
+      if(now.length<=before&&now[0]===oldest) break;   // nothing older on the server
+    }
+    if(!isActive(connId,target)) return;
+    _printTranscript(connId,target,getBuf(connId,target));
+  } finally { _printing=false; }
+}
+function _printTranscript(connId,target,buf){
+  document.getElementById('print-transcript')?.remove();
+  const net=networks.find(n=>n.config.id===connId);
+  const shown=['privmsg','action','notice','topic'];
+  const rows=[];
+  for(let i=0;i<buf.length;i++){
+    const m=buf[i];
+    if(!m||!shown.includes(m.kind)) continue;
+    let msg=m;
+    if(_contJoinable(m,buf[i+1])){const parts=[m];while(i+1<buf.length&&_contJoinable(parts[parts.length-1],buf[i+1]))parts.push(buf[++i]);msg=_contMerge(parts);}
+    rows.push(msg);
+  }
+  const root=document.createElement('div');
+  root.id='print-transcript';
+  const h=document.createElement('h1');
+  h.textContent=`${target==='status'?'Status':target} — ${net?(net.config.label||net.config.server):''}`;
+  const when=d=>new Date(d*1000).toLocaleString();
+  const sub=document.createElement('p');
+  sub.className='print-sub';
+  sub.textContent=`Printed from CryptIRC ${new Date().toLocaleString()} · ${rows.length} message${rows.length===1?'':'s'}`+
+    (rows.length?` · ${when(rows[0].ts)} – ${when(rows[rows.length-1].ts)}`:'');
+  root.append(h,sub);
+  if(rows.some(m=>m.encrypted)){
+    const note=document.createElement('p');
+    note.className='print-sub';
+    note.textContent='This conversation is end-to-end encrypted. The printout contains the decrypted messages.';
+    root.append(note);
+  }
+  let day='';
+  for(const m of rows){
+    const d=new Date(m.ts*1000).toDateString();
+    if(d!==day){day=d;const dd=document.createElement('div');dd.className='print-day';dd.textContent=d;root.append(dd);}
+    const line=document.createElement('div');
+    line.className='print-line';
+    const ts=document.createElement('span');ts.className='print-ts';
+    ts.textContent=new Date(m.ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    const who=document.createElement('span');who.className='print-nick';
+    const text=document.createElement('span');
+    const body=plainMessageText(m.text);
+    if(m.kind==='action'){who.textContent=`* ${m.from}`;}
+    else if(m.kind==='notice'){who.textContent=`-${m.from}-`;}
+    else if(m.kind==='topic'){who.textContent='—';}
+    else who.textContent=`<${m.from}>`;
+    text.textContent=' '+body;
+    line.append(ts,' ',who,text);
+    root.append(line);
+  }
+  document.body.append(root);
+  document.body.classList.add('printing-transcript');
+  // Hidden on screen; removed after printing (Safari on iPhone may not fire afterprint,
+  // and its print sheet does not block, so there also the next tap cleans up).
+  const done=()=>{document.body.classList.remove('printing-transcript');root.remove();
+    window.removeEventListener('afterprint',done);document.removeEventListener('pointerdown',done,true);};
+  window.addEventListener('afterprint',done);
+  setTimeout(()=>{window.print();setTimeout(()=>{if(root.isConnected)document.addEventListener('pointerdown',done,true);},1500);},50);
+}
+
 function showTopicMenu(e){
   if(e) e.stopPropagation();
   const m=document.getElementById('topic-menu');
@@ -21031,6 +21117,7 @@ function showTopicMenu(e){
     _mkItem(muted?'🔔 Unmute':'🔇 Mute',()=>toggleMute(muteKey));
     _mkItem('⚙ Channel Modes',()=>openChanModes(conn_id,target));
     _mkItem('📋 Channel list',()=>openChanList(conn_id));
+    _mkItem('🖨 Print conversation',()=>void printConversation(conn_id,target));
     _mkItem('🗑 Clear History',()=>clearBufHistory(conn_id,target));
     _mkItem('🚪 Leave channel',()=>leaveCurrentChannel(),true);
   } else if(isPM){
@@ -21048,6 +21135,7 @@ function showTopicMenu(e){
     const fav=isFavorite(conn_id,target);
     _mkItem(fav?'★ Unfavorite':'☆ Favorite',()=>toggleFavorite(conn_id,target));
     _mkItem('📋 Channel list',()=>openChanList(conn_id));
+    _mkItem('🖨 Print conversation',()=>void printConversation(conn_id,target));
     _mkItem('🗑 Clear History',()=>clearBufHistory(conn_id,target));
     _mkItem('✕ Close PM',()=>leaveCurrentChannel(),true);
   } else if(target==='status'){

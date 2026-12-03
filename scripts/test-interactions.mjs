@@ -497,6 +497,56 @@ const contCheck=await ev(`(async()=>{
 ok('a long encrypted message arriving in pieces shows as one row with one working link',contCheck.liveOk);
 ok('a full re-render keeps the pieces as one row (reactions attach to the first piece)',contCheck.renderOk);
 ok('plaintext, other senders, late pieces and unmarked lines are never joined',contCheck.sep);
+// Copy button in the message menu, and Print conversation in the ⋮ menu.
+const copyPrint=await ev(`(async()=>{
+ const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Date.now()/1000|0,M='\\u2063';
+ setActive(cid,t);
+ const add=m=>{buf.push(m);appendMsgRow(m,cid,t);return m;};
+ const a=add({id:770001,ts:base,from:'Copier',kind:'privmsg',text:'\\x02bold\\x02 and \\x0304,12red\\x03 text'});
+ const p1=add({id:770002,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'long https://example.com/'+'x'.repeat(40)+M});
+ const p2=add({id:770003,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'y'.repeat(30)+' tail'});
+ const act=add({id:770004,ts:base+2,from:'Copier',kind:'action',text:'waves'});
+ const evil=add({id:770005,ts:base+3,from:'Mallory',kind:'privmsg',text:'<img src=x onerror="window.pwned=1"> hi'});
+ const rowOf=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s)).at(-1);
+ const copied=[]; const orig=navigator.clipboard?.writeText;
+ Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async v=>{copied.push(v);}}});
+ const open=async s=>{closeChatMessageActions();toggleChatMessageActions(rowOf(s),false);await new Promise(r=>setTimeout(r,50));
+   return [...document.querySelectorAll('.message-actions button')].map(b=>b.textContent.trim());};
+ const labels=await open('and red text');
+ const copyLast=labels.at(-1)==='📋 Copy'&&labels.indexOf('📋 Copy')>labels.indexOf('👍 Like');
+ document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
+ await open('long https://example.com/');
+ document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
+ const copyOk=copied[0]==='bold and red text'&&copied[1]==='long https://example.com/'+'x'.repeat(40)+'y'.repeat(30)+' tail';
+ // Print: the ⋮ menu offers it for channels; older history is loaded first; the transcript is text.
+ showTopicMenu(); const chanItem=[...document.querySelectorAll('#topic-menu .topic-menu-item')].some(b=>b.textContent==='🖨 Print conversation'); closeTopicMenu();
+ const older={id:769999,ts:base-86400,from:'Ancient',kind:'privmsg',text:'from yesterday'};
+ const origLoad=loadOlderMessages, origPrint=window.print; let loads=0, printed=null;
+ loadOlderMessages=()=>{loads++; if(loads===1) buf.unshift(older);};
+ window.print=()=>{const el=document.getElementById('print-transcript');printed={text:el?.innerText||el?.textContent,imgs:el?el.querySelectorAll('img').length:-1,
+   cls:document.body.classList.contains('printing-transcript')};};
+ await printConversation(cid,t); await new Promise(r=>setTimeout(r,200));
+ loadOlderMessages=origLoad; window.print=origPrint;
+ const tx=printed?.text||'';
+ const printOk=!!printed&&printed.cls&&loads===2&&tx.includes('from yesterday')&&tx.includes('<Copier> bold and red text')&&
+   tx.includes('long https://example.com/'+'x'.repeat(40)+'y'.repeat(30)+' tail')&&tx.includes('* Copier waves')&&
+   tx.includes('<img src=x onerror="window.pwned=1"> hi')&&printed.imgs===0&&!window.pwned&&tx.includes('decrypted messages');
+ window.dispatchEvent(new Event('afterprint'));
+ const cleaned=!document.getElementById('print-transcript')&&!document.body.classList.contains('printing-transcript');
+ // PMs offer it too
+ setActive(cid,'Copier'); showTopicMenu(); const pmItem=[...document.querySelectorAll('#topic-menu .topic-menu-item')].some(b=>b.textContent==='🖨 Print conversation'); closeTopicMenu();
+ setActive(cid,t);
+ for(const m of [older,a,p1,p2,act,evil]){const i=buf.indexOf(m);if(i>=0)buf.splice(i,1);}
+ if(orig) Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:orig}});
+ closeChatMessageActions(); renderChat();
+ return {labels,copyLast,copyOk,copied,chanItem,pmItem,printOk,loads,cleaned,tx:tx.slice(0,400)};
+})()`);
+if(!copyPrint.copyOk||!copyPrint.printOk) console.log('COPY-PRINT', JSON.stringify(copyPrint));
+ok('the message menu ends with a Copy button after the reactions',copyPrint.copyLast);
+ok('Copy puts the plain message text on the clipboard (formatting removed, long encrypted pieces joined)',copyPrint.copyOk);
+ok('the ⋮ menu offers Print conversation in channels and private chats',copyPrint.chanItem&&copyPrint.pmItem);
+ok('Print loads older history first and prints a text-only transcript (joined pieces, actions, no markup)',copyPrint.printOk);
+ok('the print-only transcript is removed after printing',copyPrint.cleaned);
 // Text references (older messages without an IRC msgid): every CryptIRC client must derive
 // exactly the same value, so the hash is pinned here.
 const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'll have some bs like 1 x sata",id:1};

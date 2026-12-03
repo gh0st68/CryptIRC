@@ -386,9 +386,9 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
   legacySender.send(`PRIVMSG ${legacyNick} :${text}`);
   const anchor=await waitFor(()=>ev(`(()=>{const row=${reactionRow(text)};return row&&messageReactionFor(row)?.reference;})()`),
     'old module still supplies real message anchors');
-  check('the legacy module offers Reply, Like, Heart and Haha',await ev(`(()=>{
+  check('the legacy module offers Reply, Like, Heart, Haha and Copy',await ev(`(()=>{
     const row=${reactionRow(text)};row.querySelector('.msg-body').click();
-    return [...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',')==='Reply,Like,Heart,Haha';
+    return [...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',')==='Reply,Like,Heart,Haha,Copy message';
   })()`));
   const request_id=crypto.randomUUID();
   ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id,
@@ -446,10 +446,10 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await ev(`setActive(${q(networkA)},${q(conversation)})`);
     send(target,parent);
     await waitFor(()=>ev(`(()=>{const row=${reactionRow(parent)};return !!row&&!!messageReactionFor(row);})()`),'reaction anchor for real IRC message');
-    check('tapping the message shows Reply, Like, Dislike, Heart and Haha',await ev(`(()=>{
+    check('tapping the message shows Reply, Like, Dislike, Heart, Haha and Copy',await ev(`(()=>{
       const row=${reactionRow(parent)};row.querySelector('.msg-body').click();
       const names=[...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent);
-      return names.join(',')==='Reply,Like,Dislike,Heart,Haha'&&!row.querySelector('.reaction-picker');
+      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Copy message'&&!row.querySelector('.reaction-picker');
     })()`));
     for(const emoji of target===channel?['❤️','👎']:['👎']){
       const before=otherWs.events.length;
@@ -502,7 +502,7 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await cdp('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
     await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     check('a phone-width touch opens 44px message actions',await waitFor(()=>ev(`
-      [...(${reactionRow(mobileParent)}).querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length===5
+      [...(${reactionRow(mobileParent)}).querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length===6
     `),'mobile message actions'));
   } finally {
     await cdp('Emulation.setTouchEmulationEnabled',{enabled:false});
@@ -599,11 +599,11 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
   await ev(`setActive(${q(unsupportedNetwork)},${q(other)})`);
   otherWs.send({type:'send',conn_id:unsupportedSender,raw:`PRIVMSG ${unsupportedNick} :${noReaction}`});
   await waitFor(()=>ev(`!!(${reactionRow(noReaction)})`),'unsupported network message');
-  check('a message on an unsupported IRCd offers Reply only',await ev(`(()=>{
+  check('a message on an unsupported IRCd offers Reply and Copy only',await ev(`(()=>{
     const row=${reactionRow(noReaction)};
     row.querySelector('.msg-body').click();
     const buttons=row.querySelectorAll('.message-actions button');
-    const replyOnly=buttons.length===1&&buttons[0].textContent==='Reply';
+    const replyOnly=buttons.length===2&&buttons[0].textContent==='Reply'&&buttons[1].getAttribute('aria-label')==='Copy message';
     buttons[0]?.click();
     const targeted=_replyTo?.text===${q(noReaction)}&&_replyTo?.conn_id===${q(unsupportedNetwork)};
     cancelReply();

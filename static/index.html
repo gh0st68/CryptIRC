@@ -1798,6 +1798,19 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 .message-actions button[aria-pressed="true"], .message-reactions button[aria-pressed="true"] { border-color:var(--accent); }
 .msg-row[tabindex]:focus-visible { outline:1px solid var(--accent); outline-offset:-1px; }
 @media (pointer:coarse) { .message-actions button { min-height:44px; min-width:44px; } .message-reactions button { min-height:32px; min-width:32px; } }
+/* Print conversation (app.js printConversation): only the transcript is printed. */
+#print-transcript { display:none; }
+@media print {
+  body.printing-transcript > *:not(#print-transcript) { display:none !important; }
+  body.printing-transcript { background:#fff !important; color:#000 !important; overflow:visible !important; height:auto !important; }
+  body.printing-transcript #print-transcript { display:block !important; font:11pt/1.45 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; color:#000; }
+  #print-transcript h1 { font-size:16pt; margin:0 0 4pt; }
+  #print-transcript .print-sub { font-size:9pt; color:#444; margin:0 0 6pt; }
+  #print-transcript .print-day { font-weight:700; font-size:10pt; margin:10pt 0 4pt; border-bottom:1px solid #999; }
+  #print-transcript .print-line { break-inside:avoid; white-space:pre-wrap; overflow-wrap:anywhere; margin:1pt 0; }
+  #print-transcript .print-ts { color:#555; font-variant-numeric:tabular-nums; }
+  #print-transcript .print-nick { font-weight:700; }
+}
 .chat-effect-layer { position:fixed; z-index:40; pointer-events:none; overflow:hidden; isolation:isolate; }
 .chat-effect-layer i { position:absolute; font:normal 23px/1 sans-serif; }
 .chat-effect-layer .effect-spark { width:5px; height:5px; border-radius:50%; background:currentColor; box-shadow:0 0 6px currentColor; }

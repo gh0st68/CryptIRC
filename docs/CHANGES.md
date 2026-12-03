@@ -1,5 +1,10 @@
 # CryptIRC changelog
 
+## v0.5.37 (December 2026)
+
+- Copy a message: tap or click a message and choose 📋 Copy (next to Reply, Like, Heart…). It copies the message text without IRC formatting codes; a long encrypted message that arrived in pieces is copied whole.
+- Print a conversation: ⋮ (top right) → 🖨 Print conversation, in channels and private chats. CryptIRC first loads the conversation's older history (up to the 2,000 messages it keeps per conversation), then prints a clean transcript with dates, times and nicks. An encrypted conversation prints its decrypted messages, with a note saying so.
+
 ## v0.5.36 (December 2026)
 
 - A long link (or any long message) sent in an encrypted chat — Signal private messages and encrypted channels — now shows as one message with one working link. Long encrypted messages still travel as several IRC lines, each encrypted on its own; every line but the last now carries an invisible “continues” marker, and CryptIRC shows the lines as one message, live and in history. Splits at a space keep the space, so the joined text is exactly what was sent. CryptIRC versions before this one show the lines separately, as before.
