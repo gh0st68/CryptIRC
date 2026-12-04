@@ -190,10 +190,13 @@ pub(crate) async fn receive(state: &AppState, username: &str, conn: &Mutex<IrcCo
         drop(c);
         // Public prekeys can be served with the vault locked. A remote request uses
         // the same target-wide OTPK budget as local requests.
-        let bundle = if busy { None } else {
+        // Encryption for private messages is opt-in: an account that has not turned it
+        // on answers like one without encryption, and is not asked to set it up.
+        let opted_out = !state.e2e_store.dm_policy(username).await.opted_in();
+        let bundle = if busy || opted_out { None } else {
             state.e2e_store.fetch_bundle(username, &format!("@irc:{requester}")).await
         };
-        let needs_setup = bundle.is_none() && state.e2e_store.needs_bundle_setup(username).await;
+        let needs_setup = opted_out || (bundle.is_none() && state.e2e_store.needs_bundle_setup(username).await);
         let reply = if busy && !needs_setup {
             format!("n.{rest}")
         } else if let Some(bundle) = bundle {
@@ -211,7 +214,7 @@ pub(crate) async fn receive(state: &AppState, username: &str, conn: &Mutex<IrcCo
         };
         let mut c = conn.lock().await;
         if supported(&c) && c.registration_epoch == registration && c.casemapping.fold(target) == c.casemapping.fold(&c.nick) {
-            if needs_setup { notify_setup(state, username, &mut c, &from, line.prefix.as_deref()); }
+            if needs_setup && !opted_out { notify_setup(state, username, &mut c, &from, line.prefix.as_deref()); }
             let _ = c.send_raw(&format!("@{TAG}={reply} TAGMSG {from}")).await;
         }
     } else if matches!(kind, "b" | "n") {

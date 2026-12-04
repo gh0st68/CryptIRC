@@ -126,6 +126,64 @@ pub struct FetchedBundle {
 
 // ─── E2E Store ────────────────────────────────────────────────────────────────
 
+/// The account's Signal-encryption choice for private messages (see E2EStore::dm_policy).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DmPolicy {
+    /// None until the account answers the one-time question; only Some(true) turns
+    /// automatic encryption on.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// The one-time question was shown (on any device).
+    #[serde(default)]
+    pub asked: bool,
+    /// Private chats the user encrypted on purpose (/encrypt on), as the browser's chat
+    /// keys ("nick" or "@<network id>:nick", lowercase). They stay encrypted when the
+    /// account has encryption off.
+    #[serde(default)]
+    pub explicit: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct DmPolicyChange {
+    pub enabled: Option<bool>,
+    pub asked: Option<bool>,
+    pub explicit_add: Vec<String>,
+    pub explicit_remove: Vec<String>,
+}
+
+impl DmPolicy {
+    pub const MAX_EXPLICIT: usize = 512;
+
+    pub fn opted_in(&self) -> bool { self.enabled == Some(true) }
+
+    /// Whether the chat with `peer` (a chat key or session slot name) may be encrypted.
+    pub fn allows_peer(&self, peer: &str) -> bool {
+        if self.opted_in() { return true; }
+        let peer = peer.to_lowercase();
+        // A chat key may be scoped to a network ("@<id>:nick") or not ("nick").
+        let bare = peer.strip_prefix('@').and_then(|rest| rest.split_once(':')).map(|(_, nick)| nick);
+        self.explicit.iter().any(|e| e == &peer || bare.is_some_and(|b| e == b)
+            || e.strip_prefix('@').and_then(|rest| rest.split_once(':')).is_some_and(|(_, nick)| nick == peer))
+    }
+
+    fn clean_name(name: &str) -> Option<String> {
+        let name = name.trim().to_lowercase();
+        (!name.is_empty() && name.len() <= 200 && !name.starts_with("__")
+            && !name.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(name)
+    }
+
+    fn sanitized(mut self) -> Self {
+        let mut seen = Vec::new();
+        for name in self.explicit.iter().filter_map(|n| Self::clean_name(n)) {
+            if !seen.contains(&name) { seen.push(name); }
+        }
+        if seen.len() > Self::MAX_EXPLICIT { seen.drain(..seen.len() - Self::MAX_EXPLICIT); }
+        self.explicit = seen;
+        self
+    }
+}
+
+
 pub struct E2EStore {
     data_dir: String,
     /// S2: per-user mutex prevents TOCTOU races on OTPK consumption.
@@ -320,6 +378,46 @@ impl E2EStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn dm_policy_path(&self, username: &str) -> PathBuf {
+        self.user_dir(username).join("dm_policy.json")
+    }
+
+    /// The account's choice about Signal encryption for private messages. It is plain
+    /// account metadata (no key material), readable while the vault and E2E are locked,
+    /// so every device and the server agree on it before anything is sent. A missing or
+    /// unreadable record means "not turned on": encryption is opt-in.
+    pub async fn dm_policy(&self, username: &str) -> DmPolicy {
+        match tokio::fs::read(self.dm_policy_path(username)).await {
+            Ok(bytes) => serde_json::from_slice::<DmPolicy>(&bytes).map(DmPolicy::sanitized).unwrap_or_default(),
+            Err(_) => DmPolicy::default(),
+        }
+    }
+
+    /// Changes the policy under the slot lock that the protected-target checks hold, so
+    /// a send authorized by the old policy finishes before the new one applies.
+    pub async fn update_dm_policy(&self, username: &str, change: DmPolicyChange) -> Result<DmPolicy> {
+        let _guard = self.slot_update_lock(username).await;
+        let mut policy = self.dm_policy(username).await;
+        let before = policy.clone();
+        if let Some(enabled) = change.enabled { policy.enabled = Some(enabled); }
+        if let Some(asked) = change.asked { policy.asked = policy.asked || asked; }
+        for name in change.explicit_remove.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            policy.explicit.retain(|e| e != &name);
+        }
+        for name in change.explicit_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            if !policy.explicit.contains(&name) {
+                if policy.explicit.len() >= DmPolicy::MAX_EXPLICIT { policy.explicit.remove(0); }
+                policy.explicit.push(name);
+            }
+        }
+        if policy != before || tokio::fs::metadata(self.dm_policy_path(username)).await.is_err() {
+            let dir = self.user_dir(username);
+            tokio::fs::create_dir_all(&dir).await?;
+            write_secret_locked(&self.dm_policy_path(username), &serde_json::to_vec(&policy)?).await?;
+        }
+        Ok(policy)
     }
 
     /// An existing or unreadable identity/bundle is an unavailable-key case,
@@ -1117,10 +1215,16 @@ impl E2EStore {
 
     pub(crate) async fn protected_names(&self, username: &str) -> Result<(Vec<String>, Vec<String>)> {
         let dir = self.user_dir(username);
-        Ok((
-            self.protected_channel_names(username).await?,
-            self.protected_slots(dir.join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?,
-        ))
+        let mut peers = self.protected_slots(dir.join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?;
+        // Encryption for private messages is opt-in. Without it, only the chats the user
+        // encrypted on purpose (/encrypt on) stay protected; saved sessions of the others
+        // are kept (turning encryption on again resumes them) but no longer block
+        // ordinary messages. Internal slots ("__state__") are not chats and stay listed.
+        let policy = self.dm_policy(username).await;
+        if !policy.opted_in() {
+            peers.retain(|p| p.starts_with("__") || policy.allows_peer(p));
+        }
+        Ok((self.protected_channel_names(username).await?, peers))
     }
 
     /// protected_names, read under the slot lock that every protection change holds.
@@ -1815,6 +1919,44 @@ mod keyring_tests {
             let o = OneTimePrekey { key_id: i, public_key: format!("opk{i}") };
             std::fs::write(base.join("otpk").join(format!("{i}.json")), serde_json::to_string(&o).unwrap()).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn dm_encryption_is_opt_in_and_only_chats_encrypted_on_purpose_stay_protected() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        // No record: not asked yet, encryption off.
+        let p = store.dm_policy("alice").await;
+        assert_eq!((p.enabled, p.asked, p.explicit.len()), (None, false, 0));
+        assert!(!p.opted_in());
+        store.store_session("alice", "bob", "e2e3.a").await.unwrap();
+        store.store_session("alice", "@0f7e3c1a-1111-4222-8333-944455556666:carol", "e2e3.b").await.unwrap();
+        store.store_session("alice", "__state__", "e2e3.s").await.unwrap();
+        let (_, peers) = store.protected_names("alice").await.unwrap();
+        assert_eq!(peers, vec!["__state__".to_string()], "saved sessions no longer block plain messages");
+        // /encrypt on carol (scoped key) keeps that one protected; the bare nick matches too.
+        let p = store.update_dm_policy("alice", DmPolicyChange {
+            explicit_add: vec!["@0F7E3C1A-1111-4222-8333-944455556666:Carol".into(), " ".into(), "__state__".into()],
+            asked: Some(true), enabled: Some(false), ..Default::default() }).await.unwrap();
+        assert_eq!(p.explicit, vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".to_string()]);
+        assert!(p.asked && !p.opted_in());
+        let (_, mut peers) = store.protected_names("alice").await.unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".to_string(), "__state__".to_string()]);
+        assert!(p.allows_peer("carol") && !p.allows_peer("bob") && !p.allows_peer("@0f7e3c1a-1111-4222-8333-000000000000:carol"));
+        // Turning it on protects every saved chat again; asked never goes back.
+        let p = store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), asked: Some(false), ..Default::default() }).await.unwrap();
+        assert!(p.opted_in() && p.asked);
+        let (_, peers) = store.protected_names("alice").await.unwrap();
+        assert_eq!(peers.len(), 3);
+        // Survives a reload; removing a chat works; a damaged record reads as "off".
+        let p = store.update_dm_policy("alice", DmPolicyChange {
+            explicit_remove: vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".into()], ..Default::default() }).await.unwrap();
+        assert!(p.explicit.is_empty());
+        assert_eq!(E2EStore::new(&dir).dm_policy("alice").await, p);
+        std::fs::write(std::path::Path::new(&dir).join("e2e/alice/dm_policy.json"), b"{nope").unwrap();
+        assert!(!store.dm_policy("alice").await.opted_in());
+        let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
     #[tokio::test]

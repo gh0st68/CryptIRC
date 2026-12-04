@@ -6014,7 +6014,10 @@ async function e2eHandleEvent(ev) {
       break;
     }
 
+    case 'e2e_dm_policy': e2eOnDmPolicy(ev); break;
     case 'e2e_setup_needed': {
+      // Encryption is opt-in: an account that has not turned it on is not asked to.
+      if (!e2eDmOptedIn()) break;
       const nick = String(ev.from || '');
       _e2eSetupRow(ev.conn_id,nick,`🔐 ${nick} would like to send you an encrypted DM. Set up encryption, then ask them to try again. You can also run /encrypt unlock.`,'setup',ev.prefix);
       break;
@@ -6766,6 +6769,8 @@ function _e2eHdrFragment(from, text, cid, fragments = E2E._hdrFrags) {
 // opts: { incoming: checking a message that ARRIVED (no discovery kick / block),
 //         conn_id: the connection the target is on (its CASEMAPPING / STATUSMSG) }.
 function e2eTargetState(target, opts = null) {
+  // A private chat the account does not encrypt is ordinary IRC (opt-in encryption).
+  if (_e2eTargetGated(target, opts?.conn_id || null)) return { mode:'none', gated:true };
   if (E2E._lockReason === 'continuity' && !opts?.incoming)
     return { mode:'blocked', reason:'Encryption continuity could not be verified — message not sent. Run /encrypt unlock.' };
   if (E2E._booting && E2E._bootPhase !== 'ready' && !opts?.incoming)
@@ -8413,12 +8418,159 @@ function _e2eBundleRequestId() {
 function _e2eAutoEligible(nick, k, cid, namedStatusQuery=false) {
   const peer = _e2eDmNick(k);
   return !!cid && _e2eSetupNick(nick,namedStatusQuery) && !_e2eReservedNamespace(peer) &&
-    _e2eK(getNick(cid)) !== peer && E2E.state?.dm[k]?.on !== 0;
+    _e2eK(getNick(cid)) !== peer && E2E.state?.dm[k]?.on !== 0 && !_e2eDmGated(k);
 }
 
 function e2eMayAutoEncrypt(nick, cid, namedStatusQuery=false) {
   const canonical = _e2eCanon(nick,cid) || _e2eK(nick);
   return _e2eAutoEligible(nick,_e2eDmKey(canonical,cid),cid,namedStatusQuery);
+}
+
+// ─── Opt-in encryption for private messages ─────────────────────────────────────
+// The account decides whether private messages are encrypted automatically (Signal).
+// The server sends that choice right after login (e2e_dm_policy), before anything can be
+// sent, so a device with encryption locked still knows. Until an account says yes, its
+// private chats work like normal IRC: no passphrase, recovery code or unlock is needed,
+// and peers are not handed its keys. Chats encrypted on purpose (/encrypt on <nick>, or
+// Signal chosen for the chat) stay encrypted either way. A server that predates this
+// sends no policy: then E2E.dmPolicy stays null and nothing here changes behaviour.
+function _e2eDmPolicy() {
+  const p = E2E.dmPolicy;
+  return p && p.user === _e2eUser() ? p : null;
+}
+function e2eDmOptedIn() {
+  const p = _e2eDmPolicy();
+  return !p || p.enabled === true;
+}
+function _e2eDmExplicit(k) {
+  const p = _e2eDmPolicy();
+  if (!p) return true;
+  k = _e2eK(k);
+  if (E2E.state?.dm?.[k]?.signal === 1) return true;
+  const bare = _e2eDmNick(k);
+  return p.explicit.some(e => e === k || e === bare || _e2eDmNick(e) === k);
+}
+// True for a private chat that must not be encrypted automatically (account opted out,
+// chat not encrypted on purpose). `k` is a chat key (_e2eDmKey) or a nick.
+function _e2eDmGated(k) {
+  if (e2eDmOptedIn()) return false;
+  k = _e2eK(k);
+  return !!k && !_e2eIsChan(_e2eDmNick(k)) && !_e2eDmExplicit(k);
+}
+// The same, for a target as written (resolves the network's other spellings). A DM shared
+// key keeps its own encryption.
+function _e2eTargetGated(t, cid) {
+  if (e2eDmOptedIn()) return false;
+  t = String(t || '');
+  if (!t || t.includes(',') || _e2eIsChan(t)) return false;
+  const canon = _e2eCanon(t, cid);
+  if (canon === null) return false;
+  const hints = _e2eHints();
+  if (E2E.channelKeys[_e2ePskSlot(canon, cid, hints.ch)] || _e2eSharedKeyConfigured(canon, cid, hints.ch)) return false;
+  return _e2eDmGated(_e2eDmKey(canon, cid));
+}
+function e2eOnDmPolicy(ev) {
+  const explicit = Array.isArray(ev.explicit) ? ev.explicit.map(e => _e2eK(String(e))).filter(Boolean) : [];
+  const enabled = ev.enabled === true ? true : ev.enabled === false ? false : null;
+  E2E.dmPolicy = { user: _e2eUser(), enabled, asked: !!ev.asked, explicit };
+  try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
+  try { if (document.getElementById('encrypt-overlay')?.classList.contains('show')) _e2eRefreshDmPolicyControl(); } catch (_) {}
+  if (!E2E.dmPolicy.asked) _e2eScheduleDmPolicyQuestion();
+}
+function e2eSetDmPolicy(change) {
+  const p = _e2eDmPolicy();
+  if (!p) return false;
+  // Apply locally at once (the server confirms with e2e_dm_policy to every device).
+  if (typeof change.enabled === 'boolean') p.enabled = change.enabled;
+  if (change.asked) p.asked = true;
+  for (const k of change.explicit_remove || []) p.explicit = p.explicit.filter(e => e !== _e2eK(k));
+  for (const k of change.explicit_add || []) if (!p.explicit.includes(_e2eK(k))) p.explicit.push(_e2eK(k));
+  try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
+  return wsend({ type:'e2e_set_dm_policy', ...change }) !== false;
+}
+// Marks a private chat as encrypted on purpose (or not any more).
+function e2eMarkDmExplicit(k, on) {
+  if (!_e2eDmPolicy() || !k || _e2eIsChan(_e2eDmNick(_e2eK(k)))) return;
+  const has = _e2eDmPolicy().explicit.includes(_e2eK(k));
+  if (on && !has) e2eSetDmPolicy({ explicit_add:[_e2eK(k)] });
+  if (!on && has) e2eSetDmPolicy({ explicit_remove:[_e2eK(k)] });
+}
+// Turns automatic encryption on or off for the whole account. On runs today's setup or
+// unlock on this device.
+async function e2eSetDmEncryption(on) {
+  if (!_e2eDmPolicy()) return;
+  e2eSetDmPolicy({ enabled: !!on, asked: true });
+  if (on && !(E2E.keyReady && E2E.identityReady)) await e2ePromptDeviceUnlock();
+}
+
+// The one-time question, on the first login after this update (once per account: it is
+// recorded as answered "off" the moment it shows, so closing it or ignoring it means No).
+let _e2eDmQuestionTimer = 0;
+function _e2eScheduleDmPolicyQuestion() {
+  if (_e2eDmQuestionTimer) return;
+  const tick = () => {
+    _e2eDmQuestionTimer = 0;
+    const p = _e2eDmPolicy();
+    if (!p || p.asked) return;
+    const app = document.getElementById('app');
+    const blocked = !app || getComputedStyle(app).display === 'none' ||
+      document.getElementById('vault-overlay')?.classList.contains('show') ||
+      document.body.classList.contains('cryptirc-device-locked-ui') ||
+      document.querySelector('.modal-overlay.open, #e2e-dm-question');
+    if (blocked) { _e2eDmQuestionTimer = setTimeout(tick, 1500); return; }
+    _e2eShowDmPolicyQuestion();
+  };
+  _e2eDmQuestionTimer = setTimeout(tick, 800);
+}
+function _e2eShowDmPolicyQuestion() {
+  const p = _e2eDmPolicy();
+  if (!p || p.asked || document.getElementById('e2e-dm-question')) return;
+  e2eSetDmPolicy(p.enabled === null ? { asked:true, enabled:false } : { asked:true });
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay open';
+  overlay.id = 'e2e-dm-question';
+  overlay.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="e2e-dmq-title">
+    <div class="modal-title" id="e2e-dmq-title">🔐 Encrypt your private messages?</div>
+    <p class="e2e-dmq-text">CryptIRC can encrypt your private messages with Signal, so only you and the person you’re talking to can read them. You’ll set up a recovery code and unlock encryption on each device you use.</p>
+    <p class="e2e-dmq-text">If you keep it off, private messages work like normal IRC, with nothing to set up. Chats you encrypted before go back to normal messages.</p>
+    <p class="e2e-dmq-text e2e-dmq-small">You can turn it on any time in Encryption settings, or for a single chat with <code>/encrypt on &lt;nick&gt;</code>.</p>
+    <div class="modal-actions">
+      <button type="button" class="btn-cancel" data-choice="off">Keep it off</button>
+      <button type="button" class="btn-save" data-choice="on">Turn on encryption</button>
+    </div></div>`;
+  const close = () => { overlay.remove(); if (typeof _overlayClose === 'function') try { _overlayClose('e2eDmQuestion'); } catch (_) {} };
+  overlay.addEventListener('click', ev => {
+    const choice = ev.target.closest?.('[data-choice]')?.dataset.choice;
+    if (!choice && ev.target !== overlay) return;
+    close();
+    if (choice === 'on') void e2eSetDmEncryption(true);
+  });
+  overlay.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.preventDefault(); close(); } });
+  document.body.append(overlay);
+  if (typeof _overlayOpen === 'function') try { _overlayOpen('e2eDmQuestion', close); } catch (_) {}
+  overlay.querySelector('[data-choice="off"]').focus();
+}
+// The switch at the top of the Encryption panel.
+function _e2eRefreshDmPolicyControl() {
+  const body = document.getElementById('encrypt-panel-body');
+  const p = _e2eDmPolicy();
+  if (!body) return;
+  let box = body.querySelector('.encrypt-dm-default');
+  if (!p) { box?.remove(); return; }
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'encrypt-dm-default';
+    box.innerHTML = `<label class="encrypt-dm-switch"><input type="checkbox" role="switch">
+      <span><strong>Encrypt private messages</strong><span class="encrypt-dm-sub"></span></span></label>`;
+    box.querySelector('input').addEventListener('change', ev => {
+      void e2eSetDmEncryption(ev.target.checked).finally(() => { try { showEncryptPanel(); } catch (_) {} });
+    });
+    body.prepend(box);
+  }
+  box.querySelector('input').checked = p.enabled === true;
+  box.querySelector('.encrypt-dm-sub').textContent = p.enabled === true
+    ? 'On: private chats are encrypted with Signal when the other person has it too.'
+    : 'Off: private messages are sent like normal IRC. Use /encrypt on <nick> to encrypt one chat.';
 }
 
 // An off preference can arrive after a sibling created a newer Signal session.
@@ -8790,6 +8942,14 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
   };
 
   switch(sub) {
+    case 'enable': case 'disable': {
+      if (!_e2eDmPolicy()) { e2eSysMsg(target, 'This server does not support changing encryption for all private messages.', cid); return; }
+      await e2eSetDmEncryption(sub === 'enable');
+      e2eSysMsg(target, sub === 'enable'
+        ? '🔐 Encryption is on for private messages. Chats are encrypted when the other person has encryption too.'
+        : '🔓 Encryption is off for private messages. They are sent like normal IRC. Use /encrypt on <nick> to encrypt one chat.', cid);
+      return;
+    }
     case 'unlock': {
       if (E2E.keyReady && E2E.identityReady) { e2eSysMsg(target, '🔐 E2E is already unlocked on this device'); return; }
       await e2ePromptDeviceUnlock();
@@ -8856,6 +9016,9 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     case 'on': case 'start': case 'restart': {
       const nick = args[1] || dmTarget;
       if (!nick || _e2eIsChan(nick)) { e2eSysMsg(target,`Usage: /encrypt ${sub} <nick>`,cid); return; }
+      // Encrypting this chat on purpose keeps it encrypted when the account has
+      // automatic encryption off.
+      { const c0 = _e2eCanon(nick,cid); if (c0 !== null) e2eMarkDmExplicit(_e2eDmKey(c0,cid), true); }
       if (!E2E.keyReady) await e2ePromptDeviceUnlock();
       if (!E2E.keyReady || _e2eBootStale(commandGen)) return;
       if (!E2E.identityReady) { e2eSysMsg(target,'🔐 E2E identity not loaded yet — try again in a moment',cid); return; }
@@ -9053,6 +9216,19 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       break;
     }
     case 'off': case 'stop': {
+      if (!_e2eIsChan(target) || args[1]) {
+        const nick0 = _e2eIsChan(target) ? args[1] : (args[1] || target);
+        const c0 = nick0 && !_e2eIsChan(nick0) ? _e2eCanon(nick0,cid) : null;
+        if (c0) {
+          const k0 = _e2eDmKey(c0,cid);
+          e2eMarkDmExplicit(k0, false);
+          if (!E2E.keyReady && _e2eDmGated(k0)) {
+            e2eSysMsg(target, `🔓 Encryption is off for ${nick0}. Messages are sent normally.`, cid);
+            try { updateE2EIndicator(target); } catch (_) {}
+            return;
+          }
+        }
+      }
       if (!E2E.keyReady) {
         e2eSysMsg(target, '🔐 Unlock encrypted chats before disabling encryption.');
         return;
@@ -9372,6 +9548,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     default:
       e2eSysMsg(target,[
         '🔐 /encrypt commands:',
+        '  enable / disable — turn encryption for all private messages on or off',
         '  on <nick>       — start E2E DM session',
         '  restart [nick]  — set up a fresh Signal session while keeping encryption on',
         '  off [nick]      — end session or remove channel key',
@@ -9439,7 +9616,7 @@ function updateE2EIndicator(target) {
   const protectedChat = !!(activeTarget && activeTarget !== 'status' &&
     typeof _isE2eConversation === 'function' && _isE2eConversation(activeTarget, active.conn_id));
   if (banner) banner.hidden = E2E.keyReady || !protectedChat;
-  if (offer) offer.hidden = E2E.keyReady || protectedChat || !E2E._vaultUp || !E2E._offerRecoverySetup ||
+  if (offer) offer.hidden = E2E.keyReady || protectedChat || !E2E._vaultUp || !E2E._offerRecoverySetup || !e2eDmOptedIn() ||
     E2E._setupIgnoredUser === _e2eUser() || !!_e2eLsGet(_e2eSetupPreference());
   // Always update lock icon based on current active view
   const lock = document.getElementById('e2e-lock');

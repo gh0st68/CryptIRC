@@ -85,7 +85,7 @@ async function request(route,{method='GET',body,token,headers={},endpoint=base}=
   return {status:res.status,data,headers:res.headers};
 }
 
-async function connectWebsocket(token, endpoint=base) {
+async function connectWebsocket(token, endpoint=base, optIn=true) {
   const socket=new WebSocket(endpoint.replace('http','ws')+'/ws');
   sockets.push(socket);
   const events=[];
@@ -95,6 +95,12 @@ async function connectWebsocket(token, endpoint=base) {
   send({type:'auth',token,e2e:2});
   const wait=(pred,name)=>waitFor(()=>events.find(pred),name);
   await wait(e=>e.type==='auth_ok','WebSocket authentication');
+  // Encryption for private messages is opt-in; this suite's accounts turn it on.
+  if(optIn){
+    await wait(e=>e.type==='e2e_dm_policy','encryption policy after login');
+    send({type:'e2e_set_dm_policy',enabled:true,asked:true});
+    await wait(e=>e.type==='e2e_dm_policy'&&e.enabled===true,'encryption turned on for the test account');
+  }
   return {events,send,wait};
 }
 
@@ -912,6 +918,15 @@ async function runIntegration() {
   check('passkey sign-in button is available',await ev("!document.getElementById('passkey-login-btn').hidden"));
   await ev("(()=>{const real=window.fetch.bind(window);window.testPasskeyRequests={};window.fetch=(url,opt)=>{const u=String(url);if(u.includes('/passkeys/')&&u.endsWith('/finish'))window.testPasskeyRequests[u.split('/').at(-2)]=JSON.parse(opt.body);return real(url,opt);};})()");
   await waitFor(()=>ev("_wsReady() && !document.getElementById('vault-unlock-banner').hidden"),'initial WebSocket vault state');
+  // Encryption for private messages is opt-in: before this account turns it on, Encryption
+  // settings offer the switch and nothing to unlock; then the suite turns it on.
+  await waitFor(()=>ev('!!E2E.dmPolicy'),'encryption policy after login');
+  await ev("document.querySelector('[data-cryptirc-click=openEncryptionSettings]').click()");
+  check('with encryption off, Encryption settings show the switch (off) and no unlock button',await ev(`(()=>{
+    const b=document.getElementById('encrypt-panel-body');const sw=b.querySelector('.encrypt-dm-default input');
+    return !!sw&&!sw.checked&&!b.querySelector('[data-encrypt-cmd=unlock]')&&E2E.dmPolicy.enabled!==true;})()`));
+  await ev("closeEncryptPanel();document.getElementById('e2e-dm-question')?.remove();e2eSetDmPolicy({enabled:true,asked:true})");
+  await waitFor(()=>ev('E2E.dmPolicy.enabled===true'),'test account turns encryption on');
   check('a cold vault shows an unlock button without opening a password prompt',
     await ev("!document.getElementById('vault-overlay').classList.contains('show')"));
   await ev("document.querySelector('[data-cryptirc-click=openEncryptionSettings]').click();"+
@@ -1512,6 +1527,50 @@ async function runIntegration() {
     },'test plaintext policy fixture removed');
     const ownerCode=await checkE2eChat({browser,chromium,check,waitFor,pause,owner,other,password,vault,tmp,ownerWs,otherWs,
       networkA,networkB,channel,stamp,request,ownerSession,echoGate:delayOwnEcho?reactionGate:null});
+    // Opt-in encryption for private messages: with it turned off, an established Signal chat
+    // goes back to ordinary messages (no unlock needed), peers are not handed the keys, and
+    // turning it on again resumes the saved session.
+    {
+      const policy=on=>ownerWs.send({type:'e2e_set_dm_policy',enabled:on});
+      const otherMode=`e2eTargetState(${JSON.stringify(other)},{conn_id:${JSON.stringify(networkA)}}).mode`;
+      check('the account turned encryption on in this suite',await browser.evaluate('E2E.dmPolicy?.enabled===true')&&
+        await browser.evaluate(otherMode)==='dm');
+      // The suite started this chat with /encrypt on, which marks it as encrypted on purpose:
+      // clear that first so it follows the account setting.
+      check('starting encryption with /encrypt on marked the chat as encrypted on purpose',
+        await browser.evaluate('E2E.dmPolicy.explicit.length>0'));
+      await browser.evaluate('e2eSetDmPolicy({explicit_remove:[...E2E.dmPolicy.explicit]})');
+      policy(false);
+      await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_dm_policy'&&e.enabled===false&&e.explicit.length===0),'server saved encryption off');
+      await waitFor(()=>browser.evaluate('E2E.dmPolicy?.enabled===false&&E2E.dmPolicy.explicit.length===0'),'other devices learn encryption was turned off');
+      const offState=await browser.evaluate(`({mode:${otherMode},conv:_isE2eConversation(${JSON.stringify(other)},${JSON.stringify(networkA)}),
+        key:_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)}),policy:E2E.dmPolicy,
+        signal:E2E.state?.dm?.[_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)})]})`);
+      if(offState.mode!=='none'||offState.conv) console.log('OPT-OUT-STATE',JSON.stringify(offState));
+      check('with encryption off the established private chat is ordinary IRC',offState.mode==='none'&&!offState.conv);
+      const plain='opt-out plain '+stamp;
+      const sent=await tool(token,'irc_send',{network:networkA,target:other,text:plain});
+      check('the server lets ordinary messages through to that chat',sent?.accepted===true);
+      await waitFor(()=>otherWs.events.some(e=>e.type==='irc_message'&&e.text===plain),'peer receives the ordinary message');
+      const req='a'.repeat(32);
+      otherWs.send({type:'e2e_fetch_bundle',username:owner,conn_id:networkB,req});
+      const missing=await waitFor(()=>otherWs.events.find(e=>(e.type==='e2e_bundle_missing'&&e.req===req)||(e.type==='e2e_bundle'&&e.req===req)),
+        'peer asks for the opted-out account\'s keys');
+      check('peers are not handed an opted-out account\'s keys (they send normally)',missing.type==='e2e_bundle_missing'&&missing.reason==='peer-setup');
+      check('an opted-out account is not asked to set up encryption',!ownerWs.events.some(e=>e.type==='e2e_setup_needed'));
+      // /encrypt on <nick> keeps one chat encrypted with the account setting off.
+      await browser.evaluate(`void handleEncryptCommand(['on',${JSON.stringify(other)}],${JSON.stringify(networkA)},${JSON.stringify(other)})`);
+      await waitFor(()=>browser.evaluate(`E2E.dmPolicy.explicit.length>0&&${otherMode}==='dm'`),'chat encrypted on purpose');
+      await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_dm_policy'&&e.enabled===false&&e.explicit?.length>0),'server saved the chat encrypted on purpose');
+      check('a chat encrypted on purpose stays encrypted with the account setting off',await browser.evaluate(otherMode)==='dm');
+      const refusal=await rpc(token,'tools/call',{name:'irc_send',arguments:{network:networkA,target:other,text:'must not go '+stamp}});
+      check('the server protects the chat encrypted on purpose',refusal.data?.result?.isError===true&&
+        /protected/i.test(refusal.data.result.content?.[0]?.text||''));
+      await browser.evaluate(`e2eSetDmPolicy({explicit_remove:[...E2E.dmPolicy.explicit]})`);
+      policy(true);
+      await waitFor(()=>browser.evaluate(`E2E.dmPolicy?.enabled===true&&E2E.dmPolicy.explicit.length===0&&${otherMode}==='dm'`),'encryption turned on again');
+      check('turning encryption on again resumes the saved Signal session',await browser.evaluate(otherMode)==='dm');
+    }
     if(process.env.CRYPTIRC_TEST_E2E_BRIDGE==='1'){
       const ordinaryFirst=['first-account-plain','first-account-shared-consent'].includes(process.env.CRYPTIRC_TEST_SIGNAL_AUDIT);
       const peerPort=Number(ordinaryFirst?process.env.IRC_UNSUPPORTED_PORT:IRC_LEAF_PORT);

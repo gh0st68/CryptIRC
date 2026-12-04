@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.42-00b894?style=flat-square" alt="Version 0.5.42"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.43-00b894?style=flat-square" alt="Version 0.5.43"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
 </p>
@@ -298,12 +298,14 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 | Protection | Scope |
 | --- | --- |
 | **Encrypted storage** | Per-user vaults protect chat logs, saved IRC credentials, and private notes with AES-256-GCM. Argon2id protects the vault master key. |
-| **End-to-end encrypted DMs** | Compatible clients can use Signal Protocol encryption with X3DH and Double Ratchet. Enable E2E for the conversation. |
+| **End-to-end encrypted DMs** | Opt-in. Compatible clients can use Signal Protocol encryption with X3DH and Double Ratchet. Turn it on for all private messages, or for one conversation with `/encrypt on <nick>`. |
 | **Shared channel encryption** | Optional AES-256-GCM encryption uses a shared channel key. |
 | **IRC connection security** | TLS and SASL PLAIN/EXTERNAL support, with client certificate management and a guard against sending SASL PLAIN over an unencrypted connection. |
 | **Account controls** | Vault locking, configurable auto-lock, session revocation, PM blocking, and administrative account controls. |
 
 The server handles ordinary IRC traffic and unlocks the storage vault, so run CryptIRC on a server you trust. Encrypted storage does **not** make ordinary IRC traffic end-to-end encrypted or make the server unable to read unlocked data. AI providers, GIF services, and link previews are optional external integrations.
+
+Encryption for private messages is off until you turn it on. On the first login after upgrading to v0.5.43, each account is asked once whether to encrypt its private messages; closing the question counts as no. While it is off, private messages work like ordinary IRC with nothing to set up, and peers send to you unencrypted. Turn it on later with the **Encrypt private messages** switch in the encryption panel or `/encrypt enable`, or encrypt a single conversation with `/encrypt on <nick>`, which stays encrypted either way. Turning it off keeps saved sessions, and turning it on again resumes them.
 
 Use `/encrypt unlock` or **Unlock encrypted chats** in the encryption panel to set up E2E. Save the generated recovery code. You’ll need it on another device or after clearing browser data. The client sends only the wrapped E2E keyring to the server. Changing your vault passphrase leaves the recovery code valid. Existing E2E accounts are prompted to upgrade and keep their existing identities and conversation keys.
 
@@ -430,7 +432,8 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 | Command | Description |
 |---------|-------------|
 | `/encrypt keygen` | Generate Signal protocol identity |
-| `/encrypt on` | Enable E2E for current DM |
+| `/encrypt enable` / `/encrypt disable` | Turn encryption on or off for all private messages |
+| `/encrypt on` | Enable E2E for current DM (stays encrypted when encryption is off for the account) |
 | `/encrypt off` | Disable E2E for current DM |
 | `/encrypt add #channel` | Set a channel encryption key |
 | `/encrypt rotate` | Rotate your E2E keys |

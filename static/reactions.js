@@ -812,8 +812,9 @@ document.addEventListener('selectionchange',()=>{
 });
 
 // Opening a message's menu, like Discord: hold a finger on it for half a second (phones),
-// right-click it or use its hover ⋯ button (mouse), or press Enter (keyboard). Double-tap
-// or double-click gives a 👍 — only ever adds one; a plain tap or click does nothing.
+// right-click it, double-click it or use its hover ⋯ button (mouse), or press Enter
+// (keyboard). Double-tap (touch) gives a 👍 — only ever adds one; a plain tap or click does
+// nothing.
 const MESSAGE_HOLD_MS = 500;
 const MESSAGE_DOUBLE_TAP_MS = 350;
 const MESSAGE_TAP_SLOP = 10;
@@ -910,7 +911,7 @@ function openChatMessageActions(row,keyboard = false,point = null) {
   if (openMessageActions?.row !== row) toggleChatMessageActions(row,keyboard,point);
 }
 
-// A double-tap/double-click 👍: adds it, never takes it away (that is the chip or the menu).
+// A double-tap 👍 (touch): adds it, never takes it away (that is the chip or the menu).
 function likeChatMessage(row,point) {
   const reaction = messageReactionFor(row);
   if (!reaction) return false;
@@ -1028,12 +1029,14 @@ function mountChatMessageActions(row, message, conversation) {
     openChatMessageActions(row,false,{x:event.clientX,y:event.clientY});
   });
   row.addEventListener('dblclick',event=>{
-    // Touch has its own double-tap above; a browser may also report it as a dblclick.
+    // A mouse double-click opens the message menu at the pointer (the same menu as ⋯ and
+    // right-click). Touch has its own double-tap above, which gives the quick reaction; a
+    // browser may also report that double-tap as a dblclick.
     if (event.button !== 0 || performance.now() - lastMessageTouchAt < 1000 ||
         event.sourceCapabilities?.firesTouchEvents || control(event.target)) return;
-    if (!likeChatMessage(row,{x:event.clientX,y:event.clientY})) return;
     const selection = window.getSelection();
     if (selection && row.contains(selection.anchorNode)) selection.removeAllRanges();
+    openChatMessageActions(row,false,{x:event.clientX,y:event.clientY});
   });
   row.addEventListener('click',event=>{
     if (event.button !== 0 || event.defaultPrevented || control(event.target) ||
@@ -1342,8 +1345,9 @@ function syncMessageActions(row) {
     };
     quick.append(more);
   }
+  // The double-tap setting is for touch: a mouse double-click opens this menu instead.
   let doubleTap = menu.querySelector('.double-tap-setting');
-  if (reaction) {
+  if (reaction && touchCanDoubleTap()) {
     if (!doubleTap) {
       doubleTap = document.createElement('button');
       doubleTap.type = 'button';
@@ -1587,6 +1591,10 @@ let emojiDataPromise = null;
 let emojiNames = null;
 let reactionPicker = null;
 
+function touchCanDoubleTap() {
+  try { return messageActionsAsSheet() || matchMedia('(any-pointer: coarse)').matches || navigator.maxTouchPoints > 0; }
+  catch (_) { return true; }
+}
 function doubleTapEmoji() {
   try { const e = localStorage.getItem(DOUBLE_TAP_PREF); if (isReactionEmoji(e)) return e; } catch (_) {}
   return '👍';

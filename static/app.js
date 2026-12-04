@@ -372,6 +372,9 @@ function _e2eKnown(){ try{ return _e2eEngineOk() && !!window.E2E._krReceived; }c
 // CASEMAPPING / STATUSMSG); without it the widest rules apply (RFC1459, default prefixes).
 function _isE2eConvName(E,k,cid){
   if(typeof _e2eSharedKeyConfigured==='function'&&_e2eSharedKeyConfigured(k,cid)) return true;
+  // Encryption for private messages is opt-in: a private chat the account does not
+  // encrypt is ordinary IRC, whatever older encryption state it has.
+  if(typeof _e2eDmGated==='function'&&!/^[#&+!]/.test(k)&&_e2eDmGated(typeof _e2eDmKey==='function'?_e2eDmKey(k,cid):k)) return false;
   if((E.channelKeys&&E.channelKeys[k])||(E.dmSessions&&E.dmSessions[k])||(E.chanRemoved&&E.chanRemoved[k])) return true;
   const st=E.state;
   if(st&&((st.dm&&st.dm[k]&&st.dm[k].on)||(st.ch&&st.ch[k]&&st.ch[k].on))) return true;
@@ -2933,6 +2936,7 @@ function handleEvent(ev) {
     case 'e2e_plain_reply_checked':
     case 'e2e_bundle':
     case 'e2e_bundle_missing':
+    case 'e2e_dm_policy':
     case 'e2e_setup_needed':
     case 'e2e_signal_suggestion':
     case 'e2e_channel_key':
@@ -13612,6 +13616,11 @@ function _e2eUiName(target,conn_id){
   return String(t).toLowerCase();
 }
 function showEncryptPanel(){
+  _showEncryptPanel();
+  // The account-wide switch for encrypting private messages (opt-in), on every view.
+  if(typeof _e2eRefreshDmPolicyControl==='function') _e2eRefreshDmPolicyControl();
+}
+function _showEncryptPanel(){
   _bindEncryptDelegation();   // idempotent; binds the delegated button listener once
   const current=active&&!isMessagesActive()&&!isUploadsActive()&&!isChanListActive()?active:null;
   const target=current?.target||'status';
@@ -13621,6 +13630,15 @@ function showEncryptPanel(){
   const body=document.getElementById('encrypt-panel-body');
   body._encryptionView=current;
   const title=document.getElementById('encrypt-panel-title');
+  if (!window.E2E?.keyReady && typeof e2eDmOptedIn==='function' && !e2eDmOptedIn() &&
+      !(current&&typeof _isE2eConversation==='function'&&_isE2eConversation(target,conn_id))) {
+    title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
+    body.innerHTML=`<div class="encrypt-note">Channels can still use a shared key: open the channel and choose Encryption there, or run /encrypt keygen.</div>`;
+    const overlay=document.getElementById('encrypt-overlay');
+    _overlayOpen('encryptPanel', closeEncryptPanel);
+    overlay.classList.add('show');
+    return;
+  }
   if (!window.E2E?.keyReady) {
     title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
     const setup=window.E2E?._recoverySetup;

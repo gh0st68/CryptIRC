@@ -677,6 +677,11 @@ pub enum ClientMessage {
                        #[serde(default)] wait_for_peer: bool },
     #[serde(rename = "e2e_suggest_signal")]
     E2ESuggestSignal { conn_id: String, nick: String },
+    // Encryption for private messages is opt-in. Every field is optional: an empty
+    // message just asks for the current policy.
+    #[serde(rename = "e2e_set_dm_policy")]
+    E2ESetDmPolicy { #[serde(default)] enabled: Option<bool>, #[serde(default)] asked: Option<bool>,
+                     #[serde(default)] explicit_add: Vec<String>, #[serde(default)] explicit_remove: Vec<String> },
     #[serde(rename = "e2e_store_session")]
     E2EStoreSession   { partner: String, blob: String,
                         // r2 (NEW-7): sending device id + "this save follows a send".
@@ -891,6 +896,8 @@ pub enum ServerEvent {
                        #[serde(default, skip_serializing_if = "std::ops::Not::not")] bridge: bool },
     #[serde(rename = "e2e_bundle_missing")]
     E2EBundleMissing { conn_id: String, req: String, reason: &'static str },
+    #[serde(rename = "e2e_dm_policy")]
+    E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String> },
     #[serde(rename = "e2e_setup_needed")]
     E2ESetupNeeded { conn_id: String, from: String, #[serde(skip_serializing_if = "Option::is_none")] prefix: Option<String> },
     #[serde(rename = "e2e_signal_suggestion")]
@@ -6535,6 +6542,13 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     if !ws_send_bounded(&mut sender, serde_json::to_string(&auth_ok).unwrap()).await {
         abort_handshake!(None::<&str>);
     }
+    // The account's encryption choice, before anything that could send: a device with
+    // encryption locked still knows whether its private messages need it.
+    let dm_policy = state.e2e_store.dm_policy(&username).await;
+    let dm_policy = serde_json::to_string(&ServerEvent::E2EDmPolicy {
+        enabled: dm_policy.enabled, asked: dm_policy.asked, explicit: dm_policy.explicit,
+    }).unwrap();
+    if !ws_send_bounded(&mut sender, dm_policy).await { abort_handshake!(None::<&str>); }
     session_still_valid!();
     let vault_unlocked = state.crypto.is_unlocked(&username).await;
     let state_snapshot = serde_json::to_string(&ServerEvent::State {
@@ -8734,6 +8748,23 @@ async fn handle_command(
                 send_self(ServerEvent::Error { message: "Could not send the encryption suggestion. Check the IRC connection.".into() });
             }
         }
+        ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove } => {
+            if explicit_add.len() + explicit_remove.len() > 64 { return; }
+            let change = e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove };
+            let changed = change.enabled.is_some() || change.asked.is_some()
+                || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty();
+            let policy = if changed {
+                match state.e2e_store.update_dm_policy(username, change).await {
+                    Ok(policy) => policy,
+                    Err(_) => {
+                        send_self(ServerEvent::Error { message: "Could not save your encryption setting. Try again.".into() });
+                        return;
+                    }
+                }
+            } else { state.e2e_store.dm_policy(username).await };
+            let event = ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit };
+            if changed { state.send_to_user(username, event); } else { send_self(event); }
+        }
         ClientMessage::E2EFetchBundle { username: target_user, conn_id, req, wait_for_peer } => {
             // The IRC nick as typed (used only for an in-memory comparison against live
             // connection nicks, and echoed back so the client keys the session by the
@@ -8785,6 +8816,11 @@ async fn handle_command(
                 // Missing identities have no one-time key to fetch. Keep separate
                 // budgets so setup probes don't block an established peer's keys.
                 needs_setup = state.e2e_store.needs_bundle_setup(&resolved).await;
+                // Encryption for private messages is opt-in. An account that has not
+                // turned it on looks like one without encryption ("peer-setup": the
+                // sender's client sends normally), unless it encrypted this chat on purpose.
+                let opted_out = resolved != username && !state.e2e_store.dm_policy(&resolved).await.opted_in();
+                needs_setup = needs_setup || opted_out;
                 let action = if needs_setup { "e2e_setup_probe" } else { "e2e_bundle" };
                 if state.auth.check_ws_kdf_rate_limit(username, action).is_err() {
                     if let (Some(conn_id), Some(req)) = (conn_id, req) {
@@ -8805,7 +8841,7 @@ async fn handle_command(
                     }
                     return;
                 }
-                if needs_setup && resolved != username && state.e2e_store.bundle_identity_keys(username).await.is_some() {
+                if needs_setup && !opted_out && resolved != username && state.e2e_store.bundle_identity_keys(username).await.is_some() {
                     if let (Some(cid), Some(_)) = (conn_id.as_deref(), req.as_ref()) {
                         let sender = if state.owns_conn(username,cid) { state.connections.get(cid).map(|c| c.clone()) } else { None };
                         let recipient = state.connections.get(&peer_conn).map(|c| c.clone());
@@ -12764,6 +12800,8 @@ mod e2e_send_policy_tests {
         let store = e2e::E2EStore::new(&dir);
         store.store_channel_key("alice", "#enc", "e2e3.channel").await.unwrap();
         store.store_session("alice", "carol", "e2e3.session").await.unwrap();
+        // Private-message encryption is opt-in: an account that turned it on protects its sessions.
+        store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(true), ..Default::default() }).await.unwrap();
         for strict in [false, true] {
             for raw in ["CPRIVMSG #enc #open :secret", "CNOTICE #enc #open :secret", "SQUERY #enc :secret"] {
                 assert_eq!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.err(),
@@ -12778,6 +12816,13 @@ mod e2e_send_policy_tests {
                 assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.is_ok(), "{raw}");
             }
         }
+        // Turned off: the saved session no longer blocks ordinary messages; the shared-key
+        // channel stays protected; a chat encrypted on purpose stays protected.
+        store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(false), ..Default::default() }).await.unwrap();
+        assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG carol :hi", false, false).await.is_ok());
+        assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG #enc :hi", false, false).await.is_err());
+        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG carol :hi", false, false).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

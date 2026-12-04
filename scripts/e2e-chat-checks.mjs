@@ -29,10 +29,19 @@ export async function unlockVault(browser, vault) {
   await browser.evaluate("document.getElementById('vault-pass').value=" + q(vault) + ';doUnlock()');
 }
 
-export async function login(browser, user, password, waitFor) {
+export async function login(browser, user, password, waitFor, {encryption = true} = {}) {
   await browser.evaluate("document.getElementById('l-user').value=" + q(user) +
     ";document.getElementById('l-pass').value=" + q(password) + ';doLogin()');
   await waitFor(() => browser.evaluate('!!sessionToken&&_wsReady()'), 'browser connected for '+user);
+  // Encryption for private messages is opt-in. These suites test encryption, so their
+  // accounts turn it on (and the one-time question is answered); encryption:null leaves it.
+  if (encryption === null) return;
+  const supported = await waitFor(() => browser.evaluate('window.E2E&&typeof e2eSetDmPolicy==="function"?!!E2E.dmPolicy:"old"'),
+    'encryption policy for '+user).catch(() => false);
+  if (supported !== true) return;
+  await browser.evaluate(`(()=>{document.getElementById('e2e-dm-question')?.remove();
+    const p=E2E.dmPolicy;if(p.enabled!==${!!encryption}||!p.asked)e2eSetDmPolicy({enabled:${!!encryption},asked:true});return 1;})()`);
+  await waitFor(() => browser.evaluate(`E2E.dmPolicy.enabled===${!!encryption}&&E2E.dmPolicy.asked`), 'encryption setting for '+user);
 }
 
 async function reopen(browser, waitFor, ready, description) {

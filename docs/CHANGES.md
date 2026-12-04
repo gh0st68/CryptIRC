@@ -1,5 +1,12 @@
 # CryptIRC changelog
 
+## v0.5.43 (December 2026)
+
+- Encryption for private messages is now opt-in. On your first login after this update CryptIRC asks once, “Encrypt your private messages?” — **Keep it off** or **Turn on encryption**. Closing or ignoring the question counts as off, and it is not asked again.
+- With it off, private messages work like normal IRC: no vault passphrase, recovery code or “Unlock encrypted chats to send” just to chat, and no setup banners. Chats that were encrypted before go back to normal messages (their saved sessions are kept). Other people's CryptIRC sends to you unencrypted too, because the server no longer hands out your encryption keys.
+- Turn it on any time with the new **Encrypt private messages** switch at the top of Encryption settings or `/encrypt enable` (`/encrypt disable` turns it off). To encrypt one chat only, use `/encrypt on <nick>`: that chat stays encrypted even with the account setting off. Shared-key channel encryption is unchanged.
+- Desktop: double-click a message to open its menu (react, reply, copy, mention, private message) right where you clicked, the same menu as ⋯ and right-click. Double-tap on phones still gives your quick reaction, and the “Double-tap a message to 👍” line now shows only on touch screens.
+
 ## v0.5.42 (December 2026)
 
 - iPhone: the haptic tick for opening a message's menu now comes when you lift your finger after the hold. iOS gives websites and home-screen apps no vibration, and Safari's haptic tick (iOS 18 or later) only works in direct response to a touch, so it could not fire while the finger was still down. Android still buzzes the moment the menu opens.

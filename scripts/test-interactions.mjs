@@ -581,7 +581,7 @@ const copyPrint=await ev(`(async()=>{
  const open=async s=>{closeChatMessageActions();toggleChatMessageActions(rowOf(s),false);await new Promise(r=>setTimeout(r,50));
    return [...document.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent.trim());};
  const labels=await open('and red text');
- const copyLast=labels.join('|')==='Like|Heart|Haha|Celebrate|Fire|More emoji|Double-tap gives 👍. Change it|Reply|Mention|Private Message|Copy message|Copy Nick';
+ const copyLast=labels.join('|')==='Like|Heart|Haha|Celebrate|Fire|More emoji|Reply|Mention|Private Message|Copy message|Copy Nick';
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
  await open('long https://example.com/');
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
@@ -610,7 +610,7 @@ const copyPrint=await ev(`(async()=>{
  return {labels,copyLast,copyOk,copied,chanItem,pmItem,printOk,loads,cleaned,tx:tx.slice(0,400)};
 })()`);
 if(!copyPrint.copyOk||!copyPrint.printOk||!copyPrint.copyLast) console.log('COPY-PRINT', JSON.stringify(copyPrint));
-ok('the menu, like Discord: quick reactions, the emoji button, the double-tap line, then Reply, Mention, Private Message, Copy Text, Copy Nick',copyPrint.copyLast);
+ok('the desktop menu, like Discord: quick reactions, the emoji button, then Reply, Mention, Private Message, Copy Text, Copy Nick',copyPrint.copyLast);
 ok('Copy puts the plain message text on the clipboard (formatting removed, long encrypted pieces joined)',copyPrint.copyOk);
 ok('the ⋮ menu offers Print conversation in channels and private chats',copyPrint.chanItem&&copyPrint.pmItem);
 ok('Print loads older history first and prints a text-only transcript (joined pieces, actions, no markup)',copyPrint.printOk);
@@ -678,44 +678,49 @@ const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'
 console.log('text reference vector', textRef.a);
 ok('a text reference is msgid-shaped, nick-case-insensitive, text- and kind-specific, never for encrypted',textRef.shape&&textRef.same&&textRef.diff&&textRef.enc);
 ok('the text reference hash is stable across versions',textRef.a==='CRt6gCr22ISY6DRmgRDdgG');
-// Double-click (mouse) and double-tap (touch) give a 👍 — only ever adding it; holding a
-// finger half a second opens the menu; a quick tap or a scroll does not.
+// Double-click (mouse) opens the message menu at the pointer; double-tap (touch) gives a 👍 —
+// only ever adding it; holding a finger half a second opens the menu; a quick tap or a scroll
+// does not.
 await ev(`(()=>{closeChatMessageActions();window._likes=[];window._realReact=reactToMessage;
  reactToMessage=(row,emoji)=>window._likes.push([(row.textContent.match(/tap row (\\d)/)||[])[1],emoji]);return 1;})()`);
 const likes=()=>ev(`window._likes.map(l=>l.join(':')).join(',')`);
 let p1=await rowPoint('tap row 1');
 await mouseAt(p1,'left',1);await mouseAt(p1,'left',2);await sleep(250);
-const dbl=await ev(`({sel:getSelection().toString(),menu:!!document.querySelector('.message-actions'),pop:!!document.querySelector('.reaction-pop')})`);
-ok('double-clicking a message likes it (no menu, no word left selected)',await likes()==='1:👍'&&!dbl.menu&&dbl.sel==='');
-await ev(`chatReactions.set(reactionKey('preview','#lounge','TapRef0000003',false),{connId:'preview',encrypted:false,entries:new Map([['👍',new Map([['','me']])]]),ownOrder:{}});refreshReactionRows('preview');1`);
+const dbl=await ev(`({sel:getSelection().toString(),layout:document.querySelector('.message-actions')?.dataset.layout,
+ dt:!!document.querySelector('.message-actions .double-tap-setting'),
+ near:(()=>{const p=document.querySelector('.message-actions .ma-panel')?.getBoundingClientRect();return p?Math.round(Math.min(Math.abs(p.left-${p1.x}),Math.abs(p.right-${p1.x}))):-1;})()})`);
+ok('double-clicking a message opens its menu by the pointer (no like, no word left selected)',
+ await menuOn()==='1'&&dbl.layout==='popover'&&dbl.near>=0&&dbl.near<=40&&await likes()===''&&dbl.sel==='');
+ok('the desktop menu leaves out the touch-only double-tap setting',dbl.dt===false);
 const p3=await rowPoint('tap row 3');
 await mouseAt(p3,'left',1);await mouseAt(p3,'left',2);await sleep(250);
-ok('double-clicking a message you already liked does not remove the like',await likes()==='1:👍');
+ok('double-clicking another message moves the menu to it',await menuOn()==='3'&&await likes()==='');
+await ev(`closeChatMessageActions();1`);
 await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await sleep(100);
 const touchTap=async(p,hold=0,move=0)=>{await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]});
  if(move){await sleep(60);await send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:p.x,y:p.y-move}]});}
  if(hold)await sleep(hold);await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});};
 const p2=await rowPoint('tap row 2');
 await touchTap(p2);await sleep(500);
-ok('a quick tap on a message opens nothing',await menuOn()===null&&await likes()==='1:👍');
+ok('a quick tap on a message opens nothing',await menuOn()===null&&await likes()==='');
 await touchTap(p2);await sleep(80);await touchTap(p2);await sleep(300);
-ok('double-tapping a message likes it',await likes()==='1:👍,2:👍'&&await menuOn()===null);
+ok('double-tapping a message likes it',await likes()==='2:👍'&&await menuOn()===null);
 const p4=await rowPoint('tap row 4');
 await touchTap(p4,250);await sleep(400);
 ok('a short press (a quarter second) opens nothing',await menuOn()===null);
 await touchTap(p4,650);await sleep(250);
 ok('holding a message for half a second opens its menu',await menuOn()==='4');
 const after=await ev(`({len:document.querySelectorAll('.message-actions').length})`);
-ok('releasing the hold does not press a menu button or close the menu',after.len===1&&await menuOn()==='4'&&await likes()==='1:👍,2:👍');
+ok('releasing the hold does not press a menu button or close the menu',after.len===1&&await menuOn()==='4'&&await likes()==='2:👍');
 await ev(`closeChatMessageActions();1`);
 await touchTap(p4,650);
 // Chromium synthesizes a click where the finger lifted after a long press: it must neither
 // press a menu button nor close the menu that just opened (the guard eats exactly that click).
 const guard=await ev(`({open:!!document.querySelector('.message-actions'),eaten:messageHold===null&&messageHoldRelease===null})`);
-ok('the click a browser sends after the hold neither presses a button nor closes the menu',guard.open&&await likes()==='1:👍,2:👍');
+ok('the click a browser sends after the hold neither presses a button nor closes the menu',guard.open&&await likes()==='2:👍');
 await ev(`(()=>{const b=document.querySelector('.message-actions .reaction-choice[data-emoji="❤️"]'),r=b.getBoundingClientRect();
  b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));return 1;})()`);
-ok('a quick tap on a menu button right after the hold still works',await likes()==='1:👍,2:👍,4:❤️');
+ok('a quick tap on a menu button right after the hold still works',await likes()==='2:👍,4:❤️');
 // A buzz when the hold opens the menu: Android's Vibration API, or on iPhone (none) a hidden
 // switch toggled through its label, whose click no "click outside" handler may see.
 await ev(`(()=>{closeChatMessageActions();window._buzz=[];window._docClicks=0;
@@ -740,7 +745,7 @@ if(buzzI.labels.split(',').length!==2||buzzI.docClicks) console.log('HAPTIC', JS
 ok('holding a message buzzes the phone (Android vibration)',buzzA.buzz==='25'&&buzzA.open==='4');
 ok('on iPhone nothing ticks while the finger is still down (Safari only allows it in response to a touch)',whileHeld.labels===0&&whileHeld.open);
 ok('on iPhone lifting the finger after the hold toggles a hidden switch once for a haptic tick, unseen by click handlers, menu stays open',
- buzzI.labels==='cryptirc-hold-haptic:checkbox:true:true,toggled:true'&&buzzI.docClicks===0&&!buzzI.left&&buzzI.open==='4'&&buzzI.likes===3);
+ buzzI.labels==='cryptirc-hold-haptic:checkbox:true:true,toggled:true'&&buzzI.docClicks===0&&!buzzI.left&&buzzI.open==='4'&&buzzI.likes===2);
 ok('a quick tap does not buzz',buzzTap.buzz===1&&buzzTap.labels===2);
 await ev(`window._likes.pop();1`);
 await touchTap(p4,650);await sleep(600);
@@ -888,7 +893,9 @@ const chips=await ev(`(()=>{const key=reactionKey('preview','#lounge','TapRef000
 ok('any emoji shows as a chip with its name',chips.labels.join('|')==='unicorn, 1: Bob|pizza, 1: Bob|rocket, 1: Bob');
 ok('at most 20 different emoji on one message',chips.kinds===20);
 ok('emoji a server cannot carry are not shown on its plain messages',chips.hidden===0);
-// "Double-tap 👍 · Edit": choose the double-tap reaction; double-click then gives it.
+// "Double-tap 👍 · Edit" (touch screens): choose the double-tap reaction; double-tap then gives it.
+await ev(`window._realTouchCanDoubleTap=touchCanDoubleTap;touchCanDoubleTap=()=>true;1`);
+const dtGive=n=>ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row ${n}'));const b=r.getBoundingClientRect();likeChatMessage(r,{x:b.left+40,y:b.top+b.height/2});return 1;})()`);
 await openOn(3);
 const dtLine=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent+'|'+document.querySelector('.message-actions .double-tap-setting')?.getAttribute('aria-label')`);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
@@ -900,16 +907,16 @@ const dtTitle=await ev(`document.querySelector('#reaction-picker .rp-title')?.te
 await ev(`document.querySelector('#reaction-picker .rp-emoji[data-e="🍕"]').click();1`);
 const dtSaved=await ev(`({e:localStorage.getItem('cryptirc_double_tap_emoji'),ts:+localStorage.getItem('cryptirc_double_tap_emoji_ts')>0,likes:window._likes.length})`);
 const p3b=await rowPoint('tap row 3');
-await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
+await dtGive(3);await sleep(100);
 const dtLikes=await ev(`window._likes.map(l=>l.join(':')).join(',')`);
 await openOn(3);
 const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent+'|'+document.querySelector('.message-actions .double-tap-setting')?.getAttribute('aria-label')`);
 ok('the menu says what double-tap gives; Edit opens the picker on React once, switchable to Set double-tap',
  dtLine==='Double-tap a message to 👍Edit|Double-tap gives 👍. Change it'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
 ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
-ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap a message to 🍕Edit|Double-tap gives 🍕. Change it');
+ok('double-tap then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap a message to 🍕Edit|Double-tap gives 🍕. Change it');
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
-await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
+await dtGive(3);await sleep(100);
 ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:👍');
 // "React once | Set double-tap" in the picker: one emoji list for both.
 await openOn(4);
@@ -940,6 +947,7 @@ const sw2=await ev(`(()=>{const p=document.getElementById('reaction-picker');con
 ok('➕ More emoji opens on React once and can set the double-tap instead, without reacting',sw2.before==='true,false'&&sw2.title==='Double-tap reaction'&&sw2.likes===4&&sw2.dt==='🔥'&&!sw2.open);
 await ev(`(()=>{closeChatMessageActions();reactToMessage=window._realReact2;localStorage.removeItem('cryptirc_double_tap_emoji');localStorage.removeItem('cryptirc_double_tap_emoji_ts');
  localStorage.removeItem('cryptirc_reaction_recent');localStorage.removeItem('cryptirc_reaction_tone');getSelection().removeAllRanges();return 1;})()`);
+await ev(`touchCanDoubleTap=window._realTouchCanDoubleTap;1`);
 // Keyboard (Enter) still opens the menu.
 await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 1'));r.focus();
  r.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));return 1;})()`);await sleep(150);
@@ -2010,6 +2018,68 @@ ok('split pane rows use their own network for self styling, prefixes and nick hi
  split.count===3&&split.ownSelf&&split.ownPfx==='+'&&split.opPfx==='@'&&!split.mainNickSelf&&!split.mainNickPfx&&
  JSON.stringify(split.mentions)==='["phantom"]');
 if(checks.at(-1).pass===false)console.error(JSON.stringify(split));
+// Opt-in encryption for private messages: the server's policy gates automatic encryption,
+// the one-time question shows once (recorded as "off" when shown), and its answers apply.
+const optIn=await ev(`(async()=>{
+ const saved={wsend,unlock:e2ePromptDeviceUnlock,state:E2E.state,hints:localStorage.getItem(_e2eHintKey()),policy:E2E.dmPolicy,
+  kr:E2E._krReceived,ready:E2E.keyReady};
+ const sent=[];wsend=f=>{sent.push(f);return true;};let unlocks=0;e2ePromptDeviceUnlock=async()=>{unlocks++;};
+ const cid=active.conn_id, peer='optinpeer';
+ try{
+  E2E._krReceived=true;E2E.keyReady=false;
+  const k=_e2eDmKey(peer,cid);
+  E2E.state={...(E2E.state||{}),dm:{...(E2E.state?.dm||{}),[k]:{on:1,n:1}},ch:E2E.state?.ch||{}};
+  _e2eLsSet(_e2eHintKey(),{dm:[k],ch:[]});
+  const before=e2eTargetState(peer,{conn_id:cid}).mode;                  // no policy (older server): unchanged
+  e2eOnDmPolicy({enabled:null,asked:true,explicit:[]});
+  const off=e2eTargetState(peer,{conn_id:cid});
+  const conv=_isE2eConversation(peer,cid), auto=e2eMayAutoEncrypt(peer,cid);
+  e2eOnDmPolicy({enabled:null,asked:true,explicit:[k]});
+  const explicit=e2eTargetState(peer,{conn_id:cid}).mode;
+  e2eOnDmPolicy({enabled:true,asked:true,explicit:[]});
+  const on=e2eTargetState(peer,{conn_id:cid}).mode;
+  // The one-time question.
+  sent.length=0;
+  e2eOnDmPolicy({enabled:null,asked:false,explicit:[]});
+  for(let i=0;i<40&&!document.getElementById('e2e-dm-question');i++) await new Promise(r=>setTimeout(r,100));
+  const q=document.getElementById('e2e-dm-question');
+  const shown={open:!!q,title:q?.querySelector('.modal-title')?.textContent,focus:document.activeElement?.dataset?.choice,
+   recorded:JSON.stringify(sent.find(f=>f.type==='e2e_set_dm_policy'))};
+  q?.querySelector('[data-choice="off"]').click();
+  const closedOff=!document.getElementById('e2e-dm-question')&&E2E.dmPolicy.enabled===false&&unlocks===0;
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[]});
+  await new Promise(r=>setTimeout(r,1200));
+  const notAgain=!document.getElementById('e2e-dm-question');
+  // "Turn on encryption" saves it and starts setup/unlock on this device.
+  sent.length=0;
+  e2eOnDmPolicy({enabled:null,asked:false,explicit:[]});
+  for(let i=0;i<40&&!document.getElementById('e2e-dm-question');i++) await new Promise(r=>setTimeout(r,100));
+  document.querySelector('#e2e-dm-question [data-choice="on"]')?.click();
+  await new Promise(r=>setTimeout(r,50));
+  const turnedOn=E2E.dmPolicy.enabled===true&&unlocks===1&&sent.some(f=>f.type==='e2e_set_dm_policy'&&f.enabled===true);
+  // Setup requests from peers are ignored while off; /encrypt on marks the chat.
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[]});
+  sent.length=0;
+  await handleEncryptCommand(['on',peer],cid,peer);
+  const marked=sent.some(f=>f.type==='e2e_set_dm_policy'&&f.explicit_add?.[0]===k);
+  return {before,off:off.mode,gated:off.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
+ }finally{
+  wsend=saved.wsend;e2ePromptDeviceUnlock=saved.unlock;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E._krReceived=saved.kr;E2E.keyReady=saved.ready;
+  if(saved.hints===null)localStorage.removeItem(_e2eHintKey());else localStorage.setItem(_e2eHintKey(),saved.hints);
+  document.getElementById('e2e-dm-question')?.remove();
+ }
+})()`);
+ok('without a server policy (older server) private-message encryption is unchanged',optIn.before==='blocked');
+ok('with encryption off, a previously encrypted private chat is ordinary IRC: no unlock, no auto-encryption',
+ optIn.off==='none'&&optIn.gated===true&&optIn.conv===false&&optIn.auto===false);
+ok('a chat encrypted on purpose, or an account with encryption on, keeps encryption',optIn.explicit==='blocked'&&optIn.on==='blocked');
+ok('the one-time question shows, with "Keep it off" focused, and is recorded as answered "off" when shown',
+ optIn.shown.open&&optIn.shown.title==='🔐 Encrypt your private messages?'&&optIn.shown.focus==='off'&&
+ optIn.shown.recorded==='{"type":"e2e_set_dm_policy","asked":true,"enabled":false}');
+ok('"Keep it off" closes it without any unlock, and it does not come back',optIn.closedOff&&optIn.notAgain);
+ok('"Turn on encryption" saves it and starts setup or unlock on this device',optIn.turnedOn);
+ok('/encrypt on <nick> marks that chat as encrypted on purpose',optIn.marked);
+if(checks.slice(-7).some(c=>!c.pass))console.error('OPTIN',JSON.stringify(optIn));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

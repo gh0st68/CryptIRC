@@ -460,7 +460,9 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
     'old module still supplies real message anchors');
   // Module 1.0 has neither 👎 nor 🖕; 1.1.0 (TwistedNET before 1.2.0) has 👎 but not 🖕.
   const dislike=await ev(`reactionAllows(${q(legacyNetwork)},'👎')`);
-  const menu=(dislike?'Like,Heart,Haha,Dislike,Celebrate':'Like,Heart,Haha,Celebrate,Fire')+',More emoji,Double-tap gives 👍. Change it,Reply,Copy message,Copy Nick';
+  // The double-tap setting shows only on touch screens (a mouse double-click opens the menu).
+  const dtLine=await ev('touchCanDoubleTap()')?',Double-tap gives 👍. Change it':'';
+  const menu=(dislike?'Like,Heart,Haha,Dislike,Celebrate':'Like,Heart,Haha,Celebrate,Fire')+',More emoji'+dtLine+',Reply,Copy message,Copy Nick';
   check(`the legacy module (${dislike?'1.1.0':'1.0'}) offers ${menu} (no middle finger)`,await ev(reactionMenuNames(text))===menu);
   check('there the emoji button lists only the reactions that server accepts',await ev(`(async()=>{
     document.querySelector('.message-actions .reaction-more').click();
@@ -549,11 +551,11 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await ev(`setActive(${q(networkA)},${q(conversation)})`);
     send(target,parent);
     await waitFor(()=>ev(`(()=>{const row=${reactionRow(parent)};return !!row&&!!messageReactionFor(row);})()`),'reaction anchor for real IRC message');
-    const expected='Like,Heart,Haha,Dislike,Middle finger,More emoji,Double-tap gives 👍. Change it,Reply,'+
+    const expected='Like,Heart,Haha,Dislike,Middle finger,More emoji'+(await ev('touchCanDoubleTap()')?',Double-tap gives 👍. Change it':'')+',Reply,'+
       (target===channel?'Mention,Private Message,':'')+'Copy message,Copy Nick';
     const names=await ev(reactionMenuNames(parent));
     if(names!==expected) console.log('MENU-NAMES',JSON.stringify({names,expected}));
-    check('the message menu: quick reactions (👍 ❤️ 😂 👎 🖕), the emoji button, the double-tap line, then the actions',names===expected);
+    check('the message menu: quick reactions (👍 ❤️ 😂 👎 🖕), the emoji button, the double-tap line on touch screens, then the actions',names===expected);
     await ev('closeChatMessageActions()');
     for(const emoji of target===channel?['❤️','👎','🖕','🦄']:['👎','🖕','👨‍👩‍👧‍👦']){
       const before=otherWs.events.length;
@@ -1103,8 +1105,16 @@ export async function checkSealedReaction({browser,peer,check,waitFor,sourceWs,t
   try {
     check('encrypted '+target+' lets the recipient choose a reaction',await peer.evaluate(reactionButton(text,emoji)));
     await waitFor(()=>sourceWs.events.slice(before).some(e=>e.type==='sealed_reaction'&&e.own===false),'encrypted reaction delivered over IRC');
-    check('encrypted '+target+' displays the correct reaction to the sender',await waitFor(()=>browser.evaluate(
-      `(${reactionRow(text)})?.querySelector('.reaction-count')?.textContent===${q(emoji+' 1')}`),'sealed reaction rendered'));
+    const rendered=await waitFor(()=>browser.evaluate(
+      `(${reactionRow(text)})?.querySelector('.reaction-count')?.textContent===${q(emoji+' 1')}`),'sealed reaction rendered').catch(async error=>{
+      console.log('SEALED-RENDER',JSON.stringify(await browser.evaluate(`(()=>{const row=${reactionRow(text)};
+        return {active:active&&(active.conn_id+' '+active.target),row:!!row,chips:row?[...row.querySelectorAll('.reaction-count')].map(c=>c.textContent):null,
+          ref:row?._msgRef?.reactionRef||row?._msgRef?.msgid||null,menu:!!document.querySelector('.message-actions'),
+          question:!!document.getElementById('e2e-dm-question'),policy:E2E.dmPolicy};})()`).catch(e=>String(e))),
+        JSON.stringify(sourceWs.events.slice(before).filter(e=>e.type==='sealed_reaction').map(e=>({own:e.own,target:e.target,ref:e.reference||e.msgid}))));
+      throw error;
+    });
+    check('encrypted '+target+' displays the correct reaction to the sender',rendered);
     if(delayOwnEcho){
       await waitFor(()=>peer.evaluate('window.reactionEchoFixture.blocked.length===1'),'actual own sealed echo is withheld');
       const request=peer.frames.slice(sent).map(frame=>JSON.parse(frame)).find(frame=>frame.type==='react')?.request_id;
