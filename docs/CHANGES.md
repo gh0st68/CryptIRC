@@ -1,5 +1,10 @@
 # CryptIRC changelog
 
+## v0.5.39 (December 2026)
+
+- One emoji list for both: the picker now has a “React once | Set double-tap” switch at the top. ➕ More emoji opens on React once and Double-tap · Edit opens on Set double-tap; flip it to react to the message with any emoji just this once, or to make it your double-tap reaction. The switch shows where the chat can carry any emoji (encrypted chats, and IRC servers with reactions module 1.2.0).
+- The message menu's ➕ More button now reads “➕ More emoji”.
+
 ## v0.5.38 (December 2026)
 
 - Message menu, like Discord: on phones, hold a message for half a second to open Reply / reactions / Copy (a quick tap or a scroll no longer opens it; holding never starts a text selection, and lifting the finger never presses a button or closes the menu that just opened). With a mouse, right-click a message or use the ⋯ button that appears when hovering it. Enter still opens it from the keyboard.

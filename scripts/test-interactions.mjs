@@ -780,8 +780,8 @@ await openOn(1);
 const noMore=await ev(`!document.querySelector('.message-actions .reaction-more')`);
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
 await openOn(1);
-const hasMore=await ev(`!!document.querySelector('.message-actions .reaction-more')&&document.querySelector('.message-actions .reaction-more').getAttribute('aria-label')==='More reactions'`);
-ok('➕ More reactions appears only where the IRC server accepts any emoji',noMore&&hasMore);
+const hasMore=await ev(`!!document.querySelector('.message-actions .reaction-more')&&document.querySelector('.message-actions .reaction-more').getAttribute('aria-label')==='More emoji'&&document.querySelector('.message-actions .reaction-more').textContent==='➕ More emoji'`);
+ok('➕ More emoji appears only where the IRC server accepts any emoji',noMore&&hasMore);
 await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
 for(let i=0;i<50&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
 const pick=await ev(`(()=>{const p=document.getElementById('reaction-picker');return {open:!!p,menu:!!document.querySelector('.message-actions'),
@@ -846,6 +846,33 @@ ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLi
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
 await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
 ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:👍');
+// "React once | Set double-tap" in the picker: one emoji list for both.
+await openOn(4);
+await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+ok('no React once switch where the chat cannot carry any emoji',await ev(`!document.querySelector('#reaction-picker .rp-mode')&&document.querySelector('#reaction-picker .rp-title').textContent==='Double-tap reaction'`));
+await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
+await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
+await openOn(4);
+await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const sw1=await ev(`(()=>{const p=document.getElementById('reaction-picker');const b=[...p.querySelectorAll('.rp-mode [role=radio]')];
+ const before=b.map(x=>x.textContent+':'+x.getAttribute('aria-checked')).join(',');
+ b.find(x=>x.dataset.mode==='react').click();
+ return {before,after:b.map(x=>x.getAttribute('aria-checked')).join(','),title:p.querySelector('.rp-title').textContent,label:p.getAttribute('aria-label')};})()`);
+await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='taco';s.dispatchEvent(new Event('input'));
+ document.querySelector('#reaction-picker .rp-emoji[data-e="🌮"]').click();return 1;})()`);
+const sw1r=await ev(`({likes:window._likes.map(l=>l.join(':')).join(','),dt:doubleTapEmoji(),open:!!document.getElementById('reaction-picker')})`);
+ok('Edit opens the picker on Set double-tap, with a React once switch',sw1.before==='React once:false,Set double-tap:true'&&sw1.after==='true,false'&&sw1.title==='Add a reaction'&&sw1.label==='Choose a reaction');
+ok('React once reacts with the emoji and keeps the double-tap reaction',sw1r.likes==='1:🦄,3:🍕,3:👍,4:🌮'&&sw1r.dt==='🍕'&&!sw1r.open);
+await openOn(4);
+await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const sw2=await ev(`(()=>{const p=document.getElementById('reaction-picker');const b=[...p.querySelectorAll('.rp-mode [role=radio]')];
+ const before=b.map(x=>x.getAttribute('aria-checked')).join(',');b.find(x=>x.dataset.mode==='doubletap').click();
+ const title=p.querySelector('.rp-title').textContent;p.querySelector('.rp-emoji[data-e="🔥"]').click();
+ return {before,title,likes:window._likes.length,dt:doubleTapEmoji(),open:!!document.getElementById('reaction-picker')};})()`);
+ok('➕ More emoji opens on React once and can set the double-tap instead, without reacting',sw2.before==='true,false'&&sw2.title==='Double-tap reaction'&&sw2.likes===4&&sw2.dt==='🔥'&&!sw2.open);
 await ev(`(()=>{closeChatMessageActions();reactToMessage=window._realReact2;localStorage.removeItem('cryptirc_double_tap_emoji');localStorage.removeItem('cryptirc_double_tap_emoji_ts');
  localStorage.removeItem('cryptirc_reaction_recent');localStorage.removeItem('cryptirc_reaction_tone');getSelection().removeAllRanges();return 1;})()`);
 // Keyboard (Enter) still opens the menu.

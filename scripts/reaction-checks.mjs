@@ -530,7 +530,7 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     check('tapping the message shows Reply, Like, Dislike, Heart, Haha, Middle finger, ➕, Copy and the double-tap setting',await ev(`(()=>{
       const row=${reactionRow(parent)};row.querySelector('.msg-body').click();
       const names=[...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent);
-      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Middle finger,More reactions,Copy message,Double-tap gives 👍. Change it'&&!row.querySelector('.reaction-picker');
+      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Middle finger,More emoji,Copy message,Double-tap gives 👍. Change it'&&!row.querySelector('.reaction-picker');
     })()`));
     for(const emoji of target===channel?['❤️','👎','🖕','🦄']:['👎','🖕','👨‍👩‍👧‍👦']){
       const before=otherWs.events.length;

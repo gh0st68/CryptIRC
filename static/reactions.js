@@ -1135,7 +1135,7 @@ function toggleChatMessageActions(row,keyboard) {
   doubleTap.setAttribute('aria-label',`Double-tap gives ${doubleTapEmoji()}. Change it`);
   doubleTap.onclick = event => {
     closeChatMessageActions(false);
-    openReactionPicker({mode:'doubletap',keyboard:event.detail === 0});
+    openReactionPicker({mode:'doubletap',row,keyboard:event.detail === 0});
   };
   menu.append(doubleTap);
   }
@@ -1199,16 +1199,16 @@ function syncMessageReactionChoices(row,menu,reaction) {
     };
     menu.insertBefore(button,menu.querySelector('.reaction-more, .message-copy'));
   }
-  // ➕ More reactions (the emoji picker), where this chat can carry any emoji.
+  // ➕ More emoji (the emoji picker), where this chat can carry any emoji.
   let more = menu.querySelector('.reaction-more');
   if (!reaction || !reactionAllows(reaction.connId,'😀',reaction.encrypted)) { more?.remove(); return; }
   if (more) return;
   more = document.createElement('button');
   more.type = 'button';
   more.className = 'reaction-more';
-  more.textContent = '➕ More';
-  more.title = 'More reactions';
-  more.setAttribute('aria-label','More reactions');
+  more.textContent = '➕ More emoji';
+  more.title = 'More emoji';
+  more.setAttribute('aria-label','More emoji');
   more.setAttribute('aria-haspopup','dialog');
   more.onclick = event => {
     closeChatMessageActions(false);
@@ -1402,9 +1402,16 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   el.id = 'reaction-picker';
   el.setAttribute('role','dialog');
   el.setAttribute('aria-modal','true');
-  el.setAttribute('aria-label',mode === 'doubletap' ? 'Choose the double-tap reaction' : 'Choose a reaction');
+  // "React once | Set double-tap": the same emoji list either reacts to this message once or
+  // sets the double-tap reaction. The switch shows where this message can take any emoji.
+  const target = row && messageReactionFor(row);
+  const canReact = !!target && reactionAllows(target.connId,'😀',target.encrypted);
+  if (mode === 'react' && !canReact) return;
   el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
-    <div class="rp-title">${mode === 'doubletap' ? 'Double-tap reaction' : 'Add a reaction'}</div>
+    <div class="rp-title"></div>
+    ${canReact ? `<div class="rp-mode" role="radiogroup" aria-label="What the emoji does">
+      <button type="button" role="radio" data-mode="react">React once</button>
+      <button type="button" role="radio" data-mode="doubletap">Set double-tap</button></div>` : ''}
     <div class="rp-head"><input type="search" class="rp-search" placeholder="Find the perfect reaction" aria-label="Search emoji" autocomplete="off" enterkeyhint="search">
       <button type="button" class="rp-tone" aria-label="Skin tone" aria-expanded="false"></button>
       <button type="button" class="rp-close" aria-label="Close">✕</button></div>
@@ -1414,6 +1421,17 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   document.body.append(el);
   const picker = {el,mode,row,onKey:null};
   reactionPicker = picker;
+  const setMode = next => {
+    mode = picker.mode = next;
+    el.setAttribute('aria-label',mode === 'doubletap' ? 'Choose the double-tap reaction' : 'Choose a reaction');
+    el.querySelector('.rp-title').textContent = mode === 'doubletap' ? 'Double-tap reaction' : 'Add a reaction';
+    for (const b of el.querySelectorAll('.rp-mode [data-mode]')) b.setAttribute('aria-checked',String(b.dataset.mode === mode));
+  };
+  setMode(mode);
+  el.querySelector('.rp-mode')?.addEventListener('click',event => {
+    const next = event.target.closest('[data-mode]')?.dataset.mode;
+    if (next) setMode(next);
+  });
   if (typeof _overlayOpen === 'function') _overlayOpen('reaction-picker',() => closeReactionPicker(true,true));
   const body = el.querySelector('.rp-body'), search = el.querySelector('.rp-search');
   const toneButton = el.querySelector('.rp-tone'), tones = el.querySelector('.rp-tones'), tabs = el.querySelector('.rp-tabs');
