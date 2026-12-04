@@ -691,6 +691,50 @@ function initViewportFix() {
   }
 }
 
+// ─── Message bar: a tap anywhere on it opens the keyboard ─────────────────────
+// The text box is shorter than the bar around it (and the rounded box drawn around it).
+// On Android a tap on that border focused nothing — Chrome even moved a tap on the bar's top
+// edge to the chat behind it — so no keyboard came up ("the keyboard doesn't always pop up").
+// A tap on the bar itself (not on its buttons) now puts the caret in the box. The listener
+// on the bar also makes Chrome treat the bar as the tap target instead of the chat.
+(function(){
+  const wrap=document.getElementById('input-wrap');
+  if(!wrap) return;
+  wrap.addEventListener('click',e=>{
+    if(e.target!==wrap&&e.target.id!=='input-inner') return;
+    const inp=document.getElementById('msg-input');
+    if(!inp||inp.disabled||inp.readOnly) return;
+    inp.focus({preventScroll:true});
+    const end=inp.value.length;
+    try{ inp.setSelectionRange(end,end); }catch(_){}
+  });
+  // Touch: Chrome's tap targeting can still hand a tap on the bar's top edge to the chat above
+  // it. Decide from where the finger really was (before that adjustment) and focus the box
+  // right in the tap, which is what lets Android show the keyboard.
+  let touch=null;
+  document.addEventListener('touchstart',e=>{
+    const t=e.touches.length===1&&e.touches[0];
+    touch=t?{x:t.clientX,y:t.clientY}:null;
+  },{capture:true,passive:true});
+  document.addEventListener('touchcancel',()=>{touch=null;},{capture:true,passive:true});
+  document.addEventListener('touchend',e=>{
+    const start=touch; touch=null;
+    const t=e.changedTouches[0];
+    if(!start||!t||e.touches.length||!e.cancelable||Math.hypot(t.clientX-start.x,t.clientY-start.y)>10) return;
+    const inp=document.getElementById('msg-input');
+    if(!inp||inp.disabled||inp.readOnly||!wrap.isConnected) return;
+    const r=wrap.getBoundingClientRect();
+    if(t.clientX<r.left||t.clientX>r.right||t.clientY<r.top||t.clientY>r.bottom) return;
+    const hit=document.elementFromPoint(t.clientX,t.clientY);
+    // The box itself, and the bar's buttons and pop-ups, handle their own taps.
+    if(hit!==wrap&&hit?.id!=='input-inner') return;
+    e.preventDefault();
+    inp.focus({preventScroll:true});
+    const end=inp.value.length;
+    try{ inp.setSelectionRange(end,end); }catch(_){}
+  },{capture:true,passive:false});
+})();
+
 // ─── M6: Swipe gesture for sidebar ───────────────────────────────────────────
 function initSwipeGesture() {
   if(_detMode) return; // no sidebar in detached mode — gesture makes no sense
@@ -1626,7 +1670,7 @@ function _syncActiveChannel(){
   // on every click/touch while the view is open.
   if(isMessagesConn(active.conn_id)||isUploadsConn(active.conn_id))return;
   const _sk=bk(active.conn_id,active.target),_lid=_lastMsgId[_sk];
-  if(_lid>0) wsend({type:'sync',conn_id:active.conn_id,target:active.target,after_id:_lid});
+  if(_lid>0) wsend({type:'sync',conn_id:active.conn_id,target:active.target,after_id:_lid,reactions_after:reactionLogAfter(active.conn_id,active.target)});
   // (r3: not re-polled every 5 s for the user "status"'s window while it has no line with
   // an id: its history request scans the shared "status" log for that user's lines. It
   // is loaded on open; once a line with an id is in, the Sync above takes over.)
@@ -1664,14 +1708,14 @@ function _onResume(){
       for(const ch of (net.channels||[])){
         const k=bk(id,ch.name);
         const lastId=_lastMsgId[k];
-        if(lastId>0) wsend({type:'sync',conn_id:id,target:ch.name,after_id:lastId});
+        if(lastId>0) wsend({type:'sync',conn_id:id,target:ch.name,after_id:lastId,reactions_after:reactionLogAfter(id,ch.name)});
       }
       // Sync open PM/query buffers
       if(queryBufs[id]){
         for(const [lc] of queryBufs[id]){
           const k=bk(id,lc);
           const lastId=_lastMsgId[k];
-          if(lastId>0) wsend({type:'sync',conn_id:id,target:lc,after_id:lastId});
+          if(lastId>0) wsend({type:'sync',conn_id:id,target:lc,after_id:lastId,reactions_after:reactionLogAfter(id,lc)});
         }
       }
     }
@@ -2190,8 +2234,9 @@ function handleEvent(ev) {
       for(const net of networks){
         const next=ev.networks?.find(item=>item.config.id===net.config.id);
         if(net.reactions&&!next?.reactions) reactionSupport(net.config.id,false);
-        else if(net.reactions&&next?.reactions&&(net.reaction_dislike===true)!==(next.reaction_dislike===true)){
-          reactionSupport(net.config.id,true,next.reaction_dislike===true);
+        else if(net.reactions&&next?.reactions&&((net.reaction_dislike===true)!==(next.reaction_dislike===true)||
+                (net.reaction_middle===true)!==(next.reaction_middle===true)||(net.reaction_any===true)!==(next.reaction_any===true))){
+          reactionSupport(net.config.id,true,next.reaction_dislike===true,next.reaction_middle===true,next.reaction_any===true);
         }
       }
       const previousNetworks=networks;
@@ -2349,7 +2394,7 @@ function handleEvent(ev) {
       if(ev.ms<ircLatencyRecoveryThreshold()) highLagNotified.delete(ev.conn_id);
       if(active&&active.conn_id===ev.conn_id) updateLagDisplay();
       break;
-    case 'reaction_support': reactionSupport(ev.conn_id,ev.enabled===true,ev.dislike===true); break;
+    case 'reaction_support': reactionSupport(ev.conn_id,ev.enabled===true,ev.dislike===true,ev.middle===true,ev.any===true); break;
     case 'irc_delivery_warning': {
       const target=_dmTarget(ev.target);
       if(typeof e2eForgetChatProbe==='function') e2eForgetChatProbe(ev.conn_id,ev.target);
@@ -2377,6 +2422,7 @@ function handleEvent(ev) {
       break;
     }
     case 'reaction_anchor': rememberReactionAnchor(ev); break;
+    case 'reaction_log': void replayReactionLog(ev); break;
     case 'reaction_result': receiveReactionResult(ev); break;
     case 'reaction_receipts': void receiveReactionReceipts(ev); break;
     case 'irc_reaction': receiveChatReaction(ev); break;
@@ -5550,7 +5596,7 @@ function setActive(conn_id,target,options){
   } else if(_historyView?.bk!==key) {
     // Sync missed messages for channels we already have history for
     const _sk=bk(conn_id,target),_lid=_lastMsgId[_sk];
-    if(_lid>0) wsend({type:'sync',conn_id,target,after_id:_lid});
+    if(_lid>0) wsend({type:'sync',conn_id,target,after_id:_lid,reactions_after:reactionLogAfter(conn_id,target)});
   }
   _flushE2eSetupRow(conn_id,target);
   renderSidebar(); renderChat(renderedChatKey===key?null:conversationScroll.get(key)); updateTopbar(); updateLagDisplay();
@@ -5746,8 +5792,9 @@ function renderChat(position){
         area.appendChild(buildRow(msg,undefined,_tweetConv));
       }
     } else {
-      const [row,last]=_contRow(buf,i,undefined,_tweetConv);
+      const [row,last,between]=_contRow(buf,i,undefined,_tweetConv);
       area.appendChild(row);
+      for(const extra of between) area.appendChild(extra);
       i=last;
     }
     i++;
@@ -5918,8 +5965,12 @@ function appendMsgRow(msg,connId,target){
       scrollBottom();return;
     }
   }
-  // The next piece of a long encrypted message: rebuild the last row as the whole message.
-  const _lastRow=area.lastElementChild;
+  // The next piece of a long encrypted message: rebuild its row as the whole message (status
+  // lines that arrived between the pieces stay below it).
+  const _statusRow=el=>!!el&&(el.classList.contains('status-condensed')||
+    (el.classList.contains('msg-row')&&!['row-privmsg','row-action','row-notice'].some(c=>el.classList.contains(c))));
+  let _lastRow=area.lastElementChild;
+  for(let n=0;n<_CONT_SKIP_MAX&&_statusRow(_lastRow);n++) _lastRow=_lastRow.previousElementSibling;
   const _prevParts=_lastRow?.classList?.contains('msg-row')?(_lastRow._contParts||(_lastRow._msgRef?[_lastRow._msgRef]:null)):null;
   if(_prevParts&&_contJoinable(_prevParts[_prevParts.length-1],msg)){
     const parts=[..._prevParts,msg];
@@ -6236,18 +6287,35 @@ function _contJoinable(a,b){
   const gap=(b.ts||0)-(a.ts||0);
   return gap>=0&&gap<=120;
 }
+// Lines that may land between the pieces of one long encrypted message without breaking it
+// up: status lines (a high-latency notice, joins, quits, modes…), never another message.
+const _CONT_SKIP_MAX=4;
+const _contSkippable=m=>!!m&&!['privmsg','action','notice'].includes(m.kind);
+// The pieces continuing buf[i], across up to _CONT_SKIP_MAX status lines between two pieces:
+// {parts, skipped (those status lines, shown after the message), last (index of the last piece)}.
+function _contCollect(buf,i){
+  const parts=[buf[i]], skipped=[];
+  let last=i;
+  for(;;){
+    let k=last+1; const between=[];
+    while(k<buf.length&&_contSkippable(buf[k])&&between.length<_CONT_SKIP_MAX){ between.push(buf[k]); k++; }
+    if(k<buf.length&&_contJoinable(parts[parts.length-1],buf[k])){ parts.push(buf[k]); skipped.push(...between); last=k; }
+    else break;
+  }
+  return {parts,skipped,last};
+}
 function _contMerge(parts){
   const text=parts.map(p=>p.text.endsWith(_CONT_MARK)?p.text.slice(0,-1):p.text).join('');
   return {...parts[0],text,_contParts:parts};
 }
-// A row for buf[i] and the pieces that continue it; returns [row, index of the last piece used].
+// A row for buf[i] and the pieces that continue it; returns [row, index of the last piece used,
+// rows for the status lines that came between the pieces (shown right after the message)].
 function _contRow(buf,i,conv,tweetConv){
-  const parts=[buf[i]];
-  while(i+1<buf.length&&_contJoinable(parts[parts.length-1],buf[i+1])) parts.push(buf[++i]);
-  if(parts.length===1) return [buildRow(buf[i],conv,tweetConv),i];
+  const {parts,skipped,last}=_contCollect(buf,i);
+  if(parts.length===1) return [buildRow(buf[i],conv,tweetConv),i,[]];
   const row=buildRow(_contMerge(parts),conv,tweetConv);
   row._contParts=parts;
-  return [row,i];
+  return [row,last,skipped.map(m=>buildRow(m,conv,tweetConv))];
 }
 
 function buildRow(msg,conv,tweetConv){
@@ -18944,6 +19012,8 @@ function gatherPreferences(){
     highlightWords: (()=>{try{return JSON.parse(localStorage.getItem('cryptirc_highlight_words')||'[]');}catch{return[];}})(),
     _highlightWordsTs: parseInt(localStorage.getItem('cryptirc_highlight_words_ts')||'0'),
     favsOnly: localStorage.getItem('cryptirc_favs_only')==='true',
+    doubleTapEmoji: localStorage.getItem('cryptirc_double_tap_emoji')||'',
+    _doubleTapEmojiTs: parseInt(localStorage.getItem('cryptirc_double_tap_emoji_ts')||'0'),
     _favsOnlyTs: parseInt(localStorage.getItem('cryptirc_favs_only_ts')||'0'),
     sidebarCollapsed: localStorage.getItem('cryptirc_sidebar_collapsed')==='1',
     nickCollapsed: localStorage.getItem('cryptirc_nick_collapsed')==='1',
@@ -19578,6 +19648,15 @@ function restorePreferences(p){
       const localTs=parseInt(localStorage.getItem('cryptirc_net_order_ts')||'0');
       const serverTs=p._networkOrderTs||0;
       if(localTs<=serverTs){localStorage.setItem('cryptirc_net_order',JSON.stringify(p.networkOrder));localStorage.setItem('cryptirc_net_order_ts',String(serverTs));}
+    }
+    if(typeof p.doubleTapEmoji==='string'&&(p.doubleTapEmoji===''||isReactionEmoji(p.doubleTapEmoji))){
+      const localTs=parseInt(localStorage.getItem('cryptirc_double_tap_emoji_ts')||'0');
+      const serverTs=p._doubleTapEmojiTs||0;
+      if(serverTs&&localTs<=serverTs){
+        if(p.doubleTapEmoji) localStorage.setItem('cryptirc_double_tap_emoji',p.doubleTapEmoji);
+        else localStorage.removeItem('cryptirc_double_tap_emoji');
+        localStorage.setItem('cryptirc_double_tap_emoji_ts',String(serverTs));
+      }
     }
     if(p.favsOnly!=null){
       const localTs=parseInt(localStorage.getItem('cryptirc_favs_only_ts')||'0');
@@ -21032,7 +21111,7 @@ function _printTranscript(connId,target,buf){
     const m=buf[i];
     if(!m||!shown.includes(m.kind)) continue;
     let msg=m;
-    if(_contJoinable(m,buf[i+1])){const parts=[m];while(i+1<buf.length&&_contJoinable(parts[parts.length-1],buf[i+1]))parts.push(buf[++i]);msg=_contMerge(parts);}
+    {const {parts,last}=_contCollect(buf,i);if(parts.length>1){msg=_contMerge(parts);i=last;}}
     rows.push(msg);
   }
   const root=document.createElement('div');

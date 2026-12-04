@@ -1211,6 +1211,8 @@ export async function checkE2eChat({
   if(process.env.CRYPTIRC_TEST_REACTIONS==='1'){
     await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:dm,target:'PM',emoji:'👍'});
     await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:dm,target:'PM thumbs-down',emoji:'👎'});
+    await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:dm,target:'PM middle finger',emoji:'🖕'});
+    await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:dm,target:'PM picker emoji',emoji:'🦄'});
   }
   if(process.env.CRYPTIRC_TEST_REACTION_HISTORY==='1'){
     // Earlier toggles leave a durable record of the last confirmed removal.
@@ -1239,8 +1241,16 @@ export async function checkE2eChat({
   check('a long link in a Signal DM travels as several encrypted IRC lines',await waitFor(()=>peer.evaluate(`
     getBuf(${q(networkB)},${q(owner)}).filter(m=>m.encrypted&&m.from===${q(owner)}&&m.text.endsWith('\\u2063')).length>=1`),
     'continued pieces reach the peer',120000));
-  check('the recipient sees a long Signal-DM link as one message with one working link',
-    await waitFor(()=>oneLinkRow(peer,networkB,owner),'one joined row with the full link',120000));
+  let oneRow=false;
+  try { oneRow=await waitFor(()=>oneLinkRow(peer,networkB,owner),'one joined row with the full link',120000); }
+  catch(error){
+    console.log('LINK-DEBUG',JSON.stringify(await peer.evaluate(`(()=>{const rows=[...document.querySelectorAll('#chat-area .msg-row')].slice(-6);
+      return {rows:rows.map(r=>({cls:r.className,parts:r._contParts?.length||0,t:r.textContent.slice(0,60)+' … '+r.textContent.slice(-40)})),
+        buf:getBuf(${q(networkB)},${q(owner)}).slice(-6).map(m=>({k:m.kind,e:m.encrypted,ts:m.ts,from:m.from,mark:typeof m.text==='string'&&m.text.endsWith('\\u2063'),ready:typeof _contReady==='function'?_contReady(m):null,t:String(m.text).slice(0,40)})),
+        last:document.getElementById('chat-area').lastElementChild?.className};})()`)));
+    throw error;
+  }
+  check('the recipient sees a long Signal-DM link as one message with one working link',oneRow);
   const dmAction='ratchet action '+stamp;
   await compose(peer,networkB,owner,'/me '+dmAction);
   await waitFor(()=>row(browser,networkA,other,dmAction,'action'),'initiator decrypted a ratchet action');
@@ -1827,6 +1837,8 @@ export async function checkE2eChat({
     await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:channelText,target:'channel',emoji:'❤️'});
     if(process.env.CRYPTIRC_TEST_REACTIONS==='1'){
       await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:channelText,target:'channel thumbs-down',emoji:'👎'});
+      await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:channelText,target:'channel middle finger',emoji:'🖕'});
+      await checkSealedReaction({browser,peer,check,waitFor,sourceWs:ownerWs,text:channelText,target:'channel picker emoji (skin tone)',emoji:'👍🏽'});
     }
   }
   const action = 'encrypted action '+stamp;

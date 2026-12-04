@@ -385,6 +385,8 @@ pub(crate) fn apply_session_registration(c: &mut irc::IrcConnection, facts: Opti
     if let Some(facts) = facts.filter(|f| !f.truncated && f.cap_ls_done) {
         c.reactions.advertised = facts.caps.iter().any(|cap| cap == crate::reactions::CAP);
         c.reactions.dislike_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::DISLIKE_CAP);
+        c.reactions.middle_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::MIDDLE_CAP);
+        c.reactions.any_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::ANY_CAP);
         if let Some(enabled) = enabled_reaction_label(facts) {
             let cap = if enabled { "labeled-response" } else { "-labeled-response" };
             crate::reactions::note_capabilities(c, "ACK", cap);
@@ -736,7 +738,15 @@ async fn handle_message(
                     {
                         // Ask once per attachment when the retained facts cannot
                         // establish which capabilities the IRC connection enabled.
+                        let _ = c.send_raw("CAP LS 302").await;
                         let _ = c.send_raw("CAP LIST").await;
+                    } else if first_in_cycle && c.registered && c.connected {
+                        // The server's capabilities may have changed since this connection
+                        // registered (a reactions module upgrade adds reactions-any): servers
+                        // announce that only to cap-notify clients and UnrealIRCd not on a
+                        // module reload. Re-read them once per attachment (the core forwards a
+                        // late CAP LS as display-only; the web notes what it lists).
+                        let _ = c.send_raw("CAP LS 302").await;
                     }
                 }
                 // SyncSlot may move the enabling snapshot past its live ACK. Either
@@ -753,8 +763,8 @@ async fn handle_message(
                         conn_id: conn_id.clone(), server, nick: connected_nick,
                     });
                 }
-                if let Some((enabled, dislike)) = reaction_change {
-                    state.send_to_user(&username, ServerEvent::ReactionSupport { conn_id: conn_id.clone(), enabled, dislike });
+                if let Some((enabled, dislike, middle, any)) = reaction_change {
+                    state.send_to_user(&username, ServerEvent::ReactionSupport { conn_id: conn_id.clone(), enabled, dislike, middle, any });
                 }
                 if let Some(ms) = lag_ms {
                     state.send_to_user(&username, ServerEvent::LagUpdate { conn_id: conn_id.clone(), ms });

@@ -14,7 +14,7 @@ import {checkSettingsSearch} from './settings-search-checks.mjs';
 import {checkTranslation, startTranslator} from './translation-checks.mjs';
 import {checkCrossInstanceE2e, checkE2eChat, checkLegacyMigration, login, seedLegacyE2e, setUpRecovery} from './e2e-chat-checks.mjs';
 import {checkChannelList} from './channel-list-checks.mjs';
-import {checkLegacyReactionMenu, checkOrdinaryClientReactions, checkPlainReactions, checkReactionEchoDurability, checkReactionHistory, checkReactionMidpoint} from './reaction-checks.mjs';
+import {checkLegacyReactionMenu, checkOrdinaryClientReactions, checkPlainReactions, checkReactionEchoDurability, checkReactionHistory, checkReactionMidpoint, checkReactionSync} from './reaction-checks.mjs';
 // IRC_HOST: address CryptIRC dials for the testnet (irc_core only dials public IPs since v0.5.31).
 const IRC_HOST=process.env.IRC_HOST||'127.0.0.1';
 
@@ -1269,8 +1269,9 @@ async function runIntegration() {
     await tool(otherKey,'irc_network',{action:'connect',network:unsupportedSender});
     await ownerWs.wait(e=>e.type==='connected'&&e.conn_id===unsupportedNetwork,'unsupported reaction IRC server');
     await otherWs.wait(e=>e.type==='connected'&&e.conn_id===unsupportedSender,'unsupported reaction sender');
-    await waitFor(()=>ev(`reactionEnabled(${JSON.stringify(networkA)})&&reactionAllows(${JSON.stringify(networkA)},'👎')&&networks.some(n=>n.config.id===${JSON.stringify(unsupportedNetwork)})`),'browser capability sync');
+    await waitFor(()=>ev(`reactionEnabled(${JSON.stringify(networkA)})&&reactionAllows(${JSON.stringify(networkA)},'👎')&&reactionAllows(${JSON.stringify(networkA)},'🖕')&&networks.some(n=>n.config.id===${JSON.stringify(unsupportedNetwork)})`),'browser capability sync');
     await checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,owner,other,networkA,networkB,channel,stamp,unsupportedNetwork,unsupportedSender,unsupportedNick});
+    await checkReactionSync({browser,check,waitFor,ownerWs,otherWs,networkA,networkB,channel,stamp,other});
     const plainNick='pkrx'+stamp;
     const plain=await ordinaryIrcClient(IRC_LEAF_PORT||IRC_PORT,plainNick);
     const reactionViewer=await chromium('reaction-viewer');

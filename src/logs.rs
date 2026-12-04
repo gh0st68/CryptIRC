@@ -96,6 +96,9 @@ pub struct EncryptedLogger {
     /// with many sockets could keep the disk and the decrypt work saturated for everyone.
     read_slots: Arc<tokio::sync::Semaphore>,
     user_read_slots: dashmap::DashMap<String, Arc<tokio::sync::Semaphore>>,
+    /// Newest reaction-log timestamp per reaction file (a catch-up Sync reads the file only
+    /// when something newer than the browser has seen was recorded).
+    reaction_log_newest: dashmap::DashMap<PathBuf, i64>,
 }
 
 /// r4 C1-6: concurrent history reads, process-wide and per account (a socket handles its
@@ -119,6 +122,7 @@ impl EncryptedLogger {
             variant_conn_dirs: tokio::sync::OnceCell::new(),
             read_slots: Arc::new(tokio::sync::Semaphore::new(LOG_READS_MAX_CONCURRENT)),
             user_read_slots: dashmap::DashMap::new(),
+            reaction_log_newest: dashmap::DashMap::new(),
         }
     }
 
@@ -1376,6 +1380,87 @@ impl EncryptedLogger {
         out
     }
 
+    // ── Reaction log (who reacted with what, per conversation) ──────────────────
+    // Reactions used to live only in each browser, so a phone's Like never reached the
+    // computer unless the computer was open at that moment. The web server sees every
+    // reaction on the user's connections (their own from any device, and everyone else's),
+    // so it keeps them here, encrypted and AAD-bound like the day logs (domain "reactions"),
+    // in the conversation's directory (deleted with it). Plaintext reactions only: sealed
+    // ones are ciphertext the server cannot read.
+
+    fn reaction_log_file(conn_id: &str, target: &str, data_dir: &str) -> Option<(PathBuf, Vec<u8>)> {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let enc_conn = encode_path_component(conn_id).ok()?;
+        let enc_target = encode_path_component(target).ok()?;
+        let path = PathBuf::from(data_dir).join("logs").join(&enc_conn).join(&enc_target).join(REACTION_LOG_FILE);
+        Some((path, log_aad(&enc_conn, &enc_target, REACTION_LOG_DOMAIN)))
+    }
+
+    /// Append one reaction (best effort: a failure only means other devices miss it).
+    pub async fn append_reaction_op(&self, username: &str, conn_id: &str, target: &str, op: &ReactionOp) {
+        if !self.crypto.is_unlocked(username).await { return; }
+        let Some((path, aad)) = Self::reaction_log_file(conn_id, target, &self.data_dir) else { return };
+        let Ok(record) = serde_json::to_string(op) else { return };
+        let Ok(enc) = self.crypto.encrypt_aad(username, record.as_bytes(), &aad).await else { return };
+        let _guard = anchor_write_lock().lock().await;
+        if let Some(parent) = path.parent() {
+            if tokio::fs::create_dir_all(parent).await.is_err() { return; }
+        }
+        let Ok(mut file) = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await else { return };
+        if file.write_all(format!("{}\n", enc).as_bytes()).await.is_err() { return; }
+        let _ = file.flush().await;
+        drop(file);
+        self.reaction_log_newest.entry(path.clone()).and_modify(|t| *t = (*t).max(op.ts)).or_insert(op.ts);
+        if tokio::fs::metadata(&path).await.map_or(false, |m| m.len() > REACTION_LOG_COMPACT_BYTES) {
+            if let Ok(all) = tokio::fs::read_to_string(&path).await {
+                let lines: Vec<&str> = all.lines().filter(|l| !l.is_empty()).collect();
+                let keep = &lines[lines.len().saturating_sub(REACTION_LOG_KEEP)..];
+                let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+                if tokio::fs::write(&tmp, format!("{}\n", keep.join("\n"))).await.is_ok() {
+                    if tokio::fs::rename(&tmp, &path).await.is_err() { let _ = tokio::fs::remove_file(&tmp).await; }
+                }
+            }
+        }
+    }
+
+    /// Whether the conversation's reaction log may hold anything newer than `after`
+    /// (true when unknown, so the first catch-up after a restart reads the file once).
+    /// The newest recorded reaction's time, once the file has been read or written.
+    pub fn reactions_newest(&self, conn_id: &str, target: &str) -> Option<i64> {
+        let (path, _) = Self::reaction_log_file(conn_id, target, &self.data_dir)?;
+        self.reaction_log_newest.get(&path).map(|t| *t)
+    }
+
+    pub fn reactions_newer_than(&self, conn_id: &str, target: &str, after: i64) -> bool {
+        let Some((path, _)) = Self::reaction_log_file(conn_id, target, &self.data_dir) else { return false };
+        self.reaction_log_newest.get(&path).map_or(true, |t| *t > after)
+    }
+
+    /// The conversation's reactions, oldest first, reduced to the newest change per
+    /// (message, emoji, person): replaying them in order rebuilds every device's view.
+    pub async fn reaction_ops(&self, username: &str, conn_id: &str, target: &str) -> Vec<ReactionOp> {
+        if !self.crypto.is_unlocked(username).await { return Vec::new(); }
+        let Some((path, aad)) = Self::reaction_log_file(conn_id, target, &self.data_dir) else { return Vec::new() };
+        let Ok(all) = tokio::fs::read_to_string(&path).await else {
+            self.reaction_log_newest.insert(path, 0);
+            return Vec::new();
+        };
+        let mut ops: Vec<ReactionOp> = Vec::new();
+        for line in all.lines().filter(|l| !l.is_empty()) {
+            let Ok(plain) = self.crypto.decrypt_aad(username, line, &aad).await else { continue };
+            if let Ok(op) = serde_json::from_slice::<ReactionOp>(&plain) { ops.push(op); }
+        }
+        let newest_ts = ops.iter().map(|op| op.ts).max().unwrap_or(0);
+        self.reaction_log_newest.insert(path.clone(), newest_ts);
+        let mut seen = std::collections::HashSet::new();
+        let mut newest: Vec<ReactionOp> = ops.into_iter().rev()
+            .filter(|op| seen.insert((op.reference.clone(), op.emoji.clone(), op.actor.clone())))
+            .collect();
+        newest.reverse();
+        newest
+    }
+
     fn log_path(&self, conn_id: &str, target: &str, ts: i64) -> PathBuf {
         // Write with the disambiguating encoding so distinct targets/conn_ids
         // never collide onto the same directory (#52). encode_path_component is
@@ -1811,6 +1896,27 @@ async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 /// date "YYYY-MM-DD"). Prevents relocating/pasting a ciphertext line between
 /// conn/target/date files and having it still decrypt. Length prefixes make the
 /// concatenation unambiguous.
+/// One reaction change in a conversation's reaction log (see EncryptedLogger::append_reaction_op).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReactionOp {
+    /// The reacted-to message's IRC msgid (or CryptIRC text reference).
+    #[serde(rename = "r")] pub reference: String,
+    #[serde(rename = "e")] pub emoji: String,
+    /// Who reacted: their case-folded nick, or "" for the account's own reactions.
+    #[serde(rename = "a")] pub actor: String,
+    /// Their nick as shown.
+    #[serde(rename = "n")] pub from: String,
+    #[serde(rename = "x", default)] pub remove: bool,
+    /// When the web server recorded it (milliseconds since the epoch).
+    #[serde(rename = "t", default)] pub ts: i64,
+}
+
+/// Per-conversation reaction log sidecar.
+const REACTION_LOG_FILE: &str = "reactions.idx";
+const REACTION_LOG_DOMAIN: &str = "reactions";
+const REACTION_LOG_KEEP: usize = 4096;
+const REACTION_LOG_COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Per-conversation reaction-anchor sidecar (see EncryptedLogger::append_reaction_anchor).
 const ANCHOR_FILE: &str = "reaction-anchors.idx";
 const ANCHOR_DOMAIN: &str = "reaction-anchors";
@@ -2072,6 +2178,42 @@ mod ws_fix_tests {
         // Deleting the conversation removes its anchors too.
         assert!(lg.delete_target("alice", CONN, "#chan").await.unwrap());
         assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reaction_log_replays_the_newest_change_per_person_and_emoji() {
+        let (lg, dir) = setup("reactlog", &["alice", "bob"]).await;
+        let id = lg.append("alice", CONN, "#chan", 1_700_000_000, "carol", "hello", "privmsg").await;
+        let op = |r: &str, e: &str, a: &str, x: bool, ts: i64| ReactionOp {
+            reference: r.into(), emoji: e.into(), actor: a.into(), from: if a.is_empty() { "Alice".into() } else { a.into() }, remove: x, ts };
+        assert!(lg.reactions_newer_than(CONN, "#chan", 0), "unknown until read or written");
+        assert!(lg.reaction_ops("alice", CONN, "#chan").await.is_empty());
+        assert_eq!(lg.reactions_newest(CONN, "#chan"), Some(0), "an absent log is known to be empty");
+        assert!(!lg.reactions_newer_than(CONN, "#chan", 0));
+        for o in [op("Ref1", "❤️", "", false, 10), op("Ref1", "🦄", "", false, 11), op("Ref1", "😂", "bob", false, 12),
+                  op("Ref1", "🦄", "", true, 13), op("Ref2", "👍", "carol", false, 14), op("Ref1", "❤️", "", false, 15)] {
+            lg.append_reaction_op("alice", CONN, "#chan", &o).await;
+        }
+        assert_eq!(lg.reactions_newest(CONN, "#chan"), Some(15));
+        assert!(lg.reactions_newer_than(CONN, "#chan", 14) && !lg.reactions_newer_than(CONN, "#chan", 15));
+        let got = lg.reaction_ops("alice", CONN, "#chan").await;
+        let keys: Vec<(String, String, bool)> = got.iter().map(|o| (o.reference.clone() + "/" + &o.actor, o.emoji.clone(), o.remove)).collect();
+        assert_eq!(keys, vec![
+            ("Ref1/bob".into(), "😂".into(), false),
+            ("Ref1/".into(), "🦄".into(), true),
+            ("Ref2/carol".into(), "👍".into(), false),
+            ("Ref1/".into(), "❤️".into(), false),
+        ], "the newest change per (message, emoji, person), oldest first");
+        assert!(lg.reaction_ops("bob", CONN, "#chan").await.is_empty(), "another account's key cannot read it");
+        assert!(lg.reaction_ops("alice", CONN, "#other").await.is_empty(), "bound to its conversation");
+        let lines = lg.read_logs("alice", CONN, "#chan", 50).await.unwrap();
+        assert_eq!(lines.len(), 1, "never read back as a message");
+        assert_eq!(lines[0].id, id);
+        let (path, _) = EncryptedLogger::reaction_log_file(CONN, "#chan", &lg.data_dir).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Ref1"), "stored encrypted");
+        assert!(lg.delete_target("alice", CONN, "#chan").await.unwrap());
+        assert!(!path.exists(), "deleted with the conversation");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

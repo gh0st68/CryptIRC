@@ -11,12 +11,16 @@ use crate::{AppState, ServerEvent};
 
 pub(crate) const CAP: &str = "cryptirc.com/reactions";
 pub(crate) const DISLIKE_CAP: &str = "cryptirc.com/reactions-dislike";
+/// Servers whose reactions module accepts 🖕 (module 1.2.0+) advertise this.
+pub(crate) const MIDDLE_CAP: &str = "cryptirc.com/reactions-middle-finger";
+/// Servers whose reactions module accepts any single emoji (module 1.2.0+) advertise this.
+pub(crate) const ANY_CAP: &str = "cryptirc.com/reactions-any";
 const REPLY: &str = "+reply";
 const LEGACY_REPLY: &str = "+draft/reply";
 const ADD: &str = "+draft/react";
 const REMOVE: &str = "+draft/unreact";
 const SEALED: &str = "+cryptirc.com/sealed-reaction";
-const EMOJI: &[&str] = &["❤️", "👍", "😂", "🎉", "🔥", "👀", "✅", "🙏", "👎"];
+const EMOJI: &[&str] = &["❤️", "👍", "😂", "🎉", "🔥", "👀", "✅", "🙏", "👎", "🖕"];
 const MAX_ANCHOR_TARGETS: usize = 48;
 const MAX_TARGET_ANCHORS: usize = 256;
 const MAX_PENDING: usize = 128;
@@ -28,6 +32,8 @@ const MAX_RECEIPTS: usize = 128;
 pub(crate) struct Reactions {
     pub(crate) advertised: bool,
     pub(crate) dislike_advertised: bool,
+    pub(crate) middle_advertised: bool,
+    pub(crate) any_advertised: bool,
     pub(crate) labeled_response: bool,
     anchors: VecDeque<(String, VecDeque<Anchor>)>,
     local_echoes: VecDeque<PendingEcho<u64>>,
@@ -139,9 +145,11 @@ pub(crate) fn available(c: &IrcConnection) -> bool {
         && c.reactions.advertised
 }
 
-pub(crate) fn support(c: &IrcConnection) -> (bool, bool) {
+/// (reactions, 👎 allowed, 🖕 allowed, any single emoji allowed) on this connection.
+pub(crate) fn support(c: &IrcConnection) -> (bool, bool, bool, bool) {
     let enabled = available(c);
-    (enabled, enabled && c.reactions.dislike_advertised)
+    (enabled, enabled && c.reactions.dislike_advertised, enabled && c.reactions.middle_advertised,
+     enabled && c.reactions.any_advertised)
 }
 
 pub(crate) fn note_capabilities(c: &mut IrcConnection, sub: &str, caps: &str) {
@@ -155,13 +163,19 @@ pub(crate) fn note_capabilities(c: &mut IrcConnection, sub: &str, caps: &str) {
         "LS" | "NEW" => {
             reactions.advertised |= has(CAP);
             reactions.dislike_advertised |= has(DISLIKE_CAP);
+            reactions.middle_advertised |= has(MIDDLE_CAP);
+            reactions.any_advertised |= has(ANY_CAP);
         }
         "DEL" => {
             reactions.labeled_response &= !has("labeled-response");
             reactions.dislike_advertised &= !has(DISLIKE_CAP);
+            reactions.middle_advertised &= !has(MIDDLE_CAP);
+            reactions.any_advertised &= !has(ANY_CAP);
             if has(CAP) {
                 *reactions = Reactions {
                     dislike_advertised: reactions.dislike_advertised,
+                    middle_advertised: reactions.middle_advertised,
+                    any_advertised: reactions.any_advertised,
                     labeled_response: reactions.labeled_response,
                     ..Reactions::default()
                 };
@@ -172,7 +186,47 @@ pub(crate) fn note_capabilities(c: &mut IrcConnection, sub: &str, caps: &str) {
 }
 
 fn plain_emoji(c: &IrcConnection, emoji: &str) -> bool {
-    EMOJI.contains(&emoji) && (emoji != "👎" || c.reactions.dislike_advertised)
+    if !EMOJI.contains(&emoji) { return c.reactions.any_advertised && is_single_emoji(emoji); }
+    match emoji {
+        "👎" => c.reactions.dislike_advertised,
+        "🖕" => c.reactions.middle_advertised,
+        _ => true,
+    }
+}
+
+/// A reaction CryptIRC understands: one of the original set, or any single emoji.
+fn known_emoji(emoji: &str) -> bool {
+    EMOJI.contains(&emoji) || is_single_emoji(emoji)
+}
+
+/// One emoji (possibly a sequence: skin tone, ZWJ family, flag, keycap), nothing else.
+/// The same rule as the IRC server module and the browser (`reactionEmojiValid`).
+pub(crate) fn is_single_emoji(s: &str) -> bool {
+    if s.is_empty() || s.len() > 32 || s.chars().count() > 10 { return false; }
+    let keycap = s.contains('\u{20E3}');
+    // Emoji in the value: a new one starts at each base character, except right after a
+    // zero-width joiner (one ZWJ sequence) or as the second regional indicator of a flag.
+    let (mut emoji, mut after_zwj, mut flag_half) = (0, false, false);
+    for ch in s.chars() {
+        let c = ch as u32;
+        // Variation selector, ZWJ, keycap, flag tags and skin tones only modify an emoji.
+        let joiner = matches!(c, 0xFE0F | 0x200D | 0x20E3 | 0xE0020..=0xE007F | 0x1F3FB..=0x1F3FF);
+        let ascii = keycap && (ch.is_ascii_digit() || ch == '#' || ch == '*');
+        let pictograph = matches!(c, 0xA9 | 0xAE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA |
+            0x231A..=0x23FF | 0x24C2 | 0x25AA..=0x27BF | 0x2934 | 0x2935 | 0x2B05..=0x2B55 | 0x3030 |
+            0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF) && !joiner;
+        if !(joiner || ascii || pictograph) { return false; }
+        if pictograph || ascii {
+            let indicator = matches!(c, 0x1F1E6..=0x1F1FF);
+            if indicator && flag_half { flag_half = false; }
+            else {
+                flag_half = indicator;
+                if !after_zwj { emoji += 1; }
+            }
+        }
+        after_zwj = c == 0x200D;
+    }
+    emoji == 1
 }
 
 pub(crate) fn remember(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool) {
@@ -262,6 +316,16 @@ pub(crate) fn persist_anchor(state: &AppState, username: &str, conn_id: &str, ta
     });
 }
 
+/// Record a plaintext reaction in the conversation's reaction log. Detached: the IRC read
+/// loop never waits on the disk.
+pub(crate) fn persist_reaction(state: &AppState, username: &str, conn_id: &str, target: &str, op: crate::logs::ReactionOp) {
+    if !valid_reference(&op.reference) || !known_emoji(&op.emoji) { return; }
+    let (state, username, conn_id, target) = (state.clone(), username.to_string(), conn_id.to_string(), target.to_string());
+    tokio::spawn(async move {
+        state.logger.append_reaction_op(&username, &conn_id, &target, &op).await;
+    });
+}
+
 pub(crate) fn anchor_event(
     conn_id: &str,
     target: &str,
@@ -339,7 +403,7 @@ pub(crate) async fn receive(
             receipt: None,
         }, sealed_reaction_tags(body)),
         (Some(emoji), None, Some(reference), None) | (None, Some(emoji), Some(reference), None)
-            if EMOJI.contains(&emoji.as_str()) && valid_reference(reference) =>
+            if known_emoji(emoji) && valid_reference(reference) =>
         {
             display &= plain_emoji(&c, emoji) && (has_plain_anchor(&c, &target, reference) || is_text_reference(reference));
             (ServerEvent::IrcReaction {
@@ -356,6 +420,15 @@ pub(crate) async fn receive(
         }
         _ => return None,
     };
+    // Every device of this account sees it later too (logs.rs reaction log).
+    if let ServerEvent::IrcReaction { reference, emoji, remove, .. } = &event {
+        let op = crate::logs::ReactionOp {
+            reference: reference.clone(), emoji: emoji.clone(),
+            actor: if own { String::new() } else { c.casemapping.fold(from) },
+            from: from.to_string(), remove: *remove, ts: chrono::Utc::now().timestamp_millis(),
+        };
+        persist_reaction(state, username, &c.conn_id, &target, op);
+    }
     if own {
         let target = c.casemapping.fold(&target);
         let conn_id = c.conn_id.clone();
@@ -411,12 +484,30 @@ pub(crate) fn fallback_excerpt(text: &str) -> String {
         if ch.is_control() { if ch == '\n' || ch == '\r' || ch == '\t' { clean.push(' '); } continue; }
         clean.push(ch);
     }
-    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    // No links: clients without CryptIRC would preview a quoted image or page a second time.
+    let had_words = clean.split_whitespace().next().is_some();
+    let mut clean = clean.split_whitespace().filter(|word| !looks_like_link(word)).collect::<Vec<_>>().join(" ");
+    if clean.is_empty() && had_words { clean = "[link]".into(); }
     if clean.chars().count() <= FALLBACK_EXCERPT_CHARS { return clean; }
     let mut cut: String = clean.chars().take(FALLBACK_EXCERPT_CHARS - 1).collect();
     cut = cut.trim_end().to_string();
     cut.push('…');
     cut
+}
+
+/// A word other IRC clients would turn into a link (and maybe an image preview):
+/// anything with a scheme ("https://…"), "www.…", or a domain followed by a path ("imgur.com/x.png").
+fn looks_like_link(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\'' | ',' | '.' | '!' | '?' | ';' | ':'));
+    let lower = word.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("www.") { return true; }
+    let Some((host, _path)) = lower.split_once('/') else { return false };
+    let mut labels = host.split('.').collect::<Vec<_>>();
+    if labels.len() < 2 { return false; }
+    let tld = labels.pop().unwrap_or_default();
+    let tld = tld.split(':').next().unwrap_or_default();
+    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
 /// The readable line sent alongside a reaction, for people whose client shows no reactions:
@@ -435,7 +526,7 @@ pub(crate) fn is_fallback_text(c: &IrcConnection, from: &str, tags: &std::collec
     let Some(reference) = tags.get(REPLY).or_else(|| tags.get(LEGACY_REPLY)) else { return false };
     // Only our own wording, so an ordinary /me reply is never hidden.
     let worded = ["liked \"", "disliked \"", "hearted \"", "laughed at \""].iter().any(|p| body.starts_with(p))
-        || body.strip_prefix("reacted ").and_then(|rest| rest.split_once(" to \"")).is_some_and(|(emoji, _)| EMOJI.contains(&emoji));
+        || body.strip_prefix("reacted ").and_then(|rest| rest.split_once(" to \"")).is_some_and(|(emoji, _)| known_emoji(emoji));
     if !worded { return false; }
     if tags.contains_key(ADD) { return true; }
     let sender = c.casemapping.fold(from);
@@ -625,11 +716,20 @@ mod receipt_tests {
     fn fallback_line_reads_naturally_and_is_clean() {
         assert_eq!(fallback_line("+reply=Ab12;+draft/react=❤️", "#chan", "❤️", "pizza tonight?").unwrap(),
             "@+reply=Ab12;+draft/react=❤️ PRIVMSG #chan :\x01ACTION hearted \"pizza tonight?\"\x01");
-        for (emoji, verb) in [("👍", "liked"), ("👎", "disliked"), ("😂", "laughed at"), ("🔥", "reacted 🔥 to")] {
+        for (emoji, verb) in [("👍", "liked"), ("👎", "disliked"), ("😂", "laughed at"), ("🔥", "reacted 🔥 to"), ("🖕", "reacted 🖕 to")] {
             assert!(fallback_line("t", "#c", emoji, "x").unwrap().contains(&format!("ACTION {verb} \"x\"")), "{emoji}");
         }
         assert_eq!(fallback_excerpt("\x02bold\x02 \x0304,12red\x03 a\r\nb\x01 \x0312"), "bold red a b");
         assert_eq!(fallback_excerpt("\x0304,text"), ",text", "a comma without background digits stays");
+        // Links are left out (other clients would preview them again); a link alone reads [link].
+        assert_eq!(fallback_excerpt("look https://i.imgur.com/cat.png lol"), "look lol");
+        assert_eq!(fallback_excerpt("https://i.imgur.com/cat.png"), "[link]");
+        assert_eq!(fallback_excerpt("  (https://example.com/a?b=c)  "), "[link]");
+        assert_eq!(fallback_excerpt("see www.example.com and imgur.com/a.jpg, ok"), "see and ok");
+        assert_eq!(fallback_excerpt("HTTP://X.ORG/Y ftp://h/f irc://irc.twistednet.org/#c"), "[link]");
+        assert_eq!(fallback_excerpt("Next.js is great, e.g. node.js... and 3.5/10 or and/or"), "Next.js is great, e.g. node.js... and 3.5/10 or and/or");
+        assert_eq!(fallback_excerpt("\x02\x0304"), "", "formatting alone still quotes nothing");
+        assert_eq!(fallback_line("t", "#c", "👍", "https://x.org/a.gif").unwrap(), "@t PRIVMSG #c :\x01ACTION liked \"[link]\"\x01");
         let long = fallback_excerpt(&"word ".repeat(40));
         assert!(long.ends_with('…') && long.chars().count() <= FALLBACK_EXCERPT_CHARS, "{long}");
         assert!(fallback_line("t", "#c", "👍", " \x02\x03 ").is_none(), "nothing to quote");
@@ -644,6 +744,49 @@ mod receipt_tests {
         assert!(!is_text_reference("CRt0123456789ABCDEFab."), "msgid characters only");
         assert!(!is_text_reference("LBIzUHw8gHMK47dvK2N9ou"), "an ordinary msgid");
         assert!(valid_reference("CRt0123456789ABCDEFabc"));
+    }
+
+    #[test]
+    fn any_single_emoji_needs_the_any_capability() {
+        for ok in ["🦄", "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "🇺🇸", "1️⃣", "#️⃣", "❤️", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "☺️", "🫠", "©️"] {
+            assert!(is_single_emoji(ok), "{ok}");
+        }
+        for bad in ["👍👍", "🇺🇸🇬🇧", "🇺🇸👍", "1️⃣2️⃣", "", "a", "ok", "👍 ", " 👍", "👍👍👍👍👍👍👍👍👍👍👍", "1", "#", "\u{200D}", "\u{FE0F}", "🏽", "x👍",
+                    "👍;", "👍\r\nQUIT", "\u{1F44D}\u{0301}", "日本", "€", "→"] {
+            assert!(!is_single_emoji(bad), "{bad:?}");
+        }
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        note_capabilities(&mut c, "LS", &format!("{CAP} {DISLIKE_CAP} {MIDDLE_CAP}"));
+        assert!(!plain_emoji(&c, "🦄") && plain_emoji(&c, "🖕"), "module 1.2.0 without any: list only");
+        note_capabilities(&mut c, "NEW", ANY_CAP);
+        assert!(plain_emoji(&c, "🦄") && plain_emoji(&c, "👨‍👩‍👧‍👦") && !plain_emoji(&c, "nope"), "any single emoji");
+        assert!(!plain_emoji(&c, "👍👍"), "two emoji are not one reaction");
+        assert_eq!(support(&c).3, false, "not available before registration");
+        note_capabilities(&mut c, "DEL", ANY_CAP);
+        assert!(!plain_emoji(&c, "🦄"));
+        assert_eq!(fallback_line("t", "#c", "🦄", "x").unwrap(), "@t PRIVMSG #c :\x01ACTION reacted 🦄 to \"x\"\x01");
+        assert!(is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🦄")]), "\x01ACTION reacted 🦄 to \"x\"\x01"));
+        assert!(!is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🦄")]), "\x01ACTION reacted lol to \"x\"\x01"),
+            "only an emoji in our wording");
+    }
+
+    #[test]
+    fn middle_finger_needs_the_servers_capability() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        assert!(plain_emoji(&c, "👍") && !plain_emoji(&c, "👎") && !plain_emoji(&c, "🖕"), "older modules: neither");
+        note_capabilities(&mut c, "LS", &format!("{CAP} {DISLIKE_CAP}"));
+        assert!(plain_emoji(&c, "👎") && !plain_emoji(&c, "🖕"), "module 1.1.0 drops 🖕");
+        note_capabilities(&mut c, "NEW", MIDDLE_CAP);
+        assert!(plain_emoji(&c, "🖕"), "module 1.2.0 (also announced after a rehash)");
+        note_capabilities(&mut c, "DEL", MIDDLE_CAP);
+        assert!(!plain_emoji(&c, "🖕") && plain_emoji(&c, "👎"), "withdrawn alone");
+        note_capabilities(&mut c, "LS", MIDDLE_CAP);
+        note_capabilities(&mut c, "DEL", CAP);
+        assert!(c.reactions.middle_advertised && !c.reactions.advertised, "kept across a reactions DEL, like 👎");
+        assert!(!plain_emoji(&c, "🌮"), "outside the list only with the any-emoji capability");
+        // The readable line for people without CryptIRC, and CryptIRC hiding it again.
+        assert_eq!(fallback_line("t", "#c", "🖕", "x").unwrap(), "@t PRIVMSG #c :\x01ACTION reacted 🖕 to \"x\"\x01");
+        assert!(is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🖕")]), "\x01ACTION reacted 🖕 to \"x\"\x01"));
     }
 
     #[test]

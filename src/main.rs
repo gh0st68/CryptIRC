@@ -645,7 +645,9 @@ pub enum ClientMessage {
     RecentPrivateThreads { conn_id: String },
     GetLogs          { conn_id: String, target: String, limit: Option<usize>, before: Option<i64>, #[serde(default)] before_id: Option<u64>, #[serde(default)] status_view: Option<String> },
     SearchLogs       { conn_id: String, target: String, query: String, limit: Option<usize> },
-    Sync             { conn_id: String, target: String, after_id: u64, #[serde(default)] status_view: Option<String> },
+    Sync             { conn_id: String, target: String, after_id: u64, #[serde(default)] status_view: Option<String>,
+                       /// Newest reaction (timestamp) this browser has from the reaction log.
+                       #[serde(default)] reactions_after: Option<i64> },
     GetState         {},
     // Certificate management
     GenerateCert     { conn_id: String },
@@ -860,8 +862,10 @@ pub enum ServerEvent {
     LagUpdate        { conn_id: String, ms: u64 },
     CtcpRequest      { conn_id: String, from: String, command: String, prefix: Option<String> },
     KeepNickUpdated  { conn_id: String, nick: Option<String>, imported: bool },
-    ReactionSupport  { conn_id: String, enabled: bool, dislike: bool },
+    ReactionSupport  { conn_id: String, enabled: bool, dislike: bool, middle: bool, any: bool },
     ReactionAnchor   { conn_id: String, target: String, msg_id: u64, reference: String },
+    /// Recorded reactions for a conversation (oldest first; see logs::ReactionOp).
+    ReactionLog      { conn_id: String, target: String, ops: Vec<logs::ReactionOp>, newest: i64 },
     ReactionResult   { request_id: String, error: Option<String> },
     ReactionReceipts { conn_id: String, receipts: Vec<reactions::ReactionReceipt>, #[serde(skip_serializing_if = "Option::is_none")] retry_after_ms: Option<u32> },
     IrcReaction      { conn_id: String, target: String, reference: String, from: String, prefix: Option<String>, emoji: String, remove: bool, own: bool,
@@ -1075,6 +1079,10 @@ pub struct NetworkState {
     pub reactions:    bool,
     #[serde(default)]
     pub reaction_dislike: bool,
+    #[serde(default)]
+    pub reaction_middle: bool,
+    #[serde(default)]
+    pub reaction_any: bool,
     pub nick:         String,
     pub channels:     Vec<ChannelState>,
     pub lag_ms:       Option<u64>,
@@ -1098,19 +1106,41 @@ pub struct ChannelState { pub name: String, pub topic: String, pub names: Vec<St
 /// a ReactionAnchor for it. Without this, every message shown after a reload, reconnect or web
 /// restart offered only Reply. Channels and private chats only; nothing for the status view.
 async fn restore_reaction_anchors(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine]) -> Vec<ServerEvent> {
-    if lines.is_empty() || target.eq_ignore_ascii_case("status") { return Vec::new(); }
+    restore_reactions(state, username, conn_id, target, lines, None).await
+}
+
+/// The anchors above, then the recorded reactions (logs.rs reaction log) on those messages,
+/// so every device shows the reactions given on any other device or while it was closed.
+/// `since` (a catch-up Sync) also includes recent reactions on messages loaded earlier.
+async fn restore_reactions(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine],
+                           since: Option<i64>) -> Vec<ServerEvent> {
+    if (lines.is_empty() && since.is_none()) || target.eq_ignore_ascii_case("status") { return Vec::new(); }
     let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { return Vec::new() };
     if !reactions::available(&*conn.lock().await) { return Vec::new(); }
-    let stored = state.logger.reaction_anchors(username, conn_id, target).await;
-    if stored.is_empty() { return Vec::new(); }
-    let mut c = conn.lock().await;
+    let stored = if lines.is_empty() { std::collections::HashMap::new() } else { state.logger.reaction_anchors(username, conn_id, target).await };
     let mut events = Vec::new();
-    for line in lines {
-        let Some((reference, encrypted)) = stored.get(&line.id) else { continue };
-        // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
-        if *encrypted || !matches!(line.kind.as_str(), "privmsg" | "action") { continue; }
-        reactions::remember(&mut c, target, reference, false);
-        if let Some(event) = reactions::anchor_event(conn_id, target, line.id, reference) { events.push(event); }
+    let mut references: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut c = conn.lock().await;
+        for line in lines {
+            let Some((reference, encrypted)) = stored.get(&line.id) else { continue };
+            // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
+            if *encrypted || !matches!(line.kind.as_str(), "privmsg" | "action") { continue; }
+            reactions::remember(&mut c, target, reference, false);
+            references.insert(reference.clone());
+            if let Some(event) = reactions::anchor_event(conn_id, target, line.id, reference) { events.push(event); }
+        }
+    }
+    let mut ops: Vec<logs::ReactionOp> = state.logger.reaction_ops(username, conn_id, target).await.into_iter()
+        .filter(|op| references.contains(&op.reference) || reactions::is_text_reference(&op.reference)
+            || since.is_some_and(|since| op.ts >= since))
+        .collect();
+    if ops.len() > 500 { ops.drain(..ops.len() - 500); }
+    // After a catch-up, always say how far the log goes, so the browser's next Sync does not
+    // make the server read it again for nothing.
+    if !ops.is_empty() || since.is_some() {
+        let newest = state.logger.reactions_newest(conn_id, target).unwrap_or(0);
+        events.push(ServerEvent::ReactionLog { conn_id: conn_id.to_string(), target: target.to_string(), ops, newest });
     }
     events
 }
@@ -1843,6 +1873,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/fish.js",               get(serve_fish_js))
         .route("/alien.js",              get(serve_alien_js))
         .route("/pets.js",               get(serve_pets_js))
+        .route("/emoji-data.js",         get(serve_emoji_data_js))
         .route("/app.js",                get(serve_app_js))
         .route("/manifest.json",         get(serve_manifest))
         .route("/sw.js",                 get(serve_sw))
@@ -1990,6 +2021,7 @@ async fn serve_alien_js()  -> impl IntoResponse { ([(header::CONTENT_TYPE,"appli
 // The five above are one standalone script per pet. Everything added after them
 // shares ONE engine in pets.js (see that file's header for why), so this single
 // route covers all of them however many there are.
+async fn serve_emoji_data_js() -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], include_str!("../static/emoji-data.js")) }
 async fn serve_pets_js()   -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], include_str!("../static/pets.js")) }
 
 // Bundled notification sounds — shipped in the binary so deploys don't need
@@ -8470,11 +8502,15 @@ async fn handle_command(
             send(ServerEvent::SearchResults { conn_id, target, query, lines });
             for event in anchors { send(event); }
         }
-        ClientMessage::Sync { conn_id, target, after_id, status_view } => {
+        ClientMessage::Sync { conn_id, target, after_id, status_view, reactions_after } => {
             if !state.owns_network(username, &conn_id).await { return; }
             let view = status_view_for(&target, status_view.as_deref());
             let lines = state.logger.read_logs_since_view(username, &conn_id, &target, after_id, view).await.unwrap_or_default();
-            let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines).await;
+            // Catching up: also reactions recorded since the browser's newest one, on messages
+            // it loaded before (given on another device, or while this one was asleep).
+            let since = reactions_after.filter(|after| state.logger.reactions_newer_than(&conn_id, &target, *after))
+                .map(|after| (after + 1).max(chrono::Utc::now().timestamp_millis() - 7 * 86_400_000));
+            let anchors = restore_reactions(state, username, &conn_id, &target, &lines, since).await;
             send(ServerEvent::SyncLines { conn_id, target, lines });
             for event in anchors { send(event); }
         }
@@ -9949,7 +9985,7 @@ impl AppState {
             let conn = if self.owns_conn(username, &cfg.id) {
                 self.connections.get(&cfg.id).map(|c| c.clone())
             } else { None };
-            let (connected, nick, channels, lag_ms, (reactions, reaction_dislike)) = if let Some(conn) = conn {
+            let (connected, nick, channels, lag_ms, (reactions, reaction_dislike, reaction_middle, reaction_any)) = if let Some(conn) = conn {
                 let c   = conn.lock().await;
                 // The channel's display spelling (as the server announced it), not the
                 // map key: that is a case FOLD (#92), which for `#Foo[Bar]` is
@@ -9960,7 +9996,7 @@ impl AppState {
                     name: cs.name.clone(), topic: cs.topic.clone(), names: cs.names.clone()
                 }).collect();
                 (c.connected, c.nick.clone(), chs, c.lag_ms, reactions::support(&c))
-            } else { (false, cfg.nick.clone(), vec![], None, (false, false)) };
+            } else { (false, cfg.nick.clone(), vec![], None, (false, false, false, false)) };
 
             // Include cert info (r4 C2-3: not another account's, see above)
             let has_cert = !held_by_other && self.certs.exists(&cfg.id).await;
@@ -9970,7 +10006,7 @@ impl AppState {
 
             let casemapping = crate::irc::known_casemapping(&cfg.id).map(|m| m.token().to_string());
             let network_name = if connected { e2e::network_name(&cfg.id) } else { None };
-            out.push(NetworkState { config: cfg, connected, reactions, reaction_dislike, nick, channels, lag_ms, has_cert, cert_fingerprint, casemapping, network_name });
+            out.push(NetworkState { config: cfg, connected, reactions, reaction_dislike, reaction_middle, reaction_any, nick, channels, lag_ms, has_cert, cert_fingerprint, casemapping, network_name });
         }
         out
     }

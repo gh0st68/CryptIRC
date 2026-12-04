@@ -434,12 +434,45 @@ const clickRow=async(text,touch)=>{const p=await ev(`(()=>{const r=[...document.
  await sleep(250);};
 const menuOn=()=>ev(`(()=>{const m=document.querySelector('.message-actions');const r=m&&m.closest('.msg-row');return r?(r.textContent.match(/tap row (\\d)/)||[])[1]||'other':null;})()`);
 const menuChoices=()=>ev(`[...document.querySelectorAll('.message-actions .reaction-choice')].map(b=>b.dataset.emoji)`);
+// Opening the menu like Discord: right-click / the hover ⋯ button (mouse), hold (touch).
+const mouseAt=async(p,button,clickCount=1)=>{await send('Input.dispatchMouseEvent',{type:'mouseMoved',...p});
+ await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button,clickCount});await send('Input.dispatchMouseEvent',{type:'mouseReleased',...p,button,clickCount});};
+const rightClickRow=async text=>{const p=await rowPoint(text);await mouseAt(p,'right');await sleep(250);};
+const rowPoint=text=>ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes(${JSON.stringify(text)}));
+ r.scrollIntoView({block:'center'});const b=(r.querySelector('.msg-text')||r).getBoundingClientRect();return {x:b.left+Math.min(40,b.width/2),y:b.top+b.height/2};})()`);
 await clickRow('tap row 1',false);
-ok('a message menu opens with Like and Heart',await menuOn()==='1'&&(await menuChoices()).includes('👍')&&(await menuChoices()).includes('❤️'));
-await clickRow('tap row 3',false);
-ok('clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
+ok('a plain click on a message opens nothing',await menuOn()===null);
+await rightClickRow('tap row 1');
+ok('right-clicking a message opens its menu with Like and Heart',await menuOn()==='1'&&(await menuChoices()).includes('👍')&&(await menuChoices()).includes('❤️'));
+await rightClickRow('tap row 3');
+ok('right-clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
+await rightClickRow('tap row 2');
+ok('right-clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
 await clickRow('tap row 2',false);
-ok('clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
+ok('a click on the message closes its open menu',await menuOn()===null);
+// Headless Chromium has no mouse (hover:none) and CDP cannot emulate one: apply the page's own
+// (hover:hover) and (pointer:fine) rule unconditionally, as a real desktop browser would.
+const hoverRule=await ev(`(()=>{for(const ss of document.styleSheets){let rules;try{rules=[...ss.cssRules];}catch{continue;}
+ for(const r of rules)if(r.media&&/hover: hover/.test(r.conditionText)&&/pointer: fine/.test(r.conditionText)&&[...r.cssRules].some(x=>x.selectorText?.includes('.message-more'))){
+  const st=document.createElement('style');st.id='test-hover';st.textContent=[...r.cssRules].map(x=>x.cssText).join('\\n');document.head.append(st);return true;}}return false;})()`);
+ok('the ⋯ button is shown by a (hover:hover) and (pointer:fine) rule only',hoverRule);
+const morePoint=await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 4'));
+ r.scrollIntoView({block:'center'});const b=r.getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+await send('Input.dispatchMouseEvent',{type:'mouseMoved',...morePoint});await sleep(150);
+const more=await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 4'));
+ const b=r.querySelector(':scope > .message-more');const box=b?.getBoundingClientRect();
+ return {visible:!!box&&box.width>0&&getComputedStyle(b).display!=='none',x:box?box.left+box.width/2:0,y:box?box.top+box.height/2:0,label:b?.getAttribute('aria-label'),text:b?.textContent};})()`);
+if(!more.visible) console.log('MORE', JSON.stringify(more), await ev(`[matchMedia('(hover:hover)').matches,matchMedia('(pointer:fine)').matches,innerWidth,document.querySelector('.msg-row:hover')?.textContent?.slice(0,30)]`));
+ok('hovering a message shows its ⋯ button (glyph from CSS, so copies never include it)',more.visible&&more.label==='Message actions'&&more.text==='');
+await mouseAt({x:more.x,y:more.y},'left');await sleep(250);
+ok('the ⋯ button opens the menu',await menuOn()==='4');
+const more2=await ev(`(()=>{const b=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 4')).querySelector(':scope > .message-more').getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};})()`);
+await mouseAt(more2,'left');await sleep(250);
+ok('the ⋯ button closes it again',await menuOn()===null);
+await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:1,y:1});
+await ev(`document.getElementById('test-hover')?.remove();1`);
+const moreTouch=await ev(`(()=>{const b=document.querySelector('#chat-area .msg-row > .message-more');return getComputedStyle(b).display;})()`);
+ok('the ⋯ button is hidden on devices without a mouse',moreTouch==='none');
 // Opening a menu while reading the newest messages keeps the chat at the bottom (the menu
 // must not push the newest messages under the input bar or the install banner).
 await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.dataset.testStyle=c.getAttribute('style')||'';c.style.flex='none';c.style.height='150px';c.scrollTop=c.scrollHeight;})();1`);
@@ -497,6 +530,34 @@ const contCheck=await ev(`(async()=>{
 ok('a long encrypted message arriving in pieces shows as one row with one working link',contCheck.liveOk);
 ok('a full re-render keeps the pieces as one row (reactions attach to the first piece)',contCheck.renderOk);
 ok('plaintext, other senders, late pieces and unmarked lines are never joined',contCheck.sep);
+// A status line (a high-latency notice, a join…) arriving between the pieces of one long
+// encrypted message must not split it: one row, with the status line below it.
+const contGap=await ev(`(()=>{
+ const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Math.floor(Date.now()/1000),M='\\u2063';
+ setActive(cid,t);
+ const mk=(text,extra={})=>({id:0,ts:base,from:'Alice',kind:'privmsg',encrypted:true,text,...extra});
+ const L='https://example.org/'+'gap'.repeat(30);
+ const items=[mk('gapcheck '+L.slice(0,50)+M,{id:881001}),{id:881002,ts:base,from:'*',kind:'system',text:'High latency on Peer (832 ms).'},
+   mk(L.slice(50)+M,{id:881003,ts:base+1}),{id:881004,ts:base+1,from:'bob',kind:'join',text:'bob joined'},mk(' gap done',{id:881005,ts:base+1})];
+ for(const m of items){buf.push(m);appendMsgRow(m,cid,t);}
+ const rowsWith=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s));
+ const live=rowsWith('gapcheck');
+ const liveOk=live.length===1&&live[0].textContent.includes(' gap done')&&[...live[0].querySelectorAll('a')].some(a=>a.getAttribute('href')===L||a.textContent===L)&&rowsWith('High latency on Peer (832').length===1;
+ renderChat();
+ const again=rowsWith('gapcheck');
+ const order=[...document.querySelectorAll('#chat-area .msg-row')].map(r=>r.textContent.includes('gapcheck')?'msg':r.textContent.includes('High latency on Peer (832')?'lag':'');
+ const renderOk=again.length===1&&again[0].textContent.includes(' gap done')&&order.indexOf('msg')<order.indexOf('lag')&&order.includes('lag');
+ // a real message in between still splits it
+ const items2=[mk('splitcheck one'+M,{id:881011}),{id:881012,ts:base,from:'carol',kind:'privmsg',text:'carol talks'},mk('splitcheck two',{id:881013})];
+ for(const m of items2){buf.push(m);appendMsgRow(m,cid,t);}
+ const split=rowsWith('splitcheck').length===2;
+ for(const m of [...items,...items2]){const i=buf.indexOf(m);if(i>=0)buf.splice(i,1);}
+ renderChat();
+ return {liveOk,renderOk,split,order:order.filter(Boolean)};
+})()`);
+if(!contGap.liveOk||!contGap.renderOk) console.log('CONT-GAP', JSON.stringify(contGap));
+ok('a status line between the pieces of a long encrypted message does not split it (live and re-rendered)',contGap.liveOk&&contGap.renderOk);
+ok('another person\'s message between two pieces still keeps them apart',contGap.split);
 // Copy button in the message menu, and Print conversation in the ⋮ menu.
 const copyPrint=await ev(`(async()=>{
  const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Date.now()/1000|0,M='\\u2063';
@@ -513,7 +574,7 @@ const copyPrint=await ev(`(async()=>{
  const open=async s=>{closeChatMessageActions();toggleChatMessageActions(rowOf(s),false);await new Promise(r=>setTimeout(r,50));
    return [...document.querySelectorAll('.message-actions button')].map(b=>b.textContent.trim());};
  const labels=await open('and red text');
- const copyLast=labels.at(-1)==='📋 Copy'&&labels.indexOf('📋 Copy')>labels.indexOf('👍 Like');
+ const copyLast=labels.at(-1)==='Double-tap 👍 · Edit'&&labels.at(-2)==='📋 Copy'&&labels.indexOf('📋 Copy')>labels.indexOf('👍 Like');
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
  await open('long https://example.com/');
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
@@ -542,11 +603,54 @@ const copyPrint=await ev(`(async()=>{
  return {labels,copyLast,copyOk,copied,chanItem,pmItem,printOk,loads,cleaned,tx:tx.slice(0,400)};
 })()`);
 if(!copyPrint.copyOk||!copyPrint.printOk) console.log('COPY-PRINT', JSON.stringify(copyPrint));
-ok('the message menu ends with a Copy button after the reactions',copyPrint.copyLast);
+ok('the message menu has Copy after the reactions, then the double-tap setting',copyPrint.copyLast);
 ok('Copy puts the plain message text on the clipboard (formatting removed, long encrypted pieces joined)',copyPrint.copyOk);
 ok('the ⋮ menu offers Print conversation in channels and private chats',copyPrint.chanItem&&copyPrint.pmItem);
 ok('Print loads older history first and prints a text-only transcript (joined pieces, actions, no markup)',copyPrint.printOk);
 ok('the print-only transcript is removed after printing',copyPrint.cleaned);
+// Who reacted: the open message menu lists names per emoji (phones have no hover tooltip).
+const reactors=await ev(`(()=>{
+ const menu=document.createElement('span');
+ const counts=new Map([['👍',new Map([['','me'],['bob','Bob'],['m','<img src=x onerror="window.pwned2=1">']])],['❤️',new Map([['alice','alice']])]]);
+ syncMessageReactors(menu,{counts});
+ const lines=[...menu.querySelectorAll('.message-reactor')].map(l=>l.textContent);
+ const first=menu.firstElementChild?.className;
+ counts.get('👍').delete('bob'); counts.delete('❤️');
+ syncMessageReactors(menu,{counts});
+ const after=[...menu.querySelectorAll('.message-reactor')].map(l=>l.textContent);
+ syncMessageReactors(menu,{counts:new Map()});
+ return {lines,first,after,gone:!menu.querySelector('.message-reactors'),imgs:document.querySelectorAll('.message-reactor img').length,pwned:!!window.pwned2};
+})()`);
+if(reactors.lines[0]!=='👍 You, Bob, <img src=x onerror="window.pwned2=1">') console.log('REACTORS', JSON.stringify(reactors));
+ok('the message menu lists who reacted, one line per emoji, with "You" for your own',
+ reactors.first==='message-reactors'&&reactors.lines.length===2&&reactors.lines[0]==='👍 You, Bob, <img src=x onerror="window.pwned2=1">'&&reactors.lines[1]==='❤️ alice');
+ok('the who-reacted list updates when reactions change and goes away when there are none',
+ reactors.after.length===1&&reactors.after[0].startsWith('👍 You, <img')&&reactors.gone);
+ok('nicks in the who-reacted list are text, never markup',reactors.imgs===0&&!reactors.pwned);
+// 🖕 only where the IRC server's reactions module accepts it (capability), like 👎.
+const middle=await ev(`(()=>{
+ const id='mf-test', net={config:{id},reactions:true,reaction_dislike:true,reaction_middle:false};
+ networks.push(net);
+ const before={dislike:reactionAllows(id,'👎'),middle:reactionAllows(id,'🖕'),like:reactionAllows(id,'👍')};
+ reactionSupport(id,true,true,true);
+ const on=reactionAllows(id,'🖕')&&net.reaction_middle===true;
+ const key=reactionKey(id,'#x','Ref1',false);
+ chatReactions.set(key,{connId:id,encrypted:false,entries:new Map([['🖕',new Map([['bob','bob']])],['👍',new Map([['carol','carol']])]]),ownOrder:{}});
+ const empty=reactionKey(id,'#x','Ref2',false);
+ chatReactions.set(empty,{connId:id,encrypted:false,entries:new Map(),ownOrder:{'👍':1}});
+ reactionSupport(id,true,true,false);
+ const st=chatReactions.get(key);
+ const withdrawn=!reactionAllows(id,'🖕')&&reactionAllows(id,'👎')&&st&&!st.entries.has('🖕')&&st.entries.has('👍')&&chatReactions.has(empty);
+ chatReactions.delete(key); chatReactions.delete(empty);
+ networks.splice(networks.indexOf(net),1);
+ return {before,on,withdrawn,label:CHAT_MESSAGE_REACTIONS.get('🖕'),last:CHAT_REACTION_EMOJI.at(-1),idx:CHAT_REACTION_EMOJI.indexOf('👎')};
+})()`);
+if(!middle.on||!middle.withdrawn) console.log('MIDDLE', JSON.stringify(middle));
+ok('🖕 is offered only when the IRC server advertises it (👎 and 👍 unaffected)',
+ middle.before.dislike&&!middle.before.middle&&middle.before.like&&middle.on);
+ok('the server withdrawing 🖕 drops it from counts but keeps other reactions and pending own toggles',middle.withdrawn);
+ok('🖕 is a message-menu choice appended after the existing encrypted reaction indices',
+ middle.label==='Middle finger'&&middle.last==='🖕'&&middle.idx===8);
 // Text references (older messages without an IRC msgid): every CryptIRC client must derive
 // exactly the same value, so the hash is pinned here.
 const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'll have some bs like 1 x sata",id:1};
@@ -556,14 +660,198 @@ const textRef=await ev(`(()=>{const m={kind:'privmsg',from:'Lechero',text:"they'
 console.log('text reference vector', textRef.a);
 ok('a text reference is msgid-shaped, nick-case-insensitive, text- and kind-specific, never for encrypted',textRef.shape&&textRef.same&&textRef.diff&&textRef.enc);
 ok('the text reference hash is stable across versions',textRef.a==='CRt6gCr22ISY6DRmgRDdgG');
-// Two quick taps on DIFFERENT messages count as a double-click (detail 2) in browsers: the
-// second message must still open; a real double-click on one message leaves its menu alone.
-const quickClick=async(text,count)=>{await ev(`(()=>{getSelection().removeAllRanges();const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes(${JSON.stringify(text)}));
- (r.querySelector('.msg-text')||r).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0,detail:${count}}));return 1;})()`);await sleep(250);};
-await quickClick('tap row 3',2);
-ok('a quick second tap on another message (detail 2) opens that message\'s menu',await menuOn()==='3');
-await quickClick('tap row 3',2);
-ok('a double-click on the same message leaves its menu open',await menuOn()==='3');
+// Double-click (mouse) and double-tap (touch) give a 👍 — only ever adding it; holding a
+// finger half a second opens the menu; a quick tap or a scroll does not.
+await ev(`(()=>{closeChatMessageActions();window._likes=[];window._realReact=reactToMessage;
+ reactToMessage=(row,emoji)=>window._likes.push([(row.textContent.match(/tap row (\\d)/)||[])[1],emoji]);return 1;})()`);
+const likes=()=>ev(`window._likes.map(l=>l.join(':')).join(',')`);
+let p1=await rowPoint('tap row 1');
+await mouseAt(p1,'left',1);await mouseAt(p1,'left',2);await sleep(250);
+const dbl=await ev(`({sel:getSelection().toString(),menu:!!document.querySelector('.message-actions'),pop:!!document.querySelector('.reaction-pop')})`);
+ok('double-clicking a message likes it (no menu, no word left selected)',await likes()==='1:👍'&&!dbl.menu&&dbl.sel==='');
+await ev(`chatReactions.set(reactionKey('preview','#lounge','TapRef0000003',false),{connId:'preview',encrypted:false,entries:new Map([['👍',new Map([['','me']])]]),ownOrder:{}});refreshReactionRows('preview');1`);
+const p3=await rowPoint('tap row 3');
+await mouseAt(p3,'left',1);await mouseAt(p3,'left',2);await sleep(250);
+ok('double-clicking a message you already liked does not remove the like',await likes()==='1:👍');
+await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await sleep(100);
+const touchTap=async(p,hold=0,move=0)=>{await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]});
+ if(move){await sleep(60);await send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:p.x,y:p.y-move}]});}
+ if(hold)await sleep(hold);await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});};
+const p2=await rowPoint('tap row 2');
+await touchTap(p2);await sleep(500);
+ok('a quick tap on a message opens nothing',await menuOn()===null&&await likes()==='1:👍');
+await touchTap(p2);await sleep(80);await touchTap(p2);await sleep(300);
+ok('double-tapping a message likes it',await likes()==='1:👍,2:👍'&&await menuOn()===null);
+const p4=await rowPoint('tap row 4');
+await touchTap(p4,250);await sleep(400);
+ok('a short press (a quarter second) opens nothing',await menuOn()===null);
+await touchTap(p4,650);await sleep(250);
+ok('holding a message for half a second opens its menu',await menuOn()==='4');
+const after=await ev(`({len:document.querySelectorAll('.message-actions').length})`);
+ok('releasing the hold does not press a menu button or close the menu',after.len===1&&await menuOn()==='4'&&await likes()==='1:👍,2:👍');
+await ev(`closeChatMessageActions();1`);
+await touchTap(p4,650);
+// Chromium synthesizes a click where the finger lifted after a long press: it must neither
+// press a menu button nor close the menu that just opened (the guard eats exactly that click).
+const guard=await ev(`({open:!!document.querySelector('.message-actions'),eaten:messageHold===null&&messageHoldRelease===null})`);
+ok('the click a browser sends after the hold neither presses a button nor closes the menu',guard.open&&await likes()==='1:👍,2:👍');
+await ev(`(()=>{const b=document.querySelector('.message-actions .reaction-choice[data-emoji="❤️"]'),r=b.getBoundingClientRect();
+ b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));return 1;})()`);
+ok('a quick tap on a menu button right after the hold still works',await likes()==='1:👍,2:👍,4:❤️');
+await ev(`window._likes.pop();1`);
+await touchTap(p4,650);await sleep(600);
+await touchTap(p4);await sleep(450);
+ok('a tap on the message closes its open menu',await menuOn()===null);
+await touchTap(p2,650,40);await sleep(250);
+ok('a finger that moves (scrolling) never opens the menu',await menuOn()===null);
+// Holding another message while one menu is open (above or below) moves to that message.
+await ev(`closeChatMessageActions();1`);
+await touchTap(await rowPoint('tap row 1'),650);await sleep(300);
+const firstOpen=await menuOn();
+await touchTap(await rowPoint('tap row 3'),650);await sleep(400);
+const below=await menuOn();
+await touchTap(await rowPoint('tap row 2'),650);await sleep(400);
+const above=await menuOn();
+if(firstOpen!=='1'||below!=='3'||above!=='2') console.log('HOLD-SWITCH', JSON.stringify({firstOpen,below,above}));
+ok('holding a message below / above an open menu opens that message\'s menu',firstOpen==='1'&&below==='3'&&above==='2');
+await ev(`closeChatMessageActions();1`);
+// The same hold at phone width (mobile viewport), as phones lay the chat out.
+await ev(`closeChatMessageActions();window._pd=[];document.addEventListener('pointerdown',e=>window._pd.push(e.pointerType+':'+e.target.className),{capture:true});1`);
+await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
+const mp=await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 3'));r.scrollIntoView({block:'nearest'});
+ const b=r.querySelector('.msg-body').getBoundingClientRect();return {x:b.left+10,y:b.top+b.height/2};})()`);
+await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[mp]});await sleep(650);await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await sleep(300);
+const mobileHold=await ev(`({menu:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1]||null,
+ big:[...document.querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length,pd:window._pd.slice(-3),
+ at:(()=>{const e=document.elementFromPoint(${mp.x},${mp.y});return e&&(e.className+'|'+e.tagName);})()})`);
+if(mobileHold.menu!=='3') console.log('MOBILE-HOLD', JSON.stringify(mobileHold), JSON.stringify(mp));
+ok('holding a message at phone width opens its menu with 44px buttons',mobileHold.menu==='3'&&mobileHold.big>=3);
+await ev(`closeChatMessageActions();1`);
+await send('Emulation.clearDeviceMetricsOverride');
+await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+const sel=await ev(`(()=>({touchCss:[...document.styleSheets].some(ss=>{try{return [...ss.cssRules].some(c=>{const t=String(c.cssText);
+ return t.includes('pointer: coarse')&&t.includes('#chat-area .msg-row[tabindex]')&&/user-select: none/.test(t);});}catch{return false;}})}))()`);
+ok('phones get no text-selection or iOS callout on messages during a hold (CSS present)',sel.touchCss);
+await ev(`reactToMessage=window._realReact;chatReactions.delete(reactionKey('preview','#lounge','TapRef0000003',false));refreshReactionRows('preview');getSelection().removeAllRanges();1`);
+// The message bar: a tap on its border (outside the shorter text box) focuses the box, so
+// Android shows the keyboard; its buttons keep their own taps.
+await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await sleep(100);
+await ev(`document.getElementById('msg-input').disabled=false;document.activeElement?.blur();1`);
+const bar=await ev(`(()=>{const w=document.getElementById('input-wrap').getBoundingClientRect(),i=document.getElementById('msg-input').getBoundingClientRect(),
+ s=document.getElementById('send-btn').getBoundingClientRect();
+ return {top:{x:i.left+20,y:w.top+1.5},bottom:{x:i.left+20,y:w.bottom-1.5},send:{x:s.left+s.width/2,y:s.top+s.height/2},gap:i.top-w.top};})()`);
+await touchTap(bar.top);await sleep(200);
+const barTop=await ev(`document.activeElement?.id`);
+await ev(`document.activeElement?.blur();1`);
+await touchTap(bar.bottom);await sleep(200);
+const barBottom=await ev(`document.activeElement?.id`);
+await ev(`document.activeElement?.blur();window._sendTaps=0;document.getElementById('send-btn').addEventListener('click',()=>window._sendTaps++,{once:true});1`);
+await touchTap(bar.send);await sleep(200);
+const sendTap=await ev(`({taps:window._sendTaps,active:document.activeElement?.id})`);
+if(barTop!=='msg-input'||barBottom!=='msg-input') console.log('BAR', JSON.stringify({bar,barTop,barBottom,sendTap}));
+ok('a tap on the message bar\'s top or bottom edge puts the caret in the box (Android keyboard)',barTop==='msg-input'&&barBottom==='msg-input');
+ok('the send button still gets its own tap',sendTap.taps===1);
+await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+await ev(`document.activeElement?.blur();1`);
+await mouseAt(bar.top,'left');await sleep(150);
+ok('a click on the bar around the box focuses the box (mouse)',await ev(`document.activeElement?.id`)==='msg-input');
+await ev(`document.activeElement?.blur();1`);
+// Reply from the menu (opened by keyboard-style activation) arms the reply.
+const replyArm=await ev(`(()=>{closeChatMessageActions();cancelReply();getSelection().removeAllRanges();document.getElementById('msg-input').focus();
+ const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 2'));
+ r.querySelector('.msg-body').click();const b=r.querySelectorAll('.message-actions button');const first=b[0]?.textContent;b[0]?.click();
+ const got=_replyTo?.text;cancelReply();return {first,got,n:b.length,release:messageHoldRelease,now:performance.now()};})()`);
+if(replyArm.got!=='tap row 2') console.log('REPLY-ARM', JSON.stringify(replyArm));
+ok('Reply in the message menu arms a reply to that message',replyArm.got==='tap row 2');
+// Any emoji: the validator (same rule as the server module and the web server).
+const emojiRule=await ev(`(()=>{const ok=['🦄','👍🏽','👨‍👩‍👧‍👦','🏳️‍🌈','🇺🇸','1️⃣','#️⃣','❤️','🏴󠁧󠁢󠁳󠁣󠁴󠁿','☺️','🫠','©️'];
+ const bad=['👍👍','🇺🇸🇬🇧','🇺🇸👍','1️⃣2️⃣','','a','ok','👍 ',' 👍','1','#','\\u200D','\\uFE0F','🏽','x👍','👍;','👍\\r\\nQUIT','日本','€','→',null,7];
+ return {okFail:ok.filter(e=>!reactionEmojiValid(e)),badPass:bad.filter(e=>reactionEmojiValid(e))};})()`);
+ok('a reaction is exactly one emoji (sequences, flags, keycaps, skin tones; nothing else)',!emojiRule.okFail.length&&!emojiRule.badPass.length);
+if(emojiRule.okFail.length||emojiRule.badPass.length) console.log('EMOJI-RULE', JSON.stringify(emojiRule));
+// The picker: ➕ only where the chat can carry any emoji; search, choose, Frequently Used, tones.
+await ev(`(()=>{localStorage.removeItem('cryptirc_reaction_recent');localStorage.removeItem('cryptirc_reaction_tone');localStorage.removeItem('cryptirc_double_tap_emoji');
+ window._likes=[];window._realReact2=reactToMessage;reactToMessage=(row,emoji)=>window._likes.push([(row.textContent.match(/tap row (\\d)/)||[])[1],emoji]);
+ closeChatMessageActions();return 1;})()`);
+const openOn=async n=>{await ev(`(()=>{closeChatMessageActions();const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row ${n}'));
+ r.querySelector('.msg-body').click();return 1;})()`);await sleep(80);};
+await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
+await openOn(1);
+const noMore=await ev(`!document.querySelector('.message-actions .reaction-more')`);
+await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
+await openOn(1);
+const hasMore=await ev(`!!document.querySelector('.message-actions .reaction-more')&&document.querySelector('.message-actions .reaction-more').getAttribute('aria-label')==='More reactions'`);
+ok('➕ More reactions appears only where the IRC server accepts any emoji',noMore&&hasMore);
+await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
+for(let i=0;i<50&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const pick=await ev(`(()=>{const p=document.getElementById('reaction-picker');return {open:!!p,menu:!!document.querySelector('.message-actions'),
+ sections:p.querySelectorAll('section').length,buttons:p.querySelectorAll('.rp-emoji').length,first:p.querySelector('h3')?.textContent,
+ invalid:window.CRYPTIRC_EMOJI_DATA.emoji.filter(([e,,,t])=>!reactionEmojiValid(e)||(t&&!['\\u{1F3FB}','\\u{1F3FF}'].every(x=>reactionEmojiValid(emojiWithTone(e,x))))).map(x=>x[0]).slice(0,5),
+ total:window.CRYPTIRC_EMOJI_DATA.emoji.length,label:reactionLabel('🦄'),focused:document.activeElement?.className};})()`);
+if(pick.invalid.length) console.log('PICK', JSON.stringify(pick));
+ok('➕ opens the emoji picker: Frequently Used plus 9 categories, every emoji valid',pick.open&&!pick.menu&&pick.sections===10&&pick.first==='Frequently Used'&&pick.buttons>1800&&pick.total>1800&&!pick.invalid.length);
+ok('emoji have names once the picker data is loaded',pick.label==='unicorn');
+await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='unicorn';s.dispatchEvent(new Event('input'));return 1;})()`);
+const found=await ev(`[...document.querySelectorAll('#reaction-picker .rp-emoji')].map(b=>b.dataset.e).join(' ')`);
+await ev(`document.querySelector('#reaction-picker .rp-emoji[data-e="🦄"]').click();1`);
+const chose=await ev(`({likes:window._likes.map(l=>l.join(':')).join(','),open:!!document.getElementById('reaction-picker'),recent:recentReactions()[0]})`);
+ok('searching finds an emoji by name and choosing it reacts with it',found==='🦄'&&chose.likes==='1:🦄'&&!chose.open);
+ok('a chosen emoji goes to the front of Frequently Used',chose.recent==='🦄');
+await openOn(2);
+await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+await ev(`document.querySelector('#reaction-picker .rp-tone').click();document.querySelector('#reaction-picker .rp-tones [data-tone="3"]').click();1`);
+const toned=await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='thumbs up';s.dispatchEvent(new Event('input'));
+ return [...document.querySelectorAll('#reaction-picker .rp-emoji')].map(b=>b.dataset.e)[0];})()`);
+ok('the skin tone applies to emoji that take one',toned==='👍🏽');
+await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
+ok('Escape closes the picker without reacting',await ev(`!document.getElementById('reaction-picker')`)&&await ev(`window._likes.length`)===1);
+// Android Back (history) closes the picker instead of leaving the app.
+await openOn(2);
+await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const urlBefore=await ev(`location.href`);
+await ev(`history.back();1`);await sleep(400);
+ok('Android Back closes the picker and stays in the app',await ev(`!document.getElementById('reaction-picker')`)&&await ev(`location.href`)===urlBefore);
+// Chips for any emoji, with their names; at most 20 different emoji on one message.
+const chips=await ev(`(()=>{const key=reactionKey('preview','#lounge','TapRef0000004',false);
+ const entries=new Map();for(const e of ['🦄','🍕','🚀']) updateReactionActors(entries,e,'bob','Bob',false);
+ chatReactions.set(key,{connId:'preview',encrypted:false,entries,ownOrder:{}});refreshReactionRows('preview');
+ const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 4'));
+ const labels=[...r.querySelectorAll('.reaction-count')].map(c=>c.getAttribute('aria-label'));
+ const many=new Map();for(const e of ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😗','☺️','😚','😙','🥲']) updateReactionActors(many,e,'x','x',false);
+ networks.find(n=>n.config.id==='preview').reaction_any=false;refreshReactionRows('preview');
+ const hidden=r.querySelectorAll('.reaction-count').length;
+ networks.find(n=>n.config.id==='preview').reaction_any=true;chatReactions.delete(key);refreshReactionRows('preview');
+ return {labels,kinds:many.size,hidden};})()`);
+ok('any emoji shows as a chip with its name',chips.labels.join('|')==='unicorn, 1: Bob|pizza, 1: Bob|rocket, 1: Bob');
+ok('at most 20 different emoji on one message',chips.kinds===20);
+ok('emoji a server cannot carry are not shown on its plain messages',chips.hidden===0);
+// "Double-tap 👍 · Edit": choose the double-tap reaction; double-click then gives it.
+await openOn(3);
+const dtLine=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
+await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
+for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const dtTitle=await ev(`document.querySelector('#reaction-picker .rp-title')?.textContent`);
+await ev(`document.querySelector('#reaction-picker .rp-emoji[data-e="🍕"]').click();1`);
+const dtSaved=await ev(`({e:localStorage.getItem('cryptirc_double_tap_emoji'),ts:+localStorage.getItem('cryptirc_double_tap_emoji_ts')>0,likes:window._likes.length})`);
+const p3b=await rowPoint('tap row 3');
+await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
+const dtLikes=await ev(`window._likes.map(l=>l.join(':')).join(',')`);
+await openOn(3);
+const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
+ok('the menu says what double-tap gives, and Edit opens the picker for it',dtLine==='Double-tap 👍 · Edit'&&dtTitle==='Double-tap reaction');
+ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
+ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap 🍕 · Edit');
+await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
+await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
+ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:👍');
+await ev(`(()=>{closeChatMessageActions();reactToMessage=window._realReact2;localStorage.removeItem('cryptirc_double_tap_emoji');localStorage.removeItem('cryptirc_double_tap_emoji_ts');
+ localStorage.removeItem('cryptirc_reaction_recent');localStorage.removeItem('cryptirc_reaction_tone');getSelection().removeAllRanges();return 1;})()`);
+// Keyboard (Enter) still opens the menu.
+await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 1'));r.focus();
+ r.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));return 1;})()`);await sleep(150);
+ok('Enter on a focused message opens its menu',await menuOn()==='1');
 await ev(`getSelection().removeAllRanges();1`);
 await ev(`closeChatMessageActions();networks.find(n=>n.config.id==='preview').reactions=${JSON.stringify(reactNet)};1`);
 ok('paged Signal history matches only its exact wire',signalEcho[1]&&signalEcho.dedup1);

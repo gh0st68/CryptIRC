@@ -5,12 +5,15 @@ export function reactionRow(text){
 }
 
 export function reactionButton(text,emoji){
+  // A menu choice, or (any other emoji) the ➕ picker's reaction for it.
   return `(()=>{const row=${reactionRow(text)};
     if(!row)return false;
     if(!row.querySelector('.message-actions'))row.querySelector('.msg-body').click();
     const button=[...row.querySelectorAll('.reaction-choice')].find(b=>b.dataset.emoji===${q(emoji)});
-    if(!button)return false;
-    button.click();return true;
+    if(button){button.click();return true;}
+    const more=row.querySelector('.message-actions .reaction-more');
+    if(CHAT_MESSAGE_REACTIONS.has(${q(emoji)})||!more)return false;
+    closeChatMessageActions();reactToMessage(row,${q(emoji)});return true;
   })()`;
 }
 
@@ -20,6 +23,54 @@ async function reopenReactionChat(device,connId,target,waitFor,encrypted=false){
   await waitFor(()=>device.evaluate(`performance.timeOrigin!==${before}&&window._appShown&&_wsReady()&&
     reactionEnabled(${q(connId)})${encrypted?'&&E2E._bootPhase==="ready"':''}`).catch(()=>false),'reopened reaction chat');
   await device.evaluate(`_sidebarActivate(${q(connId)},${q(target)})`);
+}
+
+// Reactions reach every device (the server's reaction log): what this account did, and what
+// others did, shows on a device that was not open at the time: here, the same browser with its
+// local reaction history wiped (a different device), reloaded.
+export async function checkReactionSync({browser,check,waitFor,ownerWs,otherWs,networkA,networkB,channel,stamp,other}){
+  const text='synced reactions '+stamp;
+  // The checks before this one used up most of the 30-a-minute reaction allowance.
+  await new Promise(resolve=>setTimeout(resolve,61000));
+  await browser.evaluate(`_sidebarActivate(${q(networkA)},${q(channel)})`);
+  // Our own message: the other account's connection receives it with its IRC msgid, so it can react to it.
+  const otherAnchor=otherWs.events.length;
+  ownerWs.send({type:'send',conn_id:networkA,raw:`PRIVMSG ${channel} :${text}`});
+  await waitFor(()=>browser.evaluate(`(()=>{const row=${reactionRow(text)};return !!row&&!!messageReactionFor(row);})()`),'sync parent anchor');
+  await waitFor(()=>browser.evaluate(`reactionMode(${q(networkA)},${q(channel)})==='none'`),'plain reaction policy is ready');
+  const reference=await browser.evaluate(`messageReactionFor(${reactionRow(text)}).reference`);
+  const chips=`[...(${reactionRow(text)})?.querySelectorAll('.reaction-count')||[]].map(c=>c.textContent).sort().join(' ')`;
+  check('own reaction for the sync test',await browser.evaluate(reactionButton(text,'❤️')));
+  check('a reaction picked in the picker for the sync test',await browser.evaluate(reactionButton(text,'🦄')));
+  try { await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 🦄 1','own sync reactions confirmed'); }
+  catch(error){
+    console.log('SYNC-DEBUG',JSON.stringify(await browser.evaluate(`(()=>{const rows=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(${q(text)}));
+      return {rows:rows.length,chips:rows.map(r=>[...r.querySelectorAll('.reaction-count')].map(c=>c.textContent).join(' ')),ids:rows.map(r=>r.dataset.msgId),
+        pending:[...pendingChatReactions.values()].map(p=>p.emoji+':'+p.reference),ref:messageReactionFor(${reactionRow(text)})?.reference,
+        own:rows.map(r=>r._chatReaction?.message?.from+'/'+r.dataset.self)};})()`)));
+    throw error;
+  }
+  await waitFor(()=>otherWs.events.slice(otherAnchor).some(e=>e.type==='reaction_anchor'&&e.reference===reference),'the other account has the message');
+  const otherReact=crypto.randomUUID(), sent=otherWs.events.length;
+  otherWs.send({type:'react',conn_id:networkB,target:channel,request_id:otherReact,reaction:{kind:'plain',reference,emoji:'😂',remove:false}});
+  const result=await otherWs.wait(e=>e.type==='reaction_result'&&e.request_id===otherReact,'the other account\'s reaction result');
+  check('the other account reacts too',!result.error);
+  await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 😂 1 🦄 1','the other account\'s reaction arrives live');
+  // take one back, so the log also has to carry a removal
+  check('own reaction taken back',await browser.evaluate(reactionButton(text,'🦄')));
+  await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 😂 1','own removal confirmed');
+  await waitFor(()=>browser.evaluate('reactionHistoryQueues.size===0'),'local reaction history settled');
+  // "Another device": nothing kept locally.
+  await browser.evaluate(`(async()=>{await _e2eIdbOp('readwrite',store=>store.delete(reactionHistorySlot(false)),2000);
+    reactionHistory.clear();chatReactions.clear();return 1;})()`);
+  await reopenReactionChat(browser,networkA,channel,waitFor);
+  check('a device that was not there shows every reaction from the server (own, others\', and not the one taken back)',
+    await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 😂 1','reactions restored from the server log',30000));
+  check('restored reactions know who gave them',await browser.evaluate(`(()=>{const row=${reactionRow(text)};
+    row.querySelector('.msg-body').click();const lines=[...row.querySelectorAll('.message-reactor')].map(l=>l.textContent);
+    closeChatMessageActions();return lines.includes('❤️ You')&&lines.some(l=>l.startsWith('😂 ')&&l.toLowerCase().includes(${q(String(other).toLowerCase())}));})()`));
+  check('your restored reaction is yours (the chip toggles it off)',await browser.evaluate(
+    `!!(${reactionRow(text)})?.querySelector('.reaction-count[aria-pressed="true"]')`));
 }
 
 export async function checkReactionHistory({browser,check,waitFor,otherWs,networkA,networkB,channel,stamp}){
@@ -91,6 +142,9 @@ function holdOwnReactionEcho(connId,target,type,plain){
         blocked.push(message);
         return;
       }
+      // The server's reaction log (sent with each catch-up Sync) carries the same confirmed
+      // change; hold it back too while this fixture withholds the echo.
+      if(ev.type==='reaction_log'&&ev.conn_id===${q(connId)}&&ev.target===${q(target)}) return;
       deliver.call(socket,message);
     };
   })()`;
@@ -386,15 +440,30 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
   legacySender.send(`PRIVMSG ${legacyNick} :${text}`);
   const anchor=await waitFor(()=>ev(`(()=>{const row=${reactionRow(text)};return row&&messageReactionFor(row)?.reference;})()`),
     'old module still supplies real message anchors');
-  check('the legacy module offers Reply, Like, Heart, Haha and Copy',await ev(`(()=>{
+  // Module 1.0 has neither 👎 nor 🖕; 1.1.0 (TwistedNET before 1.2.0) has 👎 but not 🖕.
+  const dislike=await ev(`reactionAllows(${q(legacyNetwork)},'👎')`);
+  const menu=(dislike?'Reply,Like,Dislike,Heart,Haha,Copy message':'Reply,Like,Heart,Haha,Copy message')+',Double-tap gives 👍. Change it';
+  check(`the legacy module (${dislike?'1.1.0':'1.0'}) offers ${menu} and no middle finger or ➕`,await ev(`(()=>{
     const row=${reactionRow(text)};row.querySelector('.msg-body').click();
-    return [...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',')==='Reply,Like,Heart,Haha,Copy message';
+    return [...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',')===${q(menu)};
   })()`));
-  const request_id=crypto.randomUUID();
-  ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id,
-    reaction:{kind:'plain',reference:anchor,emoji:'👎',remove:false}});
-  check('the web server rejects a thumbs-down on the old module',!!(await ownerWs.wait(
-    e=>e.type==='reaction_result'&&e.request_id===request_id&&e.error,'unsupported thumbs-down refusal')));
+  if(!dislike){
+    const request_id=crypto.randomUUID();
+    ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id,
+      reaction:{kind:'plain',reference:anchor,emoji:'👎',remove:false}});
+    check('the web server rejects a thumbs-down on the old module',!!(await ownerWs.wait(
+      e=>e.type==='reaction_result'&&e.request_id===request_id&&e.error,'unsupported thumbs-down refusal')));
+  }
+  const middle_id=crypto.randomUUID();
+  ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id:middle_id,
+    reaction:{kind:'plain',reference:anchor,emoji:'🖕',remove:false}});
+  check('the web server rejects a middle finger on the old module',!!(await ownerWs.wait(
+    e=>e.type==='reaction_result'&&e.request_id===middle_id&&e.error,'unsupported middle finger refusal')));
+  const any_id=crypto.randomUUID();
+  ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id:any_id,
+    reaction:{kind:'plain',reference:anchor,emoji:'🦄',remove:false}});
+  check('the web server rejects other emoji on the old module',!!(await ownerWs.wait(
+    e=>e.type==='reaction_result'&&e.request_id===any_id&&e.error,'unsupported emoji refusal')));
   check('Like still works with the old module',await ev(reactionButton(text,'👍'))&&await waitFor(
     ()=>ev(`(${reactionRow(text)})?.querySelector('.reaction-count')?.textContent==='👍 1'`),'old module reaction echo'));
   check('the old module carries Haha using the existing emoji',await ev(reactionButton(text,'😂'))&&await waitFor(
@@ -416,10 +485,17 @@ export async function checkOrdinaryClientReactions({ev,peer,check,waitFor,plain,
   await waitFor(async()=>await ev(hasAnchor(channelText))&&await peer(hasAnchor(channelText)),'ordinary message anchor in both clients');
   const before=plain.lines.length;
   const count=(text,emoji)=>`[...(${reactionRow(text)})?.querySelectorAll('.reaction-count')||[]].some(b=>b.textContent===${q(emoji+' 1')})`;
-  for(const emoji of ['👍','👎','❤️','😂']){
+  for(const emoji of ['👍','👎','❤️','😂','🖕','🦄']){
     check('CryptIRC can react '+emoji+' to a plain IRC channel message',await ev(reactionButton(channelText,emoji)));
-    check('another CryptIRC viewer renders '+emoji+' on the plain IRC message',await waitFor(
-      ()=>peer(count(channelText,emoji)),'reaction on ordinary sender in second browser'));
+    let rendered;
+    try { rendered=await waitFor(()=>peer(count(channelText,emoji)),'reaction on ordinary sender in second browser'); }
+    catch(error){
+      console.log('ORDINARY-DEBUG',emoji,JSON.stringify(await peer(`(()=>{const rows=[...document.querySelectorAll('#chat-area .msg-row')];
+        return {rows:rows.slice(-5).map(r=>r.textContent.slice(-90)),chips:[...(${reactionRow(channelText)})?.querySelectorAll('.reaction-count')||[]].map(b=>b.textContent),
+          allow:reactionAllows(active?.conn_id,${q(emoji)}),net:networks.find(n=>n.config.id===active?.conn_id)?.reaction_middle};})()`)));
+      throw error;
+    }
+    check('another CryptIRC viewer renders '+emoji+' on the plain IRC message',rendered);
   }
   await ev(`setActive(${q(networkA)},${q(plainNick)})`);
   plain.send(`PRIVMSG ${owner} :${directText}`);
@@ -432,6 +508,11 @@ export async function checkOrdinaryClientReactions({ev,peer,check,waitFor,plain,
     'plain client received the final test marker');
   check('reaction adds no IRC lines visible to the ordinary client',!plain.lines.slice(before).some(line=>
     /\bTAGMSG\b|cryptirc\.com\/react|\+draft\/react|👍|👎|❤️|😂/.test(line)));
+  // 🖕 has no word of its own: the readable line people without CryptIRC see uses the generic wording.
+  check('the ordinary client reads the middle finger as "reacted 🖕 to"',plain.lines.some(line=>
+    line.includes(`PRIVMSG ${channel} :\x01ACTION reacted 🖕 to "${channelText}"\x01`)));
+  check('the ordinary client reads a picker emoji as "reacted 🦄 to"',plain.lines.some(line=>
+    line.includes(`PRIVMSG ${channel} :\x01ACTION reacted 🦄 to "${channelText}"\x01`)));
   await peer(`setActive(${q(networkB)},${q(plainNick)})`);
   check('another CryptIRC account cannot see the private message or its reaction',await peer(
     `!(${reactionRow(directText)})&&!document.querySelector('#chat-area .reaction-count')`));
@@ -440,18 +521,18 @@ export async function checkOrdinaryClientReactions({ev,peer,check,waitFor,plain,
 export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,owner,other,networkA,networkB,channel,stamp,unsupportedNetwork,unsupportedSender,unsupportedNick}){
   const send=(target,text)=>otherWs.send({type:'send',conn_id:networkB,raw:`PRIVMSG ${target} :${text}`});
   check('encrypted reaction indices retain their existing order',await ev(
-    `CHAT_REACTION_EMOJI.join(',')==='❤️,👍,😂,🎉,🔥,👀,✅,🙏,👎'`));
+    `CHAT_REACTION_EMOJI.join(',')==='❤️,👍,😂,🎉,🔥,👀,✅,🙏,👎,🖕'`));
   for(const [target,conversation] of [[channel,channel],[owner,other]]){
     const parent=`reaction parent ${target} ${stamp}`;
     await ev(`setActive(${q(networkA)},${q(conversation)})`);
     send(target,parent);
     await waitFor(()=>ev(`(()=>{const row=${reactionRow(parent)};return !!row&&!!messageReactionFor(row);})()`),'reaction anchor for real IRC message');
-    check('tapping the message shows Reply, Like, Dislike, Heart, Haha and Copy',await ev(`(()=>{
+    check('tapping the message shows Reply, Like, Dislike, Heart, Haha, Middle finger, ➕, Copy and the double-tap setting',await ev(`(()=>{
       const row=${reactionRow(parent)};row.querySelector('.msg-body').click();
       const names=[...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent);
-      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Copy message'&&!row.querySelector('.reaction-picker');
+      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Middle finger,More reactions,Copy message,Double-tap gives 👍. Change it'&&!row.querySelector('.reaction-picker');
     })()`));
-    for(const emoji of target===channel?['❤️','👎']:['👎']){
+    for(const emoji of target===channel?['❤️','👎','🖕','🦄']:['👎','🖕','👨‍👩‍👧‍👦']){
       const before=otherWs.events.length;
       const peerSaw=remove=>otherWs.events.slice(before).some(e=>e.type==='irc_reaction'&&e.emoji===emoji&&e.remove===remove);
       check('the menu adds '+emoji+' in '+(target===channel?'a channel':'a PM'),await ev(reactionButton(parent,emoji)));
@@ -493,17 +574,34 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
   try {
     send(channel,mobileParent);
     await waitFor(()=>ev(`(()=>{const row=${reactionRow(mobileParent)};return !!row&&!!messageReactionFor(row);})()`),'mobile message anchor');
-    const point=await ev(`(()=>{
+    // The phone-width layout settles over a few frames: wait until the finger's point is
+    // really on this message (a hold lasts half a second, unlike the old instant tap).
+    const point=await waitFor(()=>ev(`(()=>{
       const row=${reactionRow(mobileParent)};
       row.scrollIntoView({block:'nearest'});
       const r=row.querySelector('.msg-body').getBoundingClientRect();
-      return {x:r.left+10,y:r.top+r.height/2};
-    })()`);
+      const p={x:r.left+10,y:r.top+r.height/2};
+      const last=window._mobileHoldPoint; window._mobileHoldPoint=p;
+      return last&&last.x===p.x&&last.y===p.y&&row.contains(document.elementFromPoint(p.x,p.y))?p:false;
+    })()`),'stable phone-width touch point');
+    // Held for half a second, like Discord (a quick tap opens nothing).
     await cdp('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+    await new Promise(resolve=>setTimeout(resolve,650));
     await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
-    check('a phone-width touch opens 44px message actions',await waitFor(()=>ev(`
-      [...(${reactionRow(mobileParent)}).querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length===6
-    `),'mobile message actions'));
+    let held;
+    try {
+      held=await waitFor(()=>ev(`
+        [...(${reactionRow(mobileParent)}).querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length===8
+      `),'mobile message actions');
+    } catch(error){
+      console.log('MOBILE-DEBUG',JSON.stringify(await ev(`(()=>{const row=${reactionRow(mobileParent)};
+        return {point:${q(point)},menus:document.querySelectorAll('.message-actions').length,
+          onRow:[...(row?.querySelectorAll('.message-actions button')||[])].map(b=>b.textContent+':'+Math.round(b.getBoundingClientRect().height)),
+          at:(()=>{const e=document.elementFromPoint(${point.x},${point.y});return e&&(e.tagName+'.'+e.className+' in '+(e.closest('.msg-row')?.textContent||'').slice(-40));})(),
+          coarse:matchMedia('(pointer:coarse)').matches,touch:navigator.maxTouchPoints};})()`)));
+      throw error;
+    }
+    check('holding a message at phone width opens 44px message actions',held);
   } finally {
     await cdp('Emulation.setTouchEmulationEnabled',{enabled:false});
     await cdp('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:desktopHeight,deviceScaleFactor:1,mobile:false});
@@ -521,7 +619,7 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
       return !values.has('👎')&&values.has('❤️')&&!pendingChatReactions.has(request)&&
         !row.querySelector('.reaction-choice[data-emoji="👎"]');
     } finally {
-      handleEvent({type:'reaction_support',conn_id,enabled:true,dislike:true});
+      handleEvent({type:'reaction_support',conn_id,enabled:true,dislike:true,middle:true,any:true});
       apply('❤️',true);
       pendingChatReactions.delete(request);
     }
@@ -599,16 +697,20 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
   await ev(`setActive(${q(unsupportedNetwork)},${q(other)})`);
   otherWs.send({type:'send',conn_id:unsupportedSender,raw:`PRIVMSG ${unsupportedNick} :${noReaction}`});
   await waitFor(()=>ev(`!!(${reactionRow(noReaction)})`),'unsupported network message');
-  check('a message on an unsupported IRCd offers Reply and Copy only',await ev(`(()=>{
+  const unsupported=await ev(`(()=>{
     const row=${reactionRow(noReaction)};
+    const before={sel:getSelection().type,anchor:getSelection().anchorNode?.nodeName,active:document.activeElement?.id||document.activeElement?.className,mc:!!row?._chatReaction};
     row.querySelector('.msg-body').click();
     const buttons=row.querySelectorAll('.message-actions button');
     const replyOnly=buttons.length===2&&buttons[0].textContent==='Reply'&&buttons[1].getAttribute('aria-label')==='Copy message';
+    const dbg={...before,n:buttons.length,b:[...buttons].map(b=>b.textContent)};
     buttons[0]?.click();
     const targeted=_replyTo?.text===${q(noReaction)}&&_replyTo?.conn_id===${q(unsupportedNetwork)};
     cancelReply();
-    return replyOnly&&targeted;
-  })()`));
+    return {ok:replyOnly&&targeted,dbg,targeted};
+  })()`);
+  if(!unsupported.ok) console.log('UNSUPPORTED-DEBUG',JSON.stringify(unsupported));
+  check('a message on an unsupported IRCd offers Reply and Copy only',unsupported.ok);
 
   await ev(`setActive(${q(networkA)},${q(channel)});lastChatEffect=-Infinity`);
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});

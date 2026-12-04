@@ -1824,9 +1824,9 @@ pub async fn dispatch_line(
                 }
                 _ => {}
             }
-            let (enabled, dislike) = crate::reactions::support(&*conn.lock().await);
-            if !replayed && (enabled, dislike) != prior_reactions {
-                send(ServerEvent::ReactionSupport { conn_id: conn_id.to_string(), enabled, dislike });
+            let (enabled, dislike, middle, any) = crate::reactions::support(&*conn.lock().await);
+            if !replayed && (enabled, dislike, middle, any) != prior_reactions {
+                send(ServerEvent::ReactionSupport { conn_id: conn_id.to_string(), enabled, dislike, middle, any });
             }
         }
 

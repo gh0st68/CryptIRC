@@ -1,11 +1,11 @@
 const CHAT_REACTIONS = new Map([
   ['❤️', 'Love'], ['👍', 'Like'], ['😂', 'Haha'], ['🎉', 'Celebrate'],
   ['🔥', 'Fire'], ['👀', 'Watching'], ['✅', 'Got it'], ['🙏', 'Thanks'],
-  ['👎', 'Dislike'],
+  ['👎', 'Dislike'], ['🖕', 'Middle finger'],
 ]);
 // Existing positions are part of the encrypted reaction format.
 const CHAT_REACTION_EMOJI = [...CHAT_REACTIONS.keys()];
-const CHAT_MESSAGE_REACTIONS = new Map([['👍', 'Like'], ['👎', 'Dislike'], ['❤️', 'Heart'], ['😂', 'Haha']]);
+const CHAT_MESSAGE_REACTIONS = new Map([['👍', 'Like'], ['👎', 'Dislike'], ['❤️', 'Heart'], ['😂', 'Haha'], ['🖕', 'Middle finger']]);
 const reactionAnchors = new Map();
 const reactionAnchorTargets = new Map();
 const chatReactions = new Map();
@@ -13,7 +13,46 @@ const pendingChatReactions = new Map();
 const reactionReference = value => typeof value === 'string' && /^[A-Za-z0-9_+.\/-]{1,80}$/.test(value);
 const reactionConnection = id => networks.find(network => network.config.id === id);
 const reactionEnabled = id => reactionConnection(id)?.reactions === true;
-const reactionAllows = (id, emoji) => emoji !== '👎' || reactionConnection(id)?.reaction_dislike === true;
+// Exactly one emoji (with its skin tone, ZWJ sequence, flag or keycap), nothing else: the same
+// rule as the IRC server module and the web server (is_single_emoji).
+function reactionEmojiValid(value) {
+  if (typeof value !== 'string' || !value || new TextEncoder().encode(value).length > 32) return false;
+  const chars = [...value];
+  if (chars.length > 10) return false;
+  const keycap = value.includes('\u20E3');
+  let emoji = 0, afterZwj = false, flagHalf = false;
+  for (const ch of chars) {
+    const c = ch.codePointAt(0);
+    const joiner = c === 0xFE0F || c === 0x200D || c === 0x20E3 || (c >= 0xE0020 && c <= 0xE007F) || (c >= 0x1F3FB && c <= 0x1F3FF);
+    const ascii = keycap && /^[0-9#*]$/.test(ch);
+    const pictograph = !joiner && (c === 0xA9 || c === 0xAE || c === 0x203C || c === 0x2049 || c === 0x2122 || c === 0x2139 ||
+      (c >= 0x2194 && c <= 0x21AA) || (c >= 0x231A && c <= 0x23FF) || c === 0x24C2 || (c >= 0x25AA && c <= 0x27BF) ||
+      c === 0x2934 || c === 0x2935 || (c >= 0x2B05 && c <= 0x2B55) || c === 0x3030 || c === 0x303D || c === 0x3297 ||
+      c === 0x3299 || (c >= 0x1F000 && c <= 0x1FAFF));
+    if (!joiner && !ascii && !pictograph) return false;
+    if (pictograph || ascii) {
+      const indicator = c >= 0x1F1E6 && c <= 0x1F1FF;
+      if (indicator && flagHalf) flagHalf = false;
+      else { flagHalf = indicator; if (!afterZwj) emoji++; }
+    }
+    afterZwj = c === 0x200D;
+  }
+  return emoji === 1;
+}
+const isReactionEmoji = emoji => CHAT_REACTIONS.has(emoji) || reactionEmojiValid(emoji);
+// At most this many different emoji on one message (like Discord's 20).
+const REACTION_KINDS_MAX = 20;
+// 👎 and 🖕 only where the IRC server's reactions module accepts them (it says so with a capability).
+const GATED_REACTIONS = new Map([['👎', 'reaction_dislike'], ['🖕', 'reaction_middle']]);
+// Any other emoji (the picker): in encrypted chats (the server relays only ciphertext), or where
+// the IRC server's module accepts any single emoji (cryptirc.com/reactions-any).
+const reactionAllows = (id, emoji, encrypted = false) => {
+  if (GATED_REACTIONS.has(emoji)) return reactionConnection(id)?.[GATED_REACTIONS.get(emoji)] === true;
+  if (CHAT_REACTIONS.has(emoji)) return true;
+  return reactionEmojiValid(emoji) && (encrypted || reactionConnection(id)?.reaction_any === true);
+};
+// A reaction's name: the original set's labels, or the picker data's names once loaded.
+const reactionLabel = emoji => CHAT_REACTIONS.get(emoji) || emojiPickerName(emoji) || emoji;
 const reactionFold = (id, target) => _chanKeyFold(id)(target);
 const reactionKey = (id, target, reference, encrypted) => JSON.stringify([id, reactionFold(id,target), reference, encrypted]);
 const reactionAnchorKey = (id, msgId) => `${id}/${msgId}`;
@@ -231,19 +270,23 @@ function clearEncryptedChatReactions() {
   refreshReactionHistoryRows();
 }
 
-function reactionSupport(connId, enabled, dislike = false) {
+function reactionSupport(connId, enabled, dislike = false, middle = false, any = false) {
   const network = reactionConnection(connId);
   if (network) {
     network.reactions = enabled;
     network.reaction_dislike = enabled && dislike;
+    network.reaction_middle = enabled && middle;
+    network.reaction_any = enabled && any;
   }
   if (!enabled) resetChatReactions(connId);
-  else if (!dislike) {
+  else {
     for (const [id,pending] of pendingChatReactions) {
-      if (pending.connId===connId && pending.emoji==='👎') pendingChatReactions.delete(id);
+      if (pending.connId===connId && !reactionAllows(connId,pending.emoji,pending.encrypted)) pendingChatReactions.delete(id);
     }
     for (const [key,state] of chatReactions) {
-      if (state.connId===connId && state.entries.delete('👎') && !state.entries.size) chatReactions.delete(key);
+      if (state.connId!==connId) continue;
+      const removed = [...state.entries.keys()].filter(emoji=>!reactionAllows(connId,emoji,state.encrypted) && state.entries.delete(emoji)).length;
+      if (removed && !state.entries.size) chatReactions.delete(key);
     }
   }
   refreshReactionRows(connId);
@@ -382,7 +425,7 @@ function refreshCommittedReaction(cache,connId,target,msgId,reference,encrypted)
 }
 
 function applyChatReaction(connId, target, reference, emoji, remove, sender, own, encrypted, order = 0, publicationCurrent = null) {
-  if (!reactionEnabled(connId) || !reactionAllows(connId,emoji) || !CHAT_REACTIONS.has(emoji) ||
+  if (!reactionEnabled(connId) || !reactionAllows(connId,emoji,encrypted) ||
       !(encrypted ? encryptedReactionReference(reference) : reactionReference(reference))) return;
   const key = reactionKey(connId,target,reference,encrypted);
   const group = reactionAnchorTargets.get(JSON.stringify([connId,reactionFold(connId,target)]));
@@ -434,7 +477,7 @@ function applyChatReaction(connId, target, reference, emoji, remove, sender, own
 function reactionEntryMap(entries) {
   const result = new Map();
   for (const entry of Array.isArray(entries) ? entries : []) {
-    if (!Array.isArray(entry) || !CHAT_REACTIONS.has(entry[0]) || !Array.isArray(entry[1])) continue;
+    if (!Array.isArray(entry) || !isReactionEmoji(entry[0]) || !Array.isArray(entry[1]) || result.size >= REACTION_KINDS_MAX) continue;
     const actors = entry[1].filter(actor=>Array.isArray(actor) && typeof actor[0] === 'string' && typeof actor[1] === 'string');
     if (actors.length) result.set(entry[0],new Map(actors.slice(0,65)));
   }
@@ -443,7 +486,10 @@ function reactionEntryMap(entries) {
 
 function updateReactionActors(entries,emoji,actor,sender,remove) {
   let names = entries.get(emoji);
-  if (!names) { names = new Map(); entries.set(emoji,names); }
+  if (!names) {
+    if (remove || entries.size >= REACTION_KINDS_MAX) return;
+    names = new Map(); entries.set(emoji,names);
+  }
   if (remove) names.delete(actor);
   else if (names.size < 64 || !actor || names.has(actor)) names.set(actor,sender);
   if (!names.size) entries.delete(emoji);
@@ -488,6 +534,40 @@ async function receiveChatReaction(ev) {
     applyChatReaction(ev.conn_id,target,ev.reference,ev.emoji,ev.remove===true,ev.from,ev.own===true,false,
       ev.own && ev.receipt?.expires_at || 0);
   }
+}
+
+// Reactions recorded by the server (its reaction log), sent with history: what this
+// account's other devices did, and what others did while this browser was closed. Replayed
+// in order through the live path; the newest one's time goes back with each Sync.
+const reactionLogSeen = new Map();
+const reactionLogKey = (connId, target) => JSON.stringify([connId, reactionFold(connId,_dmTarget(target))]);
+function reactionLogAfter(connId, target) {
+  return reactionLogSeen.get(reactionLogKey(connId,target)) ?? 0;
+}
+async function replayReactionLog(ev) {
+  if (!Array.isArray(ev?.ops)) return;
+  if (!ev.ops.length) {
+    const key = reactionLogKey(ev.conn_id,ev.target);
+    if (Number.isSafeInteger(ev.newest)) reactionLogSeen.set(key,Math.max(reactionLogSeen.get(key) ?? 0,ev.newest));
+    return;
+  }
+  if (!reactionEnabled(ev.conn_id) || reactionMode(ev.conn_id,ev.target) !== 'none') return;
+  const target = _dmTarget(ev.target);
+  const account = currentUser, socket = ws;
+  await loadReactionHistory(false)?.ready;
+  if (currentUser !== account || ws !== socket || reactionMode(ev.conn_id,ev.target) !== 'none') return;
+  const key = reactionLogKey(ev.conn_id,ev.target);
+  let newest = Math.max(reactionLogSeen.get(key) ?? 0, Number.isSafeInteger(ev.newest) ? ev.newest : 0);
+  for (const op of ev.ops.slice(-500)) {
+    if (!op || typeof op.r !== 'string' || typeof op.e !== 'string' || typeof op.n !== 'string' || typeof op.a !== 'string') continue;
+    if (Number.isSafeInteger(op.t)) newest = Math.max(newest,op.t);
+    const own = op.a === '';
+    if (!own && isIgnored(op.n)) continue;
+    let reaction = {conn_id:ev.conn_id,target:ev.target,reference:op.r};
+    if (isTextReactionRef(op.r)) { reaction = resolveTextReaction(reaction,target); if (!reaction) continue; }
+    applyChatReaction(ev.conn_id,target,reaction.reference,op.e,op.x === true,op.n,own,false,0);
+  }
+  reactionLogSeen.set(key,newest);
 }
 
 async function receiveSealedReaction(ev) {
@@ -547,11 +627,13 @@ async function receiveSealedReaction(ev) {
       await loadReactionHistory(true)?.ready;
       if (!publicationCurrent()) return;
       const data = JSON.parse(result.plaintext);
-      if (data?.v !== 1 || !encryptedReactionReference(data.ref) || !Number.isInteger(data.emoji) ||
-          data.emoji < 0 || data.emoji >= CHAT_REACTION_EMOJI.length ||
+      // emoji: an index into CHAT_REACTION_EMOJI, or -1 with the emoji itself in e (the picker).
+      const emoji = data?.emoji === -1 ? (reactionEmojiValid(data.e) ? data.e : null) :
+        Number.isInteger(data?.emoji) && data.emoji >= 0 ? CHAT_REACTION_EMOJI[data.emoji] : null;
+      if (data?.v !== 1 || !encryptedReactionReference(data.ref) || !emoji ||
           (data.remove !== 0 && data.remove !== 1) || !getBuf(ev.conn_id,target).some(m=>m.reactionRef === data.ref ||
             storedReaction(ev.conn_id,target,m.id,true)?.reference === data.ref)) return;
-      applyChatReaction(ev.conn_id,target,data.ref,CHAT_REACTION_EMOJI[data.emoji],data.remove===1,ev.from,false,true,0,publicationCurrent);
+      applyChatReaction(ev.conn_id,target,data.ref,emoji,data.remove===1,ev.from,false,true,0,publicationCurrent);
     } catch (_) { /* Ignore invalid reaction payloads. */ }
   });
 }
@@ -562,7 +644,7 @@ function reactionMode(connId, target, receivedReaction=false) {
 
 const reactionModeWaits = new Set();
 async function sendChatReaction(connId, target, reference, emoji, remove, encrypted, msgId, text = '') {
-  if (target==='status' || !reactionEnabled(connId) || !reactionAllows(connId,emoji) || !reactionReference(reference) || !CHAT_REACTIONS.has(emoji)) return;
+  if (target==='status' || !reactionEnabled(connId) || !reactionAllows(connId,emoji,encrypted) || !reactionReference(reference)) return;
   if (!Number.isSafeInteger(msgId) || msgId <= 0) { showToast('Wait for the original message to finish sending.'); return; }
   if (!_wsReady()) { showToast('Connect to IRC to react.'); return; }
   const foldedTarget = reactionFold(connId,target);
@@ -618,9 +700,10 @@ async function sendChatReaction(connId, target, reference, emoji, remove, encryp
     if (encrypted) {
       if (mode !== 'dm' && mode !== 'psk') { showToast('Unlock encrypted chat to react.'); return; }
       if (!encryptedReactionReference(reference)) return;
-      const wire = await e2eEncryptReaction(wireTarget,JSON.stringify({v:1,ref:reference,emoji:CHAT_REACTION_EMOJI.indexOf(emoji),remove:remove?1:0}),connId,mode);
+      const index = CHAT_REACTION_EMOJI.indexOf(emoji);
+      const wire = await e2eEncryptReaction(wireTarget,JSON.stringify({v:1,ref:reference,emoji:index,...(index < 0 ? {e:emoji} : {}),remove:remove?1:0}),connId,mode);
       if (!stillCurrent()) return;
-      if (E2E._lockGen !== generation || reactionMode(connId,target) !== mode || !reactionEnabled(connId) || !reactionAllows(connId,emoji)) {
+      if (E2E._lockGen !== generation || reactionMode(connId,target) !== mode || !reactionEnabled(connId) || !reactionAllows(connId,emoji,true)) {
         showToast('Encrypted chat is unavailable.'); return;
       }
       const body = btoa(wire).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
@@ -698,6 +781,8 @@ document.addEventListener('keydown',event=>{
 
 document.addEventListener('focusin',event=>{
   if (!openMessageActions || openMessageActions.row.contains(event.target)) return;
+  // Releasing the hold that just opened this menu (see messageHoldRelease).
+  if (messageHoldRelease && performance.now() < messageHoldRelease.until) return;
   // A tap/click on another message focuses it before its click is delivered. Removing the
   // open menu here shifts every message below it up by the menu's height, so the click then
   // lands on whatever moved under the finger and the tapped message never opens its menu
@@ -713,7 +798,88 @@ document.addEventListener('selectionchange',()=>{
   }
 });
 
-let lastMessageClickRow = null;
+// Opening a message's menu, like Discord: hold a finger on it for half a second (phones),
+// right-click it or use its hover ⋯ button (mouse), or press Enter (keyboard). Double-tap
+// or double-click gives a 👍 — only ever adds one; a plain tap or click does nothing.
+const MESSAGE_HOLD_MS = 500;
+const MESSAGE_DOUBLE_TAP_MS = 350;
+const MESSAGE_TAP_SLOP = 10;
+const MESSAGE_CONTROLS = 'a,button,input,label,select,textarea,summary,audio,video,img,iframe,[contenteditable],[role="button"],[data-nick],[data-cryptirc-click],.msg-link-preview,.tweet-card,.message-actions,.message-reactions';
+let messageHold = null;
+let lastMessageTap = null;
+let lastMessageTouchAt = -Infinity;
+// Releasing a hold must not press whatever menu button the opened menu moved under the finger:
+// only the click a browser synthesizes at the release point, right after it.
+let messageHoldRelease = null;
+// Better still, cancel the release's touchend: no compatibility mousedown, focus change or
+// click follows it at all (focus moving out of the new menu used to close it on Android).
+document.addEventListener('touchend',event=>{
+  if (messageHoldRelease && performance.now() < messageHoldRelease.until && event.cancelable && !event.touches.length) {
+    event.preventDefault();
+    messageHoldRelease = null;   // only that release: the next tap (say, on Reply) works normally
+  }
+},{capture:true,passive:false});
+document.addEventListener('click',event=>{
+  const release = messageHoldRelease;
+  // Wherever it lands: opening the menu can move messages, so it may hit a menu button or
+  // another message (which would close the menu that just opened).
+  if (release && performance.now() < release.until && event.detail > 0 &&
+      messagePointDistance(release,{x:event.clientX,y:event.clientY}) <= 24) {
+    messageHoldRelease = null;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+},true);
+
+const messagePointDistance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
+
+function cancelMessageHold() {
+  if (messageHold) clearTimeout(messageHold.timer);
+  messageHold = null;
+  setMessageHolding(false);
+}
+
+// While a finger is on a message, the browser must not start selecting its text (Android
+// would show Copy / Share instead of our menu). CSS can't know reliably: some Android setups
+// report a mouse-type pointer (stylus, mouse, DeX, emulators), so this follows the touch itself.
+let messageHoldingTimer = 0;
+function setMessageHolding(on) {
+  clearTimeout(messageHoldingTimer);
+  document.body?.classList.toggle('message-holding',on);
+  if (on) messageHoldingTimer = setTimeout(() => setMessageHolding(false),3000);
+}
+
+function openChatMessageActions(row,keyboard = false) {
+  if (openMessageActions?.row !== row) toggleChatMessageActions(row,keyboard);
+}
+
+// A double-tap/double-click 👍: adds it, never takes it away (that is the chip or the menu).
+function likeChatMessage(row,point) {
+  const reaction = messageReactionFor(row);
+  if (!reaction) return false;
+  // The double-tap reaction you chose, where this chat can carry it; 👍 otherwise.
+  const chosen = doubleTapEmoji();
+  const emoji = reactionAllows(reaction.connId,chosen,reaction.encrypted) ? chosen : '👍';
+  if (!reactionAllows(reaction.connId,emoji,reaction.encrypted)) return false;
+  showReactionPop(row,emoji,point);
+  if (!reaction.counts?.get(emoji)?.has('')) reactToMessage(row,emoji);
+  return true;
+}
+
+function showReactionPop(row,emoji,point) {
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  const box = row.getBoundingClientRect();
+  const pop = document.createElement('span');
+  pop.className = 'reaction-pop';
+  pop.setAttribute('aria-hidden','true');
+  pop.textContent = emoji;
+  pop.style.left = `${Math.max(0,Math.min(box.width-24,(point?.x ?? box.left+box.width/2)-box.left-12))}px`;
+  pop.style.top = `${Math.max(0,(point?.y ?? box.top+box.height/2)-box.top-14)}px`;
+  row.append(pop);
+  const done = () => pop.remove();
+  pop.addEventListener('animationend',done,{once:true});
+  setTimeout(done,1000);
+}
 
 function mountChatMessageActions(row, message, conversation) {
   if (!conversation || message.from === '*' || !['privmsg','action'].includes(message.kind) ||
@@ -722,16 +888,96 @@ function mountChatMessageActions(row, message, conversation) {
   row._chatReaction = {message, connId:conversation.conn_id||conversation.connId, target:message._tgt||conversation.target};
   row.tabIndex = -1;
   row.setAttribute('aria-keyshortcuts','Enter Space');
+  if (!row.querySelector(':scope > .message-more')) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'message-more';
+    more.title = 'Message actions';
+    more.setAttribute('aria-label','Message actions');
+    more.onclick = event => {
+      event.stopPropagation();
+      if (openMessageActions?.row === row) closeChatMessageActions(event.detail === 0);
+      else toggleChatMessageActions(row,event.detail === 0);
+    };
+    row.append(more);
+  }
+  const control = target => target.closest(MESSAGE_CONTROLS);
+  row.addEventListener('pointerdown',event=>{
+    if (event.pointerType === 'mouse' || !event.isPrimary) return;
+    lastMessageTouchAt = performance.now();
+    cancelMessageHold();
+    if (control(event.target)) return;
+    const hold = {row, id:event.pointerId, x:event.clientX, y:event.clientY, fired:false};
+    setMessageHolding(true);
+    hold.timer = setTimeout(()=>{
+      if (messageHold !== hold || !row.isConnected) return;
+      hold.fired = true;
+      openChatMessageActions(row);
+      navigator.vibrate?.(10);
+    },MESSAGE_HOLD_MS);
+    messageHold = hold;
+  });
+  row.addEventListener('pointermove',event=>{
+    if (messageHold?.id === event.pointerId && !messageHold.fired &&
+        messagePointDistance(messageHold,{x:event.clientX,y:event.clientY}) > MESSAGE_TAP_SLOP) cancelMessageHold();
+  });
+  row.addEventListener('pointercancel',event=>{
+    const hold = messageHold;
+    if (hold?.id === event.pointerId) {
+      // Some browsers cancel the pointer when they recognise the long press themselves.
+      if (hold.fired) messageHoldRelease = {x:hold.x, y:hold.y, until:performance.now() + 400};
+      cancelMessageHold();
+    }
+    lastMessageTap = null;
+  });
+  row.addEventListener('pointerup',event=>{
+    const hold = messageHold;
+    if (!hold || hold.id !== event.pointerId || hold.row !== row) return;
+    cancelMessageHold();
+    lastMessageTouchAt = performance.now();
+    const point = {x:event.clientX, y:event.clientY};
+    if (hold.fired) { messageHoldRelease = {...point, until:performance.now() + 400}; lastMessageTap = null; return; }
+    if (messagePointDistance(hold,point) > MESSAGE_TAP_SLOP) { lastMessageTap = null; return; }
+    const now = performance.now();
+    const previous = lastMessageTap;
+    if (previous?.row === row && now - previous.at <= MESSAGE_DOUBLE_TAP_MS && messagePointDistance(previous,point) <= 30) {
+      lastMessageTap = null;
+      likeChatMessage(row,point);
+      return;
+    }
+    lastMessageTap = {row, at:now, x:point.x, y:point.y};
+    // A tap elsewhere on a message closes its open menu (taps outside it already do).
+    if (openMessageActions?.row === row) closeChatMessageActions();
+  });
+  row.addEventListener('contextmenu',event=>{
+    // Right-click (or a long press the browser reports as one). Links, images and nicks keep
+    // their own menus; a right-click on selected text keeps the browser's, for copying.
+    if (control(event.target)) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && row.contains(selection.anchorNode) &&
+        performance.now() - lastMessageTouchAt > 1000) return;
+    event.preventDefault();
+    // A long press reported as a context menu (Android Chrome) is the same hold: let its
+    // release be handled as one, so the click that may follow does not close the menu.
+    if (messageHold?.row === row) { clearTimeout(messageHold.timer); messageHold.fired = true; }
+    else cancelMessageHold();
+    openChatMessageActions(row);
+  });
+  row.addEventListener('dblclick',event=>{
+    // Touch has its own double-tap above; a browser may also report it as a dblclick.
+    if (event.button !== 0 || performance.now() - lastMessageTouchAt < 1000 ||
+        event.sourceCapabilities?.firesTouchEvents || control(event.target)) return;
+    if (!likeChatMessage(row,{x:event.clientX,y:event.clientY})) return;
+    const selection = window.getSelection();
+    if (selection && row.contains(selection.anchorNode)) selection.removeAllRanges();
+  });
   row.addEventListener('click',event=>{
-    // A double-click selects a word, so its second click leaves the menu alone — but only on
-    // the same message: browsers also count two quick taps on DIFFERENT messages as a
-    // double-click (detail 2), and that second message must still open its menu.
-    const repeat = event.detail > 1 && lastMessageClickRow === row;
-    if (event.button === 0) lastMessageClickRow = row;
-    if (event.button !== 0 || event.defaultPrevented || repeat ||
-        event.target.closest('a,button,input,label,select,textarea,summary,audio,video,img,iframe,[contenteditable],[role="button"],[data-nick],[data-cryptirc-click],.msg-link-preview,.tweet-card') ||
+    if (event.button !== 0 || event.defaultPrevented || control(event.target) ||
         window.getSelection()?.isCollapsed === false) return;
-    toggleChatMessageActions(row,event.detail === 0);
+    // Keyboard and assistive-technology activation (detail 0) opens the menu.
+    if (event.detail === 0) { toggleChatMessageActions(row,true); return; }
+    if (performance.now() - lastMessageTouchAt < 1000) return;
+    if (openMessageActions?.row === row) closeChatMessageActions();
   });
   row.addEventListener('keydown',event=>{
     if (event.target !== row || !['Enter',' '].includes(event.key) || event.repeat) return;
@@ -793,9 +1039,10 @@ function messageReactionFor(row) {
   if (!reference) return null;
   const state = chatReactions.get(reactionKey(connId,target,reference,encrypted));
   let counts = state?.entries || (saved?.reference === reference ? reactionEntryMap(saved.entries) : undefined);
-  if (counts?.has('👎') && !reactionAllows(connId,'👎')) {
-    counts = new Map(counts);
-    counts.delete('👎');
+  for (const emoji of [...(counts?.keys() || [])]) {
+    if (reactionAllows(connId,emoji,encrypted)) continue;
+    if (counts === state?.entries) counts = new Map(counts);
+    counts.delete(emoji);
   }
   return {connId,target,reference,encrypted,counts};
 }
@@ -879,6 +1126,19 @@ function toggleChatMessageActions(row,keyboard) {
     void copyChatMessage(row);
   };
   menu.append(copy);
+  // "Double-tap ❤️ · Edit", as in Discord: which reaction a double-tap gives (where there are reactions).
+  const doubleTap = messageReactionFor(row) && document.createElement('button');
+  if (doubleTap) {
+  doubleTap.type = 'button';
+  doubleTap.className = 'double-tap-setting';
+  doubleTap.textContent = `Double-tap ${doubleTapEmoji()} · Edit`;
+  doubleTap.setAttribute('aria-label',`Double-tap gives ${doubleTapEmoji()}. Change it`);
+  doubleTap.onclick = event => {
+    closeChatMessageActions(false);
+    openReactionPicker({mode:'doubletap',keyboard:event.detail === 0});
+  };
+  menu.append(doubleTap);
+  }
   // Reading the newest messages: stay there. The menu would otherwise push them down, under
   // the input bar or the install banner, where they cannot be seen or tapped.
   const chat = row.closest('#chat-area, #split-chat-area');
@@ -890,10 +1150,40 @@ function toggleChatMessageActions(row,keyboard) {
   else menu.scrollIntoView({block:'nearest',inline:'nearest'});
 }
 
+// Who reacted, for the open message menu: one line per emoji, e.g. "👍 You, bob". Chips show
+// names only on mouse hover, so this is where phone users can see them.
+function syncMessageReactors(menu,reaction) {
+  let list = menu.querySelector('.message-reactors');
+  const lines = [];
+  for (const [emoji,names] of reaction?.counts || []) {
+    if (!isReactionEmoji(emoji) || !names.size) continue;
+    const people = [...names].map(([actor,sender])=>actor === '' ? 'You' : sender);
+    lines.push([emoji,`${emoji} ${people.join(', ')}`,`${reactionLabel(emoji)}: ${people.join(', ')}`]);
+  }
+  if (!lines.length) { list?.remove(); return; }
+  if (!list) {
+    list = document.createElement('span');
+    list.className = 'message-reactors';
+    list.setAttribute('role','list');
+    list.setAttribute('aria-label','Reactions');
+    menu.prepend(list);
+  }
+  list.replaceChildren(...lines.map(([emoji,text,label])=>{
+    const line = document.createElement('span');
+    line.className = 'message-reactor';
+    line.setAttribute('role','listitem');
+    line.dataset.emoji = emoji;
+    line.textContent = text;
+    line.setAttribute('aria-label',label);
+    return line;
+  }));
+}
+
 function syncMessageReactionChoices(row,menu,reaction) {
+  syncMessageReactors(menu,reaction);
   for (const [emoji,label] of CHAT_MESSAGE_REACTIONS) {
     const existing = [...menu.querySelectorAll('.reaction-choice')].find(button=>button.dataset.emoji===emoji);
-    if (!reaction || !reactionAllows(reaction.connId,emoji)) { existing?.remove(); continue; }
+    if (!reaction || !reactionAllows(reaction.connId,emoji,reaction.encrypted)) { existing?.remove(); continue; }
     const pressed = String(reaction.counts?.get(emoji)?.has('')===true);
     if (existing) { existing.setAttribute('aria-pressed',pressed); continue; }
     const button = document.createElement('button');
@@ -907,8 +1197,25 @@ function syncMessageReactionChoices(row,menu,reaction) {
       closeChatMessageActions(event.detail===0);
       reactToMessage(row,emoji);
     };
-    menu.insertBefore(button,menu.querySelector('.message-copy'));
+    menu.insertBefore(button,menu.querySelector('.reaction-more, .message-copy'));
   }
+  // ➕ More reactions (the emoji picker), where this chat can carry any emoji.
+  let more = menu.querySelector('.reaction-more');
+  if (!reaction || !reactionAllows(reaction.connId,'😀',reaction.encrypted)) { more?.remove(); return; }
+  if (more) return;
+  more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'reaction-more';
+  more.textContent = '➕ More';
+  more.title = 'More reactions';
+  more.setAttribute('aria-label','More reactions');
+  more.setAttribute('aria-haspopup','dialog');
+  more.onclick = event => {
+    closeChatMessageActions(false);
+    openReactionPicker({mode:'react',row,keyboard:event.detail === 0});
+  };
+  const copy = menu.querySelector('.message-copy');
+  if (copy) menu.insertBefore(more,copy); else menu.append(more);
 }
 
 function renderReactionRow(row) {
@@ -922,14 +1229,15 @@ function renderReactionRow(row) {
   const controls = document.createElement('span');
   controls.className = 'message-reactions';
   for (const [emoji,names] of reaction.counts) {
-    if (!CHAT_REACTIONS.has(emoji)) continue;
-    const actionable = reactionAllows(reaction.connId,emoji) && (CHAT_MESSAGE_REACTIONS.has(emoji) || names.has(''));
+    if (!isReactionEmoji(emoji)) continue;
+    // Tapping a chip adds (or takes back) the same reaction, as in Discord.
+    const actionable = reactionAllows(reaction.connId,emoji,reaction.encrypted);
     const chip = document.createElement(actionable ? 'button' : 'span');
     chip.className = 'reaction-count';
     chip.textContent = `${emoji} ${names.size}`;
     const actors = [...names.values()].join(', ');
     chip.title = actors;
-    chip.setAttribute('aria-label',`${CHAT_REACTIONS.get(emoji)}, ${names.size}: ${actors}`);
+    chip.setAttribute('aria-label',`${reactionLabel(emoji)}, ${names.size}: ${actors}`);
     if (actionable) {
       chip.type = 'button';
       chip.setAttribute('aria-pressed',String(names.has('')));
@@ -1000,4 +1308,182 @@ function playChatEffect(connId,target,text) {
     ],{duration:fireworks?900:1900,delay:fireworks?group*280:i*32,easing:'cubic-bezier(.2,.6,.4,1)',fill:'both'});
   }
   setTimeout(()=>{ if (chatEffectLayer === layer) clearChatEffect(); },3000);
+}
+
+
+// ─── Emoji picker (➕ in the message menu, and the double-tap setting) ─────────────
+// All standard emoji (Unicode 14.0, static/emoji-data.js, fetched the first time the picker
+// opens), searchable by name, by category, with Frequently Used and a skin tone.
+const DOUBLE_TAP_PREF = 'cryptirc_double_tap_emoji';
+const REACTION_RECENT_PREF = 'cryptirc_reaction_recent';
+const REACTION_TONE_PREF = 'cryptirc_reaction_tone';
+const REACTION_TONES = ['', '\u{1F3FB}', '\u{1F3FC}', '\u{1F3FD}', '\u{1F3FE}', '\u{1F3FF}'];
+const REACTION_RECENT_DEFAULT = ['👍','❤️','😂','🔥','🎉','👀','💯','🙏','😮','😢'];
+let emojiDataPromise = null;
+let emojiNames = null;
+let reactionPicker = null;
+
+function doubleTapEmoji() {
+  try { const e = localStorage.getItem(DOUBLE_TAP_PREF); if (isReactionEmoji(e)) return e; } catch (_) {}
+  return '👍';
+}
+function setDoubleTapEmoji(emoji) {
+  if (!isReactionEmoji(emoji)) return;
+  try {
+    localStorage.setItem(DOUBLE_TAP_PREF,emoji);
+    if (typeof stampPreference === 'function') stampPreference(DOUBLE_TAP_PREF+'_ts');
+  } catch (_) {}
+  if (typeof savePrefsToServer === 'function') savePrefsToServer();
+}
+
+function loadEmojiData() {
+  if (window.CRYPTIRC_EMOJI_DATA) return Promise.resolve(window.CRYPTIRC_EMOJI_DATA);
+  emojiDataPromise ||= new Promise(resolve => {
+    const script = document.createElement('script');
+    script.src = '/cryptirc/emoji-data.js';   // base path is rewritten at serve time
+    script.onload = () => resolve(window.CRYPTIRC_EMOJI_DATA || null);
+    script.onerror = () => { emojiDataPromise = null; resolve(null); };
+    document.head.appendChild(script);
+  });
+  return emojiDataPromise;
+}
+const emojiKey = emoji => String(emoji).replace(/[\u{FE0F}\u{1F3FB}-\u{1F3FF}]/gu,'');
+function emojiPickerName(emoji) {
+  const data = window.CRYPTIRC_EMOJI_DATA;
+  if (!data) return '';
+  if (!emojiNames) emojiNames = new Map(data.emoji.map(([e,name]) => [emojiKey(e),name]));
+  return emojiNames.get(emojiKey(emoji)) || '';
+}
+function emojiWithTone(emoji,tone) {
+  if (!tone) return emoji;
+  const chars = [...emoji];
+  const rest = chars.slice(1);
+  if (rest[0] === '\u{FE0F}') rest.shift();
+  return chars[0] + tone + rest.join('');
+}
+function reactionTone() {
+  try { const t = localStorage.getItem(REACTION_TONE_PREF); return REACTION_TONES.includes(t) ? t : ''; } catch (_) { return ''; }
+}
+function recentReactions() {
+  let stats = {};
+  try { stats = JSON.parse(localStorage.getItem(REACTION_RECENT_PREF) || '{}') || {}; } catch (_) {}
+  const used = Object.entries(stats).filter(([e,v]) => isReactionEmoji(e) && Array.isArray(v))
+    .sort((a,b) => (b[1][0]-a[1][0]) || (b[1][1]-a[1][1])).map(([e]) => e);
+  return [...new Set([...used, ...REACTION_RECENT_DEFAULT])].slice(0,16);
+}
+function rememberReaction(emoji) {
+  let stats = {};
+  try { stats = JSON.parse(localStorage.getItem(REACTION_RECENT_PREF) || '{}') || {}; } catch (_) {}
+  const [count] = stats[emoji] || [0];
+  stats[emoji] = [count + 1, Date.now()];
+  const keep = Object.entries(stats).sort((a,b) => (b[1][0]-a[1][0]) || (b[1][1]-a[1][1])).slice(0,40);
+  try { localStorage.setItem(REACTION_RECENT_PREF,JSON.stringify(Object.fromEntries(keep))); } catch (_) {}
+}
+
+const pickerEsc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+function pickerButton(emoji,name) {
+  return `<button type="button" class="rp-emoji" data-e="${pickerEsc(emoji)}" title="${pickerEsc(name)}" aria-label="${pickerEsc(name)}">${pickerEsc(emoji)}</button>`;
+}
+
+function closeReactionPicker(restoreFocus = false, fromBack = false) {
+  const picker = reactionPicker;
+  if (!picker) return;
+  reactionPicker = null;
+  picker.el.remove();
+  // Android Back closes the picker (the app's overlay history stack), not the app.
+  if (!fromBack && typeof _overlayClose === 'function') _overlayClose('reaction-picker');
+  document.removeEventListener('keydown',picker.onKey,true);
+  if (restoreFocus && picker.row?.isConnected) picker.row.focus({preventScroll:true});
+}
+
+async function openReactionPicker({mode,row = null,keyboard = false}) {
+  closeReactionPicker();
+  const el = document.createElement('div');
+  el.id = 'reaction-picker';
+  el.setAttribute('role','dialog');
+  el.setAttribute('aria-modal','true');
+  el.setAttribute('aria-label',mode === 'doubletap' ? 'Choose the double-tap reaction' : 'Choose a reaction');
+  el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
+    <div class="rp-title">${mode === 'doubletap' ? 'Double-tap reaction' : 'Add a reaction'}</div>
+    <div class="rp-head"><input type="search" class="rp-search" placeholder="Find the perfect reaction" aria-label="Search emoji" autocomplete="off" enterkeyhint="search">
+      <button type="button" class="rp-tone" aria-label="Skin tone" aria-expanded="false"></button>
+      <button type="button" class="rp-close" aria-label="Close">✕</button></div>
+    <div class="rp-tones" hidden></div>
+    <div class="rp-tabs" role="tablist"></div>
+    <div class="rp-body"><div class="rp-loading">Loading emoji…</div></div></div>`;
+  document.body.append(el);
+  const picker = {el,mode,row,onKey:null};
+  reactionPicker = picker;
+  if (typeof _overlayOpen === 'function') _overlayOpen('reaction-picker',() => closeReactionPicker(true,true));
+  const body = el.querySelector('.rp-body'), search = el.querySelector('.rp-search');
+  const toneButton = el.querySelector('.rp-tone'), tones = el.querySelector('.rp-tones'), tabs = el.querySelector('.rp-tabs');
+  picker.onKey = event => {
+    if (event.key === 'Escape' && reactionPicker === picker) { event.preventDefault(); event.stopImmediatePropagation(); closeReactionPicker(true); }
+  };
+  document.addEventListener('keydown',picker.onKey,true);
+  el.querySelector('.rp-backdrop').onclick = () => closeReactionPicker(true);
+  el.querySelector('.rp-close').onclick = () => closeReactionPicker(true);
+  const choose = emoji => {
+    if (!isReactionEmoji(emoji)) return;
+    closeReactionPicker(false);
+    if (mode === 'doubletap') {
+      setDoubleTapEmoji(emoji);
+      if (typeof showToast === 'function') showToast(`Double-tap now gives ${emoji}`);
+      return;
+    }
+    if (!row?.isConnected) return;
+    rememberReaction(emoji);
+    reactToMessage(row,emoji);
+  };
+  body.addEventListener('click',event => {
+    const button = event.target.closest('.rp-emoji');
+    if (button) choose(button.dataset.e);
+  });
+  const data = await loadEmojiData();
+  if (reactionPicker !== picker) return;
+  if (!data) { body.innerHTML = '<div class="rp-empty">Could not load emoji. Check your connection and try again.</div>'; return; }
+  let tone = reactionTone();
+  const render = () => {
+    toneButton.textContent = emojiWithTone('✋',tone);
+    const query = search.value.trim().toLowerCase();
+    const shown = (e,t) => t ? emojiWithTone(e,tone) : e;
+    if (query) {
+      const words = query.split(/\s+/);
+      const hits = data.emoji.filter(([e,name]) => e === query || words.every(w => name.includes(w))).slice(0,240);
+      tabs.hidden = true;
+      body.innerHTML = hits.length ? `<div class="rp-grid">${hits.map(([e,name,,t]) => pickerButton(shown(e,t),name)).join('')}</div>`
+        : '<div class="rp-empty">No emoji found</div>';
+      return;
+    }
+    tabs.hidden = false;
+    const recent = recentReactions();
+    body.innerHTML = `<section data-group="recent"><h3>Frequently Used</h3><div class="rp-grid">${
+      recent.map(e => pickerButton(e,reactionLabel(e))).join('')}</div></section>` +
+      data.groups.map(([label],g) => `<section data-group="${g}"><h3>${pickerEsc(label)}</h3><div class="rp-grid">${
+        data.emoji.filter(item => item[2] === g).map(([e,name,,t]) => pickerButton(shown(e,t),name)).join('')}</div></section>`).join('');
+  };
+  tabs.innerHTML = `<button type="button" role="tab" data-go="recent" aria-label="Frequently Used">🕘</button>` +
+    data.groups.map(([label,icon],g) => `<button type="button" role="tab" data-go="${g}" aria-label="${pickerEsc(label)}">${pickerEsc(icon)}</button>`).join('');
+  tabs.onclick = event => {
+    const go = event.target.closest('[data-go]')?.dataset.go;
+    body.querySelector(`section[data-group="${go}"]`)?.scrollIntoView({block:'start'});
+  };
+  tones.innerHTML = REACTION_TONES.map((t,i) => `<button type="button" data-tone="${i}" aria-label="${['Default','Light','Medium-light','Medium','Medium-dark','Dark'][i]} skin tone">${emojiWithTone('✋',t)}</button>`).join('');
+  toneButton.onclick = () => { tones.hidden = !tones.hidden; toneButton.setAttribute('aria-expanded',String(!tones.hidden)); };
+  tones.onclick = event => {
+    const index = event.target.closest('[data-tone]')?.dataset.tone;
+    if (index === undefined) return;
+    tone = REACTION_TONES[+index];
+    try { localStorage.setItem(REACTION_TONE_PREF,tone); } catch (_) {}
+    tones.hidden = true; toneButton.setAttribute('aria-expanded','false');
+    render();
+  };
+  search.addEventListener('input',render);
+  search.addEventListener('keydown',event => {
+    if (event.key === 'Enter') { const first = body.querySelector('.rp-emoji'); if (first) { event.preventDefault(); choose(first.dataset.e); } }
+  });
+  render();
+  // A mouse or keyboard user can type straight away; on phones the keyboard waits for a tap
+  // on the search box (it would cover half the emoji).
+  if (keyboard || window.matchMedia?.('(hover:hover) and (pointer:fine)').matches) search.focus({preventScroll:true});
 }
