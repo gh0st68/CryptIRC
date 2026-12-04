@@ -1,5 +1,9 @@
 # CryptIRC changelog
 
+## v0.5.42 (December 2026)
+
+- iPhone: the haptic tick for opening a message's menu now comes when you lift your finger after the hold. iOS gives websites and home-screen apps no vibration, and Safari's haptic tick (iOS 18 or later) only works in direct response to a touch, so it could not fire while the finger was still down. Android still buzzes the moment the menu opens.
+
 ## v0.5.41 (December 2026)
 
 - The message menu now works like Discord's. On phones, holding a message slides up a sheet from the bottom (drag its handle down, tap the dimmed chat or press Back to close it); with a mouse, right-click or ⋯ opens the same menu as a small panel beside the message, which moves with the message as the chat scrolls. Nothing in the chat moves when it opens.

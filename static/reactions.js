@@ -827,6 +827,7 @@ let messageHoldRelease = null;
 // Better still, cancel the release's touchend: no compatibility mousedown, focus change or
 // click follows it at all (focus moving out of the new menu used to close it on Android).
 document.addEventListener('touchend',event=>{
+  if (!event.touches.length) liftHaptic();
   if (messageHoldRelease && performance.now() < messageHoldRelease.until && event.cancelable && !event.touches.length) {
     event.preventDefault();
     messageHoldRelease = null;   // only that release: the next tap (say, on Reply) works normally
@@ -846,10 +847,12 @@ document.addEventListener('click',event=>{
 
 const messagePointDistance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
 
-// A short buzz when a hold opens the menu, like Discord. Android: the Vibration API. iPhone
-// (no Vibration API): Safari on iOS 18+ gives a haptic tick when a switch checkbox is toggled,
-// so a hidden one is toggled through its label. That click is the app's own: it is stopped at
-// the window, before any "click outside closes this" handler can see it.
+// A short buzz when a hold opens the menu, like Discord. Android: the Vibration API, right when
+// the menu opens. iPhone (no Vibration API, also not for home-screen apps): Safari on iOS 18+
+// gives a haptic tick when a switch checkbox is toggled, so a hidden one is toggled through its
+// label, but only in direct response to a touch, so it ticks when the finger lifts after the
+// hold (pointerup/touchend), not on the hold's timer. That click is the app's own: it is
+// stopped at the window, before any "click outside closes this" handler can see it.
 const HOLD_HAPTIC_ID = 'cryptirc-hold-haptic';
 window.addEventListener('click',event=>{
   if (event.target?.closest?.('#'+HOLD_HAPTIC_ID)) event.stopImmediatePropagation();
@@ -857,9 +860,21 @@ window.addEventListener('click',event=>{
 for (const type of ['input','change']) window.addEventListener(type,event=>{
   if (event.target?.closest?.('#'+HOLD_HAPTIC_ID)) event.stopImmediatePropagation();
 },true);
+let liftHapticPending = 0;
 function holdHaptic() {
   try {
     if (typeof navigator.vibrate === 'function') { navigator.vibrate(25); return; }
+    liftHapticPending = performance.now();
+  } catch (_) {}
+}
+function liftHaptic() {
+  if (!liftHapticPending) return;
+  const due = performance.now() - liftHapticPending < 5000;
+  liftHapticPending = 0;
+  if (due) switchHaptic();
+}
+function switchHaptic() {
+  try {
     const label = document.createElement('label');
     label.id = HOLD_HAPTIC_ID;
     label.setAttribute('aria-hidden','true');
@@ -950,6 +965,7 @@ function mountChatMessageActions(row, message, conversation) {
   row.addEventListener('pointerdown',event=>{
     if (event.pointerType === 'mouse' || !event.isPrimary) return;
     lastMessageTouchAt = performance.now();
+    liftHapticPending = 0;
     cancelMessageHold();
     if (control(event.target)) return;
     const hold = {row, id:event.pointerId, x:event.clientX, y:event.clientY, fired:false};
@@ -981,7 +997,7 @@ function mountChatMessageActions(row, message, conversation) {
     cancelMessageHold();
     lastMessageTouchAt = performance.now();
     const point = {x:event.clientX, y:event.clientY};
-    if (hold.fired) { messageHoldRelease = {...point, until:performance.now() + 400}; lastMessageTap = null; return; }
+    if (hold.fired) { liftHaptic(); messageHoldRelease = {...point, until:performance.now() + 400}; lastMessageTap = null; return; }
     if (messagePointDistance(hold,point) > MESSAGE_TAP_SLOP) { lastMessageTap = null; return; }
     const now = performance.now();
     const previous = lastMessageTap;

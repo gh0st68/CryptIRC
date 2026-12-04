@@ -727,7 +727,9 @@ await ev(`(()=>{closeChatMessageActions();Object.defineProperty(navigator,'vibra
  window._labels=[];window._realLabelClick=HTMLLabelElement.prototype.click;
  HTMLLabelElement.prototype.click=function(){const i=this.querySelector('input');window._labels.push([this.id,i?.type,i?.hasAttribute('switch'),this.isConnected].join(':'));
   const r=window._realLabelClick.call(this);window._labels.push('toggled:'+i.checked);return r;};window._docClicks=0;return 1;})()`);
-await touchTap(p4,650);await sleep(250);
+await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p4]});await sleep(650);
+const whileHeld=await ev(`({labels:window._labels.length,open:!!openMessageActions})`);
+await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await sleep(250);
 const buzzI=await ev(`({labels:window._labels.join(','),docClicks:window._docClicks,left:!!document.getElementById('cryptirc-hold-haptic'),
  open:((openMessageActions?.menu?.isConnected?openMessageActions.row:null)?.textContent.match(/tap row (\\d)/)||[])[1],likes:window._likes.length})`);
 await touchTap(p2);await sleep(500);
@@ -736,7 +738,8 @@ await ev(`(()=>{closeChatMessageActions();HTMLLabelElement.prototype.click=windo
  document.removeEventListener('click',window._docClick,true);return 1;})()`);
 if(buzzI.labels.split(',').length!==2||buzzI.docClicks) console.log('HAPTIC', JSON.stringify({buzzA,buzzI,buzzTap}));
 ok('holding a message buzzes the phone (Android vibration)',buzzA.buzz==='25'&&buzzA.open==='4');
-ok('on iPhone the hold toggles a hidden switch for a haptic tick, unseen by click handlers, menu stays open',
+ok('on iPhone nothing ticks while the finger is still down (Safari only allows it in response to a touch)',whileHeld.labels===0&&whileHeld.open);
+ok('on iPhone lifting the finger after the hold toggles a hidden switch once for a haptic tick, unseen by click handlers, menu stays open',
  buzzI.labels==='cryptirc-hold-haptic:checkbox:true:true,toggled:true'&&buzzI.docClicks===0&&!buzzI.left&&buzzI.open==='4'&&buzzI.likes===3);
 ok('a quick tap does not buzz',buzzTap.buzz===1&&buzzTap.labels===2);
 await ev(`window._likes.pop();1`);
