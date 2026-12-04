@@ -698,6 +698,29 @@ ok('the click a browser sends after the hold neither presses a button nor closes
 await ev(`(()=>{const b=document.querySelector('.message-actions .reaction-choice[data-emoji="❤️"]'),r=b.getBoundingClientRect();
  b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1,clientX:r.left+r.width/2,clientY:r.top+r.height/2}));return 1;})()`);
 ok('a quick tap on a menu button right after the hold still works',await likes()==='1:👍,2:👍,4:❤️');
+// A buzz when the hold opens the menu: Android's Vibration API, or on iPhone (none) a hidden
+// switch toggled through its label, whose click no "click outside" handler may see.
+await ev(`(()=>{closeChatMessageActions();window._buzz=[];window._docClicks=0;
+ window._docClick=()=>window._docClicks++;document.addEventListener('click',window._docClick,true);
+ Object.defineProperty(navigator,'vibrate',{configurable:true,value:ms=>{window._buzz.push(ms);return true;}});return 1;})()`);
+await touchTap(p4,650);await sleep(250);
+const buzzA=await ev(`({buzz:window._buzz.join(','),open:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1]})`);
+await ev(`(()=>{closeChatMessageActions();Object.defineProperty(navigator,'vibrate',{configurable:true,value:undefined});
+ window._labels=[];window._realLabelClick=HTMLLabelElement.prototype.click;
+ HTMLLabelElement.prototype.click=function(){const i=this.querySelector('input');window._labels.push([this.id,i?.type,i?.hasAttribute('switch'),this.isConnected].join(':'));
+  const r=window._realLabelClick.call(this);window._labels.push('toggled:'+i.checked);return r;};window._docClicks=0;return 1;})()`);
+await touchTap(p4,650);await sleep(250);
+const buzzI=await ev(`({labels:window._labels.join(','),docClicks:window._docClicks,left:!!document.getElementById('cryptirc-hold-haptic'),
+ open:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1],likes:window._likes.length})`);
+await touchTap(p2);await sleep(500);
+const buzzTap=await ev(`({buzz:window._buzz.length,labels:window._labels.length})`);
+await ev(`(()=>{closeChatMessageActions();HTMLLabelElement.prototype.click=window._realLabelClick;delete navigator.vibrate;
+ document.removeEventListener('click',window._docClick,true);return 1;})()`);
+if(buzzI.labels.split(',').length!==2||buzzI.docClicks) console.log('HAPTIC', JSON.stringify({buzzA,buzzI,buzzTap}));
+ok('holding a message buzzes the phone (Android vibration)',buzzA.buzz==='25'&&buzzA.open==='4');
+ok('on iPhone the hold toggles a hidden switch for a haptic tick, unseen by click handlers, menu stays open',
+ buzzI.labels==='cryptirc-hold-haptic:checkbox:true:true,toggled:true'&&buzzI.docClicks===0&&!buzzI.left&&buzzI.open==='4'&&buzzI.likes===3);
+ok('a quick tap does not buzz',buzzTap.buzz===1&&buzzTap.labels===2);
 await ev(`window._likes.pop();1`);
 await touchTap(p4,650);await sleep(600);
 await touchTap(p4);await sleep(450);
@@ -832,6 +855,9 @@ await openOn(3);
 const dtLine=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const dtOpen=await ev(`({title:document.querySelector('#reaction-picker .rp-title')?.textContent,
+ on:document.querySelector('#reaction-picker .rp-mode [aria-checked=true]')?.dataset.mode})`);
+await ev(`document.querySelector('#reaction-picker .rp-mode [data-mode=doubletap]').click();1`);
 const dtTitle=await ev(`document.querySelector('#reaction-picker .rp-title')?.textContent`);
 await ev(`document.querySelector('#reaction-picker .rp-emoji[data-e="🍕"]').click();1`);
 const dtSaved=await ev(`({e:localStorage.getItem('cryptirc_double_tap_emoji'),ts:+localStorage.getItem('cryptirc_double_tap_emoji_ts')>0,likes:window._likes.length})`);
@@ -840,7 +866,8 @@ await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
 const dtLikes=await ev(`window._likes.map(l=>l.join(':')).join(',')`);
 await openOn(3);
 const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
-ok('the menu says what double-tap gives, and Edit opens the picker for it',dtLine==='Double-tap 👍 · Edit'&&dtTitle==='Double-tap reaction');
+ok('the menu says what double-tap gives; Edit opens the picker on React once, switchable to Set double-tap',
+ dtLine==='Double-tap 👍 · Edit'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
 ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
 ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap 🍕 · Edit');
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
@@ -863,7 +890,7 @@ const sw1=await ev(`(()=>{const p=document.getElementById('reaction-picker');con
 await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='taco';s.dispatchEvent(new Event('input'));
  document.querySelector('#reaction-picker .rp-emoji[data-e="🌮"]').click();return 1;})()`);
 const sw1r=await ev(`({likes:window._likes.map(l=>l.join(':')).join(','),dt:doubleTapEmoji(),open:!!document.getElementById('reaction-picker')})`);
-ok('Edit opens the picker on Set double-tap, with a React once switch',sw1.before==='React once:false,Set double-tap:true'&&sw1.after==='true,false'&&sw1.title==='Add a reaction'&&sw1.label==='Choose a reaction');
+ok('Edit opens the picker on React once (the default), with the switch',sw1.before==='React once:true,Set double-tap:false'&&sw1.after==='true,false'&&sw1.title==='Add a reaction'&&sw1.label==='Choose a reaction');
 ok('React once reacts with the emoji and keeps the double-tap reaction',sw1r.likes==='1:🦄,3:🍕,3:👍,4:🌮'&&sw1r.dt==='🍕'&&!sw1r.open);
 await openOn(4);
 await ev(`document.querySelector('.message-actions .reaction-more').click();1`);

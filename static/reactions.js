@@ -833,6 +833,35 @@ document.addEventListener('click',event=>{
 
 const messagePointDistance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
 
+// A short buzz when a hold opens the menu, like Discord. Android: the Vibration API. iPhone
+// (no Vibration API): Safari on iOS 18+ gives a haptic tick when a switch checkbox is toggled,
+// so a hidden one is toggled through its label. That click is the app's own: it is stopped at
+// the window, before any "click outside closes this" handler can see it.
+const HOLD_HAPTIC_ID = 'cryptirc-hold-haptic';
+window.addEventListener('click',event=>{
+  if (event.target?.closest?.('#'+HOLD_HAPTIC_ID)) event.stopImmediatePropagation();
+},true);
+for (const type of ['input','change']) window.addEventListener(type,event=>{
+  if (event.target?.closest?.('#'+HOLD_HAPTIC_ID)) event.stopImmediatePropagation();
+},true);
+function holdHaptic() {
+  try {
+    if (typeof navigator.vibrate === 'function') { navigator.vibrate(25); return; }
+    const label = document.createElement('label');
+    label.id = HOLD_HAPTIC_ID;
+    label.setAttribute('aria-hidden','true');
+    label.style.display = 'none';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.tabIndex = -1;
+    input.setAttribute('switch','');
+    label.append(input);
+    document.body.append(label);
+    label.click();
+    label.remove();
+  } catch (_) {}
+}
+
 function cancelMessageHold() {
   if (messageHold) clearTimeout(messageHold.timer);
   messageHold = null;
@@ -912,8 +941,8 @@ function mountChatMessageActions(row, message, conversation) {
     hold.timer = setTimeout(()=>{
       if (messageHold !== hold || !row.isConnected) return;
       hold.fired = true;
+      holdHaptic();
       openChatMessageActions(row);
-      navigator.vibrate?.(10);
     },MESSAGE_HOLD_MS);
     messageHold = hold;
   });
@@ -959,8 +988,11 @@ function mountChatMessageActions(row, message, conversation) {
     event.preventDefault();
     // A long press reported as a context menu (Android Chrome) is the same hold: let its
     // release be handled as one, so the click that may follow does not close the menu.
-    if (messageHold?.row === row) { clearTimeout(messageHold.timer); messageHold.fired = true; }
-    else cancelMessageHold();
+    if (messageHold?.row === row) {
+      clearTimeout(messageHold.timer);
+      if (!messageHold.fired) holdHaptic();
+      messageHold.fired = true;
+    } else cancelMessageHold();
     openChatMessageActions(row);
   });
   row.addEventListener('dblclick',event=>{
@@ -1403,10 +1435,12 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   el.setAttribute('role','dialog');
   el.setAttribute('aria-modal','true');
   // "React once | Set double-tap": the same emoji list either reacts to this message once or
-  // sets the double-tap reaction. The switch shows where this message can take any emoji.
+  // sets the double-tap reaction. The switch shows where this message can take any emoji,
+  // and starts on React once.
   const target = row && messageReactionFor(row);
   const canReact = !!target && reactionAllows(target.connId,'😀',target.encrypted);
   if (mode === 'react' && !canReact) return;
+  if (canReact) mode = 'react';   // the switch starts on React once, from ➕ and from Edit alike
   el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
     <div class="rp-title"></div>
     ${canReact ? `<div class="rp-mode" role="radiogroup" aria-label="What the emoji does">

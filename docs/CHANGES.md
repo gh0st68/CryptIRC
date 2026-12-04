@@ -1,5 +1,10 @@
 # CryptIRC changelog
 
+## v0.5.40 (December 2026)
+
+- The emoji list always opens on React once, including from “Double-tap · Edit”; flip the switch to Set double-tap to change what double-tap gives.
+- Holding a message gives a short buzz when its menu opens, like Discord. Android phones vibrate; on iPhone (Safari on iOS 18 or later, where websites can't use vibration) CryptIRC gives the system haptic tick instead.
+
 ## v0.5.39 (December 2026)
 
 - One emoji list for both: the picker now has a “React once | Set double-tap” switch at the top. ➕ More emoji opens on React once and Double-tap · Edit opens on Set double-tap; flip it to react to the message with any emoji just this once, or to make it your double-tap reaction. The switch shows where the chat can carry any emoji (encrypted chats, and IRC servers with reactions module 1.2.0).
