@@ -1,5 +1,14 @@
 # CryptIRC changelog
 
+## v0.5.44 (December 2026)
+
+- **Encryption between two people now just works when both have it on, and never bothers anyone who keeps it off.** A private chat is encrypted automatically only when both people have encryption on (or both encrypted that chat on purpose); otherwise it is ordinary IRC in both directions. The server keeps track of who accepts encryption, so this also works on a device that hasn't unlocked encryption, across linked IRC servers, and between different CryptIRC servers.
+- If someone turns encryption off while you still had an encrypted chat with them, your next message is stopped before it goes out and sent again normally by itself (on another CryptIRC server, their CryptIRC tells yours to switch). You see one short line explaining why; they see nothing about encryption. When they turn it back on, their next encrypted message switches you back automatically.
+- No more "accept this identity?" dialog for new contacts: like Signal, a new contact's identity is trusted on first use and you get one line saying the chat is encrypted. You are still warned if someone's identity changes later. To confirm each new contact yourself on a device: `/encrypt confirm-new on`.
+- Turning encryption on or off is now confirmed by the server and sent again after a dropped connection (a switch could look on while the account stayed off).
+- **Next steps for encryption problems.** When something goes wrong in a chat that is encrypted (a message can't be sent or opened, someone's identity changed, a chat encrypted on purpose with someone who has encryption off, an out-of-date CryptIRC, a missing shared channel key), a pop-up explains it in plain words and lists **what you do** and **what they do**, each with the exact command; yours have **Run** and **Copy**, and steps that change trust or turn encryption off ask first. It pops up once per problem per chat (again after a day); the chat keeps a **How to fix** button. When the other person has to act, they get their steps automatically as a short fixed notice (at most every 6 hours; never keys or codes; never to channels).
+- **SASL on InspIRCd:** when the network's services never answered the login (for example services down or their SASL module missing), InspIRCd closes the connection after 20 seconds and CryptIRC kept reconnecting forever with only "server keeps closing the connection". That now counts as a SASL failure: after three tries it stops and says the network's SASL service may be down. When services are split and the server stops offering SASL, CryptIRC no longer tells you to check your password.
+
 ## v0.5.43 (December 2026)
 
 - Encryption for private messages is now opt-in. On your first login after this update CryptIRC asks once, “Encrypt your private messages?” — **Keep it off** or **Turn on encryption**. Closing or ignoring the question counts as off, and it is not asked again.

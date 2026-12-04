@@ -29,12 +29,15 @@ export async function unlockVault(browser, vault) {
   await browser.evaluate("document.getElementById('vault-pass').value=" + q(vault) + ';doUnlock()');
 }
 
-export async function login(browser, user, password, waitFor, {encryption = true} = {}) {
+export async function login(browser, user, password, waitFor, {encryption = true, confirmNew = null} = {}) {
   await browser.evaluate("document.getElementById('l-user').value=" + q(user) +
     ";document.getElementById('l-pass').value=" + q(password) + ';doLogin()');
   await waitFor(() => browser.evaluate('!!sessionToken&&_wsReady()'), 'browser connected for '+user);
   // Encryption for private messages is opt-in. These suites test encryption, so their
   // accounts turn it on (and the one-time question is answered); encryption:null leaves it.
+  // These suites check the first-contact confirmation dialog; new accounts trust
+  // automatically unless confirm-new is on (v0.5.44).
+  if (confirmNew !== null) await browser.evaluate(`localStorage.setItem('cryptirc_e2e_confirm_new_'+${q(user)},${q(String(!!confirmNew))})`);
   if (encryption === null) return;
   const supported = await waitFor(() => browser.evaluate('window.E2E&&typeof e2eSetDmPolicy==="function"?!!E2E.dmPolicy:"old"'),
     'encryption policy for '+user).catch(() => false);

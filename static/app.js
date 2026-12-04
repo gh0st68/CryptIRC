@@ -1020,7 +1020,8 @@ async function doLogout() {
 // ─── Per-account local data: sign-out wipe + account-switch guard ────────────
 // Device-level keys that hold no account data and survive a wipe. Kept tiny:
 //   cryptirc_pwa_dismissed — "don't offer Install App again" timestamp for this device.
-const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed']);
+// Device settings, not account data: kept on sign-out and account switch.
+const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed','cryptirc_e2e_confirm_new','cryptirc_e2e_fix_popups']);
 // Keys that identify the session itself rather than hold user data.
 const _CRYPTIRC_SESSION_KEYS=new Set(['cryptirc_token','cryptirc_user','cryptirc_data_owner','cryptirc_wipe_pending']);
 function _cryptircStoreKeys(st){
@@ -1868,6 +1869,7 @@ function _e2eBlockedWarn(w,view=active,account=currentUser,composer=null){
   if(!_e2eBlocked(w)) return false;
   if(account!==currentUser||!view||w.readiness==='superseded') return true;
   const reason=w.reason||window.E2E?.lastBlockReason;
+  if(typeof e2eReportProblem==='function') e2eReportProblem({cid:view.conn_id,target:view.target,text:reason,readiness:w.readiness});
   if(w.readiness==='offline'){
     sysMsg(view.conn_id,view.target,reason,'error');
     return true;
@@ -2693,9 +2695,28 @@ function handleEvent(ev) {
           }
         }
         const publishPskPreview=_dr.pskStatus==='ready'?()=>_dr.pskCurrent()&&e2ePskPublishProof(_dr.pskProof,pskIngress):null;
-        const { plaintext, encrypted } = _dr;
+        let { plaintext, encrypted } = _dr;
         // A repeat of an encrypted channel line already shown (replayed copy): drop it.
         if (_dr.duplicate) return;
+        // An encrypted private message to someone who keeps encryption off (opt-in): they
+        // never have to deal with it. Their CryptIRC asks the sender's to send normally,
+        // and an unreadable one says so in plain words (old CryptIRC gets a short notice).
+        const _wireDm=!/^[#&+!]/.test(_realTarget)&&(_txt.startsWith('[e2edm2]')||_txt.startsWith('[e2ex3dh]'))&&
+          ev.from&&ev.from!=='*'&&ev.from!==getNick(ev.conn_id)&&!ev.replayed;
+        if (_wireDm && typeof _e2eDmGated==='function' && !e2eDmOptedIn() &&
+            _e2eDmGated(_e2eDmKey(_e2eCanon(ev.from,ev.conn_id)||ev.from,ev.conn_id))) {
+          _e2eSignalPeerPlain(ev.conn_id,ev.from);
+          if (typeof plaintext==='string' && plaintext.startsWith('🔐')) {
+            _dr={..._dr,plaintext:`🔒 ${ev.from} sent an encrypted message, but you have encryption off. ${ev.from}'s CryptIRC was asked to send normally, so ask ${ev.from} to send it again.`};
+            plaintext=_dr.plaintext;
+          }
+        }
+        // An encrypted message that could not be opened: offer the next steps.
+        if (encrypted && !ev.replayed && typeof plaintext==='string' && plaintext.startsWith('🔐') && !_dr.historyPending &&
+            ev.from && ev.from!=='*' && ev.from!==getNick(ev.conn_id) && typeof e2eReportProblem==='function') {
+          const _fixTarget=/^[#&+!]/.test(_realTarget)?_realTarget:_dmTarget(ev.from);
+          e2eReportProblem({cid:ev.conn_id,target:_fixTarget,text:plaintext,code:_dr.pskStatus==='locked'?'locked':null});
+        }
         // Suppress x3dh header messages (handled internally, not displayed)
         if (plaintext === null && !encrypted && _txt.startsWith('[e2ex3dh]')) return;
         // INFO-3: a decrypted /me ("\x01ACTION …\x01") is an action, not "ACTION …".
@@ -2937,6 +2958,8 @@ function handleEvent(ev) {
     case 'e2e_bundle':
     case 'e2e_bundle_missing':
     case 'e2e_dm_policy':
+    case 'e2e_help_sent':
+    case 'e2e_peer_plain':
     case 'e2e_setup_needed':
     case 'e2e_signal_suggestion':
     case 'e2e_channel_key':
@@ -6366,6 +6389,15 @@ function buildRow(msg,conv,tweetConv){
   // Small lock badge on encrypted messages
   const msgBody=row.querySelector('.msg-body');
   const setupConversation=conv||active;
+  // "🔧 <problem>" lines: a How to fix button that opens the encryption fix pop-up.
+  if(msgBody&&msg.e2eFixCode&&msg.e2eFixConn&&typeof e2eShowFix==='function'){
+    const fix=document.createElement('button');
+    fix.type='button';
+    fix.className='e2e-setup-button e2e-fix-button';
+    fix.textContent='How to fix';
+    fix.onclick=()=>e2eShowFix(msg.e2eFixCode,msg.e2eFixConn,msg.e2eFixTarget);
+    msgBody.append(' ',fix);
+  }
   if(msgBody&&msg.e2eSetupAction&&setupConversation?.conn_id===msg.e2eSetupConn&&
       _isDMTarget(setupConversation.target)&&bk(setupConversation.conn_id,setupConversation.target)===bk(msg.e2eSetupConn,_dmTarget(msg.e2eSetupNick))){
     const button=document.createElement('button');
@@ -8847,6 +8879,7 @@ function _showComposerEncryptionStatus(attempt,readiness){
   }
   if(attempt.phase===phase) return;
   attempt.phase=phase;
+  if(phase==='unlock'&&typeof e2eReportProblem==='function') e2eReportProblem({cid:attempt.connId,target:attempt.target,code:'locked'});
   const labels={
     sending:'Sending…',
     checking:`Checking encryption settings for ${attempt.recipient||attempt.target}…`,

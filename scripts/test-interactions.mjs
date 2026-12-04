@@ -1199,6 +1199,10 @@ await ev(`(()=>{
   return key;
  };
  window.fixtureSlashDraft={cid,input,sent,installed,setOff,original};
+ // These composer checks type through blocked sends; the fix pop-up has its own checks at the end.
+ original.showFix=window.e2eShowFix; window.e2eShowFix=()=>{};
+ // An earlier blocked send left its fix pop-up open over the composer; close it.
+ document.getElementById('e2e-fix-dialog')?.remove();
  fixtureSlashDraft.action='/me action retained for Signal';
  fixtureSlashDraft.a=setOff('FixtureSlashAction','FixtureSlashAction',fixtureSlashDraft.action);
 })()`);
@@ -1285,6 +1289,7 @@ const unrelatedHistorySent=await ev(`(()=>{
   Object.assign(E2E,original.flags);
   _queueChatParts=original.parts;_queueChatSend=original.wire;e2eEncryptOutgoing=original.encrypt;
   setActive(original.view.conn_id,original.view.target);input.value=original.value;
+  window.e2eShowFix=original.showFix;
   delete window.fixtureSlashDraft;
  }
 })()`);
@@ -2060,11 +2065,13 @@ const optIn=await ev(`(async()=>{
   // Setup requests from peers are ignored while off; /encrypt on marks the chat.
   e2eOnDmPolicy({enabled:false,asked:true,explicit:[]});
   sent.length=0;
+  E2E.keyReady=true;   // marked once encryption is unlocked (a cancelled setup leaves the chat as it was)
   await handleEncryptCommand(['on',peer],cid,peer);
   const marked=sent.some(f=>f.type==='e2e_set_dm_policy'&&f.explicit_add?.[0]===k);
   return {before,off:off.mode,gated:off.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
  }finally{
   wsend=saved.wsend;e2ePromptDeviceUnlock=saved.unlock;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E._krReceived=saved.kr;E2E.keyReady=saved.ready;
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
   if(saved.hints===null)localStorage.removeItem(_e2eHintKey());else localStorage.setItem(_e2eHintKey(),saved.hints);
   document.getElementById('e2e-dm-question')?.remove();
  }
@@ -2080,6 +2087,209 @@ ok('"Keep it off" closes it without any unlock, and it does not come back',optIn
 ok('"Turn on encryption" saves it and starts setup or unlock on this device',optIn.turnedOn);
 ok('/encrypt on <nick> marks that chat as encrypted on purpose',optIn.marked);
 if(checks.slice(-7).some(c=>!c.pass))console.error('OPTIN',JSON.stringify(optIn));
+// "Fix encryption": every problem text maps to a kind with next steps; the first time it
+// hits the open chat a pop-up shows them (Run / Copy), the chat gets a How to fix button,
+// and when the other person has to act their steps are sent to them once (fixed notice).
+const fix=await ev(`(async()=>{
+ const samples={
+  locked:'🔐 [encrypted — E2E is locked on this device: /encrypt unlock]',
+  identity:'🔐 [message under a CHANGED identity key for bob — not decrypted. Verify it, then /encrypt accept bob]',
+  session:'🔐 [not decrypted — Signal session with bob is out of step: /encrypt restart bob]',
+  session2:'🔐 Signal message could not be authenticated. To reconnect, use Restart Signal Session in this chat’s encryption menu.',
+  session3:'🔐 [decryption failed: OperationError]',
+  peer:'bob needs to set up encryption. Send your message when they’re ready.',
+  signalOff:'🔐 Signal is off for bob. Run /encrypt on bob if you want to resume encrypted messages.',
+  channelKey:'The encryption key for #sec was removed on another device or by the server — run /encrypt off to send unencrypted, or re-add the key',
+  update:'🔐 This shared-key message uses an older format and was not opened; the displayed sender is unverified.',
+  passing:'E2E keys are still loading — try again in a moment'};
+ const kinds=Object.fromEntries(Object.entries(samples).map(([k,t])=>[k,e2eClassifyProblem(t)]));
+ const saved={wsend,hec:handleEncryptCommand,unlock:e2ePromptDeviceUnlock,confirm:_e2eKeyCmdConfirm,view:active,copy:copyTextToClipboard};
+ const sent=[],ran=[],copied=[];
+ wsend=f=>{sent.push(f);return true;};
+ handleEncryptCommand=async(args,cid,t)=>{ran.push(args.join(' ')+'@'+t);};
+ e2ePromptDeviceUnlock=async()=>{ran.push('unlock');};
+ copyTextToClipboard=async t=>{copied.push(t);return true;};
+ let confirmAnswer=false;_e2eKeyCmdConfirm=async()=>confirmAnswer;
+ localStorage.removeItem(_e2eFixSeenKey());localStorage.removeItem(_e2eFixSentKey());_e2eFixRows.clear();
+ const cid=active.conn_id, me=getNick(cid), peer='fixpeer';
+ networks.find(n=>n.config.id===cid).connected=true;
+ try{
+  setActive(cid,peer);await new Promise(r=>setTimeout(r,50));
+  e2eReportProblem({cid,target:peer,text:samples.session});
+  const d=document.getElementById('e2e-fix-dialog');
+  const popup={open:!!d,title:d?.querySelector('.modal-title')?.textContent,
+   labels:[...(d?.querySelectorAll('.e2e-fix-label')||[])].map(e=>e.textContent),
+   cmds:[...(d?.querySelectorAll('.e2e-fix-cmd code')||[])].map(e=>e.textContent),
+   runs:d?.querySelectorAll('.e2e-fix-run').length,focus:document.activeElement?.className,
+   sentNote:d?.querySelector('.e2e-fix-sent')?.textContent};
+  const notice=sent.filter(f=>f.type==='e2e_send_help');
+  d.querySelectorAll('.e2e-fix-copy')[1].click();await new Promise(r=>setTimeout(r,20));
+  d.querySelector('.e2e-fix-run').click();await new Promise(r=>setTimeout(r,20));
+  const afterRun={closed:!document.getElementById('e2e-fix-dialog'),ran:ran.slice()};
+  // The same problem again: no second pop-up, no second notice, no second row (10 min).
+  const rowsBefore=getBuf(cid,peer).filter(m=>m.e2eFixCode).length;
+  e2eReportProblem({cid,target:peer,text:samples.session2});
+  const again={popup:!!document.getElementById('e2e-fix-dialog'),notices:sent.filter(f=>f.type==='e2e_send_help').length,
+   rows:getBuf(cid,peer).filter(m=>m.e2eFixCode).length-rowsBefore};
+  // The row's How to fix button opens it any time.
+  renderChat();await new Promise(r=>setTimeout(r,30));
+  const btn=[...document.querySelectorAll('#chat-area .e2e-fix-button')].at(-1);
+  btn?.click();
+  const reopened=!!document.getElementById('e2e-fix-dialog');
+  document.querySelector('#e2e-fix-dialog .btn-save')?.click();
+  // A risky step asks first; declining runs nothing.
+  e2eShowFix('identity',cid,peer);
+  const idCmds=[...document.querySelectorAll('#e2e-fix-dialog .e2e-fix-cmd code')].map(e=>e.textContent);
+  ran.length=0;
+  document.querySelectorAll('#e2e-fix-dialog .e2e-fix-run')[1].click();await new Promise(r=>setTimeout(r,20));
+  const declined={ran:ran.length,open:!!document.getElementById('e2e-fix-dialog')};
+  confirmAnswer=true;
+  document.querySelectorAll('#e2e-fix-dialog .e2e-fix-run')[1].click();await new Promise(r=>setTimeout(r,20));
+  const accepted=ran.slice();
+  // Server confirmation shows in the chat.
+  e2eOnHelpSent({conn_id:cid,nick:peer,code:'restart',sent:true});
+  const sentLine=getBuf(cid,peer).some(m=>m.text===\`📨 Sent \${peer} the steps to fix this on their side.\`);
+  // A problem in a chat you are not looking at: a row, no pop-up; a channel never notifies anyone.
+  sent.length=0;
+  e2eReportProblem({cid,target:'#fixroom',text:samples.channelKey});
+  const elsewhere={popup:!!document.getElementById('e2e-fix-dialog'),row:getBuf(cid,'#fixroom').some(m=>m.e2eFixCode==='channel-key'),notices:sent.length};
+  // A chat that is not encrypted (you keep encryption off) never gets help pop-ups, lines or notices.
+  const savedPolicy=E2E.dmPolicy;
+  try{
+   E2E.dmPolicy={user:_e2eUser(),enabled:false,asked:true,explicit:[],plain:[]};
+   sent.length=0;
+   e2eReportProblem({cid,target:'offpeer',text:samples.locked});
+   var offPeer={rows:getBuf(cid,'offpeer').filter(m=>m.e2eFixCode).length,popup:!!document.getElementById('e2e-fix-dialog'),notices:sent.length};
+  }finally{E2E.dmPolicy=savedPolicy;}
+  // Passing states and unknown text do nothing.
+  const quiet=getBuf(cid,peer).length;
+  e2eReportProblem({cid,target:peer,text:samples.passing});e2eReportProblem({cid,target:peer,text:'hello'});
+  const ignored=getBuf(cid,peer).length===quiet;
+  return {kinds,popup,notice,copied,afterRun,again,reopened,idCmds,declined,accepted,sentLine,elsewhere,ignored,offPeer,me};
+ }finally{
+  document.getElementById('e2e-fix-dialog')?.remove();
+  wsend=saved.wsend;handleEncryptCommand=saved.hec;e2ePromptDeviceUnlock=saved.unlock;_e2eKeyCmdConfirm=saved.confirm;copyTextToClipboard=saved.copy;
+  if(saved.view)setActive(saved.view.conn_id,saved.view.target);
+ }
+})()`);
+ok('encryption problems are sorted into kinds (passing states are not problems)',
+ JSON.stringify(fix.kinds)==='{"locked":"locked","identity":"identity","session":"session","session2":"session","session3":"session","peer":"peer","signalOff":"signal-off","channelKey":"channel-key","update":"update","passing":null}');
+ok('the first time a problem hits the open chat, a pop-up shows what you do and what they do (Got it focused, so Enter never runs a step)',
+ fix.popup.open&&fix.popup.title==='🔧 The encrypted chat with fixpeer needs a restart'&&
+ fix.popup.labels.join('|')==='What you do|What fixpeer does'&&
+ fix.popup.cmds.join('|')===`/encrypt restart fixpeer|/encrypt restart ${fix.me}`&&fix.popup.runs===1&&fix.popup.focus==='btn-save');
+ok('the other person gets their steps automatically, once, as a fixed server notice',
+ fix.notice.length===1&&JSON.stringify(fix.notice[0])===JSON.stringify({type:'e2e_send_help',conn_id:fix.notice[0].conn_id,nick:'fixpeer',code:'restart'}));
+ok('Copy copies the command; Run runs yours in that chat and closes the pop-up',
+ fix.copied.join()===`/encrypt restart ${fix.me}`&&fix.afterRun.closed&&fix.afterRun.ran.join()==='restart fixpeer@fixpeer');
+ok('the same problem again does not pop up, notify or add another line; How to fix reopens it',
+ !fix.again.popup&&fix.again.notices===1&&fix.again.rows===0&&fix.reopened);
+ok('an identity change lists verify, accept and reject; accepting asks first',
+ fix.idCmds.join('|')===`/encrypt verify fixpeer|/encrypt accept fixpeer|/encrypt reject fixpeer|/encrypt verify ${fix.me}`&&
+ fix.declined.ran===0&&fix.declined.open&&fix.accepted.join()==='accept fixpeer@fixpeer');
+ok('a sent notice is confirmed in the chat',fix.sentLine);
+ok('a problem in another chat leaves a How to fix line without a pop-up, and channels never notify anyone',
+ !fix.elsewhere.popup&&fix.elsewhere.row&&fix.elsewhere.notices===0);
+ok('passing states and ordinary text add nothing',fix.ignored);
+ok('with encryption kept off, a chat never shows encryption help (no pop-up, line or notice)',
+ fix.offPeer.rows===0&&!fix.offPeer.popup&&fix.offPeer.notices===0);
+if(checks.slice(-10).some(c=>!c.pass))console.error('FIX',JSON.stringify(fix));
+// Both people must accept encryption: the server's "plain" list (they keep it off) makes a
+// chat ordinary IRC unless it is encrypted on purpose; an undelivered encrypted message is
+// resent normally; your account setting is resent until the server confirms it.
+const pair=await ev(`(async()=>{
+ const cid=active.conn_id;
+ const saved={policy:E2E.dmPolicy,send:_e2eSendToTargets,wsend,ws:typeof ws==='undefined'?undefined:ws,ready:E2E.keyReady,kr:E2E._krReceived,state:E2E.state};
+ const resends=[],frames=[];
+ _e2eSendToTargets=async(c,verb,to,text)=>{resends.push([verb,to,text]);return true;};
+ wsend=f=>{frames.push(f);return true;};
+ try{
+  E2E._krReceived=true;E2E.keyReady=false;
+  const k=_e2eDmKey('pairpeer',cid);
+  E2E.state={...(E2E.state||{}),dm:{...(E2E.state?.dm||{}),[k]:{on:1,n:1}},ch:E2E.state?.ch||{}};
+  const hints=localStorage.getItem(_e2eHintKey());_e2eLsSet(_e2eHintKey(),{dm:[k],ch:[]});
+  saved.hints=hints;
+  const pol=(o)=>e2eOnDmPolicy({enabled:true,asked:true,explicit:[],plain:[],...o});
+  pol({});
+  const bothOn=e2eTargetState('pairpeer',{conn_id:cid}).mode;
+  pol({plain:['@'+cid.toLowerCase()+':pairpeer']});
+  const theyOff=e2eTargetState('pairpeer',{conn_id:cid}).mode;
+  pol({plain:['pairpeer'],explicit:[k]});
+  const onPurpose=e2eTargetState('pairpeer',{conn_id:cid}).mode;
+  // An encrypted message the server did not deliver because they keep encryption off.
+  pol({plain:['pairpeer']});
+  const dm=_dmTarget('pairpeer'),row={ts:Date.now()/1000|0,from:getNick(cid),text:'hello there',kind:'privmsg',encrypted:true};
+  getBuf(cid,dm).push(row);(window._sentMsgs||=[]).push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE1',row});
+  e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE1',explicit:false});
+  await new Promise(r=>setTimeout(r,20));
+  const resent={gone:!getBuf(cid,dm).includes(row),calls:JSON.stringify(resends),
+   info:getBuf(cid,dm).some(m=>m.text==='pairpeer keeps encryption off, so your messages to pairpeer are sent normally.')};
+  // Encrypted on purpose: marked not sent and explained, never resent in the clear.
+  const row2={ts:Date.now()/1000|0,from:getNick(cid),text:'secret',kind:'privmsg',encrypted:true};
+  getBuf(cid,dm).push(row2);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE2',row:row2});
+  resends.length=0;
+  pol({plain:['pairpeer'],explicit:[k]});
+  e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE2',explicit:true});
+  const purposeful={resends:resends.length,state:row2.sendState,line:getBuf(cid,dm).some(m=>m.e2eFixCode==='peer')};
+  document.getElementById('e2e-fix-dialog')?.remove();
+  // A chat with a saved session: plain only with proof that the nick's holder has the same
+  // identity; a different identity is held and warned about; no proof asks the user.
+  const sess={theirIdentityPub:'DHKEY',theirSignPub:'SIGNKEY'};
+  pol({plain:[]});E2E.dmSessions[k]=sess;
+  const row3={ts:Date.now()/1000|0,from:getNick(cid),text:'proof',kind:'privmsg',encrypted:true};
+  getBuf(cid,dm).push(row3);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE3',row:row3});
+  resends.length=0;frames.length=0;
+  e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE3',explicit:false,session:true,identity:['DHKEY','SIGNKEY']});
+  await new Promise(r=>setTimeout(r,30));
+  const proven={plainAdd:frames.some(f=>f.type==='e2e_set_dm_policy'&&(f.plain_add||[]).includes(k)),resent:resends.length};
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}   // the server never answers here
+  const row4={ts:Date.now()/1000|0,from:getNick(cid),text:'other holder',kind:'privmsg',encrypted:true};
+  getBuf(cid,dm).push(row4);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE4',row:row4});
+  pol({plain:[]});resends.length=0;
+  e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE4',explicit:false,session:true,identity:['OTHERDH','OTHERSIGN']});
+  await new Promise(r=>setTimeout(r,30));
+  const impostor={resent:resends.length,state:row4.sendState,line:getBuf(cid,dm).some(m=>m.e2eFixCode==='impostor')};
+  document.getElementById('e2e-fix-dialog')?.remove();
+  e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',explicit:false,session:true});
+  await new Promise(r=>setTimeout(r,30));
+  const unproven={line:getBuf(cid,dm).some(m=>m.e2eFixCode==='peer-off'),plain:E2E.dmPolicy.plain.length};
+  document.getElementById('e2e-fix-dialog')?.remove();
+  delete E2E.dmSessions[k];
+  // Saving the account setting: resent after a reconnect until the server has it.
+  frames.length=0;
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}   // earlier tests' unconfirmed changes
+  pol({enabled:false});
+  e2eSetDmPolicy({enabled:true});
+  const firstSend=frames.filter(f=>f.type==='e2e_set_dm_policy').length;
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});          // the server's older copy, same connection
+  const noDuplicate=frames.filter(f=>f.type==='e2e_set_dm_policy').length===1&&E2E._dmPolicyPending!==null;
+  if(typeof ws!=='undefined') ws={readyState:1,fake:true};                // a new connection
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});          // its login copy still says off
+  const resentAfterReconnect=frames.filter(f=>f.type==='e2e_set_dm_policy'&&f.enabled===true).length===2;
+  const beforeConfirm={pending:JSON.stringify(E2E._dmPolicyPending&&E2E._dmPolicyPending.change)};
+  e2eOnDmPolicy({enabled:true,asked:true,explicit:[],plain:[]});
+  const confirmed=E2E._dmPolicyPending===null&&E2E.dmPolicy.enabled===true;
+  const dbg=confirmed?null:{beforeConfirm,pending:!!E2E._dmPolicyPending,enabled:E2E.dmPolicy.enabled,user:E2E._dmPolicyPending?.user,me:_e2eUser()};
+  return {bothOn,theyOff,onPurpose,resent,purposeful,proven,impostor,unproven,firstSend,noDuplicate,resentAfterReconnect,confirmed,dbg};
+ }finally{
+  _e2eSendToTargets=saved.send;wsend=saved.wsend;if(saved.ws!==undefined)ws=saved.ws;
+  E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E._krReceived=saved.kr;E2E.state=saved.state;
+  if(saved.hints===null)localStorage.removeItem(_e2eHintKey());else if(saved.hints!==undefined)localStorage.setItem(_e2eHintKey(),saved.hints);
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
+ }
+})()`);
+ok('a private chat encrypts only when both accept it: "they keep it off" makes it ordinary IRC, encrypting on purpose overrides',
+ pair.bothOn==='blocked'&&pair.theyOff==='none'&&pair.onPurpose==='blocked');
+ok('an encrypted message the server could not deliver (they keep encryption off) is resent normally, once, with a short note',
+ pair.resent.gone&&pair.resent.calls==='[["PRIVMSG","pairpeer","hello there"]]'&&pair.resent.info);
+ok('in a chat encrypted on purpose it is marked not sent and explained, never resent in the clear',
+ pair.purposeful.resends===0&&pair.purposeful.state==='failed'&&pair.purposeful.line);
+ok('a chat with a saved session drops to plain only with proof it is the same identity; another identity is held and warned; no proof asks you',
+ pair.proven.plainAdd&&pair.proven.resent===1&&pair.impostor.resent===0&&pair.impostor.state==='failed'&&pair.impostor.line&&
+ pair.unproven.line&&pair.unproven.plain===0);
+ok('your encryption setting is resent after a reconnect until the server confirms it',
+ pair.firstSend===1&&pair.noDuplicate&&pair.resentAfterReconnect&&pair.confirmed);
+if(checks.slice(-5).some(c=>!c.pass))console.error('PAIR',JSON.stringify(pair));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

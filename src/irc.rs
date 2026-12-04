@@ -1830,6 +1830,9 @@ pub async fn dispatch_line(
             }
         }
 
+        // The server's SASL challenge (`AUTHENTICATE +`) is protocol, not text: it used to
+        // show up as a bare "+" line in the status window.
+        "AUTHENTICATE" => {}
         "900" => {
             let account = p.params.get(2).cloned().unwrap_or_default();
             send(ServerEvent::SaslStatus { conn_id: conn_id.to_string(), success: true, message: format!("Logged in as {}", account) });
@@ -1912,6 +1915,12 @@ pub async fn dispatch_line(
             // reactions::fallback_line) is for clients without reactions; CryptIRC shows the
             // reaction itself (its TAGMSG), so the line is neither shown nor logged here.
             if crate::reactions::is_fallback_text(&*conn.lock().await, &from, &p.tags, &text) { return Ok(()); }
+            // Someone we had marked as keeping encryption off sent an encrypted private
+            // message: they accept encryption again, so ours resumes automatically.
+            if !replayed && !p.tags.contains_key("batch") && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]"))
+                && same_nick(&target, &user_nick) && !same_nick(&from, &user_nick) && crate::e2e_bridge::valid_nick(&from) {
+                crate::note_peer_encrypts(state, username, conn_id, &from).await;
+            }
             // echo-message: if server echoes our own PRIVMSG, skip it here —
             // the Send handler already broadcasts IrcEcho for multi-device sync.
             // Suppress regardless of prefix form: a real IRCd echoes the full
@@ -2084,6 +2093,13 @@ pub async fn dispatch_line(
             // Remote avatars: a CTCP AVATAR answer counts only from the nick we just asked
             // (live); an announce tag counts like on PRIVMSG. CTCP AVATAR lines are never shown.
             let own = { conn.lock().await.echo_nick(replayed) };
+            // The other person's CryptIRC says they keep encryption off (the fixed "plain"
+            // notice): send to them normally from now on. Handled, not shown.
+            if !in_batch && same_nick(&target, &own) && !same_nick(&from, &own) && crate::e2e_bridge::valid_nick(&from)
+                && crate::e2e_bridge::encryption_help_notice("plain", &from).is_some_and(|fixed| fixed == text) {
+                if !replayed { crate::note_peer_plain(state, username, conn_id, &from, None, None).await; }
+                return Ok(());
+            }
             if text == crate::e2e_bridge::SIGNAL_SUGGESTION && !replayed && !in_batch && ts >= received - 60
                 && p.prefix.as_deref().is_some_and(|prefix| prefix.contains('@'))
                 && crate::e2e_bridge::signal_suggestion(&mut *conn.lock().await, &from, &target)

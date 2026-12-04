@@ -141,6 +141,11 @@ pub struct DmPolicy {
     /// account has encryption off.
     #[serde(default)]
     pub explicit: Vec<String>,
+    /// Private chats whose other person does not accept encryption (they keep it off),
+    /// learned from the server or their CryptIRC. Messages to them are sent normally
+    /// unless the chat is in `explicit`; cleared when they send an encrypted message again.
+    #[serde(default)]
+    pub plain: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +154,8 @@ pub struct DmPolicyChange {
     pub asked: Option<bool>,
     pub explicit_add: Vec<String>,
     pub explicit_remove: Vec<String>,
+    pub plain_add: Vec<String>,
+    pub plain_remove: Vec<String>,
 }
 
 impl DmPolicy {
@@ -156,14 +163,35 @@ impl DmPolicy {
 
     pub fn opted_in(&self) -> bool { self.enabled == Some(true) }
 
-    /// Whether the chat with `peer` (a chat key or session slot name) may be encrypted.
+    /// Whether this account accepts encryption from `peer` (a chat key, slot name or nick).
     pub fn allows_peer(&self, peer: &str) -> bool {
-        if self.opted_in() { return true; }
+        self.opted_in() || Self::listed(&self.explicit, peer)
+    }
+
+    /// The chat with `peer` was encrypted on purpose (/encrypt on).
+    pub fn explicit_for(&self, peer: &str) -> bool { Self::listed(&self.explicit, peer) }
+
+    /// Whether this account's messages to `peer` are encrypted: on purpose, or automatically
+    /// when encryption is on and the other person accepts it.
+    pub fn encrypts_with(&self, peer: &str) -> bool {
+        self.explicit_for(peer) || (self.opted_in() && !Self::listed(&self.plain, peer))
+    }
+
+    /// The other person in this chat keeps encryption off (and it is not encrypted on purpose).
+    pub fn peer_plain(&self, peer: &str) -> bool { Self::listed(&self.plain, peer) }
+
+    // A chat key may be scoped to a network ("@<id>:nick") or not ("nick"); a bare nick
+    // matches either form.
+    // "@<network>:nick" matches itself and a bare "nick" entry; a bare nick (network
+    // unknown, e.g. another account's nick) matches that nick on any network. The same
+    // nick on two different networks is two different people.
+    pub(crate) fn listed(list: &[String], peer: &str) -> bool {
         let peer = peer.to_lowercase();
-        // A chat key may be scoped to a network ("@<id>:nick") or not ("nick").
-        let bare = peer.strip_prefix('@').and_then(|rest| rest.split_once(':')).map(|(_, nick)| nick);
-        self.explicit.iter().any(|e| e == &peer || bare.is_some_and(|b| e == b)
-            || e.strip_prefix('@').and_then(|rest| rest.split_once(':')).is_some_and(|(_, nick)| nick == peer))
+        let scoped = |k: &str| k.strip_prefix('@').and_then(|rest| rest.split_once(':')).map(|(_, nick)| nick.to_string());
+        match scoped(&peer) {
+            Some(nick) => list.iter().any(|e| e == &peer || e == &nick),
+            None => list.iter().any(|e| e == &peer || scoped(e).as_deref() == Some(peer.as_str())),
+        }
     }
 
     fn clean_name(name: &str) -> Option<String> {
@@ -173,12 +201,16 @@ impl DmPolicy {
     }
 
     fn sanitized(mut self) -> Self {
-        let mut seen = Vec::new();
-        for name in self.explicit.iter().filter_map(|n| Self::clean_name(n)) {
-            if !seen.contains(&name) { seen.push(name); }
-        }
-        if seen.len() > Self::MAX_EXPLICIT { seen.drain(..seen.len() - Self::MAX_EXPLICIT); }
-        self.explicit = seen;
+        let clean = |list: &[String]| {
+            let mut seen = Vec::new();
+            for name in list.iter().filter_map(|n| Self::clean_name(n)) {
+                if !seen.contains(&name) { seen.push(name); }
+            }
+            if seen.len() > Self::MAX_EXPLICIT { seen.drain(..seen.len() - Self::MAX_EXPLICIT); }
+            seen
+        };
+        self.explicit = clean(&self.explicit);
+        self.plain = clean(&self.plain);
         self
     }
 }
@@ -410,6 +442,17 @@ impl E2EStore {
             if !policy.explicit.contains(&name) {
                 if policy.explicit.len() >= DmPolicy::MAX_EXPLICIT { policy.explicit.remove(0); }
                 policy.explicit.push(name);
+            }
+        }
+        for name in change.plain_remove.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            // A scoped key removes itself and a bare entry for that nick; a bare nick removes
+            // every spelling of it.
+            policy.plain.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name));
+        }
+        for name in change.plain_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            if !policy.plain.contains(&name) {
+                if policy.plain.len() >= DmPolicy::MAX_EXPLICIT { policy.plain.remove(0); }
+                policy.plain.push(name);
             }
         }
         if policy != before || tokio::fs::metadata(self.dm_policy_path(username)).await.is_err() {
@@ -1221,15 +1264,32 @@ impl E2EStore {
         // are kept (turning encryption on again resumes them) but no longer block
         // ordinary messages. Internal slots ("__state__") are not chats and stay listed.
         let policy = self.dm_policy(username).await;
-        if !policy.opted_in() {
-            peers.retain(|p| p.starts_with("__") || policy.allows_peer(p));
-        }
+        peers.retain(|p| p.starts_with("__") || policy.encrypts_with(p));
         Ok((self.protected_channel_names(username).await?, peers))
     }
 
     /// protected_names, read under the slot lock that every protection change holds.
     /// The caller keeps the guard through the operation the snapshot authorizes. Never
     /// call this while already holding a permit of the same account (not reentrant).
+    /// The private chats this account has a saved Signal session with (slot names).
+    pub(crate) async fn session_peers(&self, username: &str) -> Vec<String> {
+        self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await
+            .unwrap_or_default().into_iter().filter(|p| !p.starts_with("__")).collect()
+    }
+
+    /// Accounts on this server with an encryption policy file.
+    pub(crate) async fn policy_accounts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(mut dir) = tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("e2e")).await else { return out };
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            if let Some(name) = entry.file_name().to_str() {
+                if tokio::fs::metadata(entry.path().join("dm_policy.json")).await.is_ok() { out.push(name.to_string()); }
+            }
+            if out.len() >= 10_000 { break; }
+        }
+        out
+    }
+
     pub(crate) async fn protected_names_permit(&self, username: &str)
         -> Result<(tokio::sync::OwnedMutexGuard<()>, Vec<String>, Vec<String>)> {
         let guard = self.slot_update_lock(username).await;
@@ -1956,6 +2016,35 @@ mod keyring_tests {
         assert_eq!(E2EStore::new(&dir).dm_policy("alice").await, p);
         std::fs::write(std::path::Path::new(&dir).join("e2e/alice/dm_policy.json"), b"{nope").unwrap();
         assert!(!store.dm_policy("alice").await.opted_in());
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn a_chat_encrypts_only_when_both_people_accept_it() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let net = "@0f7e3c1a-1111-4222-8333-944455556666:";
+        store.store_session("alice", "bob", "e2e3.a").await.unwrap();
+        store.store_session("alice", &format!("{net}carol"), "e2e3.b").await.unwrap();
+        let p = store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), ..Default::default() }).await.unwrap();
+        assert!(p.encrypts_with("bob") && p.encrypts_with(&format!("{net}carol")) && p.allows_peer("anyone"));
+        // Carol keeps encryption off: Alice's messages to her go out normally (any spelling).
+        let p = store.update_dm_policy("alice", DmPolicyChange { plain_add: vec![format!("{net}CAROL")], ..Default::default() }).await.unwrap();
+        assert!(p.peer_plain("carol") && p.peer_plain(&format!("{net}carol")) && !p.encrypts_with("carol"));
+        assert!(p.allows_peer("carol"), "Alice still accepts encryption from Carol");
+        let (_, mut peers) = store.protected_names("alice").await.unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["bob".to_string()]);
+        // Encrypting the chat on purpose wins over "they keep it off".
+        let p = store.update_dm_policy("alice", DmPolicyChange { explicit_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        assert!(p.encrypts_with(&format!("{net}carol")));
+        assert_eq!(store.protected_names("alice").await.unwrap().1.len(), 2);
+        // She encrypts again: removed (by bare nick too), and the list is cleaned on load.
+        let p = store.update_dm_policy("alice", DmPolicyChange { explicit_remove: vec!["carol".into()], plain_remove: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        assert!(p.plain.is_empty() && p.encrypts_with("carol"));
+        // Off for the account: only chats encrypted on purpose.
+        let p = store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), explicit_add: vec!["bob".into()], ..Default::default() }).await.unwrap();
+        assert!(p.encrypts_with("bob") && !p.encrypts_with("carol") && p.allows_peer("bob") && !p.allows_peer("carol"));
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
 

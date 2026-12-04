@@ -5061,6 +5061,266 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
     return {...r,pt:new TextDecoder().decode(pt),current};
   } finally { pt.fill(0); }
 }
+// ─── "Fix encryption": next steps for a problem between two people ─────────────
+// Every encryption problem the chat reports (a blocked send, a message that could not be
+// opened) is sorted into one of a few kinds. The first time a kind hits a chat, a pop-up
+// explains it and lists what you do (with Run and Copy) and what the other person does;
+// the chat keeps a "How to fix" button for later. When the other person has to act, their
+// steps are sent to them automatically as a fixed notice from the server (no secrets).
+const E2E_FIX_POPUP_MS = 24 * 3600 * 1000;   // the same problem pops up again after a day
+const E2E_FIX_NOTIFY_MS = 6 * 3600 * 1000;   // a contact gets the same steps at most every 6 h
+const E2E_FIX_ROW_MS = 10 * 60 * 1000;       // one "How to fix" line per problem per 10 min
+const _e2eFixRows = new Map();
+
+// Which kind of problem a status text describes; null for passing states (loading,
+// checking, waiting) that fix themselves.
+function e2eClassifyProblem(text, readiness = null) {
+  if (readiness === 'unlock') return 'locked';
+  const t = String(text || '').toLowerCase();
+  if (!t) return null;
+  if (/still loading|checking|being set up|try again in a moment|waiting for|re-checked|timed out|no longer current|pause a moment|temporarily busy|disabling encryption|confirming that signal is off/.test(t)) return null;
+  if (/locked on this device|unlock encrypted chats|\/encrypt unlock|e2e identity not loaded/.test(t)) return 'locked';
+  if (/identity key changed|changed identity key|identity was replaced|previous identity|identity not accepted|identity.*changed|verify it, then/.test(t)) return 'identity';
+  if (/older format|reload cryptirc|needs a compatible client/.test(t)) return 'update';
+  if (/shared key|shared-key|chat key|key for \S+ was (removed|rotated)|rotated on another device|its key is missing|re-add the key/.test(t)) return 'channel-key';
+  if (/signal is off for|saved signal session still exists|signal was selected|signal isn.t active for this chat/.test(t)) return 'signal-off';
+  if (/needs to set up encryption|encryption with \S+ is unavailable|could not establish encryption|check their encryption settings|key bundle|not encrypted. \/encrypt on/.test(t)) return 'peer';
+  if (/out of step|cannot decrypt|could not be authenticated|decryption failed|were lost|no longer has|no encryption session|restart (the )?signal session|session needs attention|there is no session|session with \S+ unusable|key exchange refused|re-handshakes|no longer available/.test(t)) return 'session';
+  return null;
+}
+
+function _e2eFixGuide(code, cid, target) {
+  const chan = _e2eIsChan(target);
+  const nick = chan ? '' : _e2eDmNick(String(target || ''));
+  let me = '';
+  try { me = String(getNick(cid) || ''); } catch (_) {}
+  const meName = me || 'your-nick';
+  switch (code) {
+    case 'locked': return {
+      title: 'Encryption is locked on this device',
+      what: 'Encrypted chats have to be unlocked on each device before you can read or send them.',
+      you: [
+        {text: 'Unlock encryption. It asks for your vault passphrase, and your recovery code if this device never unlocked before.', cmd: '/encrypt unlock', run: true},
+        ...(nick ? [{text: `Or stop encrypting this chat and send normally.`, cmd: `/encrypt off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption?`}] : []),
+      ],
+      them: [], notify: null };
+    case 'identity': return {
+      title: `${nick || target}'s encryption identity changed`,
+      what: 'This happens when they reinstall, switch device or reset encryption, and rarely when someone pretends to be them. Encrypted messages stay blocked until you check it.',
+      you: [
+        {text: 'Show your safety phrase for this chat.', cmd: `/encrypt verify ${nick}`, run: true},
+        {text: `Compare it with ${nick} over a call, in person or another app you trust.`},
+        {text: 'If it matches, accept their new identity.', cmd: `/encrypt accept ${nick}`, run: true, confirm: `Accept ${nick}'s new encryption identity? Only do this after the safety phrase matched.`},
+        {text: 'If it does not match, keep the old one.', cmd: `/encrypt reject ${nick}`, run: true},
+      ],
+      them: [{text: 'Show the safety phrase and read it to you.', cmd: `/encrypt verify ${meName}`}],
+      notify: 'verify' };
+    case 'session': return {
+      title: `The encrypted chat with ${nick || target} needs a restart`,
+      what: 'The encrypted session got out of step (messages were lost, or one of you changed device), so messages cannot be decrypted.',
+      you: [{text: 'Restart the encrypted session. Your next message sets it up again.', cmd: `/encrypt restart ${nick}`, run: true}],
+      them: [{text: 'If it keeps happening, restart it on their side too.', cmd: `/encrypt restart ${meName}`}],
+      notify: 'restart' };
+    case 'peer': return {
+      title: `${nick || target} can't receive encrypted messages yet`,
+      what: `${nick || 'They'} has not turned encryption on, or their CryptIRC can't be reached right now.`,
+      you: [
+        {text: 'Send this chat normally instead.', cmd: `/encrypt off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption?`},
+        {text: 'Or wait until they turn encryption on, then send your message again.'},
+      ],
+      them: [{text: 'Turn encryption on (or only for your chat).', cmd: '/encrypt enable', alt: `/encrypt on ${meName}`}],
+      notify: 'setup' };
+    case 'update': return {
+      title: 'CryptIRC needs an update',
+      what: 'One of you is using an older CryptIRC that can’t read the other’s encrypted messages.',
+      you: [{text: 'Reload CryptIRC (or update the desktop app) so you have the newest version.'}],
+      them: [{text: 'Reload or update CryptIRC, then send the message again.'}],
+      notify: chan ? null : 'update' };
+    case 'peer-off': return {
+      title: `${nick} may have turned encryption off`,
+      what: `${nick}'s CryptIRC says they keep encryption off, so they may not be able to read encrypted messages. Your chat stays encrypted until you choose: a message like that can't prove it really came from ${nick}.`,
+      you: [
+        {text: `If ${nick} did turn encryption off, send to them normally.`, cmd: `/encrypt off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption?`},
+        {text: 'Or keep encrypting and ask them to turn encryption on.'},
+      ],
+      them: [{text: 'Turn encryption on to keep your chat encrypted.', cmd: '/encrypt enable'}],
+      notify: null };
+    case 'impostor': return {
+      title: `Someone else may be using ${nick}'s nick`,
+      what: `The account using the nick ${nick} has a different encryption identity than the ${nick} you have an encrypted chat with, so your message was not sent.`,
+      you: [
+        {text: `Check with ${nick} over another channel. Show the safety phrase you have for them:`, cmd: `/encrypt verify ${nick}`, run: true},
+        {text: 'Send again once the real person is back on that nick.'},
+      ],
+      them: [], notify: null };
+    case 'signal-off': return {
+      title: `Encryption is off for ${nick || target}`,
+      what: 'Encryption was turned off for this chat, on this or another of your devices.',
+      you: [
+        {text: 'Turn encryption back on for this chat.', cmd: `/encrypt on ${nick}`, run: true},
+        {text: 'Or keep it off and send normally.', cmd: `/encrypt off ${nick}`, run: true},
+      ],
+      them: [], notify: null };
+    case 'channel-key': return {
+      title: `The shared key for ${target} is missing or out of date`,
+      what: 'This chat is encrypted with a shared key that this device does not have, or the key was changed.',
+      you: [
+        {text: 'Ask whoever manages the key for the current key code, then add it here (paste the whole code).', cmd: '/encrypt add <key code>'},
+        {text: 'Or stop encrypting this chat on your side.', cmd: '/encrypt off', run: true, confirm: `Stop using the shared key in ${target}? Your messages there will not be encrypted.`},
+      ],
+      them: [{text: 'Whoever has the key shows the key code in this chat and sends it to you privately.', cmd: '/encrypt share'}],
+      notify: null };
+  }
+  return null;
+}
+
+// Called for each problem a chat reports. `peer` is the other person in a private chat.
+function e2eReportProblem({cid, target, text = '', readiness = null, code = null, live = true} = {}) {
+  try {
+    if (!cid || !target || target === 'status') return;
+    code = code || e2eClassifyProblem(text, readiness);
+    const chan = _e2eIsChan(target);
+    const nick = chan ? null : _e2eDmNick(String(target));
+    // Locked only because this account keeps encryption off: the other person is the one
+    // who has to change something.
+    // A chat that is not encrypted (encryption kept off by you or them) is ordinary IRC:
+    // nothing to fix. A chat encrypted on purpose still gets help.
+    if (nick && _e2eTargetGated(nick, cid)) return;
+    if (!code || !_e2eFixGuide(code, cid, target)) return;
+    if (nick && !_e2eSetupNick(nick, true)) return;
+    const fold = chan ? _e2eK(target) : _e2eRecvFold(nick, _e2eCaseMap(cid));
+    const key = `${cid}|${fold}|${code}`;
+    const now = Date.now();
+    for (const [k, at] of _e2eFixRows) if (now - at >= E2E_FIX_ROW_MS) _e2eFixRows.delete(k);
+    if (!_e2eFixRows.has(key)) {
+      if (_e2eFixRows.size >= 128) _e2eFixRows.delete(_e2eFixRows.keys().next().value);
+      _e2eFixRows.set(key, now);
+      sysMsg(cid, target, `🔧 ${_e2eFixGuide(code, cid, target).title}.`, 'system', {e2eFixCode: code, e2eFixConn: cid, e2eFixTarget: target});
+    }
+    const seen = _e2eLsGet(_e2eFixSeenKey()) || {};
+    const isActive = typeof active !== 'undefined' && active && active.conn_id === cid &&
+      String(active.target).toLowerCase() === String(target).toLowerCase();
+    // A device can turn the automatic pop-up off (cryptirc_e2e_fix_popups = "off"); the
+    // How to fix button stays.
+    const popups = E2E._fixPopups !== false && localStorage.getItem('cryptirc_e2e_fix_popups') !== 'off';
+    if (live && isActive && popups && !(now - (seen[key] || 0) < E2E_FIX_POPUP_MS) && !document.getElementById('e2e-fix-dialog')) {
+      seen[key] = now;
+      _e2eLsSet(_e2eFixSeenKey(), _e2eFixPrune(seen, E2E_FIX_POPUP_MS));
+      e2eShowFix(code, cid, target);
+    }
+    const guide = _e2eFixGuide(code, cid, target);
+    if (live && guide.notify && nick) _e2eFixNotify(cid, nick, guide.notify);
+  } catch (error) { try { console.warn('[E2E] fix helper', error); } catch (_) {} }
+}
+function _e2eFixSeenKey() { return 'cryptirc_e2e_fix_seen_' + _e2eUser(); }
+function _e2eFixSentKey() { return 'cryptirc_e2e_fix_sent_' + _e2eUser(); }
+function _e2eFixPrune(map, age) {
+  const now = Date.now(), out = {};
+  for (const [k, at] of Object.entries(map).sort((a, b) => b[1] - a[1]).slice(0, 200)) if (now - at < age) out[k] = at;
+  return out;
+}
+function _e2eFixNotify(cid, nick, code) {
+  const key = `${cid}|${_e2eRecvFold(nick, _e2eCaseMap(cid))}|${code}`;
+  const sent = _e2eLsGet(_e2eFixSentKey()) || {};
+  if (Date.now() - (sent[key] || 0) < E2E_FIX_NOTIFY_MS) return;
+  if (typeof networks !== 'undefined' && !networks.some(n => n.config.id === cid && n.connected)) return;
+  if (wsend({type: 'e2e_send_help', conn_id: cid, nick, code}) === false) return;
+  sent[key] = Date.now();
+  _e2eLsSet(_e2eFixSentKey(), _e2eFixPrune(sent, E2E_FIX_NOTIFY_MS));
+}
+function e2eOnHelpSent(ev) {
+  const nick = String(ev.nick || '');
+  if (!ev.conn_id || !_e2eSetupNick(nick, true)) return;
+  if (ev.sent) sysMsg(ev.conn_id, _dmTarget(nick), `📨 Sent ${nick} the steps to fix this on their side.`, 'system');
+  const dialog = document.getElementById('e2e-fix-dialog');
+  if (dialog && dialog.dataset.conn === ev.conn_id && dialog.dataset.nick?.toLowerCase() === nick.toLowerCase()) {
+    const note = dialog.querySelector('.e2e-fix-sent');
+    if (note) note.textContent = ev.sent ? `✓ Sent to ${nick} automatically.` : `Could not send these to ${nick}; copy them and send them yourself.`;
+  }
+}
+
+async function _e2eFixRun(cmd, cid, target) {
+  const args = cmd.trim().split(/\s+/).slice(1);
+  if (args[0] === 'unlock') return e2ePromptDeviceUnlock();
+  return handleEncryptCommand(args, cid, target);
+}
+function _e2eFixCopy(text) {
+  try { if (typeof copyTextToClipboard === 'function') return copyTextToClipboard(text); } catch (_) {}
+  try { return navigator.clipboard.writeText(text); } catch (_) {}
+}
+// The pop-up.
+function e2eShowFix(code, cid, target) {
+  const guide = _e2eFixGuide(code, cid, target);
+  if (!guide) return;
+  document.getElementById('e2e-fix-dialog')?.remove();
+  const chan = _e2eIsChan(target), nick = chan ? '' : _e2eDmNick(String(target));
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay open';
+  overlay.id = 'e2e-fix-dialog';
+  overlay.dataset.conn = cid;
+  overlay.dataset.nick = nick;
+  const box = document.createElement('div');
+  box.className = 'modal-box';
+  box.setAttribute('role', 'dialog');
+  box.setAttribute('aria-modal', 'true');
+  box.setAttribute('aria-labelledby', 'e2e-fix-title');
+  const h = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+  box.append(h('div', 'modal-title', '🔧 ' + guide.title));
+  box.lastChild.id = 'e2e-fix-title';
+  box.append(h('p', 'e2e-fix-what', guide.what));
+  const steps = (label, list, mine) => {
+    if (!list.length) return;
+    box.append(h('div', 'e2e-fix-label', label));
+    const ol = h('ol', 'e2e-fix-steps');
+    for (const step of list) {
+      const li = h('li', null);
+      li.append(h('span', 'e2e-fix-text', step.text));
+      for (const cmd of [step.cmd, step.alt].filter(Boolean)) {
+        const line = h('div', 'e2e-fix-cmd');
+        line.append(h('code', null, cmd));
+        if (mine && step.run && cmd === step.cmd) {
+          const run = h('button', 'e2e-fix-run', 'Run');
+          run.type = 'button';
+          run.onclick = async () => {
+            if (step.confirm && !await _e2eKeyCmdConfirm(step.confirm, 'Continue')) return;
+            close();
+            try { await _e2eFixRun(cmd, cid, target); } catch (error) { try { showToast('Could not run ' + cmd); } catch (_) {} }
+          };
+          line.append(run);
+        }
+        const copy = h('button', 'e2e-fix-copy', 'Copy');
+        copy.type = 'button';
+        copy.onclick = async () => { await _e2eFixCopy(cmd); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1500); };
+        line.append(copy);
+        li.append(line);
+      }
+      ol.append(li);
+    }
+    box.append(ol);
+  };
+  steps('What you do', guide.you, true);
+  steps(nick ? `What ${nick} does` : 'What the others do', guide.them, false);
+  if (guide.notify && nick) {
+    const sentMap = _e2eLsGet(_e2eFixSentKey()) || {};
+    const k = `${cid}|${_e2eRecvFold(nick, _e2eCaseMap(cid))}|${guide.notify}`;
+    box.append(h('p', 'e2e-fix-sent', sentMap[k] ? `✓ Sent to ${nick} automatically.` : `CryptIRC sends these steps to ${nick} automatically.`));
+  }
+  const actions = h('div', 'modal-actions');
+  const done = h('button', 'btn-save', 'Got it');
+  done.type = 'button';
+  actions.append(done);
+  box.append(actions);
+  overlay.append(box);
+  const close = () => { overlay.remove(); try { _overlayClose?.('e2eFix'); } catch (_) {} };
+  done.onclick = close;
+  overlay.addEventListener('click', ev => { if (ev.target === overlay) close(); });
+  overlay.addEventListener('keydown', ev => { if (ev.key === 'Escape') { ev.preventDefault(); close(); } });
+  document.body.append(overlay);
+  try { if (typeof _overlayOpen === 'function') _overlayOpen('e2eFix', close); } catch (_) {}
+  // Focus the safe button: the pop-up can open right after Enter in the message box.
+  done.focus();
+}
+
 // Informational only: no key operations, network requests, or trust changes.
 function e2eAppendTroubleshooting(body) {
   const details = document.createElement('details');
@@ -5585,7 +5845,35 @@ async function _e2eDropSession(k) {
 //    (the user's own /encrypt on <peer> still asks);
 //  - fail closed throughout: nothing is pinned and no session exists until "Accept".
 // opts.solicited: the user asked for this (the bundle reply to their /encrypt on).
+// v0.5.44: trust on first use, like Signal. A first-contact identity is saved without a
+// question so encryption just works; a CHANGED identity still stops and asks (identity
+// warning, /encrypt verify / accept). People who want the old confirmation on every new
+// contact turn it on per device with /encrypt confirm-new on.
+function _e2eConfirmNewKey() { return 'cryptirc_e2e_confirm_new_' + _e2eUser(); }
+// The account's choice on this device, else this device's default.
+function e2eConfirmsNewIdentities() {
+  const own = _e2eLsGet(_e2eConfirmNewKey());
+  return typeof own === 'boolean' ? own : _e2eLsGet('cryptirc_e2e_confirm_new') === true;
+}
 async function e2eConfirmNewIdentity(nick, fingerprint, opts = null) {
+  const peerKey = opts?.peerKey || _e2eDmKey(nick, opts?.connId);
+  // A chat that is not encrypted (opt-in) never takes on an identity.
+  if (_e2eDmGated(peerKey)) return false;
+  if (!e2eConfirmsNewIdentities()) {
+    if (!opts?.solicited) {
+      if (_e2eSenderIgnored(peerKey)) return false;
+      const d = E2E._idDeclined[peerKey];
+      if (d && Date.now() - d < E2E_ID_DECLINE_MS) return false;
+      // The same flood limit as the old question: at most a few new contacts a window.
+      const now = Date.now();
+      E2E._idUnsol = E2E._idUnsol.filter(t => now - t < E2E_ID_UNSOLICITED_WINDOW_MS);
+      if (E2E._idUnsol.length >= E2E_ID_UNSOLICITED_MAX) return false;
+      E2E._idUnsol.push(now);
+    }
+    const cid = opts?.connId || _e2eDmScope(peerKey)?.[1];
+    if (cid) try { sysMsg(cid, _dmTarget(_e2eDmNick(peerKey)), `🔐 Messages with ${nick} are now end-to-end encrypted.`, 'system'); } catch (_) {}
+    return true;
+  }
   try {
     const network = opts?.connId && typeof networks !== 'undefined' && networks.find(n => n.config.id === opts.connId);
     const label = network ? ` on ${network.config.label || network.config.server}` : '';
@@ -6015,6 +6303,8 @@ async function e2eHandleEvent(ev) {
     }
 
     case 'e2e_dm_policy': e2eOnDmPolicy(ev); break;
+    case 'e2e_help_sent': e2eOnHelpSent(ev); break;
+    case 'e2e_peer_plain': e2eOnPeerPlain(ev); break;
     case 'e2e_setup_needed': {
       // Encryption is opt-in: an account that has not turned it on is not asked to.
       if (!e2eDmOptedIn()) break;
@@ -7271,6 +7561,13 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
   const canonical = _e2eCanon(target, cid) || _e2eK(target);
   const isDM = !_e2eIsChan(canonical) && !String(target || '').includes(',');
   let k = isDM ? _e2eDmKey(canonical, cid) : canonical;
+  // Not encrypted (opt-in): plain IRC. When this account keeps encryption off but the other
+  // person still has an encrypted session with us, ask their CryptIRC to send normally too.
+  if (isDM && _e2eDmGated(k)) {
+    if (!e2eDmOptedIn() && (E2E.dmSessions[k] || E2E._serverHints?.peers?.includes(k) || _e2eHints().dm.includes(k)))
+      _e2eSignalPeerPlain(cid, _e2eDmNick(k));
+    return null;
+  }
   // A manual enable can fail while the send waits for a stored session.
   // Retain the protected draft before that wait can hide the pending enable.
   let pending = isDM && E2E._pendingOn?.[k];
@@ -8442,25 +8739,39 @@ function e2eDmOptedIn() {
   const p = _e2eDmPolicy();
   return !p || p.enabled === true;
 }
+// Whether a chat key or nick is in one of the policy's lists ("nick" and "@<network>:nick"
+// match each other).
+// "@<network>:nick" matches itself and a bare "nick" entry; a bare nick matches that nick
+// on any network (the same nick on two networks is two different people).
+function _e2eDmListed(list, k) {
+  const scopedNick = x => /^@[^:]+:(.+)$/.exec(x)?.[1] || null;
+  k = _e2eK(k);
+  const nick = scopedNick(k);
+  return (list || []).some(e => e === k || (nick ? e === nick : scopedNick(e) === k));
+}
 function _e2eDmExplicit(k) {
   const p = _e2eDmPolicy();
   if (!p) return true;
-  k = _e2eK(k);
-  if (E2E.state?.dm?.[k]?.signal === 1) return true;
-  const bare = _e2eDmNick(k);
-  return p.explicit.some(e => e === k || e === bare || _e2eDmNick(e) === k);
+  if (E2E.state?.dm?.[_e2eK(k)]?.signal === 1) return true;
+  return _e2eDmListed(p.explicit, k);
 }
-// True for a private chat that must not be encrypted automatically (account opted out,
-// chat not encrypted on purpose). `k` is a chat key (_e2eDmKey) or a nick.
+// The other person keeps encryption off (learned from the server or their CryptIRC).
+function _e2eDmPeerPlain(k) {
+  const p = _e2eDmPolicy();
+  return !!p && _e2eDmListed(p.plain, k);
+}
+// True for a private chat that is not encrypted: this account keeps encryption off, or the
+// other person does, and the chat was not encrypted on purpose. `k` is a chat key or nick.
 function _e2eDmGated(k) {
-  if (e2eDmOptedIn()) return false;
+  if (!_e2eDmPolicy()) return false;
   k = _e2eK(k);
-  return !!k && !_e2eIsChan(_e2eDmNick(k)) && !_e2eDmExplicit(k);
+  if (!k || _e2eIsChan(_e2eDmNick(k)) || _e2eDmExplicit(k)) return false;
+  return !e2eDmOptedIn() || _e2eDmPeerPlain(k);
 }
 // The same, for a target as written (resolves the network's other spellings). A DM shared
 // key keeps its own encryption.
 function _e2eTargetGated(t, cid) {
-  if (e2eDmOptedIn()) return false;
+  if (!_e2eDmPolicy()) return false;
   t = String(t || '');
   if (!t || t.includes(',') || _e2eIsChan(t)) return false;
   const canon = _e2eCanon(t, cid);
@@ -8470,9 +8781,26 @@ function _e2eTargetGated(t, cid) {
   return _e2eDmGated(_e2eDmKey(canon, cid));
 }
 function e2eOnDmPolicy(ev) {
-  const explicit = Array.isArray(ev.explicit) ? ev.explicit.map(e => _e2eK(String(e))).filter(Boolean) : [];
+  const list = v => Array.isArray(v) ? v.map(e => _e2eK(String(e))).filter(Boolean) : [];
+  const explicit = list(ev.explicit), plain = list(ev.plain);
   const enabled = ev.enabled === true ? true : ev.enabled === false ? false : null;
-  E2E.dmPolicy = { user: _e2eUser(), enabled, asked: !!ev.asked, explicit };
+  const pending = E2E._dmPolicyPending;
+  E2E.dmPolicy = { user: _e2eUser(), enabled, asked: !!ev.asked, explicit, plain };
+  // A change this browser made: confirmed when the server's copy has it; if the connection
+  // dropped before it was saved, send it again now.
+  if (pending && pending.user === _e2eUser()) {
+    const saved = (typeof pending.change.enabled !== 'boolean' || pending.change.enabled === enabled) &&
+      (pending.change.explicit_add || []).every(k => explicit.includes(_e2eK(k))) &&
+      (pending.change.explicit_remove || []).every(k => !explicit.includes(_e2eK(k))) &&
+      (pending.change.plain_add || []).every(k => plain.includes(_e2eK(k)));
+    if (saved) { clearTimeout(pending.timer); E2E._dmPolicyPending = null; }
+    else {
+      // Not saved yet: what this browser asked for stays in force (an unsaved /encrypt on
+      // must not send in clear meanwhile).
+      _e2eApplyPolicyChange(E2E.dmPolicy, pending.change);
+      if (!pending.sent || pending.socket !== (typeof ws === 'undefined' ? null : ws)) { _e2eSendDmPolicy(pending); return; }
+    }
+  }
   try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
   try { if (document.getElementById('encrypt-overlay')?.classList.contains('show')) _e2eRefreshDmPolicyControl(); } catch (_) {}
   if (!E2E.dmPolicy.asked) _e2eScheduleDmPolicyQuestion();
@@ -8480,13 +8808,109 @@ function e2eOnDmPolicy(ev) {
 function e2eSetDmPolicy(change) {
   const p = _e2eDmPolicy();
   if (!p) return false;
-  // Apply locally at once (the server confirms with e2e_dm_policy to every device).
+  // Apply locally at once; the server confirms with e2e_dm_policy to every device. The
+  // account setting is resent until the server has it (a dropped connection used to lose it).
+  _e2eApplyPolicyChange(p, change);
+  try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
+  const previous = E2E._dmPolicyPending;
+  if (previous) clearTimeout(previous.timer);
+  // A later change replaces an earlier opposite one (add then remove = remove); at most
+  // 32 names per list so the server never refuses the merged change.
+  const merge = (keep, drop, prevKeep, prevDrop) => {
+    const later = new Set((change[keep] || []).map(_e2eK)), undone = new Set((change[drop] || []).map(_e2eK));
+    return [...new Set([...(previous?.change[prevKeep] || []).map(_e2eK).filter(k => !undone.has(k)), ...later])].slice(-32);
+  };
+  const merged = previous && previous.user === _e2eUser() ? {
+    ...previous.change, ...change,
+    explicit_add: merge('explicit_add', 'explicit_remove', 'explicit_add'),
+    explicit_remove: merge('explicit_remove', 'explicit_add', 'explicit_remove'),
+    plain_add: merge('plain_add', 'plain_remove', 'plain_add'),
+    plain_remove: merge('plain_remove', 'plain_add', 'plain_remove'),
+  } : change;
+  const pending = { user: _e2eUser(), change: merged };
+  E2E._dmPolicyPending = pending;
+  return _e2eSendDmPolicy(pending);
+}
+function _e2eApplyPolicyChange(p, change) {
   if (typeof change.enabled === 'boolean') p.enabled = change.enabled;
   if (change.asked) p.asked = true;
-  for (const k of change.explicit_remove || []) p.explicit = p.explicit.filter(e => e !== _e2eK(k));
+  const drop = (list, keys) => list.filter(e => !keys.some(k => _e2eDmListed([e], k)));
+  p.explicit = drop(p.explicit, (change.explicit_remove || []).map(_e2eK));
   for (const k of change.explicit_add || []) if (!p.explicit.includes(_e2eK(k))) p.explicit.push(_e2eK(k));
-  try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
-  return wsend({ type:'e2e_set_dm_policy', ...change }) !== false;
+  p.plain = drop(p.plain, (change.plain_remove || []).map(_e2eK));
+  for (const k of change.plain_add || []) if (!p.plain.includes(_e2eK(k))) p.plain.push(_e2eK(k));
+}
+function _e2eSendDmPolicy(pending) {
+  clearTimeout(pending.timer);
+  pending.socket = typeof ws === 'undefined' ? null : ws;
+  pending.sent = wsend({ type:'e2e_set_dm_policy', ...pending.change }) !== false;
+  // Not confirmed in 10 s: say so (it is sent again when the connection is back).
+  pending.timer = setTimeout(() => {
+    if (E2E._dmPolicyPending !== pending) return;
+    pending.sent = false;
+    try { showToast('🔐 Your encryption setting is not saved yet. CryptIRC will save it when the connection is back.'); } catch (_) {}
+  }, 10000);
+  return pending.sent;
+}
+// Tell the other person's CryptIRC to send to us normally (we keep encryption off for them).
+const _e2ePlainSignals = new Map();
+function _e2eSignalPeerPlain(cid, nick) {
+  if (!cid || !_e2eSetupNick(nick, true)) return;
+  const key = cid + '|' + _e2eRecvFold(nick, _e2eCaseMap(cid));
+  if (Date.now() - (_e2ePlainSignals.get(key) || 0) < E2E_FIX_NOTIFY_MS) return;
+  if (wsend({ type:'e2e_peer_plain_signal', conn_id: cid, nick }) === false) return;
+  _e2ePlainSignals.set(key, Date.now());
+}
+// The server or their CryptIRC says the other person keeps encryption off.
+const _e2ePeerPlainNoted = new Map(), _e2ePeerPlainResent = new WeakSet();
+function e2eOnPeerPlain(ev) {
+  const cid = ev.conn_id, nick = String(ev.nick || '');
+  if (!cid || !_e2eSetupNick(nick, true)) return;
+  void _e2eHandlePeerPlain(ev, cid, nick);
+}
+async function _e2eHandlePeerPlain(ev, cid, nick) {
+  const dm = _dmTarget(nick);
+  const k = _e2eDmKey(_e2eCanon(nick, cid) || _e2eK(nick), cid);
+  // The undelivered encrypted message (same CryptIRC server).
+  let row = null;
+  if (typeof ev.unsent_wire === 'string') {
+    const records = window._sentMsgs || [];
+    const i = records.findIndex(r => r.conn === cid && r.text === ev.unsent_wire);
+    row = i >= 0 ? records.splice(i, 1)[0].row : getBuf(cid, dm).find(m => m._dmHistoryWire === ev.unsent_wire) || null;
+  }
+  const fail = () => { if (row) try { _setMsgSendState(row, 'failed'); } catch (_) {} };
+  if (ev.explicit || (_e2eDmPolicy() && _e2eDmExplicit(k))) { fail(); e2eReportProblem({ cid, target: dm, code: 'peer' }); return; }
+  // A chat with a saved session or a known identity only drops to plain text when the
+  // server shows that the nick's holder has the SAME identity (the nick alone proves
+  // nothing: someone else may be using it). Otherwise you decide, with one click.
+  const pin = E2E.trustStore[k]?.fingerprint, s = E2E.dmSessions[k];
+  if (ev.session || pin || s) {
+    let same = false;
+    if (Array.isArray(ev.identity) && ev.identity.length === 2) {
+      const [dh, sign] = ev.identity.map(String);
+      try {
+        same = (!!s && s.theirIdentityPub === dh && s.theirSignPub === sign) ||
+          (!!pin && await e2eValidIdentityKeys(dh, sign) && await computeIdentityFingerprint(dh, sign) === pin);
+      } catch (_) { same = false; }
+      if (!same && (pin || s)) { fail(); e2eReportProblem({ cid, target: dm, code: 'impostor' }); return; }
+    }
+    if (!same) { fail(); e2eReportProblem({ cid, target: dm, code: 'peer-off' }); return; }
+    e2eSetDmPolicy({ plain_add: [k] });
+  }
+  const key = cid + '|' + _e2eRecvFold(nick, _e2eCaseMap(cid));
+  if (Date.now() - (_e2ePeerPlainNoted.get(key) || 0) > 24 * 3600 * 1000) {
+    _e2ePeerPlainNoted.set(key, Date.now());
+    sysMsg(cid, dm, `${nick} keeps encryption off, so your messages to ${nick} are sent normally.`, 'system');
+  }
+  if (!row || _e2ePeerPlainResent.has(row)) return;
+  // Resend only when this chat is now plain here too (never loop encrypt → refuse → resend).
+  if (!_e2eTargetGated(nick, cid)) { fail(); return; }
+  _e2ePeerPlainResent.add(row);
+  const buf = getBuf(cid, dm), at = buf.indexOf(row);
+  if (at >= 0) buf.splice(at, 1);
+  const text = row.kind === 'action' ? `\x01ACTION ${row.text}\x01` : row.text;
+  try { if (typeof renderChat === 'function' && active?.conn_id === cid && _dmTarget(active.target) === dm) renderChat(); } catch (_) {}
+  void _e2eSendToTargets(cid, 'PRIVMSG', nick, text, { approval: { view: { conn_id: cid, target: dm } } });
 }
 // Marks a private chat as encrypted on purpose (or not any more).
 function e2eMarkDmExplicit(k, on) {
@@ -8869,6 +9293,11 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
     // Socket failures and unavailable keys still require a fresh check.
     if (['peer-setup','unsupported','peer-no-bridge','unconfirmed'].includes(outcome)) {
       if (!canRelease()) return 'approval-expired';
+      // The server recorded that they keep encryption off (e2e_dm_policy arrives first):
+      // send normally, without unlocking or asking.
+      if (outcome === 'peer-setup' && _e2eDmGated(k)) return 'missing';
+      // A chat encrypted on purpose never falls back to plain text.
+      if (_e2eDmPolicy() && _e2eDmExplicit(k)) return outcome === 'peer-setup' ? 'peer-setup' : 'unavailable';
       if (!_e2eCanAllowPlain()) return E2E.keyReady ? 'loading' : 'settings-locked';
       if (!plain.keyReady || outcome === 'unconfirmed') {
         // Recheck the server slot before releasing a timed-out draft. An
@@ -8942,6 +9371,16 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
   };
 
   switch(sub) {
+    case 'confirm-new': {
+      const on = String(args[1] || '').toLowerCase();
+      if (on !== 'on' && on !== 'off') {
+        e2eSysMsg(target, `New encrypted contacts are ${e2eConfirmsNewIdentities() ? 'confirmed by you first' : 'trusted automatically (like Signal)'} on this device. Use /encrypt confirm-new on or off.`, cid);
+        return;
+      }
+      _e2eLsSet(_e2eConfirmNewKey(), on === 'on');
+      e2eSysMsg(target, on === 'on' ? '🔐 You will confirm each new encrypted contact on this device.' : '🔐 New encrypted contacts are trusted automatically on this device (you are still warned if an identity changes).', cid);
+      return;
+    }
     case 'enable': case 'disable': {
       if (!_e2eDmPolicy()) { e2eSysMsg(target, 'This server does not support changing encryption for all private messages.', cid); return; }
       await e2eSetDmEncryption(sub === 'enable');
@@ -9016,11 +9455,12 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     case 'on': case 'start': case 'restart': {
       const nick = args[1] || dmTarget;
       if (!nick || _e2eIsChan(nick)) { e2eSysMsg(target,`Usage: /encrypt ${sub} <nick>`,cid); return; }
-      // Encrypting this chat on purpose keeps it encrypted when the account has
-      // automatic encryption off.
-      { const c0 = _e2eCanon(nick,cid); if (c0 !== null) e2eMarkDmExplicit(_e2eDmKey(c0,cid), true); }
       if (!E2E.keyReady) await e2ePromptDeviceUnlock();
       if (!E2E.keyReady || _e2eBootStale(commandGen)) return;
+      // Encrypting this chat on purpose keeps it encrypted when the account has automatic
+      // encryption off (only once encryption is actually unlocked: a cancelled setup
+      // leaves the chat as it was).
+      { const c0 = _e2eCanon(nick,cid); if (c0 !== null) e2eMarkDmExplicit(_e2eDmKey(c0,cid), true); }
       if (!E2E.identityReady) { e2eSysMsg(target,'🔐 E2E identity not loaded yet — try again in a moment',cid); return; }
       const canonical = _e2eCanon(nick,cid);
       if (canonical === null) { e2eSysMsg(target,'🔐 Use the exact IRC nick to manage its encryption.',cid); return; }
@@ -9549,6 +9989,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       e2eSysMsg(target,[
         '🔐 /encrypt commands:',
         '  enable / disable — turn encryption for all private messages on or off',
+        '  confirm-new on|off — confirm each new encrypted contact yourself (this device)',
         '  on <nick>       — start E2E DM session',
         '  restart [nick]  — set up a fresh Signal session while keeping encryption on',
         '  off [nick]      — end session or remove channel key',

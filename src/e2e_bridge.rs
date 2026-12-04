@@ -12,6 +12,21 @@ use tokio::sync::Mutex;
 pub(crate) const CAP: &str = "cryptirc.com/e2e";
 pub(crate) const TAG: &str = "+cryptirc.com/e2e";
 pub(crate) const NO_TAGS_NUMERIC: &str = "794";
+/// The steps a contact gets automatically when an encryption problem between the two of
+/// you needs them to act. Fixed texts chosen by code, so the client cannot send arbitrary
+/// plaintext into a protected chat this way; `{me}` is the sender's current nick.
+pub(crate) fn encryption_help_notice(code: &str, me: &str) -> Option<String> {
+    let text = match code {
+        "restart" => format!("CryptIRC: my CryptIRC could not decrypt your last encrypted message to me, so our encrypted chat needs a restart. Run /encrypt restart {me} in our private chat, then send your message again."),
+        "verify" => format!("CryptIRC: your encryption identity looks different to my CryptIRC. Please compare our safety phrase with me: run /encrypt verify {me} and read it to me over another channel."),
+        "setup" => format!("CryptIRC: I want to send you encrypted private messages. To turn encryption on, run /encrypt enable (or /encrypt on {me} for just our chat), then tell me to try again."),
+        "plain" => format!("CryptIRC: I have encryption turned off, so I can't read your encrypted messages. Please run /encrypt off {me} in our private chat and send it again."),
+        "update" => "CryptIRC: your CryptIRC could not set up encryption with mine. Please update CryptIRC (reload the page, or update the app), then tell me to try again.".to_string(),
+        _ => return None,
+    };
+    Some(text)
+}
+
 pub(crate) const SIGNAL_SUGGESTION: &str = "CryptIRC: I suggest using Signal encryption for our private chat. Open Encryption in our DM to review. This notice does not change your settings.";
 const MAX_BUNDLE: usize = 1200;
 const REQUEST_TTL: Duration = Duration::from_millis(1500);
@@ -192,7 +207,7 @@ pub(crate) async fn receive(state: &AppState, username: &str, conn: &Mutex<IrcCo
         // the same target-wide OTPK budget as local requests.
         // Encryption for private messages is opt-in: an account that has not turned it
         // on answers like one without encryption, and is not asked to set it up.
-        let opted_out = !state.e2e_store.dm_policy(username).await.opted_in();
+        let opted_out = !state.e2e_store.dm_policy(username).await.allows_peer(&from);
         let bundle = if busy || opted_out { None } else {
             state.e2e_store.fetch_bundle(username, &format!("@irc:{requester}")).await
         };
@@ -235,6 +250,12 @@ pub(crate) async fn receive(state: &AppState, username: &str, conn: &Mutex<IrcCo
         if bytes == SETUP_REQUIRED || bytes == BUNDLE_UNAVAILABLE {
             let (req, _, _) = c.e2e_bridge.pending.swap_remove(index);
             let reason = if bytes == SETUP_REQUIRED { "peer-setup" } else { "unavailable" };
+            // They keep encryption off (or have not set it up): remember it so messages to
+            // them go out normally on every device, before the browser hears the answer.
+            if bytes == SETUP_REQUIRED {
+                let key = format!("@{}:{}", c.conn_id.to_lowercase(), from.to_lowercase());
+                crate::add_peer_plain(state, username, &key).await;
+            }
             state.send_to_user(username, ServerEvent::E2EBundleMissing { conn_id: c.conn_id.clone(), req, reason });
             return;
         }
@@ -243,5 +264,22 @@ pub(crate) async fn receive(state: &AppState, username: &str, conn: &Mutex<IrcCo
         state.send_to_user(username, ServerEvent::E2EBundle {
             username: nick, bundle, conn_id: Some(c.conn_id.clone()), req: Some(req), bridge: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod help_notice_tests {
+    use super::encryption_help_notice;
+
+    #[test]
+    fn help_notices_are_fixed_texts_with_the_senders_nick_and_a_command() {
+        for (code, command) in [("restart", "/encrypt restart gh0st"), ("verify", "/encrypt verify gh0st"), ("setup", "/encrypt on gh0st"), ("plain", "/encrypt off gh0st")] {
+            let text = encryption_help_notice(code, "gh0st").unwrap();
+            assert!(text.starts_with("CryptIRC: ") && text.contains(command), "{code}: {text}");
+            assert!(!text.contains('\r') && !text.contains('\n') && text.len() < 400);
+        }
+        assert!(encryption_help_notice("update", "gh0st").unwrap().contains("update CryptIRC"));
+        assert!(encryption_help_notice("PRIVMSG #x :spam", "gh0st").is_none());
+        assert!(encryption_help_notice("", "gh0st").is_none());
     }
 }

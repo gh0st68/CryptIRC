@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.43-00b894?style=flat-square" alt="Version 0.5.43"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.44-00b894?style=flat-square" alt="Version 0.5.44"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
 </p>
@@ -305,7 +305,9 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 
 The server handles ordinary IRC traffic and unlocks the storage vault, so run CryptIRC on a server you trust. Encrypted storage does **not** make ordinary IRC traffic end-to-end encrypted or make the server unable to read unlocked data. AI providers, GIF services, and link previews are optional external integrations.
 
-Encryption for private messages is off until you turn it on. On the first login after upgrading to v0.5.43, each account is asked once whether to encrypt its private messages; closing the question counts as no. While it is off, private messages work like ordinary IRC with nothing to set up, and peers send to you unencrypted. Turn it on later with the **Encrypt private messages** switch in the encryption panel or `/encrypt enable`, or encrypt a single conversation with `/encrypt on <nick>`, which stays encrypted either way. Turning it off keeps saved sessions, and turning it on again resumes them.
+Encryption for private messages is off until you turn it on. A private chat is encrypted automatically when both people have it on (new contacts are trusted on first use, like Signal; you are warned if an identity changes, and `/encrypt confirm-new on` asks you first on that device). If either person keeps it off, the chat is ordinary IRC in both directions. On the first login after upgrading to v0.5.43, each account is asked once whether to encrypt its private messages; closing the question counts as no. While it is off, private messages work like ordinary IRC with nothing to set up, and peers send to you unencrypted. Turn it on later with the **Encrypt private messages** switch in the encryption panel or `/encrypt enable`, or encrypt a single conversation with `/encrypt on <nick>`, which stays encrypted either way. Turning it off keeps saved sessions, and turning it on again resumes them.
+
+When an encryption problem comes up between you and someone else, CryptIRC shows a pop-up with plain next steps for both of you, with the exact commands (Run and Copy for yours). When the other person has to act, they automatically get a short notice with their command. The chat keeps a **How to fix** button next to the problem.
 
 Use `/encrypt unlock` or **Unlock encrypted chats** in the encryption panel to set up E2E. Save the generated recovery code. You’ll need it on another device or after clearing browser data. The client sends only the wrapped E2E keyring to the server. Changing your vault passphrase leaves the recovery code valid. Existing E2E accounts are prompted to upgrade and keep their existing identities and conversation keys.
 
@@ -433,6 +435,7 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 |---------|-------------|
 | `/encrypt keygen` | Generate Signal protocol identity |
 | `/encrypt enable` / `/encrypt disable` | Turn encryption on or off for all private messages |
+| `/encrypt confirm-new on\|off` | Confirm each new encrypted contact yourself on this device |
 | `/encrypt on` | Enable E2E for current DM (stays encrypted when encryption is off for the account) |
 | `/encrypt off` | Disable E2E for current DM |
 | `/encrypt add #channel` | Set a channel encryption key |

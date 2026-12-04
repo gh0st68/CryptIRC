@@ -1,6 +1,6 @@
 [package]
 name = "cryptirc"
-version = "0.5.43"
+version = "0.5.44"
 edition = "2021"
 
 [dependencies]

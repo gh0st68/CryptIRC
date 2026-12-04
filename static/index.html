@@ -957,6 +957,17 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
 .e2e-dmq-text { margin:0 0 10px; font-size:14px; line-height:1.5; color:var(--text); }
 .e2e-dmq-small { font-size:12px; color:var(--text2); }
 .e2e-dmq-text code { font-size:12px; background:var(--bg3); padding:1px 4px; border-radius:4px; }
+/* "Fix encryption" pop-up: what happened, your steps (Run/Copy), the other person's steps */
+#e2e-fix-dialog .modal-box { max-width:480px; max-height:85vh; overflow-y:auto; }
+.e2e-fix-what { margin:0 0 12px; font-size:14px; line-height:1.5; color:var(--text); }
+.e2e-fix-label { margin:12px 0 6px; font-size:12px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:var(--text2); }
+.e2e-fix-steps { margin:0; padding-left:20px; display:flex; flex-direction:column; gap:8px; }
+.e2e-fix-steps li { font-size:14px; line-height:1.45; color:var(--text); }
+.e2e-fix-cmd { display:flex; align-items:center; gap:6px; margin-top:4px; flex-wrap:wrap; }
+.e2e-fix-cmd code { flex:1 1 auto; min-width:0; overflow-wrap:anywhere; font-size:13px; background:var(--bg3); border:1px solid var(--border); padding:4px 8px; border-radius:6px; color:var(--text); }
+.e2e-fix-cmd button { flex:none; min-height:32px; padding:0 12px; border-radius:6px; border:1px solid var(--border); background:var(--bg2); color:var(--text); font:inherit; font-size:13px; cursor:pointer; }
+.e2e-fix-cmd .e2e-fix-run { background:var(--accent); border-color:var(--accent); color:var(--accent-text,#000); font-weight:600; }
+.e2e-fix-sent { margin:12px 0 0; font-size:12px; color:var(--text2); }
 
 /* ── MAIN AREA ─────────────────────────────────────────────────────────────── */
 #main { flex:1; display:flex; flex-direction:column; min-width:0; position:relative; }

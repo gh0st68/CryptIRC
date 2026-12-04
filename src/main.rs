@@ -677,11 +677,19 @@ pub enum ClientMessage {
                        #[serde(default)] wait_for_peer: bool },
     #[serde(rename = "e2e_suggest_signal")]
     E2ESuggestSignal { conn_id: String, nick: String },
+    // Automatic next steps for a contact after an encryption problem (fixed texts by code).
+    #[serde(rename = "e2e_send_help")]
+    E2ESendHelp { conn_id: String, nick: String, code: String },
     // Encryption for private messages is opt-in. Every field is optional: an empty
     // message just asks for the current policy.
     #[serde(rename = "e2e_set_dm_policy")]
     E2ESetDmPolicy { #[serde(default)] enabled: Option<bool>, #[serde(default)] asked: Option<bool>,
-                     #[serde(default)] explicit_add: Vec<String>, #[serde(default)] explicit_remove: Vec<String> },
+                     #[serde(default)] explicit_add: Vec<String>, #[serde(default)] explicit_remove: Vec<String>,
+                     #[serde(default)] plain_remove: Vec<String>, #[serde(default)] plain_add: Vec<String> },
+    // This account keeps encryption off for `nick`, who still has (or used) an encrypted
+    // session: ask their CryptIRC to send normally.
+    #[serde(rename = "e2e_peer_plain_signal")]
+    E2EPeerPlainSignal { conn_id: String, nick: String },
     #[serde(rename = "e2e_store_session")]
     E2EStoreSession   { partner: String, blob: String,
                         // r2 (NEW-7): sending device id + "this save follows a send".
@@ -896,8 +904,23 @@ pub enum ServerEvent {
                        #[serde(default, skip_serializing_if = "std::ops::Not::not")] bridge: bool },
     #[serde(rename = "e2e_bundle_missing")]
     E2EBundleMissing { conn_id: String, req: String, reason: &'static str },
+    #[serde(rename = "e2e_help_sent")]
+    E2EHelpSent { conn_id: String, nick: String, code: String, sent: bool },
     #[serde(rename = "e2e_dm_policy")]
-    E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String> },
+    E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String>, plain: Vec<String> },
+    // The other person in a private chat does not accept encryption: messages to them go out
+    // normally. `unsent_wire`: an encrypted message the server did not send (the browser
+    // resends it normally); `explicit`: this chat was encrypted on purpose, so nothing is
+    // resent and the user is told instead.
+    #[serde(rename = "e2e_peer_plain")]
+    E2EPeerPlain { conn_id: String, nick: String,
+                   #[serde(skip_serializing_if = "Option::is_none")] unsent_wire: Option<String>,
+                   explicit: bool,
+                   // The identity keys (DH, signing) of the account that holds the nick on this
+                   // server, so the browser can check it is the person its session is with.
+                   #[serde(skip_serializing_if = "Option::is_none")] identity: Option<(String, String)>,
+                   // The user has a saved session with this chat: the browser decides.
+                   session: bool },
     #[serde(rename = "e2e_setup_needed")]
     E2ESetupNeeded { conn_id: String, from: String, #[serde(skip_serializing_if = "Option::is_none")] prefix: Option<String> },
     #[serde(rename = "e2e_signal_suggestion")]
@@ -6262,6 +6285,8 @@ fn canonicalize_cmd_ids(mut cmd: ClientMessage) -> ClientMessage {
         | ClientMessage::SearchLogs { conn_id, .. }
         | ClientMessage::Sync { conn_id, .. }
         | ClientMessage::E2ESuggestSignal { conn_id, .. }
+        | ClientMessage::E2ESendHelp { conn_id, .. }
+        | ClientMessage::E2EPeerPlainSignal { conn_id, .. }
         | ClientMessage::GenerateCert { conn_id }
         | ClientMessage::DeleteCert { conn_id }
         | ClientMessage::GetCertInfo { conn_id }
@@ -6545,9 +6570,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     // The account's encryption choice, before anything that could send: a device with
     // encryption locked still knows whether its private messages need it.
     let dm_policy = state.e2e_store.dm_policy(&username).await;
-    let dm_policy = serde_json::to_string(&ServerEvent::E2EDmPolicy {
-        enabled: dm_policy.enabled, asked: dm_policy.asked, explicit: dm_policy.explicit,
-    }).unwrap();
+    let dm_policy = serde_json::to_string(&dm_policy_event(dm_policy)).unwrap();
     if !ws_send_bounded(&mut sender, dm_policy).await { abort_handshake!(None::<&str>); }
     session_still_valid!();
     let vault_unlocked = state.crypto.is_unlocked(&username).await;
@@ -7250,6 +7273,69 @@ async fn e2e_ordinary_send_permit(
     match match_e2e_target(&targets, conn_id, channels, peers) {
         Some(name) => Err(OrdinarySendRefusal::Protected(name)),
         None => Ok(Some(guard)),
+    }
+}
+
+pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
+    ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain }
+}
+
+/// Records that `peer` (on `conn_id`) does not accept encryption from `username`, unless the
+/// chat is encrypted on purpose; tells every session of `username`. Returns whether the chat
+/// was encrypted on purpose.
+pub(crate) async fn note_peer_plain(state: &AppState, username: &str, conn_id: &str, peer: &str, unsent_wire: Option<String>,
+    identity: Option<(String, String)>) -> bool {
+    let key = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
+    let policy = state.e2e_store.dm_policy(username).await;
+    let explicit = policy.explicit_for(&key);
+    // Only someone who encrypts records who doesn't, and never for a chat with a saved
+    // session: that needs the browser to confirm it is the same person (the nick alone
+    // proves nothing), so a nick squatter can't turn a verified chat into plain text.
+    let session = e2e::DmPolicy::listed(&state.e2e_store.session_peers(username).await, &key);
+    if !explicit && !session && policy.opted_in() && add_peer_plain(state, username, &key).await {}
+    state.send_to_user(username, ServerEvent::E2EPeerPlain { conn_id: conn_id.to_string(), nick: peer.to_string(), unsent_wire, explicit, identity, session });
+    explicit
+}
+
+/// Adds `key` to the account's "they keep encryption off" list (no session, not explicit)
+/// and tells all of its devices.
+pub(crate) async fn add_peer_plain(state: &AppState, username: &str, key: &str) -> bool {
+    let policy = state.e2e_store.dm_policy(username).await;
+    if policy.explicit_for(key) || policy.peer_plain(key) || !policy.opted_in()
+        || e2e::DmPolicy::listed(&state.e2e_store.session_peers(username).await, key) { return false; }
+    match state.e2e_store.update_dm_policy(username, e2e::DmPolicyChange { plain_add: vec![key.to_string()], ..Default::default() }).await {
+        Ok(policy) => { state.send_to_user(username, dm_policy_event(policy)); true }
+        Err(_) => false,
+    }
+}
+
+/// This account turned encryption on: other accounts on this server that recorded it as
+/// keeping encryption off forget that, so their chats with it encrypt again.
+async fn forget_plain_marks_for(state: &AppState, username: &str) {
+    // Clone the connections out first: never hold a DashMap shard guard across an await.
+    let conns: Vec<_> = state.connections.iter()
+        .filter(|entry| state.owns_conn(username, entry.key()))
+        .map(|entry| entry.value().clone()).collect();
+    let mut nicks = Vec::new();
+    for c in conns { nicks.push(c.lock().await.nick.to_lowercase()); }
+    if nicks.is_empty() { return; }
+    for account in state.e2e_store.policy_accounts().await {
+        if account == username { continue; }
+        let policy = state.e2e_store.dm_policy(&account).await;
+        let hits: Vec<String> = nicks.iter().filter(|n| policy.peer_plain(n)).cloned().collect();
+        if hits.is_empty() { continue; }
+        if let Ok(policy) = state.e2e_store.update_dm_policy(&account, e2e::DmPolicyChange { plain_remove: hits, ..Default::default() }).await {
+            state.send_to_user(&account, dm_policy_event(policy));
+        }
+    }
+}
+
+/// The other person sent an encrypted message again: they accept encryption.
+pub(crate) async fn note_peer_encrypts(state: &AppState, username: &str, conn_id: &str, peer: &str) {
+    let key = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
+    if !state.e2e_store.dm_policy(username).await.peer_plain(&key) { return; }
+    if let Ok(policy) = state.e2e_store.update_dm_policy(username, e2e::DmPolicyChange { plain_remove: vec![key], ..Default::default() }).await {
+        state.send_to_user(username, dm_policy_event(policy));
     }
 }
 
@@ -8057,6 +8143,20 @@ async fn handle_command(
                 // a Signal prefix is checked as ordinary text below.
                 let signal_wire = out.params.get(1).filter(|text| !report_command_errors && matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE")
                     && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]")) && e2e_wire_structure_ok(text));
+                // The other person is on this server and does not accept encryption from us:
+                // do not send ciphertext they cannot read. The browser resends it normally.
+                if let (Some(wire), Some(target)) = (signal_wire, out.params.first()) {
+                    if e2e_bridge::valid_nick(target) {
+                        let me = conn.lock().await.nick.clone();
+                        if let Ok(Some((peer_account, _))) = state.resolve_e2e_peer(target, username, &conn_id).await {
+                            if peer_account != username && !state.e2e_store.dm_policy(&peer_account).await.allows_peer(&me) {
+                                let identity = state.e2e_store.bundle_identity_keys(&peer_account).await;
+                                note_peer_plain(&state, username, &conn_id, target, Some(wire.to_string()), identity).await;
+                                return;
+                            }
+                        }
+                    }
+                }
                 let identity_permit = if let Some(wire) = signal_wire {
                     let Ok(permit) = state.e2e_store.signal_delivery_permit(username, e2e_identity_revision.as_deref(), outdated_browser).await else {
                         // Setup fragments have no chat rows. Report the refusal
@@ -8748,11 +8848,55 @@ async fn handle_command(
                 send_self(ServerEvent::Error { message: "Could not send the encryption suggestion. Check the IRC connection.".into() });
             }
         }
-        ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove } => {
-            if explicit_add.len() + explicit_remove.len() > 64 { return; }
-            let change = e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove };
-            let changed = change.enabled.is_some() || change.asked.is_some()
-                || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty();
+        ClientMessage::E2ESendHelp { conn_id, nick, code } => {
+            if !state.owns_conn(username, &conn_id) || !e2e_bridge::valid_nick(&nick) || nick.starts_with(['#','&','+','!']) { return; }
+            let Some(conn) = state.connections.get(&conn_id).map(|c| c.clone()) else { return };
+            let mut c = conn.lock().await;
+            let Some(text) = e2e_bridge::encryption_help_notice(&code, &c.nick) else { return };
+            // At most a few a minute per account (the client also sends each once per contact
+            // and problem); never to yourself.
+            let sent = c.connected && c.registered && c.casemapping.fold(&nick) != c.casemapping.fold(&c.nick)
+                && state.auth.check_user_create_rate_limit(username, "e2e_help_notice").is_ok()
+                && c.send_raw(&format!("NOTICE {nick} :{text}")).await.is_ok();
+            drop(c);
+            send_self(ServerEvent::E2EHelpSent { conn_id, nick, code, sent });
+        }
+        ClientMessage::E2EPeerPlainSignal { conn_id, nick } => {
+            if !state.owns_conn(username, &conn_id) || !e2e_bridge::valid_nick(&nick) { return; }
+            if state.auth.check_user_create_rate_limit(username, "e2e_plain_signal").is_err() { return; }
+            let Some(conn) = state.connections.get(&conn_id).map(|c| c.clone()) else { return };
+            let me = conn.lock().await.nick.clone();
+            // Only true when this account really does not accept encryption from them.
+            if state.e2e_store.dm_policy(username).await.allows_peer(&format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase())) { return; }
+            // Same CryptIRC server: tell their account directly (the server knows both).
+            if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(&nick, username, &conn_id).await {
+                if peer_account != username {
+                    // The server knows both accounts: send the identity of the account that
+                    // holds this nick, so their browser can confirm it is their session's peer.
+                    let identity = state.e2e_store.bundle_identity_keys(username).await;
+                    note_peer_plain(&state, &peer_account, &peer_conn, &me, None, identity).await;
+                    return;
+                }
+            }
+            // Another CryptIRC server (or none): the fixed notice. Their CryptIRC recognizes it
+            // and switches to normal messages; other clients show it as a request.
+            let mut c = conn.lock().await;
+            if c.connected && c.registered && c.casemapping.fold(&nick) != c.casemapping.fold(&c.nick) {
+                if let Some(text) = e2e_bridge::encryption_help_notice("plain", &me) {
+                    let _ = c.send_raw(&format!("NOTICE {nick} :{text}")).await;
+                }
+            }
+        }
+        ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add } => {
+            if explicit_add.len() + explicit_remove.len() + plain_remove.len() + plain_add.len() > 64 {
+                send_self(ServerEvent::Error { message: "Too many encryption changes at once. Try again.".into() });
+                return;
+            }
+            let turned_on = enabled == Some(true) && !state.e2e_store.dm_policy(username).await.opted_in();
+            let change = e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add };
+            let changed = change.enabled.is_some() || change.asked.is_some() || !change.plain_add.is_empty()
+                || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty() || !change.plain_remove.is_empty();
+            if turned_on { forget_plain_marks_for(&state, username).await; }
             let policy = if changed {
                 match state.e2e_store.update_dm_policy(username, change).await {
                     Ok(policy) => policy,
@@ -8762,7 +8906,7 @@ async fn handle_command(
                     }
                 }
             } else { state.e2e_store.dm_policy(username).await };
-            let event = ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit };
+            let event = dm_policy_event(policy);
             if changed { state.send_to_user(username, event); } else { send_self(event); }
         }
         ClientMessage::E2EFetchBundle { username: target_user, conn_id, req, wait_for_peer } => {
@@ -8819,8 +8963,27 @@ async fn handle_command(
                 // Encryption for private messages is opt-in. An account that has not
                 // turned it on looks like one without encryption ("peer-setup": the
                 // sender's client sends normally), unless it encrypted this chat on purpose.
-                let opted_out = resolved != username && !state.e2e_store.dm_policy(&resolved).await.opted_in();
+                // Whether they accept encryption from this caller (on, or this chat on purpose).
+                let caller_nick = match conn_id.as_deref() {
+                    Some(cid) => match state.connections.get(cid).map(|c| c.clone()) { Some(c) => c.lock().await.nick.clone(), None => String::new() },
+                    None => String::new(),
+                };
+                let opted_out = resolved != username && !state.e2e_store.dm_policy(&resolved).await.allows_peer(&caller_nick);
                 needs_setup = needs_setup || opted_out;
+                // Remember it for this caller (so their sends go out normally without asking),
+                // unless they encrypt this chat on purpose.
+                if opted_out {
+                    if let Some(cid) = conn_id.as_deref() {
+                        let key = format!("@{}:{}", cid.to_lowercase(), nick.to_lowercase());
+                        add_peer_plain(&state, username, &key).await;
+                        // This socket must have the updated policy BEFORE the "peer-setup" answer
+                        // below (send_to_user takes another path and can arrive after it): a
+                        // locked device then sends normally instead of asking to unlock.
+                        if state.e2e_store.dm_policy(username).await.peer_plain(&key) {
+                            send_self(dm_policy_event(state.e2e_store.dm_policy(username).await));
+                        }
+                    }
+                }
                 let action = if needs_setup { "e2e_setup_probe" } else { "e2e_bundle" };
                 if state.auth.check_ws_kdf_rate_limit(username, action).is_err() {
                     if let (Some(conn_id), Some(req)) = (conn_id, req) {

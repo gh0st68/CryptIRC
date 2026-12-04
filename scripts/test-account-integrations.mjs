@@ -434,6 +434,10 @@ async function chromium(profile='chrome', endpoint=base, clockOffsetMs=0) {
     `(()=>{const now=Date.now;Date.now=()=>now()+${Number(clockOffsetMs)};})()`});
   await send('Page.addScriptToEvaluateOnNewDocument',{source:
     "window.scriptPolicyViolations=[];document.addEventListener('securitypolicyviolation',e=>{if(e.effectiveDirective.startsWith('script-src'))window.scriptPolicyViolations.push(e.effectiveDirective);});"});
+  // The older suites check the first-contact confirmation dialog; since v0.5.44 new
+  // contacts are trusted automatically unless the device asks (the opt-in matrix does not).
+  if(!profile.startsWith('optin-'))await send('Page.addScriptToEvaluateOnNewDocument',{source:
+    "try{localStorage.setItem('cryptirc_e2e_confirm_new','true');localStorage.setItem('cryptirc_e2e_fix_popups','off')}catch(_){}"});
   await send('Page.navigate',{url:endpoint+'/'});
   await waitFor(()=>evaluate("document.readyState==='complete' && typeof doPasskeyLogin==='function'"),'CryptIRC login page');
   await send('WebAuthn.enable');
@@ -858,6 +862,12 @@ async function runIntegration() {
   }
   let web=start(CRYPTIRC_BIN,[],webEnv);
   await waitWeb();
+  if(process.env.CRYPTIRC_TEST_OPTIN_MATRIX==='1'){
+    const {checkOptInMatrix}=await import('./optin-matrix-checks.mjs');
+    await checkOptInMatrix({request,connectWebsocket,chromium,waitFor,pause,check,start,env,allocatePort,fs,path,tmp,
+      base,IRC_HOST,IRC_PORT,IRC_LEAF_PORT,password,vault,stamp});
+    return;
+  }
   const checkPagePolicy=async route=>{
     const response=await fetch(base+route);
     const scriptPolicy=response.headers.get('content-security-policy').split(';').map(v=>v.trim()).find(v=>v.startsWith('script-src '));
@@ -925,7 +935,8 @@ async function runIntegration() {
   check('with encryption off, Encryption settings show the switch (off) and no unlock button',await ev(`(()=>{
     const b=document.getElementById('encrypt-panel-body');const sw=b.querySelector('.encrypt-dm-default input');
     return !!sw&&!sw.checked&&!b.querySelector('[data-encrypt-cmd=unlock]')&&E2E.dmPolicy.enabled!==true;})()`));
-  await ev("closeEncryptPanel();document.getElementById('e2e-dm-question')?.remove();e2eSetDmPolicy({enabled:true,asked:true})");
+  await ev("closeEncryptPanel();document.getElementById('e2e-dm-question')?.remove();e2eSetDmPolicy({enabled:true,asked:true});"+
+    "localStorage.setItem('cryptirc_e2e_confirm_new_'+_e2eUser(),'true')");   // this suite checks the confirmation dialog
   await waitFor(()=>ev('E2E.dmPolicy.enabled===true'),'test account turns encryption on');
   check('a cold vault shows an unlock button without opening a password prompt',
     await ev("!document.getElementById('vault-overlay').classList.contains('show')"));

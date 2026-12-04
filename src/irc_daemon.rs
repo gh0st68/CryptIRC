@@ -515,11 +515,27 @@ fn status_notice_line(text: &str) -> String {
     format!("NOTICE * :{}", t)
 }
 
+/// Did services actually reject the login? Only a 902/904-907 numeric does (that failure
+/// is `SASL_RETRY: <numeric> <text>`); every other SASL_RETRY (no `sasl` cap, NAK, stall,
+/// close mid-exchange) means the network did not run SASL at all — e.g. InspIRCd hides the
+/// cap while its services are split, or times out an exchange services never answer.
+fn sasl_rejected_by_services(last: &str) -> bool {
+    // 906 (ERR_SASLABORTED) is not a rejection: we never send `AUTHENTICATE *`, so it is the
+    // server aborting the exchange because services are unreachable (Solanum answers
+    // `AUTHENTICATE PLAIN` with 906 while services are split; UnrealIRCd sends 906 when
+    // set::sasl-timeout expires).
+    matches!(last.split(' ').next(), Some("902" | "904" | "905" | "907"))
+}
+
 /// The terminal Disconnected reason after MAX_SASL_RETRIES SASL failures (shown by every
-/// web version as the disconnect reason).
-fn sasl_giveup_reason(params: &DialParams) -> String {
+/// web version as the disconnect reason). `last` is the final failure (SASL_RETRY text).
+fn sasl_giveup_reason(params: &DialParams, last: &str) -> String {
     let net: String = strip_crlf(&params.label).chars().filter(|c| !c.is_control()).take(64).collect();
     let net = if net.trim().is_empty() { params.server.clone() } else { net };
+    if !sasl_rejected_by_services(last) {
+        let last: String = strip_crlf(last).chars().filter(|c| !c.is_control()).take(240).collect();
+        return format!("SASL did not complete {} times on {} ({}): the network's SASL service (services/NickServ) may be down. Press Connect to try again. Not connecting without SASL.", MAX_SASL_RETRIES, net, last);
+    }
     let what = if params.sasl_external {
         "check the client certificate (is its fingerprint registered with the network's services?)"
     } else {
@@ -853,7 +869,11 @@ pub async fn run_connection<F>(
             info!("[{}] auto_reconnect=false, not reconnecting", conn_id);
             let reason = match &result {
                 Ok(_) => "Clean disconnect".to_string(),
-                Err(e) => e.to_string(),
+                // Never show the internal SASL_RETRY: tag; one failure ends it here.
+                Err(e) => match e.to_string().strip_prefix("SASL_RETRY:") {
+                    Some(r) => format!("SASL did not succeed ({}). Not connecting without SASL. Press Connect to try again.", r.trim()),
+                    None => e.to_string(),
+                },
             };
             emit(IpcMessage::ConnStatus {
                 conn_id: conn_id.clone(),
@@ -922,7 +942,7 @@ pub async fn run_connection<F>(
                                 replayed: false, backlog: false, recv_ts: chrono::Utc::now().timestamp(), seq: 0,
                             });
                         } else {
-                            let why = sasl_giveup_reason(&params);
+                            let why = sasl_giveup_reason(&params, msg.trim_start_matches("SASL_RETRY:").trim_start());
                             warn!("[{}] SASL failed {} times — not reconnecting until the user presses Connect", conn_id, MAX_SASL_RETRIES);
                             emit(IpcMessage::ConnStatus {
                                 conn_id: conn_id.clone(),
@@ -931,7 +951,9 @@ pub async fn run_connection<F>(
                             return;
                         }
                     } else if sasl_failures == 1 {
-                        let advice = if params.sasl_external {
+                        let advice = if !sasl_rejected_by_services(msg.trim_start_matches("SASL_RETRY:").trim_start()) {
+                            "the server did not complete SASL — its SASL service may be down."
+                        } else if params.sasl_external {
                             "SASL EXTERNAL rejected by server — client certificate not registered with this network."
                         } else {
                             "SASL authentication rejected — check SASL account/password."
@@ -1258,6 +1280,8 @@ where
         fwd(&status_notice_line("CryptIRC: SASL PLAIN is configured but TLS is off — the SASL password is not sent over an unencrypted connection; connecting WITHOUT SASL."));
     }
     let mut sasl_state = SaslState::Idle;
+    // The text of the server's last ERROR line (why it is closing the link).
+    let mut server_error: Option<String> = None;
     // agy P2 irc_daemon.rs:900-945: general caps and `sasl` are requested in two CAP REQs
     // (so one NAKed cap can't take SASL down with it). CAP END is sent exactly once, when
     // every CAP REQ has been answered (ACK/NAK) AND no SASL exchange is in flight — an
@@ -1443,6 +1467,22 @@ where
                 read_deadline.as_mut().reset(now + READ_TIMEOUT);
                 let line = match res {
                     Ok(CappedLine::Line(l)) => l,
+                    // InspIRCd's own registration timeout (`<connect timeout>`, 20 s in its
+                    // shipped config) closes a connection whose SASL exchange services never
+                    // answer long before REG_TIMEOUT fires, so the stall rule above never
+                    // ran: the close came back as a clean disconnect and the connection
+                    // retried forever as "Server keeps closing the connection", never
+                    // counted as a SASL failure. A close in the middle of our own SASL
+                    // exchange is classified like the stall.
+                    // Only a silent close or a registration/connection timeout counts: a
+                    // server shutdown, flood or ban close is an ordinary disconnect (retried
+                    // with backoff as before), not a reason to give up on SASL.
+                    Ok(CappedLine::Eof) if use_sasl && !registered
+                        && matches!(sasl_state, SaslState::CapReqSent | SaslState::AuthenticateSent)
+                        && server_error.as_deref().is_none_or(|e| e.to_ascii_lowercase().contains("timeout")) => {
+                        let why = server_error.take().map(|e| format!(" ({})", e)).unwrap_or_default();
+                        return Err(anyhow::anyhow!("SASL_RETRY: the server closed the connection during the SASL handshake{}", why));
+                    }
                     Ok(CappedLine::Eof) => return Ok(()),
                     Ok(CappedLine::Oversized) => {
                         warn!("[{}] Dropping oversized IRC line (> {} bytes)", conn_id, MAX_IRC_LINE_LEN);
@@ -1458,6 +1498,10 @@ where
                 }
 
                 let p = parse_irc(&line);
+                // Kept (bounded, printable) for the SASL-close reason above.
+                if p.command == "ERROR" {
+                    server_error = p.params.last().map(|e| e.chars().filter(|c| !c.is_control()).take(200).collect());
+                }
                 if matches!(p.command.as_str(), "CAP" | "001" | "004" | "005") {
                     let mut c = conn.lock().await;
                     let before = c.registration.clone();
@@ -1691,7 +1735,7 @@ where
                         if in_our_exchange {
                             warn!("[{}] SASL {} FAILED: {}", conn_id, p.command, reason);
                             fwd(&line);
-                            return Err(anyhow::anyhow!("SASL_RETRY: {}", reason));
+                            return Err(anyhow::anyhow!("SASL_RETRY: {} {}", p.command, reason));
                         }
                         info!("[{}] SASL {} outside our own SASL exchange — forwarded, connection kept", conn_id, p.command);
                         fwd(&line);
@@ -2431,6 +2475,123 @@ mod tests {
         assert!(forwarded.contains(&":irc CAP me LS :multi-prefix"));
     }
 
+    // ── InspIRCd 3.18 / 4.12 + Anope 2.0 wire transcripts (captured from real servers) ──
+
+    /// The InspIRCd 4 CAP LS as sent with services linked (v3 adds a trailing space).
+    const INSP_LS: &str = ":irc4.example.com CAP * LS :account-notify account-tag away-notify batch cap-notify chghost echo-message extended-join extended-monitor inspircd.org/poison inspircd.org/stats-tags invite-notify labeled-response message-tags multi-prefix no-implicit-names sasl=EXTERNAL,PLAIN server-time setname standard-replies userhost-in-names\r\n";
+    const INSP_ACK: &str = "@time=2026-12-04T21:28:07.032Z :irc4.example.com CAP me ACK :away-notify account-notify extended-join server-time multi-prefix cap-notify message-tags batch echo-message invite-notify setname account-tag userhost-in-names chghost labeled-response standard-replies\r\n\
+        @time=2026-12-04T21:28:07.032Z :irc4.example.com CAP me ACK :sasl\r\n";
+
+    /// Like `scripted_session`, but the server closes the socket after `lines` (as InspIRCd
+    /// does after an ERROR); returns run_loop's own result and every line the daemon sent.
+    async fn closing_session(patch: serde_json::Value, lines: &str) -> (Result<()>, Vec<String>) {
+        use tokio::io::AsyncBufReadExt;
+        let mut json = serde_json::json!({
+            "server":"irc.test", "port":6697, "tls":true, "tls_accept_invalid_certs":false,
+            "nick":"me", "username":"me", "realname":"me", "password":null, "sasl_plain":null,
+            "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
+            "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
+            "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":true
+        });
+        for (k, v) in patch.as_object().unwrap() { json[k] = v.clone(); }
+        let params: DialParams = serde_json::from_value(json).unwrap();
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_tx, mut rx) = mpsc::channel(8);
+        let emit = |_m| {};
+        let (mut stopped, mut registered) = (false, false);
+        let (mut channels, mut keys, mut parted) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut cm = CaseMapping::default();
+        let version = Arc::new(WebVersionCell::default());
+        let run = run_loop("c", &params, &emit, client, &mut rx, &mut stopped, &mut registered,
+            &mut channels, &mut keys, &mut parted, &mut cm, &version);
+        let driver = async {
+            let (read, mut write) = tokio::io::split(server);
+            write.write_all(lines.as_bytes()).await.unwrap();
+            write.shutdown().await.unwrap();
+            let mut read = BufReader::new(read);
+            let (mut sent, mut line) = (Vec::new(), String::new());
+            while read.read_line(&mut line).await.unwrap() > 0 {
+                sent.push(line.trim_end().to_string());
+                line.clear();
+            }
+            sent
+        };
+        let (result, sent) = timeout(Duration::from_secs(5), async { tokio::join!(run, driver) }).await.unwrap();
+        assert!(!registered);
+        (result, sent)
+    }
+
+    #[tokio::test]
+    async fn inspircd_sasl_plain_success_transcript() {
+        // Tags on every line after the server-time ACK, a source-less `AUTHENTICATE :+`,
+        // the conn_waitpong PING before registration, ACCOUNT before 903.
+        let lines = format!("{INSP_LS}PING :BeR6S1CmSW\r\n{INSP_ACK}\
+            @time=2026-12-04T21:28:07.032Z AUTHENTICATE :+\r\n\
+            @time=2026-12-04T21:28:07.033Z :irc4.example.com 900 me me!me@172.18.0.1 alice :You are now logged in as alice\r\n\
+            @time=2026-12-04T21:28:07.033Z;account=alice :me!me@172.18.0.1 ACCOUNT :alice\r\n\
+            @time=2026-12-04T21:28:07.033Z :irc4.example.com 903 me :SASL authentication successful\r\n\
+            @time=2026-12-04T21:28:08.035Z :irc4.example.com 001 me :Welcome to the ExampleNet IRC Network me!me@archlinux\r\n");
+        let (_, sent) = scripted_session(serde_json::json!({"tls": true, "sasl_plain": {"account": "alice", "password": "pw"}}), &lines).await;
+        let sasl: Vec<_> = sent.iter().filter(|l| l.starts_with("CAP ") || l.starts_with("AUTHENTICATE") || l.starts_with("PONG :BeR")).map(String::as_str).collect();
+        assert_eq!(sasl, ["CAP LS 302", "CAP REQ :away-notify account-notify extended-join server-time multi-prefix cap-notify message-tags batch echo-message invite-notify setname account-tag userhost-in-names chghost labeled-response standard-replies",
+            "CAP REQ :sasl", "PONG :BeR6S1CmSW", "AUTHENTICATE PLAIN", "AUTHENTICATE AGFsaWNlAHB3", "CAP END"]);
+    }
+
+    #[tokio::test]
+    async fn inspircd_sasl_rejected_is_a_credential_failure() {
+        // Wrong password / unregistered certificate: InspIRCd 3 and 4 both send a bare 904.
+        let lines = format!("{INSP_LS}{INSP_ACK}@time=2026-12-04T21:28:08.075Z AUTHENTICATE :+\r\n\
+            @time=2026-12-04T21:28:08.076Z :irc4.example.com 904 me :SASL authentication failed\r\n");
+        let (result, sent) = closing_session(serde_json::json!({"sasl_plain": {"account": "alice", "password": "nope"}}), &lines).await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "SASL_RETRY: 904 SASL authentication failed");
+        assert!(sasl_rejected_by_services(err.trim_start_matches("SASL_RETRY: ")));
+        assert!(!sent.iter().any(|l| l == "CAP END"), "{sent:?}");
+    }
+
+    /// InspIRCd forwards AUTHENTICATE to services; when they never answer (services' SASL
+    /// module not loaded, services lagged) InspIRCd's registration timeout (20 s in its
+    /// shipped config, < REG_TIMEOUT) closes the link. That close must count as a SASL
+    /// failure (3 strikes, then the terminal reason), not as a clean flap retried forever.
+    #[tokio::test]
+    async fn inspircd_close_during_sasl_exchange_is_a_sasl_failure() {
+        for err_line in ["@time=2026-12-04T21:38:06.341Z ERROR :Closing link: (me@archlinux) [Connection timeout]\r\n", // InspIRCd 4
+                         "ERROR :Closing link: (me@archlinux) [Registration timeout]\r\n", ""] {                       // InspIRCd 3; bare close
+            let lines = format!("{INSP_LS}PING :x\r\n{INSP_ACK}{err_line}");
+            let (result, sent) = closing_session(serde_json::json!({"sasl_plain": {"account": "alice", "password": "pw"}}), &lines).await;
+            assert!(sent.iter().any(|l| l == "AUTHENTICATE PLAIN"));
+            let err = result.unwrap_err().to_string();
+            assert!(err.starts_with("SASL_RETRY: the server closed the connection during the SASL handshake"), "{err}");
+            if !err_line.is_empty() { assert!(err.ends_with("timeout])"), "{err}"); }
+            assert!(!sasl_rejected_by_services(err.trim_start_matches("SASL_RETRY: ")));
+        }
+        // A server shutdown or a kill during the exchange is an ordinary disconnect.
+        for err_line in ["ERROR :Closing link: (alice@host) [Server shutting down]\r\n", "ERROR :Closing link: (alice@host) [Excess Flood]\r\n"] {
+            let lines = format!("{INSP_LS}PING :x\r\n{INSP_ACK}{err_line}");
+            let (result, _) = closing_session(serde_json::json!({"sasl_plain": {"account": "alice", "password": "pw"}}), &lines).await;
+            assert!(result.is_ok(), "{err_line}: {result:?}");
+        }
+        // EXTERNAL, closed while the CAP REQ :sasl is still unanswered.
+        let (result, _) = closing_session(serde_json::json!({"sasl_external": true}), &format!("{INSP_LS}ERROR :Closing link: (me@h) [Registration timeout]\r\n")).await;
+        assert!(result.unwrap_err().to_string().starts_with("SASL_RETRY: the server closed"));
+        // Without SASL configured, or before CAP REQ :sasl went out (a Z-line at connect),
+        // a close stays an ordinary disconnect.
+        let (result, _) = closing_session(serde_json::json!({}), &format!("{INSP_LS}ERROR :Closing link: (me@h) [Registration timeout]\r\n")).await;
+        assert!(result.is_ok());
+        let (result, _) = closing_session(serde_json::json!({"sasl_plain": {"account": "a", "password": "p"}}), "ERROR :Closing link: (me@h) [Z-lined: x]\r\n").await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn inspircd_services_split_hides_sasl() {
+        // InspIRCd 3/4 drop `sasl` from CAP LS while the `<sasl target>` server is not linked.
+        let ls = ":irc4.example.com CAP * LS :account-notify account-tag away-notify batch cap-notify chghost echo-message extended-join extended-monitor inspircd.org/poison inspircd.org/stats-tags invite-notify labeled-response message-tags multi-prefix no-implicit-names server-time setname standard-replies userhost-in-names\r\n";
+        let (result, _) = closing_session(serde_json::json!({"sasl_plain": {"account": "alice", "password": "pw"}}), ls).await;
+        let err = result.unwrap_err().to_string();
+        assert_eq!(err, "SASL_RETRY: the server does not offer SASL");
+        assert!(!sasl_rejected_by_services(err.trim_start_matches("SASL_RETRY: ")));
+    }
+
     #[test]
     fn rejoin_lines_batch_with_positional_keys() {
         let e = |c: &str, k: Option<&str>| (c.to_string(), k.map(str::to_string));
@@ -2726,6 +2887,14 @@ mod tests {
     /// Integrator FAIL-CLOSED decision: the terminal reason names the network and what to
     /// check, and never offers an unauthenticated fallback.
     #[test]
+    fn a_server_abort_906_is_an_outage_not_a_wrong_password() {
+        // Solanum/Atheme with services down and Unreal's sasl-timeout answer 906 (aborted);
+        // CryptIRC never sends AUTHENTICATE *, so it always means the server gave up.
+        assert!(!sasl_rejected_by_services("906 SASL authentication aborted"));
+        for code in ["902", "904", "905", "907"] { assert!(sasl_rejected_by_services(&format!("{code} x"))); }
+    }
+
+    #[test]
     fn sasl_giveup_reason_is_actionable() {
         let p: DialParams = serde_json::from_value(serde_json::json!({
             "server":"irc.example.org","port":6697,"tls":true,"tls_accept_invalid_certs":false,
@@ -2734,13 +2903,23 @@ mod tests {
             "oper_login":null,"oper_pass":null,"nickserv_pass":null,"auto_identify":false,"auto_join":[],
             "channel_keys":{},"perform_commands":[],"disabled_caps":[],"label":"Libera\r\nX","auto_reconnect":true
         })).unwrap();
-        let r = sasl_giveup_reason(&p);
+        let r = sasl_giveup_reason(&p, "904 SASL authentication failed");
         assert!(r.starts_with("SASL authentication failed 3 times on LiberaX: check the SASL account name and password"), "{r}");
         assert!(r.contains("press Connect") && r.contains("Not connecting without SASL"));
         let mut e = p.clone();
         e.sasl_external = true;
         e.label = String::new();
-        assert!(sasl_giveup_reason(&e).contains("on irc.example.org: check the client certificate"));
+        assert!(sasl_giveup_reason(&e, "904 SASL authentication failed").contains("on irc.example.org: check the client certificate"));
+        // The network never ran SASL (InspIRCd with its services split / not answering):
+        // do not send the user off to check a password that was never checked.
+        for last in ["the server does not offer SASL", "the server rejected the SASL capability",
+                     "registration stalled during SASL handshake",
+                     "the server closed the connection during the SASL handshake (Closing link: (me@h) [Registration timeout])"] {
+            let r = sasl_giveup_reason(&p, last);
+            assert!(r.starts_with(&format!("SASL did not complete 3 times on LiberaX ({last}): the network's SASL service")), "{r}");
+            assert!(!r.contains("password") && r.contains("Not connecting without SASL"), "{r}");
+        }
+        assert!(!sasl_giveup_reason(&p, "904\r\n:evil").contains('\n'));
     }
 
     #[test]
