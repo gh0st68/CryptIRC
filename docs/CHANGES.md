@@ -1,5 +1,13 @@
 # CryptIRC changelog
 
+## v0.5.41 (December 2026)
+
+- The message menu now works like Discord's. On phones, holding a message slides up a sheet from the bottom (drag its handle down, tap the dimmed chat or press Back to close it); with a mouse, right-click or ⋯ opens the same menu as a small panel beside the message, which moves with the message as the chat scrolls. Nothing in the chat moves when it opens.
+- At the top, a row of quick reactions: the five you use most (👍 ❤️ 😂 👎 🖕 until you have favourites, and only ones the chat can carry), then a smiley button that opens the full emoji list. Tapping a quick reaction you already gave takes it back. Below: “Double-tap a message to 👍 Edit”.
+- Then the actions: Reply, Mention (puts “nick: ” in the message box) and Private Message (in channels, for other people's messages), and Copy Text and Copy Nick.
+- Who reacted moved to a Reactions item (shown when a message has reactions, with a summary like “👍 3 ❤️ 1”). It opens a sheet with a tab per emoji and the people who gave it, “You” first; it updates live.
+- The emoji button is there in every chat. Where the IRC server only accepts its fixed reactions, React once lists just those (Set double-tap still lists every emoji).
+
 ## v0.5.40 (December 2026)
 
 - The emoji list always opens on React once, including from “Double-tap · Edit”; flip the switch to Set double-tap to change what double-tap gives.

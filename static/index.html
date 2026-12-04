@@ -1788,15 +1788,13 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 }
 .toggle input:checked ~ .toggle-track .toggle-thumb { transform:translateX(22px); }
 
-.message-reactions, .message-actions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px; }
+.message-reactions { display:inline-flex; align-items:center; flex-wrap:wrap; gap:4px; }
 .message-reactions { margin-inline-start:7px; white-space:normal; vertical-align:middle; }
-.message-actions { display:flex; margin-block:4px; gap:6px; }
-.message-reactors { flex-basis:100%; display:flex; flex-direction:column; gap:2px; font-size:12px; color:var(--text2,var(--text)); overflow-wrap:anywhere; white-space:normal; }
-.message-reactions .reaction-count, .message-actions button { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:12px; min-height:26px; padding:2px 7px; font-size:12px; }
-.message-actions button, .message-reactions button { cursor:pointer; }
+.message-reactions .reaction-count { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:12px; min-height:26px; padding:2px 7px; font-size:12px; }
+.message-reactions button { cursor:pointer; }
 .e2e-setup-button { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:8px; min-height:34px; padding:4px 10px; margin-block:3px; font:inherit; cursor:pointer; }
 @media (pointer:coarse) { .e2e-setup-button { min-height:44px; } }
-.message-actions button[aria-pressed="true"], .message-reactions button[aria-pressed="true"] { border-color:var(--accent); }
+.message-reactions button[aria-pressed="true"] { border-color:var(--accent); }
 .msg-row[tabindex]:focus-visible { outline:1px solid var(--accent); outline-offset:-1px; }
 /* Message menu: hover ⋯ button with a mouse; hold (phones) needs no text selection or iOS callout. */
 .message-more { display:none; position:absolute; top:0; inset-inline-end:6px; z-index:2; background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:8px; min-width:28px; height:22px; padding:0 6px; font-size:14px; line-height:1; cursor:pointer; }
@@ -1812,19 +1810,67 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
   #chat-area .msg-row[tabindex], #split-chat-area .msg-row[tabindex] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
   #chat-area .msg-row[tabindex] :is(a,img,video), #split-chat-area .msg-row[tabindex] :is(a,img,video) { -webkit-touch-callout:default; }
 }
-/* "Double-tap 👍 · Edit" line and ➕ More emoji in the message menu */
-.message-actions .double-tap-setting { flex-basis:100%; background:none; border:none; color:var(--text2,var(--text)); text-align:start; padding:2px 2px; min-height:0; font-size:12px; }
-.message-actions .double-tap-setting:hover { text-decoration:underline; }
-@media (pointer:coarse) { .message-actions .double-tap-setting { min-height:32px; } }
+/* Message menu (reactions.js toggleChatMessageActions), like Discord: a sheet from the bottom on
+   phones, a small panel beside the message with a mouse. */
+.msg-row.actions-open { background:color-mix(in srgb, var(--accent) 10%, transparent); }
+.message-actions { position:fixed; z-index:390; color:var(--text); font-size:15px; }
+.message-actions[data-layout="sheet"] { inset:0; }
+.message-actions .ma-backdrop { position:absolute; inset:0; background:rgba(0,0,0,.5); animation:ma-fade .18s ease-out; }
+.message-actions .ma-panel { background:var(--bg2); border:1px solid var(--border2); box-shadow:0 10px 36px rgba(0,0,0,.5); overflow-y:auto; overscroll-behavior:contain; }
+.message-actions[data-layout="sheet"] .ma-panel { position:absolute; left:0; right:0; bottom:0; max-height:85dvh; border-radius:18px 18px 0 0; border-bottom:none;
+  padding:0 14px calc(14px + var(--sab,0px)); animation:ma-rise .22s cubic-bezier(.2,.8,.2,1); transition:transform .18s ease-out; }
+@media (min-width:601px) { .message-actions[data-layout="sheet"] .ma-panel { left:50%; right:auto; width:520px; margin-left:-260px; } }
+.message-actions[data-layout="popover"] .ma-panel { width:272px; max-height:min(76vh,520px); border-radius:12px; padding:8px; animation:ma-fade .12s ease-out; }
+.message-actions .ma-grip { padding:8px 0 12px; touch-action:none; cursor:grab; }
+.message-actions .ma-handle { width:42px; height:5px; border-radius:3px; background:var(--border2); margin:0 auto; }
+.message-actions .ma-quick { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:10px; }
+.message-actions .ma-quick[hidden] { display:none; }
+.message-actions .ma-quick button { aspect-ratio:1; max-height:60px; display:flex; align-items:center; justify-content:center; background:var(--bg3); color:color-mix(in srgb, var(--text) 80%, transparent);
+  border:1px solid transparent; border-radius:12px; font-size:27px; line-height:1; padding:0; cursor:pointer; }
+.message-actions .ma-quick button[aria-pressed="true"] { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 22%, var(--bg3)); }
+.message-actions .ma-quick button:hover, .message-actions .ma-quick button:focus-visible { background:color-mix(in srgb, var(--text) 10%, var(--bg3)); outline:none; }
+.message-actions .ma-quick svg { width:28px; height:28px; }
+.message-actions svg { fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+.message-actions .double-tap-setting { display:block; width:100%; background:none; border:none; color:color-mix(in srgb, var(--text) 68%, transparent); font:inherit; font-size:14px; text-align:center; padding:12px 4px 4px; cursor:pointer; }
+.message-actions .dt-edit { color:var(--accent); margin-inline-start:8px; font-weight:600; }
+.message-actions .double-tap-setting:hover .dt-edit, .message-actions .double-tap-setting:focus-visible .dt-edit { text-decoration:underline; }
+.message-actions .ma-group { background:var(--bg3); border-radius:14px; margin-top:12px; overflow:hidden; }
+.message-actions .ma-item { display:flex; align-items:center; gap:16px; width:100%; min-height:54px; padding:0 16px; background:none; border:none; color:var(--text);
+  font:inherit; font-size:17px; text-align:start; cursor:pointer; }
+.message-actions .ma-item + .ma-item { box-shadow:inset 0 1px 0 var(--border2); }
+.message-actions .ma-item:hover, .message-actions .ma-item:focus-visible { background:color-mix(in srgb, var(--text) 8%, var(--bg3)); outline:none; }
+.message-actions .ma-item svg { width:24px; height:24px; flex:none; color:color-mix(in srgb, var(--text) 80%, transparent); }
+.message-actions .ma-summary { margin-inline-start:auto; color:var(--text2,var(--text)); font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.message-actions[data-layout="popover"] .ma-quick { gap:6px; }
+.message-actions[data-layout="popover"] .ma-quick button { font-size:21px; border-radius:9px; }
+.message-actions[data-layout="popover"] .ma-quick svg { width:22px; height:22px; }
+.message-actions[data-layout="popover"] .double-tap-setting { font-size:12px; padding:8px 2px 2px; }
+.message-actions[data-layout="popover"] .ma-group { margin-top:8px; border-radius:10px; }
+.message-actions[data-layout="popover"] .ma-item { min-height:38px; font-size:14px; gap:12px; padding:0 12px; }
+.message-actions[data-layout="popover"] .ma-item svg { width:18px; height:18px; }
+@keyframes ma-rise { from { transform:translateY(100%); } }
+@keyframes ma-fade { from { opacity:0; } }
+@media (prefers-reduced-motion:reduce) { .message-actions .ma-panel, .message-actions .ma-backdrop { animation:none; } }
+/* Who reacted (Reactions in the menu): emoji tabs with counts, the people below. */
+#reactions-view .rp-sheet.rp-sheet { height:auto; max-height:min(70dvh,520px); }
+#reactions-view .rv-head { display:flex; align-items:center; justify-content:space-between; padding:6px 10px 4px 0; }
+#reactions-view .rv-head .rp-title { padding-top:6px; font-size:15px; }
+#reactions-view .rp-close { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:10px; min-width:38px; min-height:38px; font-size:18px; cursor:pointer; }
+#reactions-view .rv-tabs { display:flex; gap:6px; padding:6px 12px 10px; overflow-x:auto; scrollbar-width:none; border-bottom:1px solid var(--border2); }
+#reactions-view .rv-tabs button { flex:0 0 auto; min-height:36px; padding:0 12px; border-radius:18px; border:1px solid var(--border2); background:var(--bg3); color:var(--text); font:inherit; font-size:15px; cursor:pointer; }
+#reactions-view .rv-tabs button[aria-selected="true"] { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 22%, var(--bg3)); }
+#reactions-view .rv-people { overflow-y:auto; padding:6px 12px 12px; }
+#reactions-view .rv-person { display:flex; align-items:center; gap:12px; min-height:48px; font-size:16px; overflow-wrap:anywhere; }
+#reactions-view .rv-avatar { width:34px; height:34px; flex:none; border-radius:50%; display:flex; align-items:center; justify-content:center; background:var(--bg3); color:var(--accent); font-weight:700; }
 /* Emoji picker: bottom sheet on phones, centered panel with a mouse */
-#reaction-picker { position:fixed; inset:0; z-index:400; }
-#reaction-picker .rp-backdrop { position:absolute; inset:0; background:rgba(0,0,0,.45); }
-#reaction-picker .rp-sheet { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:min(380px,calc(100vw - 16px)); height:min(460px,calc(100dvh - 32px));
+:is(#reaction-picker,#reactions-view) { position:fixed; inset:0; z-index:400; }
+:is(#reaction-picker,#reactions-view) .rp-backdrop { position:absolute; inset:0; background:rgba(0,0,0,.45); }
+:is(#reaction-picker,#reactions-view) .rp-sheet { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:min(380px,calc(100vw - 16px)); height:min(460px,calc(100dvh - 32px));
   display:flex; flex-direction:column; background:var(--bg2); color:var(--text); border:1px solid var(--border2); border-radius:14px; box-shadow:0 12px 40px rgba(0,0,0,.5); overflow:hidden; }
 @media (pointer:coarse), (max-width:600px) {
-  #reaction-picker .rp-sheet { left:0; right:0; top:auto; bottom:0; transform:none; width:auto; height:min(72dvh,560px); border-radius:16px 16px 0 0; padding-bottom:var(--sab,0px); }
+  :is(#reaction-picker,#reactions-view) .rp-sheet { left:0; right:0; top:auto; bottom:0; transform:none; width:auto; height:min(72dvh,560px); border-radius:16px 16px 0 0; padding-bottom:var(--sab,0px); }
 }
-#reaction-picker .rp-title { font-size:13px; font-weight:600; color:var(--text2,var(--text)); padding:10px 12px 0; }
+:is(#reaction-picker,#reactions-view) .rp-title { font-size:13px; font-weight:600; color:var(--text2,var(--text)); padding:10px 12px 0; }
 #reaction-picker .rp-mode { display:flex; gap:3px; margin:8px 10px 0; padding:3px; background:var(--bg1); border:1px solid var(--border2); border-radius:10px; }
 #reaction-picker .rp-mode button { flex:1; min-height:34px; background:none; border:none; border-radius:8px; color:var(--text2,var(--text)); font:inherit; font-size:13px; cursor:pointer; }
 #reaction-picker .rp-mode button[aria-checked="true"] { background:var(--bg3); color:var(--text); font-weight:600; box-shadow:inset 0 0 0 1px var(--accent); }
@@ -1844,7 +1890,7 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
 #reaction-picker .rp-empty, #reaction-picker .rp-loading { padding:24px 8px; text-align:center; color:var(--text2,var(--text)); font-size:13px; }
 .reaction-pop { position:absolute; z-index:3; font-size:26px; line-height:1; pointer-events:none; animation:reaction-pop .7s ease-out forwards; }
 @keyframes reaction-pop { 0% { transform:scale(.4); opacity:0; } 30% { transform:scale(1.25); opacity:1; } 100% { transform:translateY(-18px) scale(1); opacity:0; } }
-@media (pointer:coarse) { .message-actions button { min-height:44px; min-width:44px; } .message-reactions button { min-height:32px; min-width:32px; } }
+@media (pointer:coarse) { .message-reactions button { min-height:32px; min-width:32px; } }
 /* Print conversation (app.js printConversation): only the transcript is printed. */
 #print-transcript { display:none; }
 @media print {

@@ -432,7 +432,7 @@ const clickRow=async(text,touch)=>{const p=await ev(`(()=>{const r=[...document.
  if(touch){await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]});await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
  else{await send('Input.dispatchMouseEvent',{type:'mousePressed',...p,button:'left',clickCount:1});await send('Input.dispatchMouseEvent',{type:'mouseReleased',...p,button:'left',clickCount:1});}
  await sleep(250);};
-const menuOn=()=>ev(`(()=>{const m=document.querySelector('.message-actions');const r=m&&m.closest('.msg-row');return r?(r.textContent.match(/tap row (\\d)/)||[])[1]||'other':null;})()`);
+const menuOn=()=>ev(`(()=>{const r=openMessageActions?.menu?.isConnected&&document.querySelector('.message-actions')&&openMessageActions.row;return r?(r.textContent.match(/tap row (\\d)/)||[])[1]||'other':null;})()`);
 const menuChoices=()=>ev(`[...document.querySelectorAll('.message-actions .reaction-choice')].map(b=>b.dataset.emoji)`);
 // Opening the menu like Discord: right-click / the hover ⋯ button (mouse), hold (touch).
 const mouseAt=async(p,button,clickCount=1)=>{await send('Input.dispatchMouseEvent',{type:'mouseMoved',...p});
@@ -444,11 +444,19 @@ await clickRow('tap row 1',false);
 ok('a plain click on a message opens nothing',await menuOn()===null);
 await rightClickRow('tap row 1');
 ok('right-clicking a message opens its menu with Like and Heart',await menuOn()==='1'&&(await menuChoices()).includes('👍')&&(await menuChoices()).includes('❤️'));
+const pop=await ev(`(()=>{const m=document.querySelector('.message-actions'),p=m.querySelector('.ma-panel').getBoundingClientRect();
+ return {layout:m.dataset.layout,inView:p.left>=0&&p.top>=0&&p.right<=innerWidth&&p.bottom<=innerHeight,backdrop:!!m.querySelector('.ma-backdrop'),
+  quick:m.querySelectorAll('.ma-quick .reaction-choice').length,more:!!m.querySelector('.ma-quick .reaction-more'),
+  items:[...m.querySelectorAll('.ma-item .ma-label')].map(s=>s.textContent).join(','),highlight:openMessageActions.row.classList.contains('actions-open')};})()`);
+if(pop.layout!=='popover'||!pop.inView) console.log('POPOVER', JSON.stringify(pop));
+ok('with a mouse the menu is a panel beside the message: 5 quick reactions, the emoji button, then the actions',
+ pop.layout==='popover'&&pop.inView&&!pop.backdrop&&pop.quick===5&&pop.more&&pop.items==='Reply,Mention,Private Message,Copy Text,Copy Nick'&&pop.highlight);
 await rightClickRow('tap row 3');
 ok('right-clicking a message below an open menu opens that message\'s menu',await menuOn()==='3');
-await rightClickRow('tap row 2');
+{const p=await rowPoint('tap row 2');await mouseAt({x:p.x-25,y:p.y},'right');await sleep(250);}
 ok('right-clicking a message above an open menu opens that message\'s menu',await menuOn()==='2');
-await clickRow('tap row 2',false);
+// (the panel opens at the pointer, so click the message just left of it)
+{const p=await rowPoint('tap row 2');await mouseAt({x:p.x-25,y:p.y},'left');await sleep(250);}
 ok('a click on the message closes its open menu',await menuOn()===null);
 // Headless Chromium has no mouse (hover:none) and CDP cannot emulate one: apply the page's own
 // (hover:hover) and (pointer:fine) rule unconditionally, as a real desktop browser would.
@@ -473,15 +481,14 @@ await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:1,y:1});
 await ev(`document.getElementById('test-hover')?.remove();1`);
 const moreTouch=await ev(`(()=>{const b=document.querySelector('#chat-area .msg-row > .message-more');return getComputedStyle(b).display;})()`);
 ok('the ⋯ button is hidden on devices without a mouse',moreTouch==='none');
-// Opening a menu while reading the newest messages keeps the chat at the bottom (the menu
-// must not push the newest messages under the input bar or the install banner).
+// The menu floats over the chat: opening it never moves a message (at the bottom or anywhere).
 await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.dataset.testStyle=c.getAttribute('style')||'';c.style.flex='none';c.style.height='150px';c.scrollTop=c.scrollHeight;})();1`);
 await sleep(200);
 const pinnedMenu=await ev(`(()=>{const c=document.getElementById('chat-area');const r=[...c.querySelectorAll('.msg-row')].find(r=>r.textContent.includes('tap row 3'));
- toggleChatMessageActions(r,false);const gap=c.scrollHeight-c.scrollTop-c.clientHeight;const m=document.querySelector('.message-actions')?.getBoundingClientRect();
- const cr=c.getBoundingClientRect();return {gap,visible:!!m&&m.bottom<=cr.bottom+1&&m.top>=cr.top-1};})()`);
-console.log('pinned menu', JSON.stringify(pinnedMenu));
-ok('opening a menu at the bottom keeps the newest messages and the menu in view',pinnedMenu.gap<2&&pinnedMenu.visible);
+ const top=c.scrollTop,h=c.scrollHeight,rt=r.getBoundingClientRect().top;
+ toggleChatMessageActions(r,false);const p=document.querySelector('.message-actions .ma-panel')?.getBoundingClientRect();
+ return {moved:c.scrollTop!==top||c.scrollHeight!==h||r.getBoundingClientRect().top!==rt,visible:!!p&&p.top>=0&&p.bottom<=innerHeight};})()`);
+ok('opening the menu does not move the chat, and the menu is in view',!pinnedMenu.moved&&pinnedMenu.visible);
 await ev(`closeChatMessageActions();(()=>{const c=document.getElementById('chat-area');c.setAttribute('style',c.dataset.testStyle);delete c.dataset.testStyle;})();1`);
 // Long encrypted messages: the splitter's pieces fit, carry the continuation marker, and
 // join back to the exact original; the chat shows consecutive pieces as one row.
@@ -572,9 +579,9 @@ const copyPrint=await ev(`(async()=>{
  const copied=[]; const orig=navigator.clipboard?.writeText;
  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async v=>{copied.push(v);}}});
  const open=async s=>{closeChatMessageActions();toggleChatMessageActions(rowOf(s),false);await new Promise(r=>setTimeout(r,50));
-   return [...document.querySelectorAll('.message-actions button')].map(b=>b.textContent.trim());};
+   return [...document.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent.trim());};
  const labels=await open('and red text');
- const copyLast=labels.at(-1)==='Double-tap 👍 · Edit'&&labels.at(-2)==='📋 Copy'&&labels.indexOf('📋 Copy')>labels.indexOf('👍 Like');
+ const copyLast=labels.join('|')==='Like|Heart|Haha|Celebrate|Fire|More emoji|Double-tap gives 👍. Change it|Reply|Mention|Private Message|Copy message|Copy Nick';
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
  await open('long https://example.com/');
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
@@ -602,31 +609,42 @@ const copyPrint=await ev(`(async()=>{
  closeChatMessageActions(); renderChat();
  return {labels,copyLast,copyOk,copied,chanItem,pmItem,printOk,loads,cleaned,tx:tx.slice(0,400)};
 })()`);
-if(!copyPrint.copyOk||!copyPrint.printOk) console.log('COPY-PRINT', JSON.stringify(copyPrint));
-ok('the message menu has Copy after the reactions, then the double-tap setting',copyPrint.copyLast);
+if(!copyPrint.copyOk||!copyPrint.printOk||!copyPrint.copyLast) console.log('COPY-PRINT', JSON.stringify(copyPrint));
+ok('the menu, like Discord: quick reactions, the emoji button, the double-tap line, then Reply, Mention, Private Message, Copy Text, Copy Nick',copyPrint.copyLast);
 ok('Copy puts the plain message text on the clipboard (formatting removed, long encrypted pieces joined)',copyPrint.copyOk);
 ok('the ⋮ menu offers Print conversation in channels and private chats',copyPrint.chanItem&&copyPrint.pmItem);
 ok('Print loads older history first and prints a text-only transcript (joined pieces, actions, no markup)',copyPrint.printOk);
 ok('the print-only transcript is removed after printing',copyPrint.cleaned);
-// Who reacted: the open message menu lists names per emoji (phones have no hover tooltip).
-const reactors=await ev(`(()=>{
- const menu=document.createElement('span');
+// Who reacted: a Reactions item in the menu opens a sheet with a tab per emoji and the people.
+const reactors=await ev(`(async()=>{
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ const key=reactionKey('preview','#lounge','TapRef0000002',false);
  const counts=new Map([['👍',new Map([['','me'],['bob','Bob'],['m','<img src=x onerror="window.pwned2=1">']])],['❤️',new Map([['alice','alice']])]]);
- syncMessageReactors(menu,{counts});
- const lines=[...menu.querySelectorAll('.message-reactor')].map(l=>l.textContent);
- const first=menu.firstElementChild?.className;
- counts.get('👍').delete('bob'); counts.delete('❤️');
- syncMessageReactors(menu,{counts});
- const after=[...menu.querySelectorAll('.message-reactor')].map(l=>l.textContent);
- syncMessageReactors(menu,{counts:new Map()});
- return {lines,first,after,gone:!menu.querySelector('.message-reactors'),imgs:document.querySelectorAll('.message-reactor img').length,pwned:!!window.pwned2};
+ const entries=new Map();for(const [e,names] of counts) for(const [a,n] of names) updateReactionActors(entries,e,a,n,false);
+ chatReactions.set(key,{connId:'preview',encrypted:false,entries,ownOrder:{}});refreshReactionRows('preview');
+ const row=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 2'));
+ closeChatMessageActions();toggleChatMessageActions(row,false);await sleep(50);
+ const item=document.querySelector('.message-actions .message-reactions-view');
+ const summary=item?.querySelector('.ma-summary')?.textContent;
+ item?.click();await sleep(50);
+ const v=document.getElementById('reactions-view');
+ const tabs=()=>[...v.querySelectorAll('.rv-tabs [role=tab]')].map(b=>b.textContent+(b.getAttribute('aria-selected')==='true'?'*':''));
+ const people=()=>[...v.querySelectorAll('.rv-person')].map(p=>p.lastChild.textContent);
+ const first={tabs:tabs(),people:people(),menu:!!document.querySelector('.message-actions')};
+ v.querySelector('.rv-tabs [data-emoji="❤️"]').click();
+ const second={tabs:tabs(),people:people()};
+ entries.get('❤️')?.delete?.('alice'); updateReactionActors(entries,'❤️','alice','alice',true); refreshReactionRows('preview');
+ const live={tabs:tabs(),people:people()};
+ chatReactions.delete(key);refreshReactionRows('preview');
+ const closed=!document.getElementById('reactions-view');
+ return {summary,first,second,live,closed,imgs:document.querySelectorAll('.rv-person img').length,pwned:!!window.pwned2};
 })()`);
-if(reactors.lines[0]!=='👍 You, Bob, <img src=x onerror="window.pwned2=1">') console.log('REACTORS', JSON.stringify(reactors));
-ok('the message menu lists who reacted, one line per emoji, with "You" for your own',
- reactors.first==='message-reactors'&&reactors.lines.length===2&&reactors.lines[0]==='👍 You, Bob, <img src=x onerror="window.pwned2=1">'&&reactors.lines[1]==='❤️ alice');
-ok('the who-reacted list updates when reactions change and goes away when there are none',
- reactors.after.length===1&&reactors.after[0].startsWith('👍 You, <img')&&reactors.gone);
-ok('nicks in the who-reacted list are text, never markup',reactors.imgs===0&&!reactors.pwned);
+if(reactors.first.people.join('|')!=='You|<img src=x onerror="window.pwned2=1">|Bob') console.log('REACTORS', JSON.stringify(reactors));
+ok('the menu has a Reactions item with a summary; it opens a sheet with a tab per emoji and who reacted ("You" first)',
+ reactors.summary==='👍 3  ❤️ 1'&&!reactors.first.menu&&reactors.first.tabs.join(',')==='👍 3*,❤️ 1'&&reactors.first.people.join('|')==='You|<img src=x onerror="window.pwned2=1">|Bob');
+ok('choosing another emoji tab shows its people',reactors.second.tabs.join(',')==='👍 3,❤️ 1*'&&reactors.second.people.join('|')==='alice');
+ok('the reactions sheet updates live and closes when no reactions are left',reactors.live.tabs.join(',')==='👍 3*'&&reactors.closed);
+ok('nicks in the reactions sheet are text, never markup',reactors.imgs===0&&!reactors.pwned);
 // 🖕 only where the IRC server's reactions module accepts it (capability), like 👎.
 const middle=await ev(`(()=>{
  const id='mf-test', net={config:{id},reactions:true,reaction_dislike:true,reaction_middle:false};
@@ -704,14 +722,14 @@ await ev(`(()=>{closeChatMessageActions();window._buzz=[];window._docClicks=0;
  window._docClick=()=>window._docClicks++;document.addEventListener('click',window._docClick,true);
  Object.defineProperty(navigator,'vibrate',{configurable:true,value:ms=>{window._buzz.push(ms);return true;}});return 1;})()`);
 await touchTap(p4,650);await sleep(250);
-const buzzA=await ev(`({buzz:window._buzz.join(','),open:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1]})`);
+const buzzA=await ev(`({buzz:window._buzz.join(','),open:((openMessageActions?.menu?.isConnected?openMessageActions.row:null)?.textContent.match(/tap row (\\d)/)||[])[1]})`);
 await ev(`(()=>{closeChatMessageActions();Object.defineProperty(navigator,'vibrate',{configurable:true,value:undefined});
  window._labels=[];window._realLabelClick=HTMLLabelElement.prototype.click;
  HTMLLabelElement.prototype.click=function(){const i=this.querySelector('input');window._labels.push([this.id,i?.type,i?.hasAttribute('switch'),this.isConnected].join(':'));
   const r=window._realLabelClick.call(this);window._labels.push('toggled:'+i.checked);return r;};window._docClicks=0;return 1;})()`);
 await touchTap(p4,650);await sleep(250);
 const buzzI=await ev(`({labels:window._labels.join(','),docClicks:window._docClicks,left:!!document.getElementById('cryptirc-hold-haptic'),
- open:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1],likes:window._likes.length})`);
+ open:((openMessageActions?.menu?.isConnected?openMessageActions.row:null)?.textContent.match(/tap row (\\d)/)||[])[1],likes:window._likes.length})`);
 await touchTap(p2);await sleep(500);
 const buzzTap=await ev(`({buzz:window._buzz.length,labels:window._labels.length})`);
 await ev(`(()=>{closeChatMessageActions();HTMLLabelElement.prototype.click=window._realLabelClick;delete navigator.vibrate;
@@ -727,16 +745,19 @@ await touchTap(p4);await sleep(450);
 ok('a tap on the message closes its open menu',await menuOn()===null);
 await touchTap(p2,650,40);await sleep(250);
 ok('a finger that moves (scrolling) never opens the menu',await menuOn()===null);
-// Holding another message while one menu is open (above or below) moves to that message.
+// With the menu open as a sheet, a tap on the dimmed chat closes it (reacting to nothing),
+// then holding another message opens that one.
 await ev(`closeChatMessageActions();1`);
 await touchTap(await rowPoint('tap row 1'),650);await sleep(300);
-const firstOpen=await menuOn();
+const firstOpen=await menuOn(), likesBefore=await likes();
+const sheetLayout=await ev(`document.querySelector('.message-actions')?.dataset.layout`);
+await touchTap({x:20,y:20});await sleep(400);
+const closedByDim=await menuOn();
 await touchTap(await rowPoint('tap row 3'),650);await sleep(400);
-const below=await menuOn();
-await touchTap(await rowPoint('tap row 2'),650);await sleep(400);
-const above=await menuOn();
-if(firstOpen!=='1'||below!=='3'||above!=='2') console.log('HOLD-SWITCH', JSON.stringify({firstOpen,below,above}));
-ok('holding a message below / above an open menu opens that message\'s menu',firstOpen==='1'&&below==='3'&&above==='2');
+const next=await menuOn();
+if(firstOpen!=='1'||closedByDim!==null||next!=='3') console.log('HOLD-SWITCH', JSON.stringify({firstOpen,sheetLayout,closedByDim,next}));
+ok('a hold opens a sheet; a tap on the dimmed chat closes it; holding another message then opens that one',
+ firstOpen==='1'&&sheetLayout==='sheet'&&closedByDim===null&&next==='3'&&await likes()===likesBefore);
 await ev(`closeChatMessageActions();1`);
 // The same hold at phone width (mobile viewport), as phones lay the chat out.
 await ev(`closeChatMessageActions();window._pd=[];document.addEventListener('pointerdown',e=>window._pd.push(e.pointerType+':'+e.target.className),{capture:true});1`);
@@ -744,7 +765,7 @@ await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScal
 const mp=await ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 3'));r.scrollIntoView({block:'nearest'});
  const b=r.querySelector('.msg-body').getBoundingClientRect();return {x:b.left+10,y:b.top+b.height/2};})()`);
 await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[mp]});await sleep(650);await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});await sleep(300);
-const mobileHold=await ev(`({menu:(document.querySelector('.message-actions')?.closest('.msg-row')?.textContent.match(/tap row (\\d)/)||[])[1]||null,
+const mobileHold=await ev(`({menu:((openMessageActions?.menu?.isConnected?openMessageActions.row:null)?.textContent.match(/tap row (\\d)/)||[])[1]||null,
  big:[...document.querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length,pd:window._pd.slice(-3),
  at:(()=>{const e=document.elementFromPoint(${mp.x},${mp.y});return e&&(e.className+'|'+e.tagName);})()})`);
 if(mobileHold.menu!=='3') console.log('MOBILE-HOLD', JSON.stringify(mobileHold), JSON.stringify(mp));
@@ -782,7 +803,7 @@ await ev(`document.activeElement?.blur();1`);
 // Reply from the menu (opened by keyboard-style activation) arms the reply.
 const replyArm=await ev(`(()=>{closeChatMessageActions();cancelReply();getSelection().removeAllRanges();document.getElementById('msg-input').focus();
  const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 2'));
- r.querySelector('.msg-body').click();const b=r.querySelectorAll('.message-actions button');const first=b[0]?.textContent;b[0]?.click();
+ r.querySelector('.msg-body').click();const b=document.querySelectorAll('.message-actions .ma-item');const first=b[0]?.textContent;b[0]?.click();
  const got=_replyTo?.text;cancelReply();return {first,got,n:b.length,release:messageHoldRelease,now:performance.now()};})()`);
 if(replyArm.got!=='tap row 2') console.log('REPLY-ARM', JSON.stringify(replyArm));
 ok('Reply in the message menu arms a reply to that message',replyArm.got==='tap row 2');
@@ -800,11 +821,25 @@ const openOn=async n=>{await ev(`(()=>{closeChatMessageActions();const r=[...doc
  r.querySelector('.msg-body').click();return 1;})()`);await sleep(80);};
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
 await openOn(1);
-const noMore=await ev(`!document.querySelector('.message-actions .reaction-more')`);
+await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
+for(let i=0;i<50&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
+const fixedPick=await ev(`(()=>{const p=document.getElementById('reaction-picker');return {h:p.querySelector('h3')?.textContent,tabs:p.querySelector('.rp-tabs').hidden,
+ tone:p.querySelector('.rp-tone').hidden,emoji:[...p.querySelectorAll('.rp-emoji')].map(b=>b.dataset.e).join(''),
+ on:p.querySelector('.rp-mode [aria-checked=true]')?.dataset.mode};})()`);
+await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='heart';s.dispatchEvent(new Event('input'));return 1;})()`);
+const fixedSearch=await ev(`[...document.querySelectorAll('#reaction-picker .rp-emoji')].map(b=>b.dataset.e).join('')`);
+await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='';s.dispatchEvent(new Event('input'));
+ document.querySelector('#reaction-picker .rp-mode [data-mode=doubletap]').click();return 1;})()`);
+const fixedDt=await ev(`document.querySelectorAll('#reaction-picker .rp-emoji').length`);
+await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
+if(fixedPick.emoji!=='❤️👍😂🎉🔥👀✅🙏') console.log('FIXED-PICK', JSON.stringify({fixedPick,fixedSearch,fixedDt}));
+ok('where the IRC server accepts only its fixed reactions, the emoji button lists just those (searchable)',
+ fixedPick.h==='Reactions this IRC server accepts'&&fixedPick.tabs&&fixedPick.tone&&fixedPick.on==='react'&&fixedPick.emoji==='❤️👍😂🎉🔥👀✅🙏'&&fixedSearch==='❤️');
+ok('there, Set double-tap still lists every emoji (double-tap is for all chats)',fixedDt>1800);
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
 await openOn(1);
-const hasMore=await ev(`!!document.querySelector('.message-actions .reaction-more')&&document.querySelector('.message-actions .reaction-more').getAttribute('aria-label')==='More emoji'&&document.querySelector('.message-actions .reaction-more').textContent==='➕ More emoji'`);
-ok('➕ More emoji appears only where the IRC server accepts any emoji',noMore&&hasMore);
+const hasMore=await ev(`document.querySelector('.message-actions .ma-quick .reaction-more')?.getAttribute('aria-label')==='More emoji'&&!!document.querySelector('.message-actions .reaction-more svg')`);
+ok('the emoji button (last in the quick row) opens the full emoji list',hasMore);
 await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
 for(let i=0;i<50&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
 const pick=await ev(`(()=>{const p=document.getElementById('reaction-picker');return {open:!!p,menu:!!document.querySelector('.message-actions'),
@@ -852,7 +887,7 @@ ok('at most 20 different emoji on one message',chips.kinds===20);
 ok('emoji a server cannot carry are not shown on its plain messages',chips.hidden===0);
 // "Double-tap 👍 · Edit": choose the double-tap reaction; double-click then gives it.
 await openOn(3);
-const dtLine=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
+const dtLine=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent+'|'+document.querySelector('.message-actions .double-tap-setting')?.getAttribute('aria-label')`);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
 const dtOpen=await ev(`({title:document.querySelector('#reaction-picker .rp-title')?.textContent,
@@ -865,11 +900,11 @@ const p3b=await rowPoint('tap row 3');
 await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
 const dtLikes=await ev(`window._likes.map(l=>l.join(':')).join(',')`);
 await openOn(3);
-const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent`);
+const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent+'|'+document.querySelector('.message-actions .double-tap-setting')?.getAttribute('aria-label')`);
 ok('the menu says what double-tap gives; Edit opens the picker on React once, switchable to Set double-tap',
- dtLine==='Double-tap 👍 · Edit'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
+ dtLine==='Double-tap a message to 👍Edit|Double-tap gives 👍. Change it'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
 ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
-ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap 🍕 · Edit');
+ok('double-click then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap a message to 🍕Edit|Double-tap gives 🍕. Change it');
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
 await mouseAt(p3b,'left',1);await mouseAt(p3b,'left',2);await sleep(250);
 ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:👍');
@@ -877,7 +912,7 @@ ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await e
 await openOn(4);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
-ok('no React once switch where the chat cannot carry any emoji',await ev(`!document.querySelector('#reaction-picker .rp-mode')&&document.querySelector('#reaction-picker .rp-title').textContent==='Double-tap reaction'`));
+ok('Edit opens on React once even where only fixed reactions are allowed',await ev(`document.querySelector('#reaction-picker .rp-mode [aria-checked=true]')?.dataset.mode==='react'&&document.querySelector('#reaction-picker .rp-title').textContent==='Add a reaction'`));
 await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
 await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
 await openOn(4);
@@ -1816,7 +1851,7 @@ try{
    const row=[...document.querySelectorAll('#chat-area .msg-row')].find(line=>line._msgRef?.text==='Reactions fixture');
    if(!row)return false;
    row.querySelector('.msg-body').click();
-   const button=row.querySelector('.reaction-choice[data-emoji="❤️"]');
+   const button=document.querySelector('.message-actions .reaction-choice[data-emoji="❤️"]');
    button?.click();
    return !!button;
   })()`))throw new Error('Heart action was unavailable in the reaction fixture');

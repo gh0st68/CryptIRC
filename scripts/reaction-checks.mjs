@@ -4,15 +4,26 @@ export function reactionRow(text){
   return `[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r._msgRef?.text===${q(text)})`;
 }
 
+// The open menu's controls by name, opened afresh on that message. Usage stats are cleared first,
+// so the quick row is the default one (👍 ❤️ 😂 👎 🖕, then what the chat allows).
+export function reactionMenuNames(text){
+  return `(()=>{const row=${reactionRow(text)};if(!row)return '';
+    try{localStorage.removeItem('cryptirc_reaction_recent');}catch(_){}
+    closeChatMessageActions();row.querySelector('.msg-body').click();
+    return [...document.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',');
+  })()`;
+}
+
 export function reactionButton(text,emoji){
-  // A menu choice, or (any other emoji) the ➕ picker's reaction for it.
+  // A quick reaction in the menu, or (an emoji not among them) the emoji list's reaction for it,
+  // where this chat can carry that emoji at all.
   return `(()=>{const row=${reactionRow(text)};
     if(!row)return false;
-    if(!row.querySelector('.message-actions'))row.querySelector('.msg-body').click();
-    const button=[...row.querySelectorAll('.reaction-choice')].find(b=>b.dataset.emoji===${q(emoji)});
+    if(openMessageActions?.row!==row){closeChatMessageActions();row.querySelector('.msg-body').click();}
+    const button=[...document.querySelectorAll('.message-actions .reaction-choice')].find(b=>b.dataset.emoji===${q(emoji)});
     if(button){button.click();return true;}
-    const more=row.querySelector('.message-actions .reaction-more');
-    if(CHAT_MESSAGE_REACTIONS.has(${q(emoji)})||!more)return false;
+    const reaction=messageReactionFor(row);
+    if(!document.querySelector('.message-actions .reaction-more')||!reaction||!reactionAllows(reaction.connId,${q(emoji)},reaction.encrypted))return false;
     closeChatMessageActions();reactToMessage(row,${q(emoji)});return true;
   })()`;
 }
@@ -66,9 +77,16 @@ export async function checkReactionSync({browser,check,waitFor,ownerWs,otherWs,n
   await reopenReactionChat(browser,networkA,channel,waitFor);
   check('a device that was not there shows every reaction from the server (own, others\', and not the one taken back)',
     await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 😂 1','reactions restored from the server log',30000));
-  check('restored reactions know who gave them',await browser.evaluate(`(()=>{const row=${reactionRow(text)};
-    row.querySelector('.msg-body').click();const lines=[...row.querySelectorAll('.message-reactor')].map(l=>l.textContent);
-    closeChatMessageActions();return lines.includes('❤️ You')&&lines.some(l=>l.startsWith('😂 ')&&l.toLowerCase().includes(${q(String(other).toLowerCase())}));})()`));
+  const restored=await browser.evaluate(`(()=>{const row=${reactionRow(text)};
+    closeChatMessageActions();row.querySelector('.msg-body').click();
+    document.querySelector('.message-actions .message-reactions-view')?.click();
+    const lines=[];for(const emoji of [...document.querySelectorAll('#reactions-view .rv-tabs [role=tab]')].map(b=>b.dataset.emoji)){
+      document.querySelector('#reactions-view .rv-tabs [data-emoji="'+emoji+'"]').click();
+      lines.push(emoji+' '+[...document.querySelectorAll('#reactions-view .rv-person')].map(p=>p.lastChild.textContent).join(', '));}
+    closeReactionsView();closeChatMessageActions();return lines;})()`);
+  const restoredOk=restored.includes('❤️ You')&&restored.some(l=>l.startsWith('😂 ')&&l.toLowerCase().includes(String(other).toLowerCase()));
+  if(!restoredOk) console.log('REACTORS-SYNC',JSON.stringify({restored,other}));
+  check('restored reactions know who gave them',restoredOk);
   check('your restored reaction is yours (the chip toggles it off)',await browser.evaluate(
     `!!(${reactionRow(text)})?.querySelector('.reaction-count[aria-pressed="true"]')`));
 }
@@ -442,10 +460,14 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
     'old module still supplies real message anchors');
   // Module 1.0 has neither 👎 nor 🖕; 1.1.0 (TwistedNET before 1.2.0) has 👎 but not 🖕.
   const dislike=await ev(`reactionAllows(${q(legacyNetwork)},'👎')`);
-  const menu=(dislike?'Reply,Like,Dislike,Heart,Haha,Copy message':'Reply,Like,Heart,Haha,Copy message')+',Double-tap gives 👍. Change it';
-  check(`the legacy module (${dislike?'1.1.0':'1.0'}) offers ${menu} and no middle finger or ➕`,await ev(`(()=>{
-    const row=${reactionRow(text)};row.querySelector('.msg-body').click();
-    return [...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent).join(',')===${q(menu)};
+  const menu=(dislike?'Like,Heart,Haha,Dislike,Celebrate':'Like,Heart,Haha,Celebrate,Fire')+',More emoji,Double-tap gives 👍. Change it,Reply,Copy message,Copy Nick';
+  check(`the legacy module (${dislike?'1.1.0':'1.0'}) offers ${menu} (no middle finger)`,await ev(reactionMenuNames(text))===menu);
+  check('there the emoji button lists only the reactions that server accepts',await ev(`(async()=>{
+    document.querySelector('.message-actions .reaction-more').click();
+    for(let i=0;i<50&&!document.querySelector('#reaction-picker .rp-emoji');i++)await new Promise(r=>setTimeout(r,100));
+    const p=document.getElementById('reaction-picker'),list=[...p.querySelectorAll('.rp-emoji')].map(b=>b.dataset.e).join('');
+    closeReactionPicker();
+    return p.querySelector('h3')?.textContent==='Reactions this IRC server accepts'&&list===(${dislike}?'❤️👍😂🎉🔥👀✅🙏👎':'❤️👍😂🎉🔥👀✅🙏');
   })()`));
   if(!dislike){
     const request_id=crypto.randomUUID();
@@ -527,11 +549,12 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await ev(`setActive(${q(networkA)},${q(conversation)})`);
     send(target,parent);
     await waitFor(()=>ev(`(()=>{const row=${reactionRow(parent)};return !!row&&!!messageReactionFor(row);})()`),'reaction anchor for real IRC message');
-    check('tapping the message shows Reply, Like, Dislike, Heart, Haha, Middle finger, ➕, Copy and the double-tap setting',await ev(`(()=>{
-      const row=${reactionRow(parent)};row.querySelector('.msg-body').click();
-      const names=[...row.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent);
-      return names.join(',')==='Reply,Like,Dislike,Heart,Haha,Middle finger,More emoji,Copy message,Double-tap gives 👍. Change it'&&!row.querySelector('.reaction-picker');
-    })()`));
+    const expected='Like,Heart,Haha,Dislike,Middle finger,More emoji,Double-tap gives 👍. Change it,Reply,'+
+      (target===channel?'Mention,Private Message,':'')+'Copy message,Copy Nick';
+    const names=await ev(reactionMenuNames(parent));
+    if(names!==expected) console.log('MENU-NAMES',JSON.stringify({names,expected}));
+    check('the message menu: quick reactions (👍 ❤️ 😂 👎 🖕), the emoji button, the double-tap line, then the actions',names===expected);
+    await ev('closeChatMessageActions()');
     for(const emoji of target===channel?['❤️','👎','🖕','🦄']:['👎','🖕','👨‍👩‍👧‍👦']){
       const before=otherWs.events.length;
       const peerSaw=remove=>otherWs.events.slice(before).some(e=>e.type==='irc_reaction'&&e.emoji===emoji&&e.remove===remove);
@@ -590,18 +613,19 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await cdp('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
     let held;
     try {
-      held=await waitFor(()=>ev(`
-        [...(${reactionRow(mobileParent)}).querySelectorAll('.message-actions button')].filter(b=>b.getBoundingClientRect().height>=44).length===8
-      `),'mobile message actions');
+      held=await waitFor(()=>ev(`(()=>{const m=document.querySelector('.message-actions');
+        return !!m&&openMessageActions?.row===(${reactionRow(mobileParent)})&&m.dataset.layout==='sheet'&&m.querySelectorAll('.ma-quick button').length===6&&
+          [...m.querySelectorAll('.ma-quick button,.ma-item')].every(b=>b.getBoundingClientRect().height>=44);})()`),'mobile message actions');
     } catch(error){
       console.log('MOBILE-DEBUG',JSON.stringify(await ev(`(()=>{const row=${reactionRow(mobileParent)};
         return {point:${q(point)},menus:document.querySelectorAll('.message-actions').length,
-          onRow:[...(row?.querySelectorAll('.message-actions button')||[])].map(b=>b.textContent+':'+Math.round(b.getBoundingClientRect().height)),
+          onRow:[...document.querySelectorAll('.message-actions button')].map(b=>(b.getAttribute('aria-label')||b.textContent)+':'+Math.round(b.getBoundingClientRect().height)),
           at:(()=>{const e=document.elementFromPoint(${point.x},${point.y});return e&&(e.tagName+'.'+e.className+' in '+(e.closest('.msg-row')?.textContent||'').slice(-40));})(),
           coarse:matchMedia('(pointer:coarse)').matches,touch:navigator.maxTouchPoints};})()`)));
       throw error;
     }
-    check('holding a message at phone width opens 44px message actions',held);
+    check('holding a message at phone width opens the menu as a sheet with 44px buttons',held);
+    await ev('closeChatMessageActions()');
   } finally {
     await cdp('Emulation.setTouchEmulationEnabled',{enabled:false});
     await cdp('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:desktopHeight,deviceScaleFactor:1,mobile:false});
@@ -617,7 +641,7 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
       apply('👎',false);
       const values=messageReactionFor(row).counts;
       return !values.has('👎')&&values.has('❤️')&&!pendingChatReactions.has(request)&&
-        !row.querySelector('.reaction-choice[data-emoji="👎"]');
+        !document.querySelector('.message-actions .reaction-choice[data-emoji="👎"]');
     } finally {
       handleEvent({type:'reaction_support',conn_id,enabled:true,dislike:true,middle:true,any:true});
       apply('❤️',true);
@@ -629,11 +653,11 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     document.body.click();
     const link=document.createElement('a');link.textContent='link';body.append(link);
     link.click();link.remove();
-    const closed=!row.querySelector('.message-actions');
+    const closed=!document.querySelector('.message-actions');
     const selection=getSelection(), range=document.createRange();
     range.selectNodeContents(body);selection.removeAllRanges();selection.addRange(range);
     body.click();
-    const preserved=!selection.isCollapsed&&!row.querySelector('.message-actions');
+    const preserved=!selection.isCollapsed&&!document.querySelector('.message-actions');
     selection.removeAllRanges();
     return closed&&preserved;
   })()`));
@@ -644,9 +668,9 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     pane.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true,cancelable:true}));
     if(document.activeElement!==row || pane.querySelector('.msg-row[tabindex="0"]'))return false;
     row.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
-    const got=document.activeElement.textContent==='Reply';
+    const got=!!document.activeElement.closest('.message-actions')&&openMessageActions?.row===row;
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-    return got&&document.activeElement===row&&!row.querySelector('.message-actions');
+    return got&&document.activeElement===row&&!document.querySelector('.message-actions');
   })()`));
   check('leaving the message actions lets the next control handle Escape',await ev(`(()=>{
     const row=${reactionRow(mobileParent)}, input=document.getElementById('msg-input');
@@ -658,7 +682,7 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     input.addEventListener('keydown',receive,{once:true});
     input.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
     input.removeEventListener('keydown',receive);
-    return passed&&document.activeElement===input&&!row.querySelector('.message-actions');
+    return passed&&document.activeElement===input&&!document.querySelector('.message-actions');
   })()`));
   const late='delayed echo fixture '+stamp;
   check('a 45-second local echo still attaches its already received reaction anchor',await ev(`(()=>{
@@ -701,9 +725,10 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     const row=${reactionRow(noReaction)};
     const before={sel:getSelection().type,anchor:getSelection().anchorNode?.nodeName,active:document.activeElement?.id||document.activeElement?.className,mc:!!row?._chatReaction};
     row.querySelector('.msg-body').click();
-    const buttons=row.querySelectorAll('.message-actions button');
-    const replyOnly=buttons.length===2&&buttons[0].textContent==='Reply'&&buttons[1].getAttribute('aria-label')==='Copy message';
-    const dbg={...before,n:buttons.length,b:[...buttons].map(b=>b.textContent)};
+    const buttons=document.querySelectorAll('.message-actions .ma-item');
+    const names=[...buttons].map(b=>b.getAttribute('aria-label')||b.textContent).join(',');
+    const replyOnly=names==='Reply,Copy message,Copy Nick'&&!document.querySelector('.message-actions .reaction-choice, .message-actions .reaction-more, .message-actions .double-tap-setting');
+    const dbg={...before,n:buttons.length,b:names};
     buttons[0]?.click();
     const targeted=_replyTo?.text===${q(noReaction)}&&_replyTo?.conn_id===${q(unsupportedNetwork)};
     cancelReply();

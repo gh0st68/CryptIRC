@@ -759,28 +759,41 @@ async function receiveReactionResult({request_id,error}) {
 
 let openMessageActions = null;
 
-function closeChatMessageActions(restoreFocus = false) {
-  if (!openMessageActions) return;
-  const {row, menu} = openMessageActions;
+// how: '' (closed here: leave the Back history entry too), 'back' (the Back button closed it)
+// or 'handoff' (the emoji list or the reactions list opens next and takes the entry over).
+// Returns whether there is an entry to hand over.
+function closeChatMessageActions(restoreFocus = false, how = '') {
+  const state = openMessageActions;
+  if (!state) return false;
   openMessageActions = null;
-  menu.remove();
-  if (restoreFocus && row.isConnected) row.focus({preventScroll:true});
+  state.observer?.disconnect();
+  state.menu.remove();
+  state.row.classList.remove('actions-open');
+  if (state.overlay && !how && typeof _overlayClose === 'function') _overlayClose('message-actions');
+  if (restoreFocus && state.row.isConnected) state.row.focus({preventScroll:true});
+  return state.overlay && how === 'handoff';
 }
+const insideMessageActions = target => !!openMessageActions &&
+  (openMessageActions.row.contains(target) || openMessageActions.menu.contains(target));
 
 document.addEventListener('click',event=>{
-  if (openMessageActions && !openMessageActions.row.contains(event.target)) closeChatMessageActions();
+  if (openMessageActions && !insideMessageActions(event.target)) closeChatMessageActions();
 });
 
 document.addEventListener('keydown',event=>{
   if (event.key !== 'Escape' || !openMessageActions?.menu.isConnected) return;
-  if (!openMessageActions.row.contains(event.target)) { closeChatMessageActions(); return; }
+  if (!insideMessageActions(event.target)) { closeChatMessageActions(); return; }
   closeChatMessageActions(true);
   event.preventDefault();
   event.stopImmediatePropagation();
 },true);
 
+window.addEventListener('resize',()=>{
+  if (openMessageActions && !openMessageActions.sheet) placeMessageActions(openMessageActions);
+});
+
 document.addEventListener('focusin',event=>{
-  if (!openMessageActions || openMessageActions.row.contains(event.target)) return;
+  if (!openMessageActions || insideMessageActions(event.target)) return;
   // Releasing the hold that just opened this menu (see messageHoldRelease).
   if (messageHoldRelease && performance.now() < messageHoldRelease.until) return;
   // A tap/click on another message focuses it before its click is delivered. Removing the
@@ -793,7 +806,7 @@ document.addEventListener('focusin',event=>{
 
 document.addEventListener('selectionchange',()=>{
   const selection = window.getSelection();
-  if (selection && !selection.isCollapsed && openMessageActions?.row.contains(selection.anchorNode)) {
+  if (selection && !selection.isCollapsed && openMessageActions?.row.contains(selection.anchorNode) && !openMessageActions.sheet) {
     closeChatMessageActions();
   }
 });
@@ -878,8 +891,8 @@ function setMessageHolding(on) {
   if (on) messageHoldingTimer = setTimeout(() => setMessageHolding(false),3000);
 }
 
-function openChatMessageActions(row,keyboard = false) {
-  if (openMessageActions?.row !== row) toggleChatMessageActions(row,keyboard);
+function openChatMessageActions(row,keyboard = false,point = null) {
+  if (openMessageActions?.row !== row) toggleChatMessageActions(row,keyboard,point);
 }
 
 // A double-tap/double-click 👍: adds it, never takes it away (that is the chip or the menu).
@@ -891,7 +904,7 @@ function likeChatMessage(row,point) {
   const emoji = reactionAllows(reaction.connId,chosen,reaction.encrypted) ? chosen : '👍';
   if (!reactionAllows(reaction.connId,emoji,reaction.encrypted)) return false;
   showReactionPop(row,emoji,point);
-  if (!reaction.counts?.get(emoji)?.has('')) reactToMessage(row,emoji);
+  if (!reaction.counts?.get(emoji)?.has('')) { rememberReaction(emoji); reactToMessage(row,emoji); }
   return true;
 }
 
@@ -926,7 +939,10 @@ function mountChatMessageActions(row, message, conversation) {
     more.onclick = event => {
       event.stopPropagation();
       if (openMessageActions?.row === row) closeChatMessageActions(event.detail === 0);
-      else toggleChatMessageActions(row,event.detail === 0);
+      else {
+        const box = more.getBoundingClientRect();
+        toggleChatMessageActions(row,event.detail === 0,{x:box.right,y:box.bottom + 4,alignEnd:true});
+      }
     };
     row.append(more);
   }
@@ -942,7 +958,7 @@ function mountChatMessageActions(row, message, conversation) {
       if (messageHold !== hold || !row.isConnected) return;
       hold.fired = true;
       holdHaptic();
-      openChatMessageActions(row);
+      openChatMessageActions(row,false,{x:hold.x,y:hold.y});
     },MESSAGE_HOLD_MS);
     messageHold = hold;
   });
@@ -993,7 +1009,7 @@ function mountChatMessageActions(row, message, conversation) {
       if (!messageHold.fired) holdHaptic();
       messageHold.fired = true;
     } else cancelMessageHold();
-    openChatMessageActions(row);
+    openChatMessageActions(row,false,{x:event.clientX,y:event.clientY});
   });
   row.addEventListener('dblclick',event=>{
     // Touch has its own double-tap above; a browser may also report it as a dblclick.
@@ -1128,133 +1144,333 @@ async function copyChatMessage(row) {
   showToast(copied ? 'Message copied' : 'Could not copy — select the text and copy it instead');
 }
 
-function toggleChatMessageActions(row,keyboard) {
+// The message menu, like Discord's: a sheet that slides up from the bottom on phones (with a
+// drag handle), a small panel beside the message with a mouse. A row of quick reactions (your
+// most used emoji, then a button for the full emoji list), "Double-tap a message to 👍 · Edit",
+// then the actions. It floats over the chat, so opening it never moves a message.
+const MA_ICONS = {
+  reply:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+  mention:'<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>',
+  query:'<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
+  reactions:'<circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/>',
+  copy:'<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h8"/>',
+  nick:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  add:'<circle cx="11" cy="13" r="8"/><path d="M8 15s1.2 1.5 3 1.5 3-1.5 3-1.5"/><path d="M8.5 11h.01M13.5 11h.01"/><path d="M19 2v6M16 5h6"/>',
+};
+const maIcon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">${MA_ICONS[name]}</svg>`;
+const MESSAGE_QUICK_REACTIONS = 5;
+const MESSAGE_QUICK_DEFAULT = ['👍','❤️','😂','👎','🖕'];
+const messageActionsAsSheet = () => !!window.matchMedia?.('(pointer:coarse), (max-width:600px)').matches;
+const isChannelName = target => /^[#&+!]/.test(String(target || ''));
+
+// Your most used reactions this chat can carry, then 👍 ❤️ 😂 👎 🖕, then the rest it carries.
+function quickReactionsFor(reaction) {
+  if (!reaction) return [];
+  const allowed = emoji => reactionAllows(reaction.connId,emoji,reaction.encrypted);
+  return [...new Set([...usedReactions(), ...MESSAGE_QUICK_DEFAULT, ...CHAT_REACTION_EMOJI])]
+    .filter(allowed).slice(0,MESSAGE_QUICK_REACTIONS);
+}
+
+// The Back button closes the sheet. Going from the sheet to the emoji list or the reactions
+// list hands its history entry over instead of going back and forward again (those race).
+function adoptOverlay(from,name,closeFn) {
+  const index = typeof _overlayStack !== 'undefined' ? _overlayStack.findIndex(o => o.name === from) : -1;
+  if (index >= 0) { _overlayStack[index] = {name,closeFn}; return; }
+  if (typeof _overlayOpen === 'function') _overlayOpen(name,closeFn);
+}
+
+function toggleChatMessageActions(row,keyboard,point = null) {
   const wasOpen = openMessageActions?.row === row;
   closeChatMessageActions(wasOpen && keyboard);
-  if (wasOpen) return;
-  const body = row.querySelector('.msg-body');
-  if (!body) return;
-  const menu = document.createElement('span');
+  if (wasOpen || !row?._chatReaction || !row.isConnected) return;
+  const sheet = messageActionsAsSheet();
+  const menu = document.createElement('div');
   menu.className = 'message-actions';
-  menu.setAttribute('role','group');
+  menu.dataset.layout = sheet ? 'sheet' : 'popover';
+  menu.setAttribute('role','dialog');
   menu.setAttribute('aria-label','Message actions');
-  const reply = document.createElement('button');
-  reply.type = 'button';
-  reply.textContent = 'Reply';
-  reply.onclick = () => {
-    const {message,connId,target} = row._chatReaction;
-    closeChatMessageActions();
-    setReply(message.from,message.text,{conn_id:connId,target});
-  };
-  menu.append(reply);
-  syncMessageReactionChoices(row,menu,messageReactionFor(row));
-  const copy = document.createElement('button');
-  copy.type = 'button';
-  copy.className = 'message-copy';
-  copy.textContent = '📋 Copy';
-  copy.setAttribute('aria-label','Copy message');
-  copy.onclick = event => {
-    closeChatMessageActions(event.detail===0);
-    void copyChatMessage(row);
-  };
-  menu.append(copy);
-  // "Double-tap ❤️ · Edit", as in Discord: which reaction a double-tap gives (where there are reactions).
-  const doubleTap = messageReactionFor(row) && document.createElement('button');
-  if (doubleTap) {
-  doubleTap.type = 'button';
-  doubleTap.className = 'double-tap-setting';
-  doubleTap.textContent = `Double-tap ${doubleTapEmoji()} · Edit`;
-  doubleTap.setAttribute('aria-label',`Double-tap gives ${doubleTapEmoji()}. Change it`);
-  doubleTap.onclick = event => {
-    closeChatMessageActions(false);
-    openReactionPicker({mode:'doubletap',row,keyboard:event.detail === 0});
-  };
-  menu.append(doubleTap);
+  if (sheet) menu.setAttribute('aria-modal','true');
+  menu.innerHTML = `${sheet ? '<div class="ma-backdrop"></div>' : ''}<div class="ma-panel">
+    ${sheet ? '<div class="ma-grip" aria-hidden="true"><div class="ma-handle"></div></div>' : ''}
+    <div class="ma-quick" role="group" aria-label="Reactions"></div>
+    <div class="ma-groups"></div></div>`;
+  const state = {row,menu,sheet,point,overlay:sheet};
+  openMessageActions = state;
+  document.body.append(menu);
+  row.classList.add('actions-open');
+  syncMessageActions(row);
+  menu.querySelector('.ma-backdrop')?.addEventListener('click',() => closeChatMessageActions());
+  menu.addEventListener('contextmenu',event => event.preventDefault());
+  if (sheet) {
+    if (typeof _overlayOpen === 'function') _overlayOpen('message-actions',() => { if (openMessageActions === state) closeChatMessageActions(false,'back'); });
+    mountSheetDrag(state);
+  } else {
+    placeMessageActions(state);
   }
-  // Reading the newest messages: stay there. The menu would otherwise push them down, under
-  // the input bar or the install banner, where they cannot be seen or tapped.
-  const chat = row.closest('#chat-area, #split-chat-area');
-  const pinned = !!chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 40;
-  openMessageActions = {row,menu};
-  body.append(menu);
-  if (keyboard) reply.focus({preventScroll:true});
-  if (pinned) chat.scrollTop = chat.scrollHeight;
-  else menu.scrollIntoView({block:'nearest',inline:'nearest'});
+  // A row the chat re-renders away takes its menu with it.
+  const pane = row.closest('#chat-area, #split-chat-area') || document.body;
+  state.observer = new MutationObserver(() => { if (!row.isConnected && openMessageActions === state) closeChatMessageActions(); });
+  state.observer.observe(pane,{childList:true,subtree:true});
+  if (keyboard) menu.querySelector('.ma-quick button, .ma-item')?.focus({preventScroll:true});
 }
 
-// Who reacted, for the open message menu: one line per emoji, e.g. "👍 You, bob". Chips show
-// names only on mouse hover, so this is where phone users can see them.
-function syncMessageReactors(menu,reaction) {
-  let list = menu.querySelector('.message-reactors');
-  const lines = [];
-  for (const [emoji,names] of reaction?.counts || []) {
-    if (!isReactionEmoji(emoji) || !names.size) continue;
-    const people = [...names].map(([actor,sender])=>actor === '' ? 'You' : sender);
-    lines.push([emoji,`${emoji} ${people.join(', ')}`,`${reactionLabel(emoji)}: ${people.join(', ')}`]);
+// The mouse panel opens at the click (or under the ⋯ button) and then moves with its message
+// when the chat scrolls; it closes once the message has scrolled out of sight.
+function placeMessageActions(state) {
+  const {menu,row,point} = state;
+  const panel = menu.querySelector('.ma-panel');
+  const box = row.getBoundingClientRect();
+  const width = panel.offsetWidth, height = panel.offsetHeight;
+  if (state.dy === undefined) {
+    let x = point ? (point.alignEnd ? point.x - width : point.x) : box.right - width - 8;
+    let y = point ? point.y : box.top + 4;
+    if (y + height > window.innerHeight - 8) y = (point ? point.y : box.bottom) - height;
+    state.x = x; state.dy = y - box.top;
   }
-  if (!lines.length) { list?.remove(); return; }
-  if (!list) {
-    list = document.createElement('span');
-    list.className = 'message-reactors';
-    list.setAttribute('role','list');
-    list.setAttribute('aria-label','Reactions');
-    menu.prepend(list);
-  }
-  list.replaceChildren(...lines.map(([emoji,text,label])=>{
-    const line = document.createElement('span');
-    line.className = 'message-reactor';
-    line.setAttribute('role','listitem');
-    line.dataset.emoji = emoji;
-    line.textContent = text;
-    line.setAttribute('aria-label',label);
-    return line;
-  }));
+  const x = Math.min(Math.max(8,state.x),window.innerWidth - width - 8);
+  const y = Math.min(Math.max(8,box.top + state.dy),Math.max(8,window.innerHeight - height - 8));
+  menu.style.left = `${Math.round(x)}px`;
+  menu.style.top = `${Math.round(y)}px`;
+}
+document.addEventListener('scroll',event=>{
+  const state = openMessageActions;
+  if (!state || state.sheet || !(event.target instanceof Element) || !event.target.contains(state.row) || state.frame) return;
+  state.frame = requestAnimationFrame(() => {
+    state.frame = 0;
+    if (openMessageActions !== state) return;
+    const pane = state.row.closest('#chat-area, #split-chat-area');
+    const box = state.row.getBoundingClientRect(), view = pane?.getBoundingClientRect();
+    if (!state.row.isConnected || (view && (box.bottom < view.top || box.top > view.bottom))) { closeChatMessageActions(); return; }
+    placeMessageActions(state);
+  });
+},true);
+
+// Drag the sheet's handle down to close it, like Discord.
+function mountSheetDrag(state) {
+  const grip = state.menu.querySelector('.ma-grip'), panel = state.menu.querySelector('.ma-panel');
+  let drag = null;
+  grip.addEventListener('pointerdown',event => {
+    drag = {id:event.pointerId, y:event.clientY, at:performance.now(), dy:0};
+    grip.setPointerCapture?.(event.pointerId);
+    panel.style.transition = 'none';
+  });
+  grip.addEventListener('pointermove',event => {
+    if (drag?.id !== event.pointerId) return;
+    drag.dy = Math.max(0,event.clientY - drag.y);
+    panel.style.transform = `translateY(${drag.dy}px)`;
+  });
+  const end = event => {
+    if (drag?.id !== event.pointerId) return;
+    const {dy,at} = drag; drag = null;
+    panel.style.transition = '';
+    if (dy > 80 || dy / Math.max(1,performance.now() - at) > 0.6) closeChatMessageActions();
+    else panel.style.transform = '';
+  };
+  grip.addEventListener('pointerup',end);
+  grip.addEventListener('pointercancel',end);
 }
 
-function syncMessageReactionChoices(row,menu,reaction) {
-  syncMessageReactors(menu,reaction);
-  for (const [emoji,label] of CHAT_MESSAGE_REACTIONS) {
-    const existing = [...menu.querySelectorAll('.reaction-choice')].find(button=>button.dataset.emoji===emoji);
-    if (!reaction || !reactionAllows(reaction.connId,emoji,reaction.encrypted)) { existing?.remove(); continue; }
-    const pressed = String(reaction.counts?.get(emoji)?.has('')===true);
-    if (existing) { existing.setAttribute('aria-pressed',pressed); continue; }
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'reaction-choice';
-    button.dataset.emoji = emoji;
-    button.textContent = `${emoji} ${label}`;
-    button.setAttribute('aria-label',label);
-    button.setAttribute('aria-pressed',pressed);
-    button.onclick = event => {
-      closeChatMessageActions(event.detail===0);
-      reactToMessage(row,emoji);
+function maItem(cls,icon,label,onclick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `ma-item ${cls}`;
+  button.innerHTML = `${maIcon(icon)}<span class="ma-label"></span>`;
+  button.querySelector('.ma-label').textContent = label;
+  button.onclick = onclick;
+  return button;
+}
+
+// Fills (and refreshes, while open) the menu of this row: quick reactions, the double-tap
+// line and the actions.
+function syncMessageActions(row) {
+  const state = openMessageActions;
+  if (state?.row !== row) return;
+  if (!row.isConnected) { closeChatMessageActions(); return; }
+  const {menu} = state;
+  const reaction = messageReactionFor(row);
+  const {message,connId,target} = row._chatReaction;
+  const keyboardFocus = menu.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = keyboardFocus?.dataset.emoji || keyboardFocus?.className;
+  const quick = menu.querySelector('.ma-quick');
+  quick.replaceChildren();
+  quick.hidden = !reaction;
+  if (reaction) {
+    for (const emoji of quickReactionsFor(reaction)) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'reaction-choice';
+      button.dataset.emoji = emoji;
+      button.textContent = emoji;
+      const label = CHAT_MESSAGE_REACTIONS.get(emoji) || reactionLabel(emoji);
+      button.title = label;
+      button.setAttribute('aria-label',label);
+      button.setAttribute('aria-pressed',String(reaction.counts?.get(emoji)?.has('') === true));
+      button.onclick = event => {
+        const adding = button.getAttribute('aria-pressed') !== 'true';
+        closeChatMessageActions(event.detail === 0);
+        if (adding) rememberReaction(emoji);
+        reactToMessage(row,emoji);
+      };
+      quick.append(button);
+    }
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'reaction-more';
+    more.innerHTML = maIcon('add');
+    more.title = 'More emoji';
+    more.setAttribute('aria-label','More emoji');
+    more.setAttribute('aria-haspopup','dialog');
+    more.onclick = event => {
+      const handoff = closeChatMessageActions(false,'handoff');
+      openReactionPicker({mode:'react',row,keyboard:event.detail === 0,handoff});
     };
-    menu.insertBefore(button,menu.querySelector('.reaction-more, .message-copy'));
+    quick.append(more);
   }
-  // ➕ More emoji (the emoji picker), where this chat can carry any emoji.
-  let more = menu.querySelector('.reaction-more');
-  if (!reaction || !reactionAllows(reaction.connId,'😀',reaction.encrypted)) { more?.remove(); return; }
-  if (more) return;
-  more = document.createElement('button');
-  more.type = 'button';
-  more.className = 'reaction-more';
-  more.textContent = '➕ More emoji';
-  more.title = 'More emoji';
-  more.setAttribute('aria-label','More emoji');
-  more.setAttribute('aria-haspopup','dialog');
-  more.onclick = event => {
-    closeChatMessageActions(false);
-    openReactionPicker({mode:'react',row,keyboard:event.detail === 0});
+  let doubleTap = menu.querySelector('.double-tap-setting');
+  if (reaction) {
+    if (!doubleTap) {
+      doubleTap = document.createElement('button');
+      doubleTap.type = 'button';
+      doubleTap.className = 'double-tap-setting';
+      doubleTap.onclick = event => {
+        const handoff = closeChatMessageActions(false,'handoff');
+        openReactionPicker({mode:'doubletap',row,keyboard:event.detail === 0,handoff});
+      };
+      quick.after(doubleTap);
+    }
+    const emoji = doubleTapEmoji();
+    doubleTap.innerHTML = '<span class="dt-text"></span><span class="dt-edit">Edit</span>';
+    doubleTap.querySelector('.dt-text').textContent = `Double-tap a message to ${emoji}`;
+    doubleTap.setAttribute('aria-label',`Double-tap gives ${emoji}. Change it`);
+  } else doubleTap?.remove();
+  // The actions, in two groups.
+  const own = typeof _isOwnMsg === 'function' && _isOwnMsg(connId,message);
+  const channel = isChannelName(target);
+  const nick = String(message.from || '');
+  const done = event => closeChatMessageActions(event?.detail === 0);
+  const first = [maItem('message-reply','reply','Reply',event => { done(); setReply(message.from,message.text,{conn_id:connId,target}); })];
+  if (channel && !own && nick) {
+    first.push(maItem('message-mention','mention','Mention',() => { done(); insertNick(nick); }));
+    first.push(maItem('message-query','query','Private Message',() => {
+      done();
+      if (typeof setActive === 'function') setActive(connId,typeof _dmTarget === 'function' ? _dmTarget(nick) : nick);
+      if (typeof closeSidebar === 'function') closeSidebar();
+    }));
+  }
+  const second = [];
+  const reacted = reaction ? [...(reaction.counts || [])].filter(([e,names]) => isReactionEmoji(e) && names.size) : [];
+  if (reacted.length) {
+    const item = maItem('message-reactions-view','reactions','Reactions',event => {
+      const handoff = closeChatMessageActions(false,'handoff');
+      openReactionsView(row,{keyboard:event.detail === 0,handoff});
+    });
+    const summary = document.createElement('span');
+    summary.className = 'ma-summary';
+    summary.textContent = reacted.slice(0,4).map(([e,names]) => `${e} ${names.size}`).join('  ');
+    item.append(summary);
+    item.setAttribute('aria-label',`Reactions: ${reacted.map(([e,names]) => `${reactionLabel(e)} ${names.size}`).join(', ')}`);
+    second.push(item);
+  }
+  second.push(maItem('message-copy','copy','Copy Text',event => { done(event); void copyChatMessage(row); }));
+  second[second.length-1].setAttribute('aria-label','Copy message');
+  if (nick) second.push(maItem('message-copy-nick','nick','Copy Nick',async event => {
+    done(event);
+    const copied = await copyTextToClipboard(nick);
+    showToast(copied ? `Copied ${nick}` : 'Could not copy the nick');
+  }));
+  const groups = menu.querySelector('.ma-groups');
+  groups.replaceChildren(...[first,second].map(items => {
+    const group = document.createElement('div');
+    group.className = 'ma-group';
+    group.append(...items);
+    return group;
+  }));
+  if (focusKey) {
+    const again = [...menu.querySelectorAll('button')].find(b => (b.dataset.emoji || b.className) === focusKey);
+    again?.focus({preventScroll:true});
+  }
+  if (!state.sheet) placeMessageActions(state);
+}
+
+// Who reacted, like Discord's Reactions sheet: a tab per emoji with its count, the people below.
+let reactionsView = null;
+function closeReactionsView(restoreFocus = false, fromBack = false) {
+  const view = reactionsView;
+  if (!view) return;
+  reactionsView = null;
+  view.el.remove();
+  if (!fromBack && typeof _overlayClose === 'function') _overlayClose('reactions-view');
+  document.removeEventListener('keydown',view.onKey,true);
+  if (restoreFocus && view.row?.isConnected) view.row.focus({preventScroll:true});
+}
+
+function openReactionsView(row,{keyboard = false, handoff = false} = {}) {
+  closeReactionsView();
+  const el = document.createElement('div');
+  el.id = 'reactions-view';
+  el.setAttribute('role','dialog');
+  el.setAttribute('aria-modal','true');
+  el.setAttribute('aria-label','Reactions');
+  el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
+    <div class="rv-head"><div class="rp-title">Reactions</div><button type="button" class="rp-close" aria-label="Close">✕</button></div>
+    <div class="rv-tabs" role="tablist" aria-label="Emoji"></div><div class="rv-people" role="list"></div></div>`;
+  document.body.append(el);
+  const view = {el,row,selected:null,onKey:null};
+  reactionsView = view;
+  const closeFromBack = () => { if (reactionsView === view) closeReactionsView(true,true); };
+  if (handoff) adoptOverlay('message-actions','reactions-view',closeFromBack);
+  else if (typeof _overlayOpen === 'function') _overlayOpen('reactions-view',closeFromBack);
+  view.onKey = event => {
+    if (event.key === 'Escape' && reactionsView === view) { event.preventDefault(); event.stopImmediatePropagation(); closeReactionsView(true); }
   };
-  const copy = menu.querySelector('.message-copy');
-  if (copy) menu.insertBefore(more,copy); else menu.append(more);
+  document.addEventListener('keydown',view.onKey,true);
+  el.querySelector('.rp-backdrop').onclick = () => closeReactionsView(true);
+  el.querySelector('.rp-close').onclick = () => closeReactionsView(true);
+  el.querySelector('.rv-tabs').addEventListener('click',event => {
+    const tab = event.target.closest('[data-emoji]');
+    if (tab) { view.selected = tab.dataset.emoji; view.render(); }
+  });
+  view.render = () => {
+    const reaction = messageReactionFor(row);
+    const entries = [...(reaction?.counts || [])].filter(([e,names]) => isReactionEmoji(e) && names.size);
+    if (!row.isConnected || !entries.length) { closeReactionsView(); return; }
+    if (!entries.some(([e]) => e === view.selected)) view.selected = entries[0][0];
+    const tabs = el.querySelector('.rv-tabs');
+    tabs.replaceChildren(...entries.map(([emoji,names]) => {
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.setAttribute('role','tab');
+      tab.dataset.emoji = emoji;
+      tab.textContent = `${emoji} ${names.size}`;
+      tab.setAttribute('aria-label',`${reactionLabel(emoji)}, ${names.size}`);
+      tab.setAttribute('aria-selected',String(emoji === view.selected));
+      return tab;
+    }));
+    const names = entries.find(([e]) => e === view.selected)[1];
+    const people = [...names].map(([actor,sender]) => actor === '' ? 'You' : String(sender || actor))
+      .sort((a,b) => (a === 'You' ? -1 : b === 'You' ? 1 : a.localeCompare(b)));
+    el.querySelector('.rv-people').replaceChildren(...people.map(name => {
+      const person = document.createElement('div');
+      person.className = 'rv-person';
+      person.setAttribute('role','listitem');
+      const avatar = document.createElement('span');
+      avatar.className = 'rv-avatar';
+      avatar.setAttribute('aria-hidden','true');
+      avatar.textContent = name.replace(/^[^\p{L}\p{N}]+/u,'').slice(0,1).toUpperCase() || '?';
+      const label = document.createElement('span');
+      label.textContent = name;
+      person.append(avatar,label);
+      return person;
+    }));
+  };
+  view.render();
+  if (keyboard) el.querySelector('.rv-tabs [aria-selected="true"]')?.focus({preventScroll:true});
 }
 
 function renderReactionRow(row) {
   const reaction = messageReactionFor(row);
-  if (openMessageActions?.row === row) {
-    syncMessageReactionChoices(row,openMessageActions.menu,reaction);
-  }
+  if (openMessageActions?.row === row) syncMessageActions(row);
+  if (reactionsView?.row === row) reactionsView.render();
   const old = row.querySelector('.message-reactions');
   const body = row.querySelector('.msg-body');
   if (!reaction?.counts?.size || !body) { old?.remove(); return; }
@@ -1396,12 +1612,15 @@ function emojiWithTone(emoji,tone) {
 function reactionTone() {
   try { const t = localStorage.getItem(REACTION_TONE_PREF); return REACTION_TONES.includes(t) ? t : ''; } catch (_) { return ''; }
 }
-function recentReactions() {
+// Emoji you reacted with, most used first (ties: most recent).
+function usedReactions() {
   let stats = {};
   try { stats = JSON.parse(localStorage.getItem(REACTION_RECENT_PREF) || '{}') || {}; } catch (_) {}
-  const used = Object.entries(stats).filter(([e,v]) => isReactionEmoji(e) && Array.isArray(v))
+  return Object.entries(stats).filter(([e,v]) => isReactionEmoji(e) && Array.isArray(v))
     .sort((a,b) => (b[1][0]-a[1][0]) || (b[1][1]-a[1][1])).map(([e]) => e);
-  return [...new Set([...used, ...REACTION_RECENT_DEFAULT])].slice(0,16);
+}
+function recentReactions() {
+  return [...new Set([...usedReactions(), ...REACTION_RECENT_DEFAULT])].slice(0,16);
 }
 function rememberReaction(emoji) {
   let stats = {};
@@ -1428,7 +1647,7 @@ function closeReactionPicker(restoreFocus = false, fromBack = false) {
   if (restoreFocus && picker.row?.isConnected) picker.row.focus({preventScroll:true});
 }
 
-async function openReactionPicker({mode,row = null,keyboard = false}) {
+async function openReactionPicker({mode,row = null,keyboard = false,handoff = false}) {
   closeReactionPicker();
   const el = document.createElement('div');
   el.id = 'reaction-picker';
@@ -1438,9 +1657,12 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   // sets the double-tap reaction. The switch shows where this message can take any emoji,
   // and starts on React once.
   const target = row && messageReactionFor(row);
-  const canReact = !!target && reactionAllows(target.connId,'😀',target.encrypted);
+  const canReact = !!target;
+  // Where the IRC server accepts only its fixed reactions, React once lists just those.
+  const anyHere = !!target && reactionAllows(target.connId,'😀',target.encrypted);
+  const allowedHere = emoji => mode !== 'react' || anyHere || reactionAllows(target.connId,emoji,target.encrypted);
   if (mode === 'react' && !canReact) return;
-  if (canReact) mode = 'react';   // the switch starts on React once, from ➕ and from Edit alike
+  if (canReact) mode = 'react';   // the switch starts on React once, from the menu and from Edit alike
   el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
     <div class="rp-title"></div>
     ${canReact ? `<div class="rp-mode" role="radiogroup" aria-label="What the emoji does">
@@ -1456,7 +1678,9 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   const picker = {el,mode,row,onKey:null};
   reactionPicker = picker;
   const setMode = next => {
+    const changed = mode !== next;
     mode = picker.mode = next;
+    if (changed) picker.render?.();
     el.setAttribute('aria-label',mode === 'doubletap' ? 'Choose the double-tap reaction' : 'Choose a reaction');
     el.querySelector('.rp-title').textContent = mode === 'doubletap' ? 'Double-tap reaction' : 'Add a reaction';
     for (const b of el.querySelectorAll('.rp-mode [data-mode]')) b.setAttribute('aria-checked',String(b.dataset.mode === mode));
@@ -1466,7 +1690,9 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
     const next = event.target.closest('[data-mode]')?.dataset.mode;
     if (next) setMode(next);
   });
-  if (typeof _overlayOpen === 'function') _overlayOpen('reaction-picker',() => closeReactionPicker(true,true));
+  const closeFromBack = () => { if (reactionPicker === picker) closeReactionPicker(true,true); };
+  if (handoff) adoptOverlay('message-actions','reaction-picker',closeFromBack);
+  else if (typeof _overlayOpen === 'function') _overlayOpen('reaction-picker',closeFromBack);
   const body = el.querySelector('.rp-body'), search = el.querySelector('.rp-search');
   const toneButton = el.querySelector('.rp-tone'), tones = el.querySelector('.rp-tones'), tabs = el.querySelector('.rp-tabs');
   picker.onKey = event => {
@@ -1476,7 +1702,7 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
   el.querySelector('.rp-backdrop').onclick = () => closeReactionPicker(true);
   el.querySelector('.rp-close').onclick = () => closeReactionPicker(true);
   const choose = emoji => {
-    if (!isReactionEmoji(emoji)) return;
+    if (!isReactionEmoji(emoji) || !allowedHere(emoji)) return;
     closeReactionPicker(false);
     if (mode === 'doubletap') {
       setDoubleTapEmoji(emoji);
@@ -1499,6 +1725,17 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
     toneButton.textContent = emojiWithTone('✋',tone);
     const query = search.value.trim().toLowerCase();
     const shown = (e,t) => t ? emojiWithTone(e,tone) : e;
+    const fixedOnly = mode === 'react' && !anyHere;
+    toneButton.hidden = fixedOnly;
+    if (fixedOnly) {
+      const words = query.split(/\s+/).filter(Boolean);
+      const hits = CHAT_REACTION_EMOJI.filter(allowedHere)
+        .filter(e => !words.length || e === query || words.every(w => `${reactionLabel(e)} ${CHAT_MESSAGE_REACTIONS.get(e) || ''}`.toLowerCase().includes(w)));
+      tabs.hidden = true;
+      body.innerHTML = `<section data-group="here"><h3>Reactions this IRC server accepts</h3>${hits.length ?
+        `<div class="rp-grid">${hits.map(e => pickerButton(e,reactionLabel(e))).join('')}</div>` : '<div class="rp-empty">No emoji found</div>'}</section>`;
+      return;
+    }
     if (query) {
       const words = query.split(/\s+/);
       const hits = data.emoji.filter(([e,name]) => e === query || words.every(w => name.includes(w))).slice(0,240);
@@ -1514,6 +1751,7 @@ async function openReactionPicker({mode,row = null,keyboard = false}) {
       data.groups.map(([label],g) => `<section data-group="${g}"><h3>${pickerEsc(label)}</h3><div class="rp-grid">${
         data.emoji.filter(item => item[2] === g).map(([e,name,,t]) => pickerButton(shown(e,t),name)).join('')}</div></section>`).join('');
   };
+  picker.render = render;
   tabs.innerHTML = `<button type="button" role="tab" data-go="recent" aria-label="Frequently Used">🕘</button>` +
     data.groups.map(([label,icon],g) => `<button type="button" role="tab" data-go="${g}" aria-label="${pickerEsc(label)}">${pickerEsc(icon)}</button>`).join('');
   tabs.onclick = event => {
