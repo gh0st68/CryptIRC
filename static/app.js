@@ -10309,10 +10309,37 @@ function tabComplete(inp){
 function insertNick(nick){const inp=document.getElementById('msg-input');if(!inp.disabled){_setComposerText(inp,inp.value+nick+': ');inp.focus();}}
 
 // ─── Upload ───────────────────────────────────────────────────────────────────
-function _chatAllowsPublicContent(chat){
-  if(chat?.conn_id===CHAN_LIST_CONN) return false;
-  if(!chat||chat.target==='status') return true;
-  return _e2eKnown()&&e2eTargetState(chat.target,{conn_id:chat.conn_id}).mode==='none';
+// May a file / server paste go to `chat`? 'ok' (a plain chat), 'encrypted' (the server
+// would store it in the clear), 'checking' (this account's encryption status is still
+// being re-checked, e.g. right after a reconnect) or 'nochat'. Same answer as a typed
+// line: e2eTargetState also starts the re-check, so waiting a moment settles it.
+function _chatPublicContentState(chat){
+  if(chat?.conn_id===CHAN_LIST_CONN) return 'nochat';
+  if(!chat||chat.target==='status') return 'ok';
+  if(!_e2eEngineOk()) return 'checking';
+  let st;
+  try{ st=e2eTargetState(chat.target,{conn_id:chat.conn_id}); }catch(_){ return 'checking'; }
+  if(st&&st.mode==='none') return 'ok';
+  if(st&&(st.discovery||st.readiness==='checking'||st.readiness==='loading')) return 'checking';
+  return 'encrypted';
+}
+function _chatAllowsPublicContent(chat){ return _chatPublicContentState(chat)==='ok'; }
+// Waits (up to `ms`) while the status is still being checked; returns the final state.
+async function _chatPublicContentSettled(chat,ms=10000){
+  const end=Date.now()+ms;
+  let s=_chatPublicContentState(chat);
+  while(s==='checking'&&Date.now()<end){
+    await new Promise(r=>setTimeout(r,250));
+    s=_chatPublicContentState(chat);
+  }
+  return s;
+}
+function _publicContentRefusal(state,what){
+  if(state==='nochat') return 'Select a channel first';
+  if(state==='checking') return 'Still checking whether this chat is encrypted. Try again in a moment.';
+  return what==='paste'
+    ? 'Server-hosted pastes are unavailable in encrypted chats.'
+    : 'Files can\'t be uploaded in encrypted chats: the server would store them unencrypted.';
 }
 
 function triggerUpload(){if(!active){showToast('Select a channel first');return;}document.getElementById('file-input').click();}
@@ -10366,9 +10393,9 @@ function closeNotepad(){const ov=document.getElementById('notepad-overlay');if(o
   ov.remove();
   _notepadEdited=false; _notepadLoaded=false;   // r10: nothing left to send from this editor
 }}
-function showPasteModal(){
-  if(!_chatAllowsPublicContent(active)){showToast('Server-hosted pastes are unavailable in encrypted chats. Paste the text into the composer instead.');return;}
+async function showPasteModal(){
   if(!active){showToast('Select a channel first');return;}
+  {const _st=await _chatPublicContentSettled(active); if(_st!=='ok'){showToast(_st==='encrypted'?'Server-hosted pastes are unavailable in encrypted chats. Paste the text into the composer instead.':_publicContentRefusal(_st,'paste'));return;}}
   const ov=document.createElement('div');
   ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:16px;';
   const box=document.createElement('div');
@@ -10431,7 +10458,7 @@ function updatePasteKindHint(){
     :'Code/text pastes render as plain text.';
 }
 async function submitPaste(btn){
-  if(!_chatAllowsPublicContent(active)){showToast('Server-hosted pastes are unavailable in encrypted chats.');return;}
+  {const _st=await _chatPublicContentSettled(active); if(_st!=='ok'){showToast(_publicContentRefusal(_st,'paste'));return;}}
   const content=document.getElementById('paste-content')?.value;
   if(!content?.trim()){showToast('Paste cannot be empty');return;}
   const lang=document.getElementById('paste-lang')?.value||'text';
@@ -10690,7 +10717,7 @@ async function uploadFile(file){
   const _srcRef=(active && !isUploadsConn(active.conn_id)) ? active : _lastIrcActive;
   if(!_srcRef){showToast('Select a channel first');return;}
   const src={conn_id:_srcRef.conn_id, target:_srcRef.target};
-  if(!_chatAllowsPublicContent(src)){showToast('This server does not support end-to-end encrypted file uploads.');return;}
+  {const _st=await _chatPublicContentSettled(src); if(_st!=='ok'){showToast(_publicContentRefusal(_st,'file'));return;}}
   // Some environments hand us a File whose .size is 0 even though the file has
   // data — notably drag-and-drop on certain Linux/Chromium (Wayland, or sandboxed
   // Flatpak/Snap) setups, and cloud "online-only" placeholders. The chunk loop is
@@ -10725,7 +10752,7 @@ async function uploadFile(file){
     if(!(await confirmUploadPreview(file,src))) return;
     _autoSend=true;
   }
-  if(!_chatAllowsPublicContent(src)){showToast('This server does not support end-to-end encrypted file uploads.');return;}
+  {const _st=await _chatPublicContentSettled(src); if(_st!=='ok'){showToast(_publicContentRefusal(_st,'file'));return;}}
   const id=_newUploadId();
   await idbPutFile(id,file);
   if(_autoSend) _upcFlagSet(id);   // survives tab close → resume keeps the promise

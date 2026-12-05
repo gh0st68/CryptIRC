@@ -616,7 +616,8 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     let held;
     try {
       held=await waitFor(()=>ev(`(()=>{const m=document.querySelector('.message-actions');
-        return !!m&&openMessageActions?.row===(${reactionRow(mobileParent)})&&m.dataset.layout==='sheet'&&m.querySelectorAll('.ma-quick button').length===6&&
+        // The message, not the element: the chat may rebuild the row while the menu is open.
+        return !!m&&openMessageActions?.row?._msgRef?.text===${q(mobileParent)}&&m.dataset.layout==='sheet'&&m.querySelectorAll('.ma-quick button').length===6&&
           [...m.querySelectorAll('.ma-quick button,.ma-item')].every(b=>b.getBoundingClientRect().height>=44);})()`),'mobile message actions');
     } catch(error){
       console.log('MOBILE-DEBUG',JSON.stringify(await ev(`(()=>{const row=${reactionRow(mobileParent)};

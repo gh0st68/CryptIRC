@@ -1,5 +1,9 @@
 # CryptIRC changelog
 
+## v0.5.45 (December 2026)
+
+- Sharing files and pastes in unencrypted chats works again right after the app reconnects. On a device that hadn't unlocked encryption (for example a phone that came back from the background), uploads in a plain channel were refused with "This server does not support end-to-end encrypted file uploads" until you sent a text message. CryptIRC now checks whether the chat is encrypted on the spot, waits a moment if it is still checking, and only refuses chats that really are encrypted, with a message that says why.
+
 ## v0.5.44 (December 2026)
 
 - **Encryption between two people now just works when both have it on, and never bothers anyone who keeps it off.** A private chat is encrypted automatically only when both people have encryption on (or both encrypted that chat on purpose); otherwise it is ordinary IRC in both directions. The server keeps track of who accepts encryption, so this also works on a device that hasn't unlocked encryption, across linked IRC servers, and between different CryptIRC servers.

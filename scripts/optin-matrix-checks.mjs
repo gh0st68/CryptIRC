@@ -234,6 +234,29 @@ export async function checkOptInMatrix(h) {
   check('to someone with encryption on, the locked device asks to unlock (Run /encrypt unlock)',
     await alice2.page.evaluate("!!document.getElementById('e2e-fix-dialog')&&[...document.querySelectorAll('#e2e-fix-dialog code')].some(c=>c.textContent==='/encrypt unlock')"));
 
+  // 10. Sharing a file in a plain channel right after the web connection dropped and came
+  // back (phones do this all the time): it uploads, whether encryption is off, on but
+  // locked on this device, or on and unlocked. Nothing says the chat is encrypted.
+  const channel = '#mfiles' + stamp.toLowerCase();
+  for (const user of [carol, alice2, alice]) {
+    await user.page.evaluate(`wsend({type:'join_channel',conn_id:${q(user.cid)},channel:${q(channel)},key:null})`);
+    await pause(1500);
+    await user.page.evaluate(`setActive(${q(user.cid)},${q(channel)})`);
+    await user.page.evaluate('ws.close()');
+    await waitFor(() => user.page.evaluate('_wsAuthed===true&&ws.readyState===1'), `${user.name} reconnected`, 90000);
+    const result = await user.page.evaluate(`(async()=>{
+      const toasts=[]; const realToast=showToast; showToast=m=>{toasts.push(String(m));};
+      let posts=0; const realFetch=window.fetch;
+      window.fetch=(url,opts)=>{ if(String(url).endsWith('/upload/init')&&opts?.method==='POST'){posts++;return Promise.resolve(new Response('{"error":"test"}',{status:403}));} return realFetch(url,opts); };
+      const knownBefore=!!E2E._krReceived&&!E2E._resyncPending;
+      try{ await uploadFile(new File(['hello'],'plain-after-reconnect.txt',{type:'text/plain'})); }
+      finally{ window.fetch=realFetch; showToast=realToast; }
+      return {posts,knownBefore,toasts};})()`);
+    if (result.posts !== 1) console.log('MATRIX-UPLOAD', user.name, JSON.stringify(result));
+    check(`${user.name} (${user === alice2 ? 'locked device' : user.mode}) can upload a file to a plain channel right after reconnecting`,
+      result.posts === 1 && !result.toasts.some(t => /encrypt/i.test(t)));
+  }
+
   // 9. Nothing above left a dialog or pop-up on anyone who keeps encryption off.
   for (const [u, p] of [[carol, alice], [frank, alice], [gina, alice], [dave, alice]])
     check(`${u.name} (encryption off) stayed free of encryption prompts`, await quiet(u, p));
