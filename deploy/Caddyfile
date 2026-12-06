@@ -90,11 +90,15 @@ cryptirc.yourdomain.com {
     #         roll_keep 5
     #     }
     #     # Keep one-time secrets out of the log: email-verify / password-reset tokens and
-    #     # paste passwords travel in the query string (and the Referer would repeat them).
+    #     # paste passwords travel in the query string (and the Referer would repeat them),
+    #     # and so do the links being previewed and the signed X media links.
     #     format filter {
     #         request>uri query {
     #             replace token REDACTED
     #             replace password REDACTED
+    #             replace url REDACTED
+    #             replace sig REDACTED
+    #             replace a REDACTED
     #         }
     #         request>headers>Referer delete
     #     }

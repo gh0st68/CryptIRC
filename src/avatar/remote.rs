@@ -87,6 +87,14 @@ const PEER_REPLY_GLOBAL_MIN: u32 = 300;
 const PEER_REPLY_DELAY_MS: u64 = 2000;
 /// After our own nick / host change, at most this many channels are re-announced.
 const REANNOUNCE_MAX_CHANNELS: usize = 20;
+/// P2-FILE-AV1: every automatic line of one connection (CTCP AVATAR answers, welcome and
+/// peer-answer TAGMSGs, join / re-announce TAGMSGs) draws from ONE token bucket — a small
+/// burst, then one line per AUTO_LINE_EVERY; the rest is dropped (a dropped channel announce
+/// rides on the user's next line there instead). Each kind only had its own per-minute cap,
+/// so a few dozen clones could make one user send 40-80 lines at once and be disconnected
+/// for flooding.
+const AUTO_LINES_BURST: u32 = 5;
+const AUTO_LINE_EVERY: Duration = Duration::from_secs(4);
 /// On-demand queries: one per nick per window; few per viewer and process.
 const PROBE_EVERY: Duration = Duration::from_secs(15 * 60);
 const PROBE_VIEWER_10MIN: u32 = 10;
@@ -730,6 +738,8 @@ pub struct RemoteAvatars {
     outbound: Arc<Semaphore>,
     rates: DashMap<String, Window>,
     cooldowns: DashMap<String, Instant>,
+    /// conn_id → (tokens, last refill) of the automatic-line bucket (P2-FILE-AV1).
+    auto_lines: DashMap<String, (u32, Instant)>,
     announced: DashMap<String, (String, Instant)>,
     /// Our own on-demand queries (CTCP AVATAR, METADATA GET) awaiting an answer: when sent,
     /// and the user@host the connection showed for the nick then.
@@ -762,6 +772,7 @@ impl RemoteAvatars {
             outbound,
             rates: DashMap::new(),
             cooldowns: DashMap::new(),
+            auto_lines: DashMap::new(),
             announced: DashMap::new(),
             ctcp_pending: DashMap::new(),
             own: own_origin(base_url),
@@ -885,6 +896,38 @@ impl RemoteAvatars {
             }
         }
         self.announced.insert(k, (url.to_string(), now));
+        true
+    }
+    /// May `conn` send one more automatic avatar line now (and count it)? See AUTO_LINES_BURST.
+    pub fn auto_line_allowed(&self, conn: &str) -> bool {
+        let now = Instant::now();
+        if self.auto_lines.len() > RATES_MAX {
+            self.auto_lines.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(3600));
+        }
+        let mut e = self.auto_lines.entry(conn.to_string()).or_insert((AUTO_LINES_BURST, now));
+        let (tokens, last) = &mut *e;
+        let earned = (now.duration_since(*last).as_millis() / AUTO_LINE_EVERY.as_millis()).min(u128::from(AUTO_LINES_BURST)) as u32;
+        if earned > 0 {
+            *tokens = (*tokens + earned).min(AUTO_LINES_BURST);
+            *last = if *tokens == AUTO_LINES_BURST { now } else { *last + AUTO_LINE_EVERY * earned };
+        }
+        if *tokens == 0 {
+            return false;
+        }
+        *tokens -= 1;
+        true
+    }
+    /// An invisible announce TAGMSG to `target` on `conn`: due (`announce_due`) and within the
+    /// connection's automatic-line budget. When the budget says no, the target is not marked
+    /// announced, so the user's next line there carries the tag instead.
+    pub fn announce_line_allowed(&self, conn: &str, target: &str, url: &str) -> bool {
+        if !self.announce_due(conn, target, url) {
+            return false;
+        }
+        if !self.auto_line_allowed(conn) {
+            self.forget_target(conn, target);
+            return false;
+        }
         true
     }
     /// A welcome TAGMSG to `joiner` of `channel` on `conn`?
@@ -1013,12 +1056,10 @@ impl RemoteAvatars {
         let this = self.clone();
         let url = url.to_string();
         tokio::spawn(async move {
-            let res = tokio::time::timeout(this.fetch_timeout + Duration::from_secs(30), this.fetch(&url, etag.as_deref().filter(|_| prev_v.is_some()))).await;
-            let outcome = match res {
-                Ok(Ok(Fetched::NotModified)) => Ok(None),
-                Ok(Ok(Fetched::Picture(p, etag))) => this.store_files(&rid, &p).await.map(|_| Some((p.version, etag))),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err("timed out".to_string()),
+            let outcome = match this.fetch(&url, etag.as_deref().filter(|_| prev_v.is_some())).await {
+                Ok(Fetched::NotModified) => Ok(None),
+                Ok(Fetched::Picture(p, etag)) => this.store_files(&rid, &p).await.map(|_| Some((p.version, etag))).map_err(FetchError::Failed),
+                Err(e) => Err(e),
             };
             let now = Instant::now();
             let mut drop_files = false;
@@ -1035,7 +1076,14 @@ impl RemoteAvatars {
                         e.at = now;
                         e.failed = false;
                     }
-                    Err(why) => {
+                    Err(FetchError::Busy) => {
+                        // P2-FILE-AV2: THIS server had no free fetch / outbound / decode slot;
+                        // nothing was learned about the remote picture. Keep what is cached
+                        // (still shown up to STALE_MAX) and do not mark the URL failed: the
+                        // next view tries again.
+                        tracing::debug!("avatars: fetch for {} postponed (local slots busy)", e.host);
+                    }
+                    Err(FetchError::Failed(why)) => {
                         tracing::debug!("avatars: remote fetch failed for {}: {}", e.host, why);
                         // A gone / refused picture is not shown any longer (opt-out, removal).
                         e.ready_v = None;
@@ -1109,15 +1157,24 @@ impl RemoteAvatars {
 
     /// One fetch: no redirects, a capped body, a picture by its signature, decoded and
     /// re-encoded with the v1 pipeline (smaller dimension cap, own slot).
-    async fn fetch(&self, url: &str, etag: Option<&str>) -> Result<Fetched, String> {
+    /// P2-FILE-AV2: waiting for this process's own fetch / outbound / decode slots is
+    /// `FetchError::Busy` (retry later), never a failure of the remote picture; the overall
+    /// deadline covers only the work after the slots were obtained.
+    async fn fetch(&self, url: &str, etag: Option<&str>) -> Result<Fetched, FetchError> {
         let _slot = tokio::time::timeout(Duration::from_secs(20), self.fetch_slots.clone().acquire_owned())
             .await
-            .map_err(|_| "busy".to_string())?
+            .map_err(|_| FetchError::Busy)?
             .map_err(|_| "closed".to_string())?;
         let _permit = tokio::time::timeout(PERMIT_WAIT, self.outbound.clone().acquire_owned())
             .await
-            .map_err(|_| "busy".to_string())?
+            .map_err(|_| FetchError::Busy)?
             .map_err(|_| "closed".to_string())?;
+        tokio::time::timeout(self.fetch_timeout + Duration::from_secs(30), self.fetch_remote(url, etag))
+            .await
+            .unwrap_or_else(|_| Err(FetchError::Failed("timed out".into())))
+    }
+
+    async fn fetch_remote(&self, url: &str, etag: Option<&str>) -> Result<Fetched, FetchError> {
         let mut u = reqwest::Url::parse(url).map_err(|_| "bad url".to_string())?;
         crate::preview::canonicalize_url_host(&mut u).map_err(|e| e.to_string())?;
         let host = u.host_str().ok_or("no host")?.to_string();
@@ -1141,7 +1198,7 @@ impl RemoteAvatars {
             return Ok(Fetched::NotModified);
         }
         if resp.status() != reqwest::StatusCode::OK {
-            return Err(format!("status {}", resp.status().as_u16()));
+            return Err(format!("status {}", resp.status().as_u16()).into());
         }
         if resp.content_length().map_or(false, |n| n > REMOTE_MAX_BYTES as u64) {
             return Err("too large".into());
@@ -1161,7 +1218,7 @@ impl RemoteAvatars {
         }
         let permit = tokio::time::timeout(Duration::from_secs(10), self.decode_slot.clone().acquire_owned())
             .await
-            .map_err(|_| "busy".to_string())?
+            .map_err(|_| FetchError::Busy)?
             .map_err(|_| "closed".to_string())?;
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1169,7 +1226,7 @@ impl RemoteAvatars {
         });
         match tokio::time::timeout(Duration::from_secs(20), task).await {
             Ok(Ok(Ok(p))) => Ok(Fetched::Picture(p, new_etag)),
-            Ok(Ok(Err(e))) => Err(e.message().to_string()),
+            Ok(Ok(Err(e))) => Err(e.message().into()),
             _ => Err("decode failed".into()),
         }
     }
@@ -1213,6 +1270,28 @@ enum Fetched {
     NotModified,
 }
 
+/// Why a fetch produced no picture.
+#[derive(Debug)]
+enum FetchError {
+    /// P2-FILE-AV2: no free local slot (fetch / outbound / decode) — says nothing about the
+    /// remote picture.
+    Busy,
+    /// The remote side failed or refused (or the picture could not be used / stored).
+    Failed(String),
+}
+
+impl From<String> for FetchError {
+    fn from(why: String) -> Self {
+        FetchError::Failed(why)
+    }
+}
+
+impl From<&str> for FetchError {
+    fn from(why: &str) -> Self {
+        FetchError::Failed(why.to_string())
+    }
+}
+
 // ─── Wiring (irc.rs, main.rs, routes) ─────────────────────────────────────────
 
 /// The URL `owner` announces right now, if sharing is effective (avatar, visible, opted in,
@@ -1251,6 +1330,10 @@ pub async fn answer_ctcp(state: &crate::AppState, owner: &str, conn: &Arc<Mutex<
     if !owner_active(&state.auth, owner).await {
         return;
     }
+    // P2-FILE-AV1: within the connection's automatic-line budget only.
+    if !state.avatar_remote.auto_line_allowed(conn_id) {
+        return;
+    }
     let line = format!("NOTICE {} :\u{1}AVATAR {}\u{1}\r\n", cryptirc::ircproto::strip_crlf(nick), url);
     let _ = conn.lock().await.send_raw(&line).await;
 }
@@ -1264,7 +1347,8 @@ pub async fn on_self_join(state: &crate::AppState, owner: &str, conn: &Arc<Mutex
     if channel.is_empty() || channel.contains([' ', '\r', '\n', ',']) || !(c.message_tags && c.avx.tags_allowed() && c.connected && c.registered) {
         return;
     }
-    if !state.avatar_remote.announce_due(conn_id, channel, &url) {
+    // P2-FILE-AV1: due and within the connection's automatic-line budget.
+    if !state.avatar_remote.announce_line_allowed(conn_id, channel, &url) {
         return;
     }
     if let Some(line) = with_tag(&format!("TAGMSG {}", channel), &url) {
@@ -1303,10 +1387,10 @@ pub async fn on_other_join(state: &crate::AppState, owner: &str, conn: &Arc<Mute
         let c = conn.lock().await;
         (c.resync_gen, c.seen_userhosts.get(joiner).map(str::to_string))
     };
-    let (state, owner, conn, channel, joiner) = (state.clone(), owner.to_string(), conn.clone(), channel.to_string(), joiner.to_string());
+    let (state, owner, conn, conn_id, channel, joiner) = (state.clone(), owner.to_string(), conn.clone(), conn_id.to_string(), channel.to_string(), joiner.to_string());
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        send_delayed(&state, &owner, &conn, gen, &joiner, joiner_uh.as_deref(), Some(&channel)).await;
+        send_delayed(&state, &owner, &conn, &conn_id, gen, &joiner, joiner_uh.as_deref(), Some(&channel)).await;
     });
 }
 
@@ -1315,13 +1399,18 @@ pub async fn on_other_join(state: &crate::AppState, owner: &str, conn: &Arc<Mute
 /// admin switch, disable), tags are still allowed (message-tags, CLIENTTAGDENY), the same IRC
 /// session (no reconnect meanwhile), and the recipient is still the same user (in the channel
 /// / seen, with the user@host it had).
-async fn send_delayed(state: &crate::AppState, owner: &str, conn: &Arc<Mutex<IrcConnection>>, gen: u64, to: &str, to_userhost: Option<&str>, channel: Option<&str>) {
+#[allow(clippy::too_many_arguments)]
+async fn send_delayed(state: &crate::AppState, owner: &str, conn: &Arc<Mutex<IrcConnection>>, conn_id: &str, gen: u64, to: &str, to_userhost: Option<&str>, channel: Option<&str>) {
     let Some(url) = announce_url(state, owner).await else { return };
     let mut c = conn.lock().await;
     if !delayed_send_ok(&c, gen, to, to_userhost, channel) {
         return;
     }
     if let Some(line) = with_tag(&format!("TAGMSG {}", to), &url) {
+        // P2-FILE-AV1: within the connection's automatic-line budget only.
+        if !state.avatar_remote.auto_line_allowed(conn_id) {
+            return;
+        }
         let _ = c.send_raw(&format!("{}\r\n", line)).await;
     }
 }
@@ -1355,10 +1444,10 @@ pub async fn on_peer_announce(state: &crate::AppState, owner: &str, conn: &Arc<M
         let c = conn.lock().await;
         (c.resync_gen, c.seen_userhosts.get(peer).map(str::to_string))
     };
-    let (state, owner, conn, peer) = (state.clone(), owner.to_string(), conn.clone(), peer.to_string());
+    let (state, owner, conn, conn_id, peer) = (state.clone(), owner.to_string(), conn.clone(), conn_id.to_string(), peer.to_string());
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        send_delayed(&state, &owner, &conn, gen, &peer, peer_uh.as_deref(), None).await;
+        send_delayed(&state, &owner, &conn, &conn_id, gen, &peer, peer_uh.as_deref(), None).await;
     });
 }
 
@@ -1372,7 +1461,8 @@ pub async fn reannounce(state: &crate::AppState, owner: &str, conn: &Arc<Mutex<I
     }
     let chans: Vec<String> = c.channels.values().map(|ch| ch.name.clone()).filter(|n| !n.is_empty() && !n.contains([' ', '\r', '\n', ','])).take(REANNOUNCE_MAX_CHANNELS).collect();
     for ch in chans {
-        if !state.avatar_remote.announce_due(conn_id, &ch, &url) {
+        // P2-FILE-AV1: due and within the connection's automatic-line budget.
+        if !state.avatar_remote.announce_line_allowed(conn_id, &ch, &url) {
             continue;
         }
         if let Some(line) = with_tag(&format!("TAGMSG {}", ch), &url) {

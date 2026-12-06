@@ -632,6 +632,41 @@ fn queries_answers_announces_and_welcomes_are_limited() {
     r.forget_target("c1", "#a");
 }
 
+/// P2-FILE-AV1: CTCP answers, welcomes, peer answers and announces of one connection share
+/// one bucket: a small burst, then one line per AUTO_LINE_EVERY; the rest is dropped.
+#[test]
+fn automatic_lines_share_one_paced_bucket_per_connection() {
+    let r = svc(false, FETCH_TIMEOUT);
+    for _ in 0..AUTO_LINES_BURST {
+        assert!(r.auto_line_allowed("c1"));
+    }
+    assert!(!r.auto_line_allowed("c1"), "burst used up");
+    assert!(r.auto_line_allowed("c2"), "per connection");
+    let back = |r: &RemoteAvatars, by: Duration| {
+        let mut e = r.auto_lines.get_mut("c1").unwrap();
+        e.1 = e.1.checked_sub(by).unwrap();
+    };
+    back(&r, AUTO_LINE_EVERY);
+    assert!(r.auto_line_allowed("c1"), "one more after AUTO_LINE_EVERY");
+    assert!(!r.auto_line_allowed("c1"));
+    back(&r, AUTO_LINE_EVERY * 100);
+    for _ in 0..AUTO_LINES_BURST {
+        assert!(r.auto_line_allowed("c1"));
+    }
+    assert!(!r.auto_line_allowed("c1"), "a long pause refills only up to the burst");
+    // Over budget, an announce is not recorded: the user's next line there carries the tag.
+    let url = "https://me.example/1.png";
+    assert!(!r.announce_line_allowed("c1", "#a", url));
+    assert!(r.announce_due("c1", "#a", url), "still due");
+    // Within budget it is recorded as usual.
+    assert!(r.announce_line_allowed("c2", "#a", url));
+    assert!(!r.announce_due("c2", "#a", url));
+    // Sixty clones asking at once: at most the burst is answered right away.
+    let r = svc(false, FETCH_TIMEOUT);
+    let sent = (0..60).filter(|i| r.reply_allowed("c3", &format!("clone{i}!u@h")) && r.auto_line_allowed("c3")).count();
+    assert!(sent as u32 <= AUTO_LINES_BURST, "{sent}");
+}
+
 // ─── Fetching ─────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -796,6 +831,39 @@ async fn a_stale_picture_is_revalidated_and_dropped_when_gone() {
     assert_eq!(r.status(&url), Status::Failed);
     assert!(r.read_picture(&rid, &v, 48).await.is_none());
     assert_eq!(hits.lock().unwrap().len(), 3);
+}
+
+/// P2-FILE-AV2: when THIS server has no free slot, the fetch is postponed — the cached
+/// picture is kept (and shown) and the URL is not marked failed; it used to be dropped and
+/// refused for FAIL_TTL as if the remote picture were gone.
+#[tokio::test(start_paused = true)]
+async fn local_busy_slots_never_drop_the_cache_or_mark_the_url_failed() {
+    let dir = std::env::temp_dir().join(format!("cryptirc-remote-av-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // No outbound permit is ever free.
+    let r = Arc::new(RemoteAvatars::with(dir, Arc::new(Semaphore::new(0)), Arc::new(DashMap::new()), "https://me.example/chat", true, Duration::from_secs(2)));
+    let idle = |r: Arc<RemoteAvatars>, url: &'static str| async move {
+        for _ in 0..200 {
+            if !r.entries.get(url).map_or(false, |e| e.fetching) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        panic!("fetch never ended");
+    };
+    let url = "https://remote.example/a.png";
+    let (rid, v) = r.test_ready(url).await;
+    r.entries.get_mut(url).unwrap().at = Instant::now().checked_sub(OK_TTL + Duration::from_secs(1)).unwrap();
+    assert!(matches!(r.status(url), Status::Ready { refresh: true, .. }));
+    assert!(r.start_fetch(url, "viewer", waiter()));
+    idle(r.clone(), url).await;
+    assert!(matches!(r.status(url), Status::Ready { refresh: true, .. }), "still shown and still due for a refresh");
+    assert!(r.read_picture(&rid, &v, 48).await.is_some(), "the cached files are kept");
+    // Nothing cached yet: postponed means "ask again on the next view", not Failed.
+    let other = "https://remote.example/b.png";
+    assert!(r.start_fetch(other, "viewer", waiter()));
+    idle(r.clone(), other).await;
+    assert_eq!(r.status(other), Status::Missing);
 }
 
 #[tokio::test]

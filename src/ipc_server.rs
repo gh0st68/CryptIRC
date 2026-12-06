@@ -88,43 +88,30 @@ const CMD_QUEUE_CAP: usize = 1024;
 /// the OLD task's cleanup. See `ConnGuard`.
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Removes a connection's `conns` entry (only if it's still THIS generation) and
-/// emits a Disconnected status when a connection task exits — on the normal
-/// return path AND on an unwinding panic (panic=unwind). Without this, a panic
-/// in `run_connection` would orphan the entry: the conn_id becomes un-redialable
-/// ("already owned") and un-droppable (RawSend/Drop route to a dead channel).
+/// Cleans up if the emit consumer exits without processing a terminal status,
+/// for example after a panic in the IRC task or the consumer itself.
 struct ConnGuard {
     daemon: Arc<Daemon>,
     conn_id: String,
     token: u64,
-    /// Set by the emit closure when run_connection emits a terminal Disconnected.
-    terminal_sent: Arc<AtomicBool>,
+    cache: Arc<Mutex<ConnCache>>,
 }
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        // Remove only if the current entry is still ours (not a Dial-replace's new task).
-        let removed_handle = self.daemon.conns.remove_if(&self.conn_id, |_, h| h.token == self.token);
-        let removed = removed_handle.is_some();
-        // r5 (codex P2 ipc_server.rs:100): its ring may still hold lines no web has had —
-        // keep it for the next Attach (pruned once delivered / expired).
-        if let Some((_, h)) = removed_handle { self.daemon.keep_ended(&self.conn_id, h.cache); }
-        // run_connection already emitted its own terminal Disconnected (with the real
-        // reason) on every normal return; a second, generic one raced it to the web out
-        // of order. Only a task that ended WITHOUT one (a panic) needs this notice.
-        if removed && self.terminal_sent.load(Ordering::Acquire) {
-            tracing::info!(target: "irc_core", conn_id = %self.conn_id, "connection task ended — removed from daemon");
-        } else if removed {
-            tracing::warn!(target: "irc_core", event = "conn_permanently_dead", conn_id = %self.conn_id, "connection task ended — removed from daemon");
-            // Best-effort notify the web that this conn is gone (Drop is sync).
-            let d = self.daemon.clone();
-            let id = self.conn_id.clone();
-            tokio::spawn(async move {
-                d.forward_live(OutFrame::plain(IpcMessage::ConnStatus {
-                    conn_id: id,
-                    state: ConnLifecycle::Disconnected { reason: "connection task ended".into() },
-                })).await;
-            });
-        }
+        if !self.daemon.conns.get(&self.conn_id).is_some_and(|h| h.token == self.token) { return; }
+        tracing::warn!(target: "irc_core", event = "conn_permanently_dead", conn_id = %self.conn_id,
+            "connection task ended without a terminal status");
+        let d = self.daemon.clone();
+        let id = self.conn_id.clone();
+        let token = self.token;
+        let cache = self.cache.clone();
+        tokio::spawn(async move {
+            let terminal = IpcMessage::ConnStatus {
+                conn_id: id.clone(),
+                state: ConnLifecycle::Disconnected { reason: "connection task ended".into() },
+            };
+            update_cache_and_forward(&cache, &d, &id, token, terminal).await;
+        });
     }
 }
 
@@ -239,10 +226,16 @@ impl ClientAcks {
         self.proc_ack.store(features.iter().any(|f| f == "proc_ack"), Ordering::Release);
         self.send_dropped.store(features.iter().any(|f| f == "send_dropped"), Ordering::Release);
     }
-    /// Writer: ring line `seq` was written; it is delivered once acknowledged.
-    fn written(&self, seq: u64, delivered: Arc<AtomicBool>) {
+    /// Register the in-flight line before the peer can read it. Report whether
+    /// a successful write needs to trim the queue back to its usual bound.
+    fn start_write(&self, seq: u64, delivered: Arc<AtomicBool>) -> bool {
         let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         w.push_back((seq, delivered));
+        w.len() > ACK_WAIT_CAP
+    }
+
+    fn trim_waiting(&self) {
+        let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         while w.len() > ACK_WAIT_CAP {
             if let Some((_, d)) = w.pop_front() { d.store(true, Ordering::Release); }
         }
@@ -253,7 +246,7 @@ impl ClientAcks {
         let mut w = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
-        while w.front().map_or(false, |(s, _)| *s <= upto) {
+        while w.front().is_some_and(|(s, _)| *s <= upto) {
             if let Some((s, d)) = w.pop_front() {
                 if held.remove(&s) && parked.len() < HOLD_TRACK_MAX { parked.insert(s, d); }
                 else { d.store(true, Ordering::Release); }
@@ -283,7 +276,8 @@ fn send_dropped_notices() -> &'static DashMap<String, i64> {
 }
 
 /// The target of an outgoing PRIVMSG/NOTICE line (after optional `@tags` / `:source`).
-fn chat_line_target(line: &str) -> Option<&str> {
+/// Also used by the web (ipc_client) for the lines a failed IPC link never handed over.
+pub fn chat_line_target(line: &str) -> Option<&str> {
     let mut rest = line.trim_start_matches(' ');
     if rest.starts_with('@') { rest = rest.split_once(' ').map_or("", |(_, t)| t).trim_start_matches(' '); }
     if rest.starts_with(':') { rest = rest.split_once(' ').map_or("", |(_, t)| t).trim_start_matches(' '); }
@@ -465,6 +459,9 @@ struct CurrentClient {
     live_bytes: Arc<AtomicUsize>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
+    /// Cached IRC lines and retained closes wait for the first Attach, which
+    /// negotiates acknowledgments and sends the snapshot before its history.
+    awaiting_attach: bool,
     /// True while this client's Attach replay is being pushed into `out_tx`.
     replaying: bool,
     /// Once a live frame failed to fit during the replay, EVERY later live frame is
@@ -515,6 +512,12 @@ struct EndedConn {
     since: std::time::Instant,
 }
 
+struct ReplaySnapshot {
+    conn_id: String,
+    cache: Arc<Mutex<ConnCache>>,
+    ended: bool,
+}
+
 impl Daemon {
     fn new() -> Self {
         Self { conns: DashMap::new(), current_client: Mutex::new(None), web_version: Arc::new(WebVersionCell::default()), ended: DashMap::new(), latest_token: DashMap::new() }
@@ -538,8 +541,14 @@ impl Daemon {
     /// and AttachComplete re-dialed it (an auto-reconnect network) or reported "Daemon
     /// restarted". Bounded by ENDED_KEEP_TTL and ENDED_KEEP_MAX; kept rings still count
     /// against the global ring byte budget; a Dial for the id removes it.
-    async fn prune_ended(&self) {
+    fn prune_ended(&self) {
         self.ended.retain(|_, e| e.since.elapsed() < ENDED_KEEP_TTL);
+    }
+
+    #[cfg(test)]
+    async fn forward_live(&self, frame: OutFrame) {
+        let mut current = self.current_client.lock().await;
+        self.queue_live(&mut current, frame, false);
     }
 
     /// Best-effort forward to whichever client is CURRENTLY attached (looked
@@ -551,8 +560,29 @@ impl Daemon {
     /// `frame.ack`), never merely because it was queued or parked here. A frame of a
     /// connection whose replay is still pending is not sent at all: it is already in the
     /// cache that replay is built from.
-    async fn forward_live(&self, frame: OutFrame) {
+    async fn forward_live_for(&self, frame: OutFrame, id: &str, token: u64) {
         let mut guard = self.current_client.lock().await;
+        let mut retained_terminal = false;
+        // Check here, while holding the same lock as every live enqueue. A
+        // replacement's events must never be followed by one from the old task.
+        if self.conns.get(id).is_some_and(|h| h.token != token)
+            || self.latest_token.get(id).is_some_and(|t| *t != token) {
+            return;
+        }
+        // The emit consumer reaches the terminal status after the last lines.
+        // Move its cache while holding the same lock as the Attach snapshot.
+        if matches!(frame.msg, IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { .. }, .. }) {
+            if let Some((_, h)) = self.conns.remove_if(id, |_, h| h.token == token) {
+                self.keep_ended(id, h.cache);
+                retained_terminal = true;
+                tracing::info!(target: "irc_core", conn_id = %id, "connection task ended — removed from daemon");
+            }
+        }
+        self.queue_live(&mut guard, frame, retained_terminal);
+    }
+
+    /// Route a frame while the caller holds the current-client lock.
+    fn queue_live(&self, guard: &mut Option<CurrentClient>, frame: OutFrame, retained_terminal: bool) {
         // Non-blocking send into the BOUNDED out-queue. If it's full, the client is
         // reading too slowly (or is wedged) — never block the caller (a per-conn cache/
         // forward task) waiting on it. Drop the client instead: the ring buffer replays
@@ -565,6 +595,7 @@ impl Daemon {
         // the park, in order, before AttachComplete. Dropping here used to abort every
         // busy reattach (the web then reconnected and replayed again, in a loop).
         let drop_why: Option<&str> = match guard.as_mut() {
+            Some(c) if c.awaiting_attach && (frame.ack.is_some() || retained_terminal) => None,
             Some(c) if c.replaying && msg_conn_id(&frame.msg).map_or(false, |id| c.pending.contains(id)) => {
                 if matches!(frame.msg, IpcMessage::ConnStatus { .. }) {
                     let id = msg_conn_id(&frame.msg).unwrap_or_default().to_string();
@@ -625,26 +656,30 @@ impl Daemon {
             None => None,
         };
         if let Some(why) = drop_why {
-            self.drop_current(&mut guard, why);
+            self.drop_current(guard, why);
         }
     }
 
     /// Start client `id`'s Attach replay: mark it replaying and every currently owned
-    /// connection as pending, atomically with respect to forward_live. Returns the
+    /// connection as pending, atomically with respect to forwarding and retention. Returns the
     /// connections (and the cache each had at this moment) to replay, or None if `id`
     /// is no longer the installed client.
-    async fn begin_replay(&self, id: u64) -> Option<Vec<(String, Arc<Mutex<ConnCache>>)>> {
+    async fn begin_replay(&self, id: u64) -> Option<Vec<ReplaySnapshot>> {
         let mut g = self.current_client.lock().await;
         let c = g.as_mut().filter(|c| c.id == id)?;
-        let mut list: Vec<(String, Arc<Mutex<ConnCache>>)> = self.conns.iter()
-            .map(|e| (e.key().clone(), e.value().cache.clone()))
+        self.prune_ended();
+        let mut list: Vec<_> = self.conns.iter()
+            .map(|e| ReplaySnapshot { conn_id: e.key().clone(), cache: e.value().cache.clone(), ended: false })
             .collect();
-        // r5: plus ended connections that still have undelivered history (see `ended`).
+        // Keep the fact that the cache was retained, even if a later close evicts it.
         for e in self.ended.iter() {
-            if !self.conns.contains_key(e.key()) { list.push((e.key().clone(), e.value().cache.clone())); }
+            if !self.conns.contains_key(e.key()) {
+                list.push(ReplaySnapshot { conn_id: e.key().clone(), cache: e.value().cache.clone(), ended: true });
+            }
         }
+        c.awaiting_attach = false;
         c.replaying = true;
-        c.pending = list.iter().map(|(k, _)| k.clone()).collect();
+        c.pending = list.iter().map(|snapshot| snapshot.conn_id.clone()).collect();
         c.pending_status.clear();
         c.inflight.clear();
         Some(list)
@@ -659,6 +694,12 @@ impl Daemon {
         c.pending.remove(conn_id);
         c.inflight.insert(conn_id.to_string());
         c.pending_status.remove(conn_id).unwrap_or_default()
+    }
+
+    /// `conn_id`'s history is still to be queued by client `id`'s running Attach replay.
+    async fn replay_covers(&self, id: u64, conn_id: &str) -> bool {
+        let g = self.current_client.lock().await;
+        g.as_ref().filter(|c| c.id == id).is_some_and(|c| c.pending.contains(conn_id) || c.inflight.contains(conn_id))
     }
 
     /// `conn_id`'s replay frames are all queued (or the client is gone).
@@ -684,13 +725,13 @@ impl Daemon {
         }
     }
 
-    /// Take the frames parked for client `id` during its replay. When none are left,
-    /// atomically (same lock hold) end the replay so later frames go straight to the
-    /// queue again. `None` = nothing more to flush (or the client is gone/superseded).
-    async fn take_parked(&self, id: u64) -> Option<VecDeque<OutFrame>> {
+    /// Take the frames parked for client `id`. When none are left, enqueue the
+    /// completion marker and switch back to direct forwarding under the same lock.
+    async fn take_parked(&self, id: u64, completion: mpsc::Permit<'_, OutFrame>) -> Option<VecDeque<OutFrame>> {
         let mut g = self.current_client.lock().await;
         let c = g.as_mut().filter(|c| c.id == id)?;
         if c.parked.is_empty() {
+            completion.send(OutFrame::plain(IpcMessage::AttachComplete {}));
             c.replaying = false;
             c.parking = false;
             c.pending.clear();
@@ -864,6 +905,24 @@ fn spawn_watchdog(daemon: Arc<Daemon>) {
     });
 }
 
+async fn write_client_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W, mut frame: OutFrame, seq: &mut u64, acks: &ClientAcks,
+) -> std::io::Result<()> {
+    let (legacy_ack, trim) = match frame.ack.take() {
+        Some(delivered) if acks.proc_ack.load(Ordering::Acquire) => {
+            *seq += 1;
+            if let IpcMessage::RawLine { seq: s, .. } = &mut frame.msg { *s = *seq; }
+            (None, acks.start_write(*seq, delivered))
+        }
+        ack => (ack, false),
+    };
+    write_frame(writer, &frame.msg).await?;
+    // A failed write must not push an older line out of the tracking queue.
+    if trim { acks.trim_waiting(); }
+    if let Some(delivered) = legacy_ack { delivered.store(true, Ordering::Release); }
+    Ok(())
+}
+
 /// Install `stream` as the current client, superseding (aborting) any prior
 /// one, then run its reader loop inline (so this task's lifetime IS the
 /// reader's — aborting from the NEXT `accept_client` call cleanly tears down
@@ -881,26 +940,16 @@ async fn accept_client(stream: UnixStream, daemon: Arc<Daemon>) {
     let writer_task = tokio::spawn(async move {
         // r4 C2-4: numbers the ring lines written to a `proc_ack` client (RawLine.seq).
         let mut seq: u64 = 0;
-        while let Some(mut frame) = out_rx.recv().await {
-            let tracked = frame.ack.is_some() && acks_for_writer.proc_ack.load(Ordering::Acquire);
-            if tracked {
-                seq += 1;
-                if let IpcMessage::RawLine { seq: s, .. } = &mut frame.msg { *s = seq; }
-            }
+        while let Some(frame) = out_rx.recv().await {
             // write_frame is bounded by WRITE_TIMEOUT, so a stuck peer can't wedge this
             // writer forever; an error (timeout or dead socket) ends the writer, which
             // drops out_rx → the next forward_live sees the channel Closed and drops the
             // client (closing #14: forward_live no longer buffers into a dead client).
-            let res = write_frame(&mut write_half, &frame.msg).await;
-            if frame.weight > 0 { live_for_writer.fetch_sub(frame.weight, Ordering::AcqRel); }
+            let weight = frame.weight;
+            let res = write_client_frame(&mut write_half, frame, &mut seq, &acks_for_writer).await;
+            if weight > 0 { live_for_writer.fetch_sub(weight, Ordering::AcqRel); }
             if res.is_err() {
                 break;
-            }
-            // Written: the line now counts as delivered (see RingEntry) — for a proc_ack
-            // client once it acknowledges it. Frames still queued (or unacknowledged) when
-            // this client goes away are not, and replay as backlog next time.
-            if let Some(delivered) = frame.ack {
-                if tracked { acks_for_writer.written(seq, delivered); } else { delivered.store(true, Ordering::Release); }
             }
         }
         // Half-close the write side promptly so the peer sees EOF.
@@ -924,9 +973,47 @@ async fn accept_client(stream: UnixStream, daemon: Arc<Daemon>) {
     let acks_for_reader = acks.clone();
     let reader_task = tokio::spawn(async move {
         if start_rx.await.is_err() { return; } // accept_client gave up before releasing us
+        // P2-IRC-1: an Attach replay (a SessionSync + up to RING_CAP lines per connection)
+        // runs in its own task, so this reader keeps reading meanwhile. Inline, it read
+        // nothing until the replay ended: the web's per-line Processed/Held acknowledgements
+        // and its users' chat lines filled the socket, and the web's writer timed out and died
+        // (sends failed, AttachComplete was lost, the unacknowledged backlog replayed again).
+        // Acknowledgements, RawSend, Drop, DaemonControl and the Dial of a new network apply
+        // at once (the replay holds what it needs for a connection dropped meanwhile); a
+        // further Attach, or a Dial that replaces an owned or ended connection (whose history
+        // the replay is about to deliver), waits for the running replay, as before. The
+        // replay task ends with this reader (AbortOnDrop).
+        let mut replay: Option<AbortOnDrop> = None;
         loop {
             match read_frame(&mut read_half).await {
-                Ok(Some(msg)) => handle_message(msg, &daemon_for_reader, &out_tx_for_reader, client_id, &acks_for_reader).await,
+                Ok(Some(msg)) => {
+                    let waits = match &msg {
+                        IpcMessage::Attach { .. } => true,
+                        // Phase 3: also a network the running replay has still to deliver
+                        // (it may have been dropped just before): applied first, the new
+                        // session's ring would stand in for the history being replayed.
+                        IpcMessage::Dial { conn_id, .. } => daemon_for_reader.conns.contains_key(conn_id)
+                            || daemon_for_reader.ended.contains_key(conn_id)
+                            || daemon_for_reader.replay_covers(client_id, conn_id).await,
+                        _ => false,
+                    };
+                    if waits {
+                        if let Some(r) = replay.as_mut() { let _ = (&mut r.0).await; }
+                        replay = None;
+                    }
+                    if let IpcMessage::Attach { version, build, features } = msg {
+                        // The features and the snapshot are settled before any frame is read
+                        // after it (a RawSend's SendDropped needs the features; a Drop or Dial
+                        // read next must find its network in the snapshot).
+                        let snapshots = attach_begin(&daemon_for_reader, client_id, &acks_for_reader, version, build, &features).await;
+                        let (d, tx) = (daemon_for_reader.clone(), out_tx_for_reader.clone());
+                        replay = Some(AbortOnDrop(tokio::spawn(async move {
+                            attach_replay(&d, client_id, &tx, snapshots).await;
+                        })));
+                    } else {
+                        handle_message(msg, &daemon_for_reader, &out_tx_for_reader, client_id, &acks_for_reader).await;
+                    }
+                }
                 Ok(None) => { info!("IPC client disconnected (clean EOF)"); break; }
                 Err(e) => { warn!("IPC client read error: {}", e); break; }
             }
@@ -944,6 +1031,7 @@ async fn accept_client(stream: UnixStream, daemon: Arc<Daemon>) {
         }
         *current = Some(CurrentClient {
             id: client_id, out_tx, live_bytes, reader_task, writer_task,
+            awaiting_attach: true,
             replaying: false, parking: false, parked: VecDeque::new(), parked_bytes: 0,
             pending: HashSet::new(), pending_status: HashMap::new(), inflight: HashSet::new(),
         });
@@ -954,57 +1042,71 @@ async fn accept_client(stream: UnixStream, daemon: Arc<Daemon>) {
     let _ = start_tx.send(());
 }
 
+/// The first half of an Attach, run before the reader reads the web's next frame: what
+/// the web supports, and the replay snapshot. Every connection owned (or ended with history)
+/// right now is "pending" from here until its own replay is queued, so a Drop, Dial or live
+/// line the reader handles next can't slip in ahead of the history being replayed.
+async fn attach_begin(daemon: &Arc<Daemon>, client_id: u64, acks: &ClientAcks, version: String, build: String,
+                      features: &[String]) -> Vec<ReplaySnapshot> {
+    info!("Attach received — replaying {} known connection(s)", daemon.conns.len());
+    // r4: what this web supports — before any replay frame is written, so the
+    // whole replay is numbered for a proc_ack client (C2-4).
+    acks.set_features(features);
+    // Cache the announcing web binary's version/build for future CTCP VERSION
+    // replies (a no-op if both are empty — a pre-fix web binary's Attach; see
+    // `WebVersionCell::set`).
+    daemon.web_version.set(version, build);
+    // From here until the park is flushed, a full out-queue means "replay in
+    // progress", not "wedged client" — see forward_live. Every connection owned
+    // right now is "pending" until its own replay is queued (codex P2 :299).
+    daemon.begin_replay(client_id).await.unwrap_or_default()
+}
+
+/// The second half of an Attach: the replay itself (P2-IRC-1: in its own task beside the reader).
+async fn attach_replay(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender<OutFrame>,
+                       snapshots: Vec<ReplaySnapshot>) {
+    // Version handshake first, so a newer web binary can learn what this
+    // (possibly frozen) daemon supports.
+    let _ = out_tx.send(OutFrame::plain(IpcMessage::Hello {
+        proto_version: IPC_PROTO_VERSION,
+        features: DAEMON_FEATURES.iter().map(|f| f.to_string()).collect(),
+    })).await;
+    // M6: the (conn_id, cache) list was collected OUT of the DashMap iterator (in
+    // begin_replay); no shard lock is held across the awaits below.
+    for snapshot in snapshots {
+        replay_conn(daemon, client_id, out_tx, snapshot).await;
+    }
+    // Flush live frames parked while the replay owned the queue, in arrival
+    // order, then queue AttachComplete before resuming direct forwarding.
+    // Frames parked during a flush are picked up by the next round. Before each
+    // round, let the web consume most of what is queued: right after the last
+    // replay frame is enqueued the queue is still FULL of replay, and going back
+    // to drop-on-full then would drop a perfectly healthy client on the very next
+    // live line. (A wedged web can't pin this: its writer times out after
+    // WRITE_TIMEOUT, which closes the channel.)
+    'flush: loop {
+        while out_tx.capacity() < out_tx.max_capacity() / 2 && !out_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Acquire capacity outside current_client. The writer and producers
+        // can make progress while waiting for the completion slot.
+        let Ok(completion) = out_tx.reserve().await else { break };
+        let Some(batch) = daemon.take_parked(client_id, completion).await else { return };
+        for m in batch {
+            if out_tx.send(m).await.is_err() {
+                // Writer gone: the next Attach recovers from the ring.
+                break 'flush;
+            }
+        }
+    }
+    daemon.set_replaying(client_id, false).await;
+}
+
 async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Sender<OutFrame>, client_id: u64, acks: &ClientAcks) {
     match msg {
         IpcMessage::Attach { version, build, features } => {
-            info!("Attach received — replaying {} known connection(s)", daemon.conns.len());
-            // r4: what this web supports — before any replay frame is written, so the
-            // whole replay is numbered for a proc_ack client (C2-4).
-            acks.set_features(&features);
-            // Cache the announcing web binary's version/build for future CTCP VERSION
-            // replies (a no-op if both are empty — a pre-fix web binary's Attach; see
-            // `WebVersionCell::set`).
-            daemon.web_version.set(version, build);
-            // From here until the park is flushed, a full out-queue means "replay in
-            // progress", not "wedged client" — see forward_live. Every connection owned
-            // right now is "pending" until its own replay is queued (codex P2 :299).
-            daemon.prune_ended().await;
-            let snapshots = daemon.begin_replay(client_id).await.unwrap_or_default();
-            // Version handshake first, so a newer web binary can learn what this
-            // (possibly frozen) daemon supports.
-            let _ = out_tx.send(OutFrame::plain(IpcMessage::Hello {
-                proto_version: IPC_PROTO_VERSION,
-                features: DAEMON_FEATURES.iter().map(|f| f.to_string()).collect(),
-            })).await;
-            // M6: the (conn_id, cache) list was collected OUT of the DashMap iterator (in
-            // begin_replay); no shard lock is held across the awaits below.
-            for (conn_id, snap_cache) in snapshots {
-                replay_conn(daemon, client_id, out_tx, &conn_id, snap_cache).await;
-            }
-            // Flush live frames parked while the replay owned the queue, in arrival
-            // order, then (inside take_parked, under the lock) resume direct forwarding.
-            // Frames parked during a flush are picked up by the next round. Before each
-            // round, let the web consume most of what is queued: right after the last
-            // replay frame is enqueued the queue is still FULL of replay, and going back
-            // to drop-on-full then would drop a perfectly healthy client on the very next
-            // live line. (A wedged web can't pin this: its writer times out after
-            // WRITE_TIMEOUT, which closes the channel.)
-            'flush: loop {
-                while out_tx.capacity() < out_tx.max_capacity() / 2 && !out_tx.is_closed() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                let Some(batch) = daemon.take_parked(client_id).await else { break };
-                for m in batch {
-                    if out_tx.send(m).await.is_err() {
-                        // Writer gone: nothing more can reach this client.
-                        daemon.set_replaying(client_id, false).await;
-                        break 'flush;
-                    }
-                }
-            }
-            // Marks "that's everything" so the client can safely diff against
-            // what it expected and re-Dial anything missing.
-            let _ = out_tx.send(OutFrame::plain(IpcMessage::AttachComplete {})).await;
+            let snapshots = attach_begin(daemon, client_id, acks, version, build, &features).await;
+            attach_replay(daemon, client_id, out_tx, snapshots).await;
         }
 
         IpcMessage::Dial { conn_id, params } => {
@@ -1014,6 +1116,8 @@ async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Se
             // (the cert is captured in DialParams at Dial time), and it also resolves the
             // Drop-then-Dial race. The old task's ConnGuard won't clobber the new entry
             // (generation token).
+            // Serialize replacement with Attach and with publishing an ended cache.
+            let _current = daemon.current_client.lock().await;
             if let Some(h) = daemon.conns.get(&conn_id) {
                 warn!("[{}] Dial for an owned conn_id — replacing (drop old, dial new)", conn_id);
                 let _ = h.cmd_tx.try_send(DaemonCmd::Drop("Replaced by new dial".into()));
@@ -1025,7 +1129,7 @@ async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Se
                 daemon.clone(), conn_id, *params,
                 #[cfg(test)]
                 None,
-            ).await;
+            );
         }
 
         IpcMessage::RawSend { conn_id, line } => {
@@ -1080,12 +1184,39 @@ async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Se
             // (disconnect-then-reconnect) isn't rejected as "already owned" (the old task
             // finishes its QUIT independently; its ConnGuard's token-gated remove is a
             // no-op once we've removed here).
-            if let Some(h) = daemon.conns.get(&conn_id) {
-                let _ = h.cmd_tx.try_send(DaemonCmd::Drop(reason));
-                drop(h);
-                daemon.conns.remove(&conn_id);
-            } else {
+            let current = daemon.current_client.lock().await;
+            let Some(h) = daemon.conns.get(&conn_id) else {
                 warn!("[{}] Drop for unknown conn_id — nothing to do", conn_id);
+                return;
+            };
+            match h.cmd_tx.try_send(DaemonCmd::Drop(reason)) {
+                Ok(()) => {
+                    drop(h);
+                    daemon.conns.remove(&conn_id);
+                }
+                // The IRC task has stopped receiving commands. The consumer still owns its
+                // queued tail and will forward its terminal status or run ConnGuard.
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let cache = h.cache.clone();
+                    let token = h.token;
+                    drop(h);
+                    drop(current);
+
+                    // A shed Drop ends the session immediately if the consumer hasn't already
+                    // ended it. Take the locks in consumer order so previously queued terminal
+                    // work can finish and a replacement generation stays untouched.
+                    let _cache = cache.lock().await;
+                    let mut current = daemon.current_client.lock().await;
+                    if daemon.conns.remove_if(&conn_id, |_, h| h.token == token).is_some() {
+                        warn!("[{}] Drop shed by a full command queue — ending the session for the web now", conn_id);
+                        daemon.latest_token.insert(conn_id.clone(), CONN_SEQ.fetch_add(1, Ordering::Relaxed));
+                        daemon.queue_live(&mut current, OutFrame::plain(IpcMessage::ConnStatus {
+                            conn_id,
+                            state: ConnLifecycle::Disconnected { reason: "User requested".into() },
+                        }), false);
+                    }
+                }
             }
         }
 
@@ -1114,16 +1245,8 @@ async fn handle_message(msg: IpcMessage, daemon: &Arc<Daemon>, out_tx: &mpsc::Se
 }
 
 /// Queue one connection's Attach replay for client `client_id` (see the Attach handler).
-async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender<OutFrame>, conn_id: &str, snap_cache: Arc<Mutex<ConnCache>>) {
-    // The connection's CURRENT cache: a Dial-replace during the replay swapped in a new
-    // one (its lines went there); an ended connection has none left, so its last
-    // history is still replayed from the snapshot's cache.
-    let current = daemon.conns.get(conn_id).map(|h| h.cache.clone());
-    let ended = current.is_none();
-    // r5: an ended connection retained in `ended` (it ended before this Attach): after its
-    // history comes its terminal Disconnected, so the web logs the lines and then drops it.
-    let retained = ended && daemon.ended.contains_key(conn_id);
-    let cache = current.unwrap_or(snap_cache);
+async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender<OutFrame>, snapshot: ReplaySnapshot) {
+    // The Attach owns this generation's cache even if its connection ends.
     // Take the replay under the connection's cache lock and, in the SAME hold, move the
     // connection from "pending" to "in flight": its live consumer (update_cache_and_forward)
     // pushes + forwards under that lock, so every line is either in this replay or newer
@@ -1131,16 +1254,23 @@ async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender
     // with its own history. The lock is released before the frames are queued (codex P2
     // ipc_server.rs:803): holding it across the blocking sends stalled the consumer behind
     // a slow web, and its emit queue grew meanwhile.
-    let (mut held, frames) = {
-        let c = cache.lock().await;
-        let held = daemon.begin_conn_replay(client_id, conn_id).await;
-        (held, c.replay_frames(conn_id))
+    let ReplaySnapshot { conn_id, cache: snap_cache, ended: retained } = snapshot;
+    let (held, frames, ended) = {
+        let c = snap_cache.lock().await;
+        let mut held = daemon.begin_conn_replay(client_id, &conn_id).await;
+        let terminal = held.iter().any(|m| matches!(m, IpcMessage::ConnStatus {
+            state: ConnLifecycle::Disconnected { .. }, ..
+        }));
+        // A terminal event can arrive while this replay waits for the cache.
+        // The web must see it after the snapshot, which would otherwise
+        // recreate the entry the Disconnected handler had just removed.
+        let ended = terminal || retained || !daemon.conns.get(&conn_id).is_some_and(|h| Arc::ptr_eq(&h.cache, &snap_cache));
+        if retained && !terminal {
+            let reason = if c.last_disconnect.is_empty() { "connection ended".to_string() } else { c.last_disconnect.clone() };
+            held.push(IpcMessage::ConnStatus { conn_id: conn_id.clone(), state: ConnLifecycle::Disconnected { reason } });
+        }
+        (held, c.replay_frames(&conn_id), ended)
     };
-    if retained && !held.iter().any(|m| matches!(m, IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { .. }, .. })) {
-        let reason = cache.lock().await.last_disconnect.clone();
-        let reason = if reason.is_empty() { "connection ended".to_string() } else { reason };
-        held.push(IpcMessage::ConnStatus { conn_id: conn_id.to_string(), state: ConnLifecycle::Disconnected { reason } });
-    }
     // A live connection: its held lifecycle events first — the snapshot below already
     // reflects them. One that ENDED meanwhile: history first, then its terminal
     // Disconnected, so the web doesn't take the snapshot as "alive".
@@ -1155,7 +1285,7 @@ async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender
             for m in &held { if out_tx.send(OutFrame::plain(m.clone())).await.is_err() { break 'send; } }
         }
     }
-    daemon.end_conn_replay(client_id, conn_id).await;
+    daemon.end_conn_replay(client_id, &conn_id).await;
 }
 
 /// Atomically claim `conn_id` (via `DashMap::entry`, so two near-simultaneous
@@ -1163,7 +1293,7 @@ async fn replay_conn(daemon: &Arc<Daemon>, client_id: u64, out_tx: &mpsc::Sender
 /// `run_connection` loop. The spawned task removes its own entry from
 /// `conns` when `run_connection` returns (Drop-requested or
 /// auto_reconnect=false) — self-cleanup, no separate reaper needed.
-async fn spawn_connection(
+fn spawn_connection(
     daemon: Arc<Daemon>,
     conn_id: String,
     params: DialParams,
@@ -1224,12 +1354,7 @@ async fn spawn_connection(
     let queued_lines = Arc::new(AtomicUsize::new(0));
     let queued_for_emit = queued_lines.clone();
     let emit_conn = conn_id.clone();
-    let terminal_sent = Arc::new(AtomicBool::new(false));
-    let terminal_for_emit = terminal_sent.clone();
     let emit = move |msg: IpcMessage| {
-        if matches!(msg, IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { .. }, .. }) {
-            terminal_for_emit.store(true, Ordering::Release);
-        }
         if matches!(msg, IpcMessage::SessionSync { .. }) {
             slot_for_emit.put(msg, &emit_tx);
             return;
@@ -1248,13 +1373,9 @@ async fn spawn_connection(
         let _ = emit_tx.send(EmitItem::Msg(msg));
     };
 
-    // run_connection task, wrapped in a ConnGuard so a panic (or normal return) always
-    // removes the (token-matched) entry and notifies the web — no orphaned zombie conn.
-    let run_daemon = daemon.clone();
     let run_conn_id = conn_id.clone();
     let web_version = daemon.web_version.clone();
     let run_handle = tokio::spawn(async move {
-        let _guard = ConnGuard { daemon: run_daemon, conn_id: run_conn_id.clone(), token, terminal_sent };
         run_connection(
             run_conn_id, params, emit, cmd_rx, web_version,
             #[cfg(test)]
@@ -1270,6 +1391,10 @@ async fn spawn_connection(
     let cache_for_consumer = cache.clone();
     let consumer_conn_id = conn_id.clone();
     tokio::spawn(async move {
+        let _guard = ConnGuard {
+            daemon: daemon_for_consumer.clone(), conn_id: consumer_conn_id.clone(), token,
+            cache: cache_for_consumer.clone(),
+        };
         let _abort = AbortOnDrop(run_handle);
         while let Some(item) = emit_rx.recv().await {
             let msg = match item {
@@ -1342,23 +1467,11 @@ impl SyncSlot {
 /// means the socket isn't currently up), THEN forward the message live —
 /// all under the SAME cache-lock hold.
 ///
-/// This used to be two separate calls (`update_cache(...).await` then
-/// `daemon.forward_live(msg).await`), each independently locking/unlocking.
-/// That left a window where a concurrent `Attach`'s replay (which also locks
-/// this same cache to build its snapshot, see `replay_messages`) could run
-/// between the two: the line would already be in the ring (so the replay
-/// includes it) AND then also get delivered live — a double delivery to
-/// whichever client the Attach just installed as current. Holding the cache
-/// lock across both steps makes "this line is in the ring" and "this line
-/// was (or wasn't) live-forwarded" a single atomic fact from a concurrent
-/// Attach's point of view: either the whole push-then-forward already
-/// happened before the Attach's replay snapshot (line is in the ring, was
-/// forwarded to whoever was current AT THAT MOMENT — not necessarily this
-/// Attach's new client) or it happens after (line isn't in the replay
-/// snapshot, forward_live's `current_client` lookup — by then already
-/// updated to the new client, since `accept_client` installs it before its
-/// reader can process the `Attach` that triggers this replay — delivers it
-/// live exactly once). Either way, the newly-attached client sees it once.
+/// The replay takes this same lock when it snapshots the ring and moves the
+/// connection from pending to in flight. A line added before that transition
+/// stays in the ring for replay. A line added afterward is forwarded behind
+/// the snapshot. Before the new client's first Attach, the ring also holds
+/// lines while the IPC acknowledgment features are still unknown.
 async fn update_cache_and_forward(cache: &Arc<Mutex<ConnCache>>, daemon: &Arc<Daemon>, conn_id: &str, token: u64, msg: IpcMessage) {
     let mut c = cache.lock().await;
     let mut ack: Option<Arc<AtomicBool>> = None;
@@ -1397,27 +1510,10 @@ async fn update_cache_and_forward(cache: &Arc<Mutex<ConnCache>>, daemon: &Arc<Da
         },
         _ => {}
     }
-    // Suppress the live-forward if THIS task's generation has been SUPERSEDED: after a
-    // Dial-replace (cert renewal) or Drop-then-Dial, a newer connection owns this
-    // conn_id under a different token. Forwarding this old task's messages — above all
-    // its terminal `Disconnected` — would desync the web into showing the live
-    // REPLACEMENT as disconnected until the next SessionSync (the generation token
-    // protects the `conns` map entry, but NOT outbound status). A plain Drop leaves NO
-    // entry (`None`), so its legitimate Disconnected still forwards. The cache is still
-    // updated above either way (harmless for a superseded, now-orphaned cache).
-    //
-    // Deliberately still holding `c` (the cache lock) across this send — see the
-    // function doc comment for why that's what closes the concurrent-Attach race. The
-    // `conns.get` here is a brief DashMap read released within the guard; no lock-order
-    // inversion (nothing holds a conns shard while awaiting this cache lock).
-    // r9 (astra P2 ipc_server.rs:1386): also once a newer task was started for this conn_id at
-    // all (latest_token) — the `conns` check alone let the old task forward again as soon as
-    // its replacement exited and removed its entry.
-    let superseded = matches!(daemon.conns.get(conn_id), Some(h) if h.token != token)
-        || daemon.latest_token.get(conn_id).is_some_and(|t| *t != token);
-    if !superseded {
-        daemon.forward_live(OutFrame { msg, ack, weight: 0 }).await;
-    }
+    // Keep the cache locked through forwarding so a concurrent replay takes
+    // either this update or the live frame. The generation is checked where the
+    // frame is enqueued, including after a replacement has already ended.
+    daemon.forward_live_for(OutFrame { msg, ack, weight: 0 }, conn_id, token).await;
     drop(c);
 }
 
@@ -1434,6 +1530,7 @@ mod tests {
         let (out_tx, rx) = mpsc::channel(cap);
         (CurrentClient {
             id, out_tx, live_bytes: Arc::new(AtomicUsize::new(0)), reader_task: tokio::spawn(async {}), writer_task: tokio::spawn(async {}),
+            awaiting_attach: false,
             replaying: false, parking: false, parked: VecDeque::new(), parked_bytes: 0,
             pending: HashSet::new(), pending_status: HashMap::new(), inflight: HashSet::new(),
         }, rx)
@@ -1482,6 +1579,81 @@ mod tests {
         IpcMessage::RawLine { conn_id: id.into(), line: line.into(), replayed: false, backlog: false, recv_ts: 1_700_000_000, seq: 0 }
     }
 
+    #[tokio::test]
+    async fn retirement_snapshot_keeps_terminal_status_after_eviction() {
+        let d = Arc::new(Daemon::new());
+        let (client, mut rx) = test_client(1, 16);
+        let out = client.out_tx.clone();
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        d.conns.insert("closed".into(), handle(cmd_tx, cache.clone(), 1));
+        update_cache_and_forward(&cache, &d, "closed", 1, raw("closed", "last line")).await;
+        let end = IpcMessage::ConnStatus {
+            conn_id: "closed".into(),
+            state: ConnLifecycle::Disconnected { reason: "Clean disconnect".into() },
+        };
+        update_cache_and_forward(&cache, &d, "closed", 1, end).await;
+        d.ended.get_mut("closed").unwrap().since -= Duration::from_secs(1);
+
+        *d.current_client.lock().await = Some(client);
+        let snapshots = d.begin_replay(1).await.unwrap();
+        for i in 0..ENDED_KEEP_MAX {
+            d.keep_ended(&format!("other-{i}"), Arc::new(Mutex::new(ConnCache::default())));
+        }
+        assert!(!d.ended.contains_key("closed"), "the closed generation should be evicted");
+        attach_replay(&d, 1, &out, snapshots).await;
+
+        let order: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|f| match f.msg {
+            IpcMessage::Hello { .. } => "hello".into(),
+            IpcMessage::SessionSync { .. } => "snapshot".into(),
+            IpcMessage::RawLine { line, backlog: true, .. } => line,
+            IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { reason }, .. } => reason,
+            IpcMessage::AttachComplete {} => "complete".into(),
+            other => panic!("unexpected frame: {other:?}"),
+        }).collect();
+        assert_eq!(order, ["hello", "snapshot", "last line", "Clean disconnect", "complete"]);
+    }
+
+    #[tokio::test]
+    async fn retirement_drop_racing_a_queued_terminal_notifies_once() {
+        for queue_closed in [false, true] {
+            let d = Arc::new(Daemon::new());
+            let (client, mut rx) = test_client(1, 16);
+            let out = client.out_tx.clone();
+            *d.current_client.lock().await = Some(client);
+            let cache = Arc::new(Mutex::new(ConnCache::default()));
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+            if queue_closed {
+                cmd_rx.close();
+            } else {
+                cmd_tx.try_send(DaemonCmd::Reconnect).ok().unwrap();
+            }
+            d.conns.insert("closing".into(), handle(cmd_tx, cache.clone(), 1));
+            let end = IpcMessage::ConnStatus {
+                conn_id: "closing".into(),
+                state: ConnLifecycle::Disconnected { reason: "Clean disconnect".into() },
+            };
+            let cache_hold = cache.lock().await;
+            let mut terminal = std::pin::pin!(update_cache_and_forward(&cache, &d, "closing", 1, end));
+            assert!(futures_util::poll!(&mut terminal).is_pending());
+
+            let acks = ClientAcks::default();
+            let mut request = std::pin::pin!(handle_message(IpcMessage::Drop {
+                conn_id: "closing".into(), reason: "bye".into(),
+            }, &d, &out, 1, &acks));
+            let request_pending = futures_util::poll!(&mut request).is_pending();
+            drop(cache_hold);
+            terminal.await;
+            if request_pending { request.await; }
+
+            let reasons: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|f| match f.msg {
+                IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { reason }, .. } => reason,
+                other => panic!("unexpected frame: {other:?}"),
+            }).collect();
+            assert_eq!(reasons, ["Clean disconnect"], "command receiver closed: {queue_closed}");
+        }
+    }
+
     /// codex P2 ipc_server.rs:299 + irc.rs:359: a connection's live frames never go out
     /// ahead of (or duplicated with) its own Attach replay; lines no web ever received
     /// are replayed as backlog (and only once).
@@ -1506,7 +1678,7 @@ mod tests {
         assert_eq!(d.current_client.lock().await.as_ref().unwrap().pending_status.get("c0").map(Vec::len), Some(1),
             "a lifecycle event is held, not lost");
         assert!(rx.try_recv().is_err(), "nothing of c0 may go out ahead of its replay");
-        for (id, c) in snaps { replay_conn(&d, 9, &out_tx, &id, c).await; }
+        for snapshot in snaps { replay_conn(&d, 9, &out_tx, snapshot).await; }
         let mut got = Vec::new();
         while let Ok(f) = rx.try_recv() { got.push(written(f)); }
         let shape: Vec<String> = got.iter().map(|m| match m {
@@ -1548,6 +1720,69 @@ mod tests {
         assert!(matches!(written(rx.try_recv().unwrap()), IpcMessage::RawLine { ref line, .. } if line == "task 2"));
         update_cache_and_forward(&old_cache, &d, "c9", 7, raw("c9", "never replaced")).await;
         assert!(matches!(written(rx.try_recv().unwrap()), IpcMessage::RawLine { ref line, .. } if line == "never replaced"));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_session_is_rechecked_when_its_event_can_be_forwarded() {
+        let d = Arc::new(Daemon::new());
+        let (client, mut rx) = test_client(1, 8);
+        let mut current = d.current_client.lock().await;
+        *current = Some(client);
+        let old_cache = Arc::new(Mutex::new(ConnCache::default()));
+        d.latest_token.insert("c".into(), 1);
+        let old_status = tokio::spawn({
+            let d = d.clone();
+            let old_cache = old_cache.clone();
+            async move { update_cache_and_forward(&old_cache, &d, "c", 1, status("c")).await }
+        });
+        timeout(Duration::from_secs(5), async {
+            while old_cache.try_lock().is_ok() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        d.latest_token.insert("c".into(), 2);
+        drop(current);
+        timeout(Duration::from_secs(5), old_status).await.unwrap().unwrap();
+
+        let new_cache = Arc::new(Mutex::new(ConnCache::default()));
+        update_cache_and_forward(&new_cache, &d, "c", 2, raw("c", "new")).await;
+        assert!(matches!(rx.try_recv().unwrap().msg, IpcMessage::RawLine { line, .. } if line == "new"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_session_ending_while_attach_waits_for_its_cache_reports_end_after_history() {
+        let d = Arc::new(Daemon::new());
+        let (client, mut rx) = test_client(1, 8);
+        let out = client.out_tx.clone();
+        *d.current_client.lock().await = Some(client);
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        d.conns.insert("c".into(), handle(cmd_tx, cache.clone(), 1));
+        let snapshot = d.begin_replay(1).await.unwrap().pop().unwrap();
+
+        let mut data = cache.lock().await;
+        data.push_line("history".into());
+        let mut replay = std::pin::pin!(replay_conn(&d, 1, &out, snapshot));
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(replay.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+
+        let end = IpcMessage::ConnStatus {
+            conn_id: "c".into(),
+            state: ConnLifecycle::Disconnected { reason: "connection ended".into() },
+        };
+        d.forward_live(OutFrame::plain(end)).await;
+        d.conns.remove("c");
+        drop(data);
+        replay.await;
+
+        assert!(matches!(rx.try_recv().unwrap().msg, IpcMessage::SessionSync { .. }));
+        assert!(matches!(rx.try_recv().unwrap().msg, IpcMessage::RawLine { line, .. } if line == "history"));
+        assert!(matches!(rx.try_recv().unwrap().msg, IpcMessage::ConnStatus {
+            state: ConnLifecycle::Disconnected { .. }, ..
+        }));
+        assert!(rx.try_recv().is_err());
     }
 
     /// Lines forwarded while no web client is attached are undelivered (→ backlog later),
@@ -1722,6 +1957,7 @@ mod tests {
     async fn live_frames_during_replay_are_parked_in_order_not_dropped() {
         let d = Daemon::new();
         let (cl, mut rx) = test_client(7, 2);
+        let out = cl.out_tx.clone();
         *d.current_client.lock().await = Some(cl);
         d.set_replaying(7, true).await;
         for i in 0..10 { d.forward_live(live(i)).await; }
@@ -1733,15 +1969,16 @@ mod tests {
         }
         assert_eq!(line_of(&rx.recv().await.unwrap()), "live 0");
         assert_eq!(line_of(&rx.recv().await.unwrap()), "live 1");
-        let batch: Vec<String> = d.take_parked(7).await.unwrap().iter().map(line_of).collect();
+        let batch: Vec<String> = d.take_parked(7, out.reserve().await.unwrap()).await.unwrap().iter().map(line_of).collect();
         assert_eq!(batch, (2..10).map(|i| format!("live {i}")).collect::<Vec<_>>());
         // Still flushing: a new frame must queue BEHIND the parked ones, even though the
         // out-queue has room again.
         d.forward_live(live(10)).await;
         assert!(rx.try_recv().is_err(), "a live frame jumped ahead of the parked ones");
-        let batch2: Vec<String> = d.take_parked(7).await.unwrap().iter().map(line_of).collect();
+        let batch2: Vec<String> = d.take_parked(7, out.reserve().await.unwrap()).await.unwrap().iter().map(line_of).collect();
         assert_eq!(batch2, vec!["live 10".to_string()]);
-        assert!(d.take_parked(7).await.is_none());
+        assert!(d.take_parked(7, out.reserve().await.unwrap()).await.is_none());
+        assert!(matches!(rx.try_recv().unwrap().msg, IpcMessage::AttachComplete {}));
         // Replay over: the normal wedged-client policy is back.
         d.forward_live(live(11)).await;
         d.forward_live(live(12)).await;
@@ -1850,7 +2087,7 @@ mod tests {
     /// as soon as the control queue closed, losing whatever lines were still queued.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn final_lines_before_close_are_not_lost_or_reordered() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::time::{timeout_at, Instant};
 
         // This verifies the real read/emit/forward path, not the account dial policy.
@@ -1866,9 +2103,9 @@ mod tests {
             "nickserv_pass":null,"auto_identify":false,"auto_join":[],"channel_keys":{},
             "perform_commands":[],"disabled_caps":[],"label":"efnet-test","auto_reconnect":false
         })).unwrap();
-        spawn_connection(d.clone(), "c1".into(), params, Some(client)).await;
-        // Stall the consumer until the read task has enqueued its entire tail and the
-        // terminal status. ConnGuard removes the connection only after that emit.
+        spawn_connection(d.clone(), "c1".into(), params, Some(client));
+        // Stall the consumer until the IRC socket has closed and the read task
+        // has enqueued its entire tail and terminal status.
         let cache = d.conns.get("c1").unwrap().cache.clone();
         let hold = timeout_at(deadline, cache.lock()).await.expect("cache lock stalled");
         let mut burst = String::from(":srv 001 me :welcome\r\n");
@@ -1876,11 +2113,10 @@ mod tests {
         timeout_at(deadline, async {
             server.write_all(burst.as_bytes()).await.unwrap();
             server.shutdown().await.unwrap();
-            while d.conns.contains_key("c1") {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            server.read_to_end(&mut Vec::new()).await.unwrap();
         }).await.expect("IRC fixture stalled before connection teardown");
         drop(server);
+        assert!(d.conns.contains_key("c1"), "the replay can still find the closing connection before its queue drains");
         drop(hold);
 
         let mut seen: Vec<String> = Vec::new();
@@ -1897,6 +2133,8 @@ mod tests {
         }
         let lines: Vec<String> = seen.into_iter().filter(|l| l.contains("PRIVMSG")).collect();
         assert_eq!(lines, (0..20).map(|i| format!(":peer!u@h PRIVMSG me :line {i}")).collect::<Vec<_>>());
+        assert!(!d.conns.contains_key("c1"));
+        assert!(d.ended.contains_key("c1"));
     }
 
     /// codex P2 ipc_server.rs:299: a live frame of a connection that arrives while that
@@ -1969,7 +2207,7 @@ mod tests {
     fn held_lines_stay_undelivered_until_released() {
         let a = ClientAcks::default();
         let f: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
-        for (i, x) in f.iter().enumerate() { a.written(i as u64 + 1, x.clone()); }
+        for (i, x) in f.iter().enumerate() { a.start_write(i as u64 + 1, x.clone()); }
         a.hold(&[2, 3]);
         a.processed(4);
         assert_eq!(f.iter().map(|x| x.load(Ordering::Acquire)).collect::<Vec<_>>(), vec![true, false, false, true]);
@@ -1979,7 +2217,7 @@ mod tests {
         assert!(f[2].load(Ordering::Acquire));
         // Released before acknowledged: delivered normally on the ack.
         let g = Arc::new(AtomicBool::new(false));
-        a.written(5, g.clone()); a.hold(&[5]); a.release(&[5]); a.processed(5);
+        a.start_write(5, g.clone()); a.hold(&[5]); a.release(&[5]); a.processed(5);
         assert!(g.load(Ordering::Acquire));
     }
 
@@ -1988,15 +2226,17 @@ mod tests {
     fn client_acks_mark_delivered_up_to_the_acknowledged_seq() {
         let a = ClientAcks::default();
         let flags: Vec<Arc<AtomicBool>> = (0..5).map(|_| Arc::new(AtomicBool::new(false))).collect();
-        for (i, f) in flags.iter().enumerate() { a.written(i as u64 + 1, f.clone()); }
+        for (i, f) in flags.iter().enumerate() { a.start_write(i as u64 + 1, f.clone()); }
         a.processed(2);
         assert_eq!(flags.iter().map(|f| f.load(Ordering::Acquire)).collect::<Vec<_>>(), vec![true, true, false, false, false]);
         a.processed(2); // repeated / stale ack: nothing changes
         a.processed(9);
         assert!(flags.iter().all(|f| f.load(Ordering::Acquire)));
         let first = Arc::new(AtomicBool::new(false));
-        a.written(10, first.clone());
-        for i in 0..ACK_WAIT_CAP as u64 { a.written(11 + i, Arc::new(AtomicBool::new(false))); }
+        a.start_write(10, first.clone());
+        for i in 0..ACK_WAIT_CAP as u64 {
+            if a.start_write(11 + i, Arc::new(AtomicBool::new(false))) { a.trim_waiting(); }
+        }
         assert!(first.load(Ordering::Acquire), "past the cap the oldest counts as delivered (old rule)");
         assert_eq!(a.waiting.lock().unwrap().len(), ACK_WAIT_CAP);
     }
@@ -2011,6 +2251,222 @@ mod tests {
                 None => panic!("daemon closed the socket"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_line_received_before_attach_waits_for_the_numbered_replay() {
+        let d = Arc::new(Daemon::new());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        d.conns.insert("c0".into(), handle(cmd_tx, cache.clone(), 1));
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut wr, mut ww) = web.into_split();
+
+        let line = ":peer!u@h PRIVMSG #chat :arrived before Attach";
+        update_cache_and_forward(&cache, &d, "c0", 1, raw("c0", line)).await;
+        write_frame(&mut ww, &IpcMessage::Attach {
+            version: "t".into(), build: "t".into(), features: vec!["proc_ack".into()],
+        }).await.unwrap();
+
+        let got = read_replay(&mut wr).await;
+        assert_eq!(got, vec![(line.into(), true, 1)]);
+        {
+            let cache = cache.lock().await;
+            assert!(!cache.is_delivered(cache.ring.front().unwrap()), "the web has not acknowledged the line");
+        }
+
+        let next = ":peer!u@h PRIVMSG #chat :arrived after Attach";
+        update_cache_and_forward(&cache, &d, "c0", 1, raw("c0", next)).await;
+        let live = timeout(Duration::from_secs(5), read_frame(&mut wr)).await.unwrap().unwrap();
+        assert!(matches!(live, Some(IpcMessage::RawLine { line, seq: 2, replayed: false, .. }) if line == next));
+    }
+
+    #[tokio::test]
+    async fn abandoned_and_superseded_clients_leave_pre_attach_lines_for_a_legacy_web() {
+        let d = Arc::new(Daemon::new());
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        d.conns.insert("c0".into(), handle(cmd_tx, cache.clone(), 1));
+        let first = ":peer!u@h PRIVMSG #chat :before supersession";
+        let second = ":peer!u@h PRIVMSG #chat :before EOF";
+
+        let (mut superseded, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        update_cache_and_forward(&cache, &d, "c0", 1, raw("c0", first)).await;
+        let (abandoned, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        assert!(timeout(Duration::from_secs(5), read_frame(&mut superseded)).await.unwrap().unwrap().is_none());
+        update_cache_and_forward(&cache, &d, "c0", 1, raw("c0", second)).await;
+        drop(abandoned);
+        timeout(Duration::from_secs(5), async {
+            while d.current_client.lock().await.is_some() { tokio::task::yield_now().await; }
+        }).await.expect("EOF before Attach should detach the client");
+
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut rd, mut wr) = web.into_split();
+        write_frame(&mut wr, &IpcMessage::Attach {
+            version: "legacy".into(), build: String::new(), features: vec![],
+        }).await.unwrap();
+        assert_eq!(read_replay(&mut rd).await, vec![(first.into(), true, 0), (second.into(), true, 0)]);
+        let cache = cache.lock().await;
+        assert!(cache.ring.iter().all(|entry| cache.is_delivered(entry)));
+    }
+
+    #[tokio::test]
+    async fn processed_ack_can_arrive_before_the_writer_finishes() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncWrite, DuplexStream};
+
+        struct PendingFlush(DuplexStream);
+        impl AsyncWrite for PendingFlush {
+            fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, data)
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        for held in [false, true] {
+            let acks = ClientAcks::default();
+            acks.set_features(&["proc_ack".into()]);
+            acks.processed(2);
+            let flag = Arc::new(AtomicBool::new(false));
+            let frame = OutFrame { msg: raw("c0", "last line"), ack: Some(flag.clone()), weight: 0 };
+            let (mut web, core) = tokio::io::duplex(4096);
+            let mut writer = PendingFlush(core);
+            let mut seq = 0;
+            let mut write = Box::pin(write_client_frame(&mut writer, frame, &mut seq, &acks));
+            let received = tokio::select! {
+                result = &mut write => panic!("writer finished before its flush was released: {result:?}"),
+                received = timeout(Duration::from_secs(5), read_frame(&mut web)) => received.unwrap().unwrap().unwrap(),
+            };
+            assert!(matches!(received, IpcMessage::RawLine { seq: 1, .. }));
+            assert!(!flag.load(Ordering::Acquire), "an acknowledgment cannot cover a write that has not started");
+            if held { acks.hold(&[1]); }
+            acks.processed(1);
+            if held {
+                assert!(!flag.load(Ordering::Acquire), "processing a held line does not make it durable");
+                acks.release(&[1]);
+            }
+            drop(write);
+            assert!(flag.load(Ordering::Acquire), "an acknowledged line stays delivered even if the writer is canceled");
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_ending_before_attach_replays_history_before_one_terminal_status() {
+        use tokio::io::AsyncWriteExt;
+
+        let d = Arc::new(Daemon::new());
+        let (mut web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+
+        let (irc, mut server) = tokio::io::duplex(4096);
+        spawn_connection(d.clone(), "ending".into(), fixture_dial_params(), Some(irc));
+        let cache = d.conns.get("ending").unwrap().cache.clone();
+        let last = ":peer!u@h PRIVMSG me :last line before close";
+        server.write_all(format!(":srv 001 me :welcome\r\n{last}\r\n").as_bytes()).await.unwrap();
+        server.shutdown().await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if d.ended.contains_key("ending") && cache.lock().await.last_disconnect == "Clean disconnect" { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the IRC close should reach the retained cache");
+        write_frame(&mut web, &IpcMessage::Attach {
+            version: "t".into(), build: "t".into(), features: vec![],
+        }).await.unwrap();
+
+        let mut order = Vec::new();
+        loop {
+            match timeout(Duration::from_secs(5), read_frame(&mut web)).await.unwrap().unwrap().unwrap() {
+                IpcMessage::RawLine { line, backlog: true, replayed: true, seq: 0, .. } if line == last => order.push("last line"),
+                IpcMessage::ConnStatus { state: ConnLifecycle::Disconnected { reason }, .. } => {
+                    assert_eq!(reason, "Clean disconnect");
+                    order.push("terminal");
+                }
+                IpcMessage::AttachComplete {} => break,
+                _ => {}
+            }
+        }
+        assert_eq!(order, ["last line", "terminal"]);
+    }
+
+    fn fixture_dial_params() -> DialParams {
+        serde_json::from_value(serde_json::json!({
+            "server":"irc.test", "port":6667, "tls":false, "tls_accept_invalid_certs":false,
+            "nick":"me", "username":"u", "realname":"r", "password":null, "sasl_plain":null,
+            "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
+            "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
+            "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":false
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn irc_task_panic_retires_through_the_consumer() {
+        let d = Arc::new(Daemon::new());
+        let (client, mut rx) = test_client(1, 16);
+        *d.current_client.lock().await = Some(client);
+        let (irc, _peer) = tokio::io::duplex(4096);
+        let mut params = fixture_dial_params();
+        // run_connection's test-only stream assertion unwinds in the IRC task.
+        params.auto_reconnect = true;
+        spawn_connection(d.clone(), "panicked".into(), params, Some(irc));
+
+        let frame = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(frame.msg, IpcMessage::ConnStatus {
+            conn_id, state: ConnLifecycle::Disconnected { reason },
+        } if conn_id == "panicked" && reason == "connection task ended"));
+        assert!(!d.conns.contains_key("panicked"));
+        assert!(d.ended.contains_key("panicked"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn consumer_cleanup_retains_history_when_no_terminal_status_was_emitted() {
+        let d = Arc::new(Daemon::new());
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        let id = "interrupted".to_string();
+        d.conns.insert(id.clone(), handle(cmd_tx, cache.clone(), 1));
+        let (client, mut rx) = test_client(1, 16);
+        *d.current_client.lock().await = Some(client);
+
+        let line = ":peer!u@h PRIVMSG me :last line before interruption";
+        update_cache_and_forward(&cache, &d, &id, 1, raw(&id, line)).await;
+        let run = tokio::spawn(async move {
+            let _commands = cmd_rx;
+            std::future::pending::<()>().await;
+        });
+        let abort = run.abort_handle();
+        let guard = ConnGuard { daemon: d.clone(), conn_id: id.clone(), token: 1, cache: cache.clone() };
+        let consumer = tokio::spawn(async move {
+            let _guard = guard;
+            let _abort = AbortOnDrop(run);
+            panic!("fixture consumer panic");
+        });
+        assert!(consumer.await.unwrap_err().is_panic());
+        timeout(Duration::from_secs(5), async {
+            while !abort.is_finished() { tokio::task::yield_now().await; }
+        }).await.expect("consumer panic should cancel the IRC task");
+
+        let first = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().msg;
+        assert!(matches!(first, IpcMessage::RawLine { line: received, .. } if received == line));
+        let terminal = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().msg;
+        assert!(matches!(terminal, IpcMessage::ConnStatus {
+            state: ConnLifecycle::Disconnected { reason }, ..
+        } if reason == "connection task ended"));
+        assert!(!d.conns.contains_key(&id));
+        assert!(d.ended.get(&id).is_some_and(|entry| Arc::ptr_eq(&entry.cache, &cache)));
+        assert_eq!(cache.lock().await.last_disconnect, "connection task ended");
     }
 
     /// r4 C2-4 (codex P2 ipc_server.rs:681): for a `proc_ack` web a ring line is delivered
@@ -2053,9 +2509,8 @@ mod tests {
         drop(ww3);
     }
 
-    /// r5 (codex P2 ipc_server.rs:100): an ended connection's undelivered lines reach the next
-    /// web that attaches (as backlog, then its terminal Disconnected); once delivered, a later
-    /// Attach no longer replays it.
+    /// An ended connection replays its history followed by Disconnected. Delivered lines
+    /// lose the backlog flag on later Attaches, and the retained entry expires on schedule.
     #[tokio::test]
     async fn ended_connection_history_waits_for_a_web() {
         let d = Arc::new(Daemon::new());
@@ -2156,5 +2611,240 @@ mod tests {
         assert!(out_rx.try_recv().is_err(), "queued: nothing to report");
         handle_message(raw("r4sd-c1", "PRIVMSG #a :2"), &d, &out_tx, 1, &acks).await;
         assert!(matches!(out_rx.try_recv().unwrap().msg, IpcMessage::SendDropped { ref conn_id, .. } if conn_id == "r4sd-c1"));
+    }
+
+    /// P2-IRC-1 (modelled on the audit's reproduction): a long Attach replay used to run inside
+    /// the reader, so the web's frames — one Processed (and, with a locked vault, one Held) per
+    /// replayed line, a chat line the user sent — went unread until it ended. They filled the
+    /// socket, the web's writer timed out and died: sends failed, AttachComplete was lost and
+    /// the unacknowledged backlog was replayed again on the next Attach. The reader now keeps
+    /// reading while the replay runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reader_keeps_reading_during_a_long_attach_replay() {
+        const CONNS: usize = 10;
+        let d = Arc::new(Daemon::new());
+        let mut cmd_rxs = Vec::new();
+        for k in 0..CONNS {
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            cmd_rxs.push(cmd_rx);
+            let mut cache = ConnCache::default();
+            for i in 0..RING_CAP { cache.push_line(format!(":n!u@h PRIVMSG #c{k} :backlog line {i}")); }
+            d.conns.insert(format!("p2i1-{k}"), handle(cmd_tx, Arc::new(Mutex::new(cache)), 7000 + k as u64));
+        }
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut wr, mut ww) = web.into_split();
+        let features = vec!["proc_ack".to_string(), "send_dropped".to_string()];
+        write_frame(&mut ww, &IpcMessage::Attach { version: "t".into(), build: "t".into(), features }).await.unwrap();
+        // The web reads nothing yet, so the replay is stuck on a full out-queue — far more
+        // frames than the socket buffers. The web's own frames are still read meanwhile.
+        timeout(Duration::from_secs(10), async {
+            for _ in 0..20_000 { write_frame(&mut ww, &IpcMessage::Processed { upto: 0 }).await.unwrap(); }
+            let line = "PRIVMSG #c0 :sent during replay".to_string();
+            write_frame(&mut ww, &IpcMessage::RawSend { conn_id: "p2i1-0".into(), line }).await.unwrap();
+        }).await.expect("the daemon stopped reading the web's frames during the Attach replay");
+        match timeout(Duration::from_secs(5), cmd_rxs[0].recv()).await {
+            Ok(Some(DaemonCmd::RawSend(q))) => assert_eq!(q.line(), "PRIVMSG #c0 :sent during replay"),
+            _ => panic!("a chat line sent during the replay was not handed to its connection"),
+        }
+        // Now the web processes the replay, acknowledging each numbered line as ipc_client does.
+        let (mut lines, mut backlog) = (0usize, 0usize);
+        loop {
+            match timeout(Duration::from_secs(30), read_frame(&mut wr)).await.expect("stalled").expect("read") {
+                Some(IpcMessage::RawLine { seq, backlog: b, .. }) => {
+                    lines += 1;
+                    if b { backlog += 1; }
+                    assert!(seq > 0);
+                    write_frame(&mut ww, &IpcMessage::Processed { upto: seq }).await.unwrap();
+                }
+                Some(IpcMessage::AttachComplete {}) => break,
+                Some(_) => {}
+                None => panic!("the daemon closed the link"),
+            }
+        }
+        assert_eq!((lines, backlog), (CONNS * RING_CAP, CONNS * RING_CAP));
+        // Barrier: the daemon answers this RawSend (no such connection) with SendDropped, so
+        // every acknowledgement sent before it has been applied once that arrives.
+        write_frame(&mut ww, &IpcMessage::RawSend { conn_id: "p2i1-barrier".into(), line: "PRIVMSG #x :b".into() }).await.unwrap();
+        loop {
+            match timeout(Duration::from_secs(10), read_frame(&mut wr)).await.expect("stalled").expect("read") {
+                Some(IpcMessage::SendDropped { conn_id, .. }) if conn_id == "p2i1-barrier" => break,
+                Some(_) => {}
+                None => panic!("the daemon closed the link"),
+            }
+        }
+        drop((wr, ww));
+        // Every line was acknowledged: the next web gets none of them as backlog again.
+        let (web2, core2) = UnixStream::pair().unwrap();
+        accept_client(core2, d.clone()).await;
+        let (mut wr2, mut ww2) = web2.into_split();
+        write_frame(&mut ww2, &IpcMessage::Attach { version: "t".into(), build: "t".into(), features: vec![] }).await.unwrap();
+        let again = read_replay(&mut wr2).await;
+        assert_eq!(again.len(), CONNS * RING_CAP);
+        assert_eq!(again.iter().filter(|(_, b, _)| *b).count(), 0, "acknowledged lines replayed as backlog again");
+        drop(ww2);
+    }
+
+    /// P2-IRC-1: Attach and Dial take effect after a running replay (as before): a Dial-replace
+    /// must not discard the history the replay is about to deliver.
+    /// Phase 3 (R3 follow-up): a network disconnected and dialed again while the Attach
+    /// replay is still running must not lose the history that replay was about to deliver.
+    /// The replay runs beside the reader (P2-IRC-1), so the Drop applies at once; a Dial right
+    /// behind it started the new session before that network's turn in the replay, which then
+    /// replayed the NEW session's ring and the old backlog never reached the web. (In a unit
+    /// test the new session ends at once — loopback is not a permitted IRC destination — and
+    /// the old ring is replayed after all, so the invariant itself is what is checked: no Dial
+    /// is applied while the replay still has its network to deliver.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnect_during_the_replay_waits_for_the_history_it_replaces() {
+        const CONNS: usize = 10;
+        let d = Arc::new(Daemon::new());
+        let mut command_receivers = Vec::new();
+        for k in 0..CONNS {
+            let (cmd_tx, rx) = mpsc::channel(8);
+            command_receivers.push(rx);
+            let mut cache = ConnCache::default();
+            for i in 0..RING_CAP { cache.push_line(format!("hist {k} {i}")); }
+            d.conns.insert(format!("p3rc-{k}"), handle(cmd_tx, Arc::new(Mutex::new(cache)), 7300 + k as u64));
+        }
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut wr, mut ww) = web.into_split();
+        write_frame(&mut ww, &IpcMessage::Attach { version: "t".into(), build: "t".into(), features: vec![] }).await.unwrap();
+        // The web is not reading yet: the replay stalls on the full out-queue after a few networks.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let params: DialParams = serde_json::from_value(serde_json::json!({
+            "server":"127.0.0.1", "port":6667, "tls":false, "tls_accept_invalid_certs":false,
+            "nick":"me", "username":"me", "realname":"me", "password":null, "sasl_plain":null,
+            "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
+            "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
+            "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":false
+        })).unwrap();
+        // The user reconnects every network meanwhile (Disconnect, then Connect).
+        for k in 0..CONNS {
+            write_frame(&mut ww, &IpcMessage::Drop { conn_id: format!("p3rc-{k}"), reason: "User requested".into() }).await.unwrap();
+            write_frame(&mut ww, &IpcMessage::Dial { conn_id: format!("p3rc-{k}"), params: Box::new(params.clone()) }).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let g = d.current_client.lock().await;
+            let c = g.as_ref().expect("attached");
+            let covered: Vec<String> = (0..CONNS).map(|k| format!("p3rc-{k}"))
+                .filter(|id| c.pending.contains(id) || c.inflight.contains(id)).collect();
+            assert!(!covered.is_empty(), "the replay is still running (fixture)");
+            for id in &covered {
+                assert!(!d.latest_token.contains_key(id), "{id}: dialed again before the replay delivered its history");
+            }
+        }
+        let got = read_replay(&mut wr).await;
+        for k in 0..CONNS {
+            let n = got.iter().filter(|(l, _, _)| l.starts_with(&format!("hist {k} "))).count();
+            assert_eq!(n, RING_CAP, "network {k}: its history before the reconnect was not replayed");
+        }
+        // Then every reconnect is applied.
+        timeout(Duration::from_secs(5), async {
+            while (0..CONNS).any(|k| !d.latest_token.contains_key(&format!("p3rc-{k}"))) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the reconnects were applied after the replay");
+        drop(ww);
+    }
+
+    /// Phase 3 (R3 follow-up): the replay snapshot is taken before the reader reads the next
+    /// frame. A Disconnect read right behind the Attach used to run before the spawned replay
+    /// took its snapshot, and the network's undelivered backlog was dropped with it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_disconnect_right_behind_the_attach_still_gets_its_history() {
+        let d = Arc::new(Daemon::new());
+        let (cmd_tx, _rx) = mpsc::channel(8);
+        let mut cache = ConnCache::default();
+        for i in 0..50 { cache.push_line(format!("hist {i}")); }
+        d.conns.insert("p3dr".into(), handle(cmd_tx, Arc::new(Mutex::new(cache)), 7400));
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut wr, mut ww) = web.into_split();
+        write_frame(&mut ww, &IpcMessage::Attach { version: "t".into(), build: "t".into(), features: vec![] }).await.unwrap();
+        write_frame(&mut ww, &IpcMessage::Drop { conn_id: "p3dr".into(), reason: "User requested".into() }).await.unwrap();
+        let got = read_replay(&mut wr).await;
+        assert_eq!(got.iter().filter(|(l, _, _)| l.starts_with("hist ")).count(), 50, "the dropped network's history was not replayed");
+        drop(ww);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_waits_for_the_running_replay() {
+        const CONNS: usize = 10;
+        let d = Arc::new(Daemon::new());
+        let mut cmd_rx = None;
+        for k in 0..CONNS {
+            let (cmd_tx, rx) = mpsc::channel(8);
+            if k == 0 { cmd_rx = Some(rx); } else { std::mem::forget(rx); }
+            let mut cache = ConnCache::default();
+            for i in 0..RING_CAP { cache.push_line(format!("hist {k} {i}")); }
+            let id = if k == 0 { "p2i1d".to_string() } else { format!("p2i1d-{k}") };
+            d.conns.insert(id, handle(cmd_tx, Arc::new(Mutex::new(cache)), 7100 + k as u64));
+        }
+        let mut cmd_rx = cmd_rx.unwrap();
+        let (web, core) = UnixStream::pair().unwrap();
+        accept_client(core, d.clone()).await;
+        let (mut wr, mut ww) = web.into_split();
+        write_frame(&mut ww, &IpcMessage::Attach { version: "t".into(), build: "t".into(), features: vec![] }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The replay is stuck on the unread socket; a Dial for the replayed connection now
+        // (params as a frame — any valid DialParams; the daemon refuses to really dial it).
+        let params: DialParams = serde_json::from_value(serde_json::json!({
+            "server":"127.0.0.1", "port":6667, "tls":false, "tls_accept_invalid_certs":false,
+            "nick":"me", "username":"me", "realname":"me", "password":null, "sasl_plain":null,
+            "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
+            "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
+            "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":false
+        })).unwrap();
+        // A new network's Dial has nothing to do with the replay: applied at once.
+        write_frame(&mut ww, &IpcMessage::Dial { conn_id: "p2i1d-new".into(), params: Box::new(params.clone()) }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(d.latest_token.contains_key("p2i1d-new"), "a new network's Dial waited for the replay");
+        write_frame(&mut ww, &IpcMessage::Dial { conn_id: "p2i1d".into(), params: Box::new(params) }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cmd_rx.try_recv().is_err(), "the Dial replaced the connection before its replay was delivered");
+        let got = read_replay(&mut wr).await;
+        assert_eq!(got.iter().filter(|(l, _, _)| l.starts_with("hist ")).count(), CONNS * RING_CAP, "the whole history arrives first");
+        match timeout(Duration::from_secs(5), cmd_rx.recv()).await {
+            Ok(Some(DaemonCmd::Drop(r))) => assert_eq!(r, "Replaced by new dial"),
+            _ => panic!("the Dial was not applied after the replay"),
+        }
+        drop(ww);
+    }
+
+    /// P2-IRC-5: a Drop that a full command queue sheds still ends the session for the web
+    /// (it waits for a terminal Disconnected; without one, Connect stays refused as already
+    /// live), and nothing the old task still emits can follow it and bring the session back.
+    #[tokio::test]
+    async fn a_drop_shed_by_a_full_queue_still_ends_the_session() {
+        let d = Arc::new(Daemon::new());
+        let (cl, mut rx) = test_client(1, 16);
+        let out_tx = cl.out_tx.clone();
+        *d.current_client.lock().await = Some(cl);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        cmd_tx.try_send(DaemonCmd::Reconnect).ok().unwrap();   // the queue is full
+        let cache = Arc::new(Mutex::new(ConnCache::default()));
+        d.conns.insert("p2i5".into(), handle(cmd_tx, cache.clone(), 41));
+        d.latest_token.insert("p2i5".into(), 41);
+        handle_message(IpcMessage::Drop { conn_id: "p2i5".into(), reason: "bye".into() }, &d, &out_tx, 1, &ClientAcks::default()).await;
+        assert!(d.conns.get("p2i5").is_none());
+        match rx.try_recv().map(written) {
+            Ok(IpcMessage::ConnStatus { conn_id, state: ConnLifecycle::Disconnected { reason } }) => {
+                assert_eq!((conn_id.as_str(), reason.as_str()), ("p2i5", "User requested"));
+            }
+            other => panic!("expected a terminal Disconnected, got {:?}", other.map(|m| format!("{m:?}"))),
+        }
+        // The old task drains its queue later: its lines / lifecycle never reach the web.
+        update_cache_and_forward(&cache, &d, "p2i5", 41, raw("p2i5", "late line")).await;
+        update_cache_and_forward(&cache, &d, "p2i5", 41, status("p2i5")).await;
+        assert!(rx.try_recv().is_err(), "the shed connection's task was not superseded");
+        // A Drop that was queued normally is left to the task (it reports its own end).
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        d.conns.insert("p2i5b".into(), handle(cmd_tx, cache.clone(), 42));
+        handle_message(IpcMessage::Drop { conn_id: "p2i5b".into(), reason: "bye".into() }, &d, &out_tx, 1, &ClientAcks::default()).await;
+        assert!(matches!(cmd_rx.try_recv(), Ok(DaemonCmd::Drop(ref r)) if r == "bye"));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.45-00b894?style=flat-square" alt="Version 0.5.45"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.46-00b894?style=flat-square" alt="Version 0.5.46"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
 </p>
@@ -541,7 +541,7 @@ Accessible from the sidebar gear menu:
 | Ignored Users | Manage ignore list (nick and wildcard mask support) |
 | My Uploads | View, manage, and delete uploaded files with thumbnails |
 | Sessions | View and revoke active sessions across devices |
-| Vault Password | Change vault passphrase (re-encrypts all data) |
+| Vault Password | Change vault passphrase (re-wraps the vault key; the data keeps its key, so a backup made before the change still opens with the old passphrase) |
 | Help | Complete command reference, features list, keyboard shortcuts |
 | Admin | User management, registration settings, link-preview mode (off/whitelist/all), GIF picker (provider/mode/keys), max upload size |
 

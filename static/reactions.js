@@ -1368,7 +1368,7 @@ function syncMessageActions(row) {
   const channel = isChannelName(target);
   const nick = String(message.from || '');
   const done = event => closeChatMessageActions(event?.detail === 0);
-  const first = [maItem('message-reply','reply','Reply',event => { done(); setReply(message.from,message.text,{conn_id:connId,target}); })];
+  const first = [maItem('message-reply','reply','Reply',event => { done(); setReply(message.from,message.text,{conn_id:connId,target,encrypted:!!message.encrypted}); })];
   if (channel && !own && nick) {
     first.push(maItem('message-mention','mention','Mention',() => { done(); insertNick(nick); }));
     first.push(maItem('message-query','query','Private Message',() => {

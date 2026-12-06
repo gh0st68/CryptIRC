@@ -43,6 +43,12 @@ const LOGIN_FAIL_WINDOW_SECS:       u64 = 900; // 15-minute sliding window
 const VERIFY_TOKEN_TTL_SECS:   i64   = 86400; // 24 h
 /// Lifetime of a password-reset link (resets/<token>.json). email.rs documents it.
 const RESET_TOKEN_TTL_SECS:    i64   = 3600;  // 1 h
+/// DS-2-3: after a reset link is mailed, further requests for the same account send no
+/// new mail (and leave that link valid) for this long, unless the password or email
+/// changed in between. Stops reset-mail floods and repeated invalidation of a real link.
+const RESET_MAIL_COOLDOWN_SECS: u64  = 300;   // 5 min
+/// Size above which expired cooldown entries are pruned (one entry per recent account).
+const RESET_MAIL_COOLDOWN_PRUNE_AT: usize = 1024;
 /// Email-required mode only: an unverified account older than this is garbage-collected
 /// by the hourly reaper even if it still holds a (re-sent) live link, so a squat can't be
 /// kept alive forever by re-sending. Before this age an admin can still Approve it; from
@@ -273,6 +279,8 @@ pub struct AuthManager {
     /// session_revoked.
     revocations: Arc<DashMap<String, Revocation>>,
     revocation_recheck: Duration,
+    /// DS-2-3: username -> (when a reset link was last minted, its credential fingerprint).
+    reset_mail_cooldown: Arc<DashMap<String, (Instant, String)>>,
 }
 
 /// r5: what session_revoked last learned from users/<name>.json. r6 (agy P1 auth.rs:1659): an
@@ -501,6 +509,7 @@ impl AuthManager {
             account_epochs: Arc::new(DashMap::new()),
             revocations: Arc::new(DashMap::new()),
             revocation_recheck: REVOCATION_RECHECK,
+            reset_mail_cooldown: Arc::new(DashMap::new()),
         })
     }
 
@@ -1331,13 +1340,36 @@ impl AuthManager {
             None => return Ok(None), // Don't reveal whether the email exists
         };
 
+        // DS-2-3: one reset mail per account per cooldown. Inside it, a repeat request
+        // (same password and email) sends nothing and keeps the link already mailed valid;
+        // the response stays the generic one. In memory only: a restart simply ends it.
+        let fp = reset_cred_fingerprint(&user);
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(RESET_MAIL_COOLDOWN_SECS);
+        {
+            use dashmap::mapref::entry::Entry;
+            match self.reset_mail_cooldown.entry(user.username.clone()) {
+                Entry::Occupied(mut e) => {
+                    let (at, prev_fp) = e.get();
+                    if now.duration_since(*at) < cooldown && *prev_fp == fp {
+                        return Ok(None);
+                    }
+                    e.insert((now, fp.clone()));
+                }
+                Entry::Vacant(v) => { v.insert((now, fp.clone())); }
+            }
+        }
+        if self.reset_mail_cooldown.len() > RESET_MAIL_COOLDOWN_PRUNE_AT {
+            self.reset_mail_cooldown.retain(|_, (at, _)| now.duration_since(*at) < cooldown);
+        }
+
         let token = Uuid::new_v4().to_string();
         let reset = PendingReset {
             username: user.username.clone(),
             token: token.clone(),
             expires_at: Utc::now().timestamp() + RESET_TOKEN_TTL_SECS, // 1 hour
             account_created: Some(user.created_at),
-            cred_fp: Some(reset_cred_fingerprint(&user)),
+            cred_fp: Some(fp),
         };
         // #F14: do the dir-create + old-token invalidation + new-token write in a spawned
         // task so a REGISTERED email's response isn't measurably slower than an unknown
@@ -2835,6 +2867,27 @@ mod coreauth_fix_tests {
         assert!(r1.is_err() && r2.is_ok() && login);
     }
 
+    /// DS-2-3: repeat reset requests inside the cooldown mail nothing and leave the first
+    /// link valid; a password change ends the cooldown at once.
+    #[tokio::test]
+    async fn reset_mail_cooldown_keeps_the_first_link() {
+        let d = tmp("resetcool"); let a = AuthManager::new(&d).unwrap();
+        a.register("cooluser", "cool@example.com", PW, Some("1.1.1.1"), false).await.unwrap();
+        let (first, _) = a.request_password_reset("cool@example.com", Some("1.1.1.1")).await.unwrap().unwrap();
+        wait_for_files(&format!("{}/resets", d), 1).await;
+        for i in 0..8 {
+            let ip = format!("10.9.0.{i}");
+            assert!(a.request_password_reset("COOL@example.com", Some(&ip)).await.unwrap().is_none(),
+                    "a repeat request inside the cooldown mints nothing");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(std::path::Path::new(&format!("{}/resets/{}.json", d, first)).exists(), "the first link survives");
+        assert_eq!(a.reset_password(&first, "Brand5%newpw", Some("1.1.1.1")).await.unwrap(), "cooluser");
+        assert!(a.request_password_reset("cool@example.com", Some("1.1.1.2")).await.unwrap().is_some(),
+                "a changed password ends the cooldown");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[tokio::test]
     async fn reset_flow_still_works_and_token_is_bound() {
         let d = tmp("resetok"); let a = AuthManager::new(&d).unwrap();
@@ -3851,12 +3904,16 @@ mod r6_srv_a_auth_tests {
     async fn ip_churn_cannot_evict_an_exhausted_reset_bucket() {
         let d = tmp("rlflood"); let a = AuthManager::new(&d).unwrap();
         a.register("victim", "victim@example.com", PW, Some("1.1.1.1"), false).await.unwrap();
-        let mut minted = 0;
+        let (mut accepted, mut minted) = (0, 0);
         for i in 0..RATE_LIMIT_MAX_ATTEMPTS + 1 {
             let ip = format!("10.0.0.{i}");
-            if let Ok(Some(_)) = a.request_password_reset("victim@example.com", Some(&ip)).await { minted += 1; }
+            if let Ok(r) = a.request_password_reset("victim@example.com", Some(&ip)).await {
+                accepted += 1;
+                if r.is_some() { minted += 1; }
+            }
         }
-        assert_eq!(minted, RATE_LIMIT_MAX_ATTEMPTS);
+        assert_eq!(accepted, RATE_LIMIT_MAX_ATTEMPTS);
+        assert_eq!(minted, 1, "DS-2-3: one reset mail per cooldown");
         for i in 0..RATE_LIMIT_MAX_BUCKETS + 500 {
             let ip = format!("2001:db8:{:x}::/64", i);
             let _ = a.request_password_reset(&format!("x{i}@example.net"), Some(&ip)).await;

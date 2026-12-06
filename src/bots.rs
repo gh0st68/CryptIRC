@@ -283,6 +283,9 @@ impl CaptureWant {
             // A WHOIS 319 lists the target's channels as the OWNER's connection sees them,
             // secret/private ones it shares included: not fed back to someone else's run.
             "319" => !self.hide_whois_channels && self.has(p(1)),
+            // 338 / 378 carry the target's real host and IP, which an IRC operator's WHOIS
+            // shows: like 319, only for the owner's own runs.
+            "338" | "378" => !self.hide_whois_channels && self.has(p(1)),
             "JOIN" | "PART" => {
                 let mut r = raw.trim_start();
                 if r.starts_with('@') { r = r.split_once(' ').map_or("", |(_, x)| x.trim_start()); }
@@ -1880,6 +1883,10 @@ fn not_sent_notice(state: &AppState, acct: &AcctTicket, conn_id: &str, what: &st
 /// and STATUSMSG / nick@host forms resolved, like the outdated-tab Send guard
 /// (crate::e2e_legacy_send_blocked). Returns the matching name as written.
 fn e2e_hit(channels: &std::collections::HashSet<String>, peers: &std::collections::HashSet<String>, targets: &str) -> Option<String> {
+    // The account's encryption state could not be read: every target counts as protected.
+    if channels.contains(E2E_STATE_UNREADABLE) {
+        return Some(targets.split(',').next().unwrap_or(targets).to_string());
+    }
     for t in targets.split(',') {
         if let Some((bare, _)) = crate::e2e_target_names(t).into_iter()
             .find(|(_, k)| channels.contains(k) || peers.contains(k)) {
@@ -1903,12 +1910,30 @@ pub async fn e2e_protected_target(state: &AppState, username: &str, targets: &st
 async fn e2e_lists(state: &AppState, username: &str)
     -> (std::collections::HashSet<String>, std::collections::HashSet<String>)
 {
-    let channels = state.e2e_store.list_channel_keys(username).await
-        .into_iter().map(|c| crate::e2e_fold_all(&c)).collect();
-    let peers = state.e2e_store.list_sessions(username).await
-        .into_iter().filter(|p| !p.starts_with("__")).map(|p| crate::e2e_fold_all(&p)).collect();
-    (channels, peers)
+    // A name scoped to one network ("@<connection id>:#chan", "@<connection id>:nick", what
+    // current browsers save) also counts under its bare name, on every network (fail closed,
+    // like unscoped names above): targets are never written in the scoped form.
+    let names = |list: Vec<String>| -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for n in list.into_iter().filter(|n| !n.starts_with("__")) {
+            if let Some((_, bare)) = n.strip_prefix('@').and_then(|rest| rest.split_once(':')) {
+                if !bare.is_empty() { out.insert(crate::e2e_fold_all(bare)); }
+            }
+            out.insert(crate::e2e_fold_all(&n));
+        }
+        out
+    };
+    // The same strict inventory the Send guard uses (protected_names: shared-key channels and
+    // the sessions of chats the account encrypts). A storage error makes nothing "unprotected":
+    // it yields a marker that e2e_hit treats as protecting every target (bot and AI output
+    // refused, like an ordinary send would be).
+    match state.e2e_store.protected_names(username).await {
+        Ok((channels, peers)) => (names(channels), names(peers)),
+        Err(_) => (std::collections::HashSet::from([E2E_STATE_UNREADABLE.to_string()]), std::collections::HashSet::new()),
+    }
 }
+/// Marker for "the account's encryption state could not be read" (never a real IRC name).
+const E2E_STATE_UNREADABLE: &str = "\u{0}e2e-state-unreadable";
 
 /// r4 SEC-HOOK-4: who is in which channel on one connection, as the web side tracks it
 /// (IrcConnection.channels / ChannelState.names), with the folds needed to look it up:
@@ -4894,6 +4919,10 @@ mod ai_agent_tests {
         assert_eq!(hit("#secretive"), None);
         let none: HashSet<String> = HashSet::new();
         assert_eq!(e2e_hit(&none, &none, "#secret"), None);
+        // Unreadable encryption state: every target is protected (fail closed).
+        let unreadable: HashSet<String> = HashSet::from([E2E_STATE_UNREADABLE.to_string()]);
+        assert_eq!(e2e_hit(&unreadable, &none, "#anything,bob"), Some("#anything".into()));
+        assert_eq!(e2e_hit(&unreadable, &none, "bob"), Some("bob".into()));
     }
 
     /// r4 SEC-HOOK-1 (C1-3 follow-up): the fail-closed rule for AI-written commands. Into an
@@ -5563,6 +5592,10 @@ mod audit_2026_12_02_tests {
         w.hide_whois_channels = true;
         assert!(!w.wants("319", &p(&["me", "bob", "@#secret #public"]), ""), "someone else's run does not");
         assert!(w.wants("311", &p(&["me", "bob", "u", "h", "*", "Bob R"]), ""), "the rest of WHOIS still answers");
+        assert!(!w.wants("378", &p(&["me", "bob", "is connecting from *@host 203.0.113.9"]), ""), "no real host/IP");
+        assert!(!w.wants("338", &p(&["me", "bob", "203.0.113.9", "actually using host"]), ""), "no real IP");
+        w.hide_whois_channels = false;
+        assert!(w.wants("378", &p(&["me", "bob", "is connecting from *@host 203.0.113.9"]), ""), "the owner's own run keeps it");
     }
 
     #[test]

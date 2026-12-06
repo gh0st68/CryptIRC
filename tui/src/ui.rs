@@ -71,7 +71,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 fn draw_topic(f: &mut Frame, area: Rect, app: &App) {
     let (label, topic) = match app.cur() {
         // Both are server-controlled (channel name, topic) — see sanitize.rs.
-        Some(b) => (clean(&b.label).into_owned(), clean(&b.topic).into_owned()),
+        Some(b) => (crate::sanitize::ident(&b.label), clean(&b.topic).into_owned()),
         None => (String::from("cryptirc"), String::new()),
     };
     let th = &app.theme;
@@ -114,7 +114,7 @@ fn draw_buflist(f: &mut Frame, area: Rect, app: &mut App) {
                 Span::styled(if online { "● " } else { "○ " },
                     Style::default().fg(if online { th.online } else { th.dim })),
                 Span::styled(format!("{:>2} ", num), Style::default().fg(th.dim)),
-                Span::styled(clean(&b.label).into_owned(), name_style),
+                Span::styled(crate::sanitize::ident(&b.label), name_style),
             ])));
         } else {
             let (marker, mut style) = match b.activity {
@@ -126,7 +126,7 @@ fn draw_buflist(f: &mut Frame, area: Rect, app: &mut App) {
             items.push(ListItem::new(Line::from(vec![
                 // Indented under its network header, mirroring the web sidebar.
                 Span::styled(format!("{}  {:>2} ", marker, num), style),
-                Span::styled(clean(&b.label).into_owned(), style),
+                Span::styled(crate::sanitize::ident(&b.label), style),
             ])));
         }
         row += 1;
@@ -152,11 +152,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     // Measured on the SANITISED text, which is what is actually drawn.
     let mut total_rows = 0usize;
     for l in buf.lines.iter() {
-        let from = clean(&l.from);
+        let from = crate::sanitize::ident(&l.from);
         let head = hhmm(l.ts).width() + 1 + match l.kind {
-            LineKind::Msg | LineKind::Own => from.width() + 2,
-            LineKind::Action => from.width() + 3,
-            LineKind::Notice => from.width() + 2,
+            LineKind::Msg | LineKind::Own => cells(&from) + 2,
+            LineKind::Action => cells(&from) + 3,
+            LineKind::Notice => cells(&from) + 2,
             LineKind::Status | LineKind::Error => 4,
         } + 1;
         total_rows += wrap(&clean(&l.text), width.saturating_sub(head).max(8)).len();
@@ -174,7 +174,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
         let ts = hhmm(l.ts);
         // Sender and text are remote-controlled: never let a control byte reach
         // the terminal (sanitize.rs). The nick colour still hashes the raw nick.
-        let from = clean(&l.from);
+        let from = crate::sanitize::ident(&l.from);
         let (prefix, body_style) = match l.kind {
             LineKind::Msg    => (Span::styled(format!("<{}>", from), Style::default().fg(nick_color(&th, &l.from))), Style::default().fg(th.fg)),
             LineKind::Own    => (Span::styled(format!("<{}>", from), Style::default().fg(th.own).add_modifier(Modifier::BOLD)), Style::default().fg(th.own)),
@@ -183,7 +183,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             LineKind::Status => (Span::styled(" -!-".to_string(), Style::default().fg(th.dim)), Style::default().fg(th.dim)),
             LineKind::Error  => (Span::styled(" !! ".to_string(), Style::default().fg(th.error).add_modifier(Modifier::BOLD)), Style::default().fg(th.error)),
         };
-        let head_w = ts.width() + 1 + prefix.content.width() + 1;
+        let head_w = ts.width() + 1 + cells(&prefix.content) + 1;
         let avail = width.saturating_sub(head_w).max(8);
         let wrapped = wrap(&clean(&l.text), avail);
         // Emit in reverse so continuation rows sit UNDER their first row once the
@@ -219,24 +219,32 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// Cells `s` takes on screen, counted the way ratatui draws it: one grapheme cluster at a
+/// time. (`str::width` and a per-char sum both disagree with that for some emoji, e.g. a
+/// heart with its emoji selector, and the overflow was cut off at the right edge.)
+fn cells(s: &str) -> usize {
+    unicode_segmentation::UnicodeSegmentation::graphemes(s, true).map(|g| g.width()).sum()
+}
+
 /// Wrap on whitespace, falling back to a hard split for a single word longer
-/// than the line (a URL). Operates on chars so a multi-byte glyph is never cut
-/// in half.
+/// than the line (a URL). Splits between grapheme clusters, so neither a
+/// multi-byte glyph nor an emoji sequence is ever cut in half.
 fn wrap(s: &str, width: usize) -> Vec<String> {
     if width == 0 { return vec![s.to_string()]; }
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
     for word in s.split(' ') {
-        let ww = word.width();
+        let ww = cells(word);
         if ww > width {
             if !cur.is_empty() { out.push(std::mem::take(&mut cur)); cur_w = 0; }
             let mut piece = String::new();
             let mut pw = 0;
-            for ch in word.chars() {
-                let cw = ch.to_string().width();
-                if pw + cw > width { out.push(std::mem::take(&mut piece)); pw = 0; }
-                piece.push(ch); pw += cw;
+            // Whole grapheme clusters, measured the way ratatui measures a cell.
+            for g in unicode_segmentation::UnicodeSegmentation::graphemes(word, true) {
+                let cw = g.width();
+                if pw + cw > width && !piece.is_empty() { out.push(std::mem::take(&mut piece)); pw = 0; }
+                piece.push_str(g); pw += cw;
             }
             if !piece.is_empty() { cur = piece; cur_w = pw; }
             continue;
@@ -252,7 +260,7 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
 fn draw_nicklist(f: &mut Frame, area: Rect, app: &App) {
     let th = &app.theme;
     let Some(b) = app.cur() else { return };
-    let mut names: Vec<String> = b.names.iter().map(|n| clean(n).into_owned()).collect();
+    let mut names: Vec<String> = b.names.iter().map(|n| crate::sanitize::ident(n)).collect();
     // Ops first, then voiced, then the rest — each alphabetical, as clients do.
     fn rank(n: &str) -> u8 {
         match n.chars().next() {
@@ -288,7 +296,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         Some(b) => (
             *app.connected.get(&b.conn_id).unwrap_or(&false),
             clean(app.our_nick(&b.conn_id)).into_owned(),
-            clean(&b.label).into_owned(),
+            crate::sanitize::ident(&b.label),
             app.lag.get(&b.conn_id).copied().flatten(),
         ),
         None => (false, clean(&app.username).into_owned(), String::new(), None),
@@ -370,4 +378,65 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App) {
     // Caret measured in DISPLAY columns, not bytes.
     let x = area.x + (prompt.width() + before.width().saturating_sub(before_w - shown_w.min(before_w))) as u16;
     f.set_cursor(x.min(area.x + area.width.saturating_sub(1)), area.y);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf.get(x, y).symbol().to_string()).collect()).collect()
+    }
+
+    /// P2-PLAT-TUI4: a long word of emoji drawn two cells wide was measured one cell per
+    /// glyph, so the wrapped rows overflowed the pane and their ends were cut off.
+    #[test]
+    fn wrap_measures_emoji_the_way_they_are_drawn() {
+        let word = format!("{}HIDDENTAIL", "\u{2764}\u{FE0F}".repeat(40));
+        for width in [1usize, 2, 3, 7, 30, 59] {
+            let rows = wrap(&word, width);
+            assert_eq!(rows.concat(), word, "nothing lost or split at width {width}");
+            for r in &rows {
+                assert!(cells(r) <= width.max(2), "row {r:?} is {} cells, pane {width}", cells(r));
+                assert!(!r.is_empty());
+            }
+        }
+        // A ZWJ family is one cluster: never split between its parts.
+        let fam = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".repeat(5);
+        assert!(wrap(&fam, 3).iter().all(|r| r.starts_with('\u{1F468}')));
+
+        let mut app = App::new("u".into());
+        let i = app.buf_index("n1", "#t", Some("#t"));
+        app.switch_to(i);
+        app.show_buflist = false;
+        app.show_nicklist = false;
+        app.add_line(i, crate::app::Line { ts: 0, from: "m".into(), text: word.clone(), kind: LineKind::Msg, id: 0 }, false);
+        let all = screen(&mut app, 60, 10).concat();
+        assert_eq!(all.matches('\u{2764}').count(), 40, "every heart is on screen");
+        assert!(all.contains("HIDDENTAIL"), "the end of the word is on screen");
+    }
+
+    /// P2-PLAT-TUI3: two windows whose names differ only by an invisible character no longer
+    /// look the same.
+    #[test]
+    fn look_alike_window_names_are_told_apart() {
+        let mut app = App::new("u".into());
+        app.buf_index("n1", "", Some("Net"));
+        let real = app.buf_index("n1", "#crypto", Some("#crypto"));
+        let fake = app.buf_index("n1", "#cryp\u{200B}to", Some("#cryp\u{200B}to"));
+        app.switch_to(real);
+        let a = screen(&mut app, 100, 8)[0].clone();
+        app.switch_to(fake);
+        let b = screen(&mut app, 100, 8)[0].clone();
+        assert_ne!(a, b);
+        assert!(b.contains("#cryp\u{FFFD}to"), "{b:?}");
+        let mut app2 = App::new("u".into());
+        let e = app2.buf_index("n1", "#\u{2764}\u{FE0F}", Some("#\u{2764}\u{FE0F}"));
+        app2.switch_to(e);
+        assert!(!screen(&mut app2, 100, 8).concat().contains('\u{FFFD}'), "an emoji name is shown as it is");
+    }
 }

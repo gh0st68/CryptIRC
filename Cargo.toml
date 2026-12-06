@@ -1,6 +1,6 @@
 [package]
 name = "cryptirc"
-version = "0.5.45"
+version = "0.5.46"
 edition = "2021"
 
 [dependencies]
@@ -23,10 +23,10 @@ futures-util = "0.3"
 dashmap = "5"
 tokio-native-tls = "0.3"
 native-tls = { version = "0.2", features = ["vendored"] }
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-native-tls"] }
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-native-tls"] }
 rcgen = "0.12"
 sha2 = "0.10"
-openssl = { version = "0.10", features = ["v102", "v110"] }
+openssl = { version = "0.10.82", features = ["v102", "v110"] }
 openssl-sys = "0.9"
 libc = "0.2"
 tokio-openssl = "0.6"
@@ -39,7 +39,7 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
 socket2 = { version = "0.5", features = ["all"] }
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
-ammonia = "4.2.3"
+ammonia = "4.2.6"
 # X previews: HMAC for the signed media-fallback URLs and the inert ThreadReaderApp
 # tokenizer. Both are already in the dependency tree at these exact versions (hmac via
 # hkdf/web-push, html5ever via ammonia), so no new crate is compiled.

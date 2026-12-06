@@ -52,6 +52,14 @@ const OTPK_CONSUME_MAX_PER_WINDOW: u32 = 2;
 // can drain a pool (1024 OTPKs > 30 min at 30/min) and is far above legitimate demand, so
 // one (or a few) accounts can no longer starve the others.
 const OTPK_CONSUME_MAX_PER_TARGET_WINDOW: u32 = 30;
+// DS-3-3: requesters arriving over the IRC bridge (`@irc:<host>`) need no CryptIRC account,
+// so any IRC user can be many of them. All of them together may take at most this many of
+// one target's one-time prekeys per day; beyond it they get the bundle without one (the
+// same 3-DH fallback as an empty pool). Real clients keep a pool of about 20, so the bridge
+// alone can no longer empty it while its owner is offline. Cross-server first contacts are
+// rare, so legitimate use stays within the budget.
+const OTPK_BRIDGE_WINDOW: Duration = Duration::from_secs(24 * 3600);
+const OTPK_BRIDGE_MAX_PER_TARGET_WINDOW: u32 = 10;
 
 // HIGH: cap the number of one-time-prekey files written per call. A single
 // publish/add carrying an unbounded `Vec<OneTimePrekey>` would create one inode
@@ -101,7 +109,16 @@ pub struct KeyBundle {
     pub identity_dh_key:   String,
     pub signed_prekey:     SignedPrekey,
     pub one_time_prekeys:  Vec<OneTimePrekey>,
+    /// Post-quantum (PQXDH) last-resort prekey: an ML-KEM-768 encapsulation key signed by
+    /// the identity signing key. Optional: bundles of earlier releases have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_prekey:         Option<SignedPrekey>,
 }
+
+/// ML-KEM-768 encapsulation key size (FIPS 203).
+pub const MLKEM768_PUBLIC_KEY_BYTES: usize = 1184;
+/// Session slot holding the current post-quantum prekey's private half (and `<prefix><id>`).
+pub const PQ_PREKEY_SLOT: &str = "__pqspk__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedPrekey {
@@ -122,6 +139,8 @@ pub struct FetchedBundle {
     pub identity_dh_key:   String,
     pub signed_prekey:     SignedPrekey,
     pub one_time_prekey:   Option<OneTimePrekey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_prekey:         Option<SignedPrekey>,
 }
 
 // ─── E2E Store ────────────────────────────────────────────────────────────────
@@ -218,6 +237,8 @@ impl DmPolicy {
 
 pub struct E2EStore {
     data_dir: String,
+    /// Serializes the cross-account identity ownership check with bundle publication.
+    bundle_identity_lock: Mutex<()>,
     /// S2: per-user mutex prevents TOCTOU races on OTPK consumption.
     /// DashMap<username, Mutex<()>>
     otpk_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
@@ -235,6 +256,8 @@ pub struct E2EStore {
     /// r5 (codex P1 e2e.rs:523): the same counter per (target, requester) — the
     /// OTPK_CONSUME_MAX_PER_WINDOW budget.
     otpk_pair_rate: Arc<DashMap<(String, String), (Instant, u32)>>,
+    /// DS-3-3: per-target counter shared by every bridge requester (OTPK_BRIDGE_*).
+    otpk_bridge_rate: Arc<DashMap<String, (Instant, u32)>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,6 +300,7 @@ impl E2EStore {
         let _ = NETNAMES_FILE.set(PathBuf::from(&e2e_dir).join("network_names.json"));
         Self {
             data_dir:          data_dir.to_string(),
+            bundle_identity_lock: Mutex::new(()),
             otpk_locks:        Arc::new(DashMap::new()),
             slot_locks:        DashMap::new(),
             cap_locks:         Arc::new(DashMap::new()),
@@ -284,6 +308,7 @@ impl E2EStore {
             protected_slot_cache: DashMap::new(),
             otpk_consume_rate: Arc::new(DashMap::new()),
             otpk_pair_rate:    Arc::new(DashMap::new()),
+            otpk_bridge_rate:  Arc::new(DashMap::new()),
         }
     }
 
@@ -324,6 +349,9 @@ impl E2EStore {
         if self.otpk_pair_rate.len() > 4096 {
             self.otpk_pair_rate.retain(|_, (ws, _)| now.duration_since(*ws) < OTPK_CONSUME_WINDOW);
         }
+        if self.otpk_bridge_rate.len() > 4096 {
+            self.otpk_bridge_rate.retain(|_, (ws, _)| now.duration_since(*ws) < OTPK_BRIDGE_WINDOW);
+        }
         // Current counts (an expired window counts as 0).
         let live = |v: Option<(Instant, u32)>| match v {
             Some((ws, n)) if now.duration_since(ws) < OTPK_CONSUME_WINDOW => (ws, n),
@@ -332,9 +360,18 @@ impl E2EStore {
         let pair_key = (username.to_string(), requester.to_string());
         let (pws, pn) = live(self.otpk_pair_rate.get(&pair_key).map(|e| *e));
         let (tws, tn) = live(self.otpk_consume_rate.get(username).map(|e| *e));
-        if pn < OTPK_CONSUME_MAX_PER_WINDOW && tn < OTPK_CONSUME_MAX_PER_TARGET_WINDOW {
+        let bridge = requester.starts_with("@irc:");
+        let (bws, bn) = match self.otpk_bridge_rate.get(username).map(|e| *e) {
+            Some((ws, n)) if bridge && now.duration_since(ws) < OTPK_BRIDGE_WINDOW => (ws, n),
+            _ => (now, 0),
+        };
+        let bridge_ok = !bridge || bn < OTPK_BRIDGE_MAX_PER_TARGET_WINDOW;
+        if pn < OTPK_CONSUME_MAX_PER_WINDOW && tn < OTPK_CONSUME_MAX_PER_TARGET_WINDOW && bridge_ok {
             self.otpk_pair_rate.insert(pair_key, (pws, pn + 1));
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn + 1));
+            if bridge {
+                self.otpk_bridge_rate.insert(username.to_string(), (bws, bn + 1));
+            }
             return OtpkBudget::Allowed;
         }
         // Over budget — count on the exhausted counter so the first block of its window is
@@ -342,9 +379,12 @@ impl E2EStore {
         if pn >= OTPK_CONSUME_MAX_PER_WINDOW {
             self.otpk_pair_rate.insert(pair_key, (pws, pn.saturating_add(1)));
             OtpkBudget::Blocked { first: pn == OTPK_CONSUME_MAX_PER_WINDOW }
-        } else {
+        } else if tn >= OTPK_CONSUME_MAX_PER_TARGET_WINDOW {
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn.saturating_add(1)));
             OtpkBudget::Blocked { first: tn == OTPK_CONSUME_MAX_PER_TARGET_WINDOW }
+        } else {
+            self.otpk_bridge_rate.insert(username.to_string(), (bws, bn.saturating_add(1)));
+            OtpkBudget::Blocked { first: bn == OTPK_BRIDGE_MAX_PER_TARGET_WINDOW }
         }
     }
 
@@ -427,16 +467,57 @@ impl E2EStore {
         }
     }
 
+    /// The same, but an existing record that can't be read or parsed is an error (only a
+    /// missing record is "not turned on"): for checks that would let plain text through.
+    pub async fn dm_policy_checked(&self, username: &str) -> Result<DmPolicy> {
+        match tokio::fs::read(self.dm_policy_path(username)).await {
+            Ok(bytes) => Ok(serde_json::from_slice::<DmPolicy>(&bytes).map(DmPolicy::sanitized)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DmPolicy::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Changes the policy under the slot lock that the protected-target checks hold, so
     /// a send authorized by the old policy finishes before the new one applies.
     pub async fn update_dm_policy(&self, username: &str, change: DmPolicyChange) -> Result<DmPolicy> {
         let _guard = self.slot_update_lock(username).await;
-        let mut policy = self.dm_policy(username).await;
+        // A record that exists but can't be read is never replaced by the default plus this
+        // change (that would silently drop the account's choices).
+        let policy = self.dm_policy_checked(username).await?;
+        self.write_dm_policy_change(username, policy, change).await
+    }
+
+    /// Whether `username` accepts encryption from `peer` (a chat key or nick). A policy that
+    /// can't be read counts as accepting: an error never turns encrypted chats plain.
+    pub async fn accepts_encryption_from(&self, username: &str, peer: &str) -> bool {
+        self.dm_policy_checked(username).await.map_or(true, |policy| policy.allows_peer(peer))
+    }
+
+    /// Adds `key` to the "they keep encryption off" list when the account encrypts
+    /// automatically and the chat is not encrypted on purpose and has no saved session,
+    /// all decided under the slot lock (a session created meanwhile is seen). None: nothing
+    /// was added.
+    pub async fn add_peer_plain_checked(&self, username: &str, key: &str) -> Result<Option<DmPolicy>> {
+        let _guard = self.slot_update_lock(username).await;
+        let policy = self.dm_policy_checked(username).await?;
+        if !policy.opted_in() || policy.explicit_for(key) || policy.peer_plain(key) { return Ok(None); }
+        let sessions = self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?;
+        if sessions.iter().any(|p| !p.starts_with("__") && DmPolicy::listed(std::slice::from_ref(p), key)) { return Ok(None); }
+        let change = DmPolicyChange { plain_add: vec![key.to_string()], ..Default::default() };
+        self.write_dm_policy_change(username, policy, change).await.map(Some)
+    }
+
+    /// Applies `change` to `policy` and saves it. The caller holds the slot lock.
+    async fn write_dm_policy_change(&self, username: &str, mut policy: DmPolicy, change: DmPolicyChange) -> Result<DmPolicy> {
         let before = policy.clone();
         if let Some(enabled) = change.enabled { policy.enabled = Some(enabled); }
         if let Some(asked) = change.asked { policy.asked = policy.asked || asked; }
         for name in change.explicit_remove.iter().filter_map(|n| DmPolicy::clean_name(n)) {
-            policy.explicit.retain(|e| e != &name);
+            // A network-scoped key also removes a bare entry for that nick (the browser drops
+            // both, so a chat it shows as not encrypted on purpose is not). A bare key removes
+            // only itself: the same nick on another network is another person.
+            if name.starts_with('@') { policy.explicit.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name)); }
+            else { policy.explicit.retain(|e| e != &name); }
         }
         for name in change.explicit_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
             if !policy.explicit.contains(&name) {
@@ -457,7 +538,7 @@ impl E2EStore {
         }
         if policy != before || tokio::fs::metadata(self.dm_policy_path(username)).await.is_err() {
             let dir = self.user_dir(username);
-            tokio::fs::create_dir_all(&dir).await?;
+            create_dir_secure(&dir).await?;
             write_secret_locked(&self.dm_policy_path(username), &serde_json::to_vec(&policy)?).await?;
         }
         Ok(policy)
@@ -742,6 +823,12 @@ impl E2EStore {
         if slot_exists(&dir, &sn).await {
             return write_slot(&dir, &sn, name, blob).await;
         }
+        // A chat name ("@<connection id>:" + an IRC nick or channel) is far below this. A
+        // longer new name is refused: hashed names keep a sidecar that every protected-name
+        // check re-reads, so thousands of huge names would stall every send of the account.
+        if name.len() > MAX_SLOT_NAME_BYTES {
+            anyhow::bail!("{} name too long", what);
+        }
         let lock = self.cap_lock(username);
         let _g = lock.lock().await;
         if !slot_exists(&dir, &sn).await && count_slot_files(&dir).await >= max {
@@ -825,18 +912,42 @@ impl E2EStore {
 
     pub async fn store_bundle(&self, username: &str, bundle: &KeyBundle) -> Result<()> {
         // #88: reject malformed/oversized key material before persisting it.
-        if !valid_key_field(&bundle.identity_sign_key)
-            || !valid_key_field(&bundle.identity_dh_key)
-            || !valid_signed_prekey(&bundle.signed_prekey) {
+        let Some(dh) = decode_key_field(&bundle.identity_dh_key) else { anyhow::bail!("Invalid key bundle"); };
+        let Some(sign) = decode_key_field(&bundle.identity_sign_key) else { anyhow::bail!("Invalid key bundle"); };
+        if !valid_signed_prekey(&bundle.signed_prekey)
+            || bundle.pq_prekey.as_ref().is_some_and(|pq| !valid_pq_prekey(pq)) {
             anyhow::bail!("Invalid key bundle");
         }
         let dir = self.user_dir(username);
         create_dir_secure(&dir).await?;
 
-        // Store main bundle without one-time prekeys
+        // Store main bundle without one-time prekeys. A post-quantum prekey is published
+        // only with its private half stored (like one-time prekeys): otherwise every
+        // handshake on it would fail.
         let mut b = bundle.clone();
         b.one_time_prekeys = vec![];
-        write_secret(&dir.join("bundle.json"), serde_json::to_string(&b)?).await?;
+        if let Some(pq) = &b.pq_prekey {
+            let slot = slot_name(&format!("{}{}", PQ_PREKEY_SLOT, pq.key_id), partner_is_safe);
+            if !slot_exists(&dir.join("sessions"), &slot).await {
+                warn!("[E2E] post-quantum prekey not published: its private half is not stored");
+                b.pq_prekey = None;
+            }
+        }
+        {
+            let _identity_guard = self.bundle_identity_lock.lock().await;
+            let lock = self.otpk_lock(username);
+            let _bundle_guard = lock.lock().await;
+            // Compare key bytes, preserving each client's wire encoding. Republishing the
+            // existing identity of this account remains allowed.
+            let republish = self.bundle_identity_keys(username).await.is_some_and(|(old_dh, old_sign)|
+                decode_key_field(&old_dh).as_deref() == Some(dh.as_slice()) &&
+                decode_key_field(&old_sign).as_deref() == Some(sign.as_slice()));
+            if !republish && self.identity_owner(&dh, &sign, username).await.is_some() {
+                warn!("[E2E] refusing a key bundle with an identity another account published");
+                anyhow::bail!("This encryption identity belongs to another account");
+            }
+            write_secret(&dir.join("bundle.json"), serde_json::to_string(&b)?).await?;
+        }
 
         // Store one-time prekeys individually
         let otpk_dir = dir.join("otpk");
@@ -856,6 +967,23 @@ impl E2EStore {
         let headroom = MAX_OTPK_TOTAL.saturating_sub(existing);
         let limit = headroom.min(MAX_OTPK_WRITES_PER_CALL);
         self.publish_otpks_with_private_half(username, bundle.one_time_prekeys.iter(), limit).await
+    }
+
+    /// Adds (or replaces) the published post-quantum prekey of an existing bundle (accounts
+    /// set up before PQXDH). Its private half must already be stored. Under the lock the
+    /// bundle writes take, so a concurrent republish isn't overwritten with an old copy.
+    pub async fn store_pq_prekey(&self, username: &str, pq: &SignedPrekey) -> Result<()> {
+        anyhow::ensure!(valid_pq_prekey(pq), "invalid post-quantum prekey");
+        let dir = self.user_dir(username);
+        let slot = slot_name(&format!("{}{}", PQ_PREKEY_SLOT, pq.key_id), partner_is_safe);
+        anyhow::ensure!(slot_exists(&dir.join("sessions"), &slot).await, "post-quantum prekey private half is not stored");
+        let lock = self.otpk_lock(username);
+        let _guard = lock.lock().await;
+        let json = tokio::fs::read_to_string(dir.join("bundle.json")).await?;
+        let mut bundle: KeyBundle = serde_json::from_str(&json)?;
+        bundle.pq_prekey = Some(pq.clone());
+        write_secret(&dir.join("bundle.json"), serde_json::to_string(&bundle)?).await?;
+        Ok(())
     }
 
     /// r8 (codex P1 e2e.rs:658): write up to `limit` OTPK public halves, but only those
@@ -897,6 +1025,30 @@ impl E2EStore {
         let json = tokio::fs::read_to_string(dir.join("bundle.json")).await.ok()?;
         let bundle: KeyBundle = serde_json::from_str(&json).ok()?;
         Some((bundle.identity_dh_key, bundle.identity_sign_key))
+    }
+
+    /// Another account (not `except`) whose published bundle has either of these public
+    /// identity keys. Publishing is rare (setup, repair), so a directory scan is fine.
+    async fn identity_owner(&self, dh: &[u8], sign: &[u8], except: &str) -> Option<String> {
+        let mut dir = tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("e2e")).await.ok()?;
+        let own_dir = self.user_dir(except);
+        let mut seen = 0usize;
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            seen += 1;
+            if seen > 100_000 { break; }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if own_dir.file_name().is_some_and(|me| me == entry.file_name().as_os_str()) || name.starts_with('.') { continue; }
+            if let Some((other_dh, other_sign)) = self.bundle_identity_keys(&name).await {
+                if decode_key_field(&other_dh).as_deref() == Some(dh) || decode_key_field(&other_sign).as_deref() == Some(sign) { return Some(name); }
+            }
+        }
+        None
+    }
+
+    /// Whether the published bundle carries a (valid) post-quantum prekey.
+    pub async fn bundle_has_pq_prekey(&self, username: &str) -> bool {
+        let Ok(json) = tokio::fs::read_to_string(self.user_dir(username).join("bundle.json")).await else { return false };
+        serde_json::from_str::<KeyBundle>(&json).ok().and_then(|b| b.pq_prekey).is_some_and(|pq| valid_pq_prekey(&pq))
     }
 
     /// `requester` = the account asking (r5: the OTPK budget is per requester and target).
@@ -941,6 +1093,7 @@ impl E2EStore {
             identity_dh_key:   bundle.identity_dh_key,
             signed_prekey:     bundle.signed_prekey,
             one_time_prekey:   otpk,
+            pq_prekey:         bundle.pq_prekey.filter(valid_pq_prekey),
         })
     }
 
@@ -1263,8 +1416,10 @@ impl E2EStore {
         // encrypted on purpose (/encrypt on) stay protected; saved sessions of the others
         // are kept (turning encryption on again resumes them) but no longer block
         // ordinary messages. Internal slots ("__state__") are not chats and stay listed.
-        let policy = self.dm_policy(username).await;
-        peers.retain(|p| p.starts_with("__") || policy.encrypts_with(p));
+        // An unreadable policy protects every saved session (fail closed).
+        if let Ok(policy) = self.dm_policy_checked(username).await {
+            peers.retain(|p| p.starts_with("__") || policy.encrypts_with(p));
+        }
         Ok((self.protected_channel_names(username).await?, peers))
     }
 
@@ -1272,12 +1427,14 @@ impl E2EStore {
     /// The caller keeps the guard through the operation the snapshot authorizes. Never
     /// call this while already holding a permit of the same account (not reentrant).
     /// The private chats this account has a saved Signal session with (slot names).
-    pub(crate) async fn session_peers(&self, username: &str) -> Vec<String> {
-        self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await
-            .unwrap_or_default().into_iter().filter(|p| !p.starts_with("__")).collect()
+    /// An error when the list can't be read: callers that would turn a chat plain must
+    /// then assume a session exists.
+    pub(crate) async fn session_peers(&self, username: &str) -> Result<Vec<String>> {
+        Ok(self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?
+            .into_iter().filter(|p| !p.starts_with("__")).collect())
     }
 
-    /// Accounts on this server with an encryption policy file.
+    /// Accounts on this server with an encryption policy file (at most 10 000).
     pub(crate) async fn policy_accounts(&self) -> Vec<String> {
         let mut out = Vec::new();
         let Ok(mut dir) = tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("e2e")).await else { return out };
@@ -1754,6 +1911,9 @@ fn valid_session_revision(expected: &str) -> bool {
     expected.is_empty() || (expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The longest name a NEW key slot may have (bytes).
+const MAX_SLOT_NAME_BYTES: usize = 512;
+
 fn slot_name(name: &str, is_safe: fn(u8) -> bool) -> SlotName {
     use sha2::{Digest, Sha256};
     let full = fs_encode_full(name, is_safe);
@@ -1876,15 +2036,28 @@ async fn list_slots_checked(dir: &std::path::Path, is_safe: fn(u8) -> bool, cap:
 /// 65-byte uncompressed P-256 points, and 64-byte signatures) and reject anything
 /// larger. Empty is rejected.
 fn valid_key_field(s: &str) -> bool {
+    decode_key_field(s).is_some()
+}
+
+fn decode_key_field(s: &str) -> Option<Vec<u8>> {
     use base64::Engine;
-    if s.is_empty() || s.len() > 256 { return false; }
-    let dec = base64::engine::general_purpose::STANDARD.decode(s)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s));
-    matches!(dec, Ok(b) if (1..=128).contains(&b.len()))
+    if s.is_empty() || s.len() > 256 { return None; }
+    base64::engine::general_purpose::STANDARD.decode(s)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
+        .ok().filter(|b| (1..=128).contains(&b.len()))
 }
 
 fn valid_signed_prekey(spk: &SignedPrekey) -> bool {
     valid_key_field(&spk.public_key) && valid_key_field(&spk.signature)
+}
+
+/// A post-quantum prekey: exactly an ML-KEM-768 encapsulation key, and an ordinary-size
+/// signature (the browser verifies it against the identity signing key).
+pub(crate) fn valid_pq_prekey(pq: &SignedPrekey) -> bool {
+    use base64::Engine;
+    if pq.public_key.len() > 1600 { return false; }
+    let dec = base64::engine::general_purpose::STANDARD.decode(&pq.public_key);
+    matches!(dec, Ok(b) if b.len() == MLKEM768_PUBLIC_KEY_BYTES) && valid_key_field(&pq.signature)
 }
 
 // Finding #13/#36: ONE canonical, injective encoding for on-disk partner/channel
@@ -1973,6 +2146,7 @@ mod keyring_tests {
             identity_sign_key: "sig".into(), identity_dh_key: "dh".into(),
             signed_prekey: SignedPrekey { key_id: 1, public_key: "spk".into(), signature: "s".into() },
             one_time_prekeys: vec![],
+            pq_prekey: None,
         };
         std::fs::write(base.join("bundle.json"), serde_json::to_string(&b).unwrap()).unwrap();
         for i in 0..n {
@@ -2017,6 +2191,30 @@ mod keyring_tests {
         std::fs::write(std::path::Path::new(&dir).join("e2e/alice/dm_policy.json"), b"{nope").unwrap();
         assert!(!store.dm_policy("alice").await.opted_in());
         let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn first_dm_policy_save_tightens_existing_encryption_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let user_dir = store.user_dir("alice");
+        let root = user_dir.parent().unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        for path in [root, &user_dir] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        store.update_dm_policy("alice", DmPolicyChange { asked: Some(true), ..Default::default() }).await.unwrap();
+        for path in [root, &user_dir] {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let policy_path = store.dm_policy_path("alice");
+        assert_eq!(std::fs::metadata(policy_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(store.dm_policy("alice").await.asked);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -2102,6 +2300,30 @@ mod keyring_tests {
         assert_eq!(consumed_total, OTPK_CONSUME_MAX_PER_TARGET_WINDOW as usize, "target-wide ceiling (before the burst: {} left)", before);
         // Over budget is still a successful (3-DH) bundle, never an error.
         assert!(st.fetch_bundle("victim", "carol").await.is_some());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// DS-3-3: requesters arriving over the IRC bridge (no account, any IRC host) share one
+    /// per-target budget, so many hosts cannot empty a real 20-key pool; account requesters
+    /// keep getting one-time prekeys.
+    #[tokio::test]
+    async fn bridge_requesters_share_one_small_otpk_budget() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        plant_bundle(&d, "victim", 20);
+        let mut bridged = 0;
+        for i in 0..40 {
+            // Two per host stays inside each host's own per-minute budget.
+            if st.fetch_bundle("victim", &format!("@irc:host{}.example", i / 2)).await.unwrap().one_time_prekey.is_some() {
+                bridged += 1;
+            }
+        }
+        assert_eq!(bridged, OTPK_BRIDGE_MAX_PER_TARGET_WINDOW as usize, "all bridge hosts together");
+        assert_eq!(st.otpk_count("victim").await, 20 - OTPK_BRIDGE_MAX_PER_TARGET_WINDOW as usize, "the pool is not emptied");
+        let b = st.fetch_bundle("victim", "@irc:fresh.example").await.unwrap();
+        assert!(b.one_time_prekey.is_none(), "over the bridge budget: the 3-DH bundle, never an error");
+        assert!(st.fetch_bundle("victim", "alice").await.unwrap().one_time_prekey.is_some(),
+                "an account requester still gets a one-time prekey");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -2282,7 +2504,7 @@ mod keyring_tests {
         let revision = store.identity_blob_hash("alice").await.unwrap();
         let permit = store.signal_delivery_permit("alice",Some(&revision),false).await.unwrap();
         let bundle = KeyBundle {identity_sign_key:"U0lH".into(),identity_dh_key:"REg=".into(),
-            signed_prekey:SignedPrekey {key_id:27,public_key:"U1BL".into(),signature:"U0lH".into()},one_time_prekeys:vec![]};
+            signed_prekey:SignedPrekey {key_id:27,public_key:"U1BL".into(),signature:"U0lH".into()},one_time_prekeys:vec![],pq_prekey:None};
         store.repair_bundle("alice",&bundle,"e2e3.numbered","e2e3.current").await.unwrap();
         store.repair_bundle("alice",&bundle,"e2e3.other","e2e3.other-current").await.unwrap();
         assert_eq!(store.load_session("alice","__spk__27").await.as_deref(),Some("e2e3.numbered"));
@@ -2840,6 +3062,95 @@ mod srv_b_r8_otpk_tests {
     }
     fn opk(id: u32) -> OneTimePrekey { OneTimePrekey { key_id: id, public_key: "AAAA".into() } }
 
+    /// An identity belongs to one account: a bundle copying another account's published
+    /// identity keys is refused; republishing one's own identity is fine.
+    #[tokio::test]
+    async fn identity_keys_cannot_be_published_by_another_account() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let bundle = |dh: &str, sign: &str| KeyBundle {
+            identity_sign_key: sign.into(), identity_dh_key: dh.into(),
+            signed_prekey: SignedPrekey { key_id: 1, public_key: "AAAA".into(), signature: "AAAA".into() },
+            one_time_prekeys: vec![], pq_prekey: None };
+        st.store_bundle("bob", &bundle("Qk9CREg=", "Qk9CU0lH")).await.unwrap();
+        st.store_bundle("bob", &bundle("Qk9CREg=", "Qk9CU0lH")).await.unwrap();   // bob republishes
+        assert!(st.store_bundle("mallory", &bundle("Qk9CREg=", "Qk9CU0lH")).await.is_err(), "copied identity");
+        assert!(st.store_bundle("mallory", &bundle("TUFMREg=", "Qk9CU0lH")).await.is_err(), "copied signing key");
+        assert!(st.store_bundle("mallory", &bundle("Qk9CREg=", "TUFMU0lH")).await.is_err(), "copied DH key");
+        st.store_bundle("mallory", &bundle("TUFMREg=", "TUFMU0lH")).await.unwrap();
+        assert_eq!(st.bundle_identity_keys("mallory").await, Some(("TUFMREg=".into(), "TUFMU0lH".into())));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn identity_ownership_uses_key_bytes() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let bundle = |dh: &str, sign: &str| KeyBundle {
+            identity_sign_key: sign.into(), identity_dh_key: dh.into(),
+            signed_prekey: SignedPrekey { key_id: 1, public_key: "AAAA".into(), signature: "AAAA".into() },
+            one_time_prekeys: vec![], pq_prekey: None,
+        };
+        store.store_bundle("first", &bundle("AQI=", "AwQ=")).await.unwrap();
+        store.store_bundle("first", &bundle("AQI", "AwQ")).await.unwrap();
+        assert!(store.store_bundle("second", &bundle("AQI=", "BQY=")).await.is_err());
+        assert!(store.store_bundle("second", &bundle("Bwg=", "AwQ=")).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_bundle_publications_have_one_owner() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let bundle = KeyBundle {
+            identity_sign_key: "AwQ=".into(), identity_dh_key: "AQI=".into(),
+            signed_prekey: SignedPrekey { key_id: 1, public_key: "AAAA".into(), signature: "AAAA".into() },
+            one_time_prekeys: vec![], pq_prekey: None,
+        };
+        let (first, second) = tokio::join!(store.store_bundle("first", &bundle), store.store_bundle("second", &bundle));
+        assert_ne!(first.is_ok(), second.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PQXDH: the post-quantum prekey is published only with its private half stored, has to
+    /// be exactly an ML-KEM-768 key, can be added to an existing bundle, and is handed out by
+    /// bundle fetches (the IRC bridge strips it, see e2e_bridge::receive).
+    #[tokio::test]
+    async fn post_quantum_prekey_publication() {
+        use base64::Engine;
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let b64 = |n: usize| base64::engine::general_purpose::STANDARD.encode(vec![7u8; n]);
+        let pq = |id: u32, n: usize| SignedPrekey { key_id: id, public_key: b64(n), signature: "AAAA".into() };
+        let bundle = |pq_prekey| KeyBundle {
+            identity_sign_key: "AAAA".into(), identity_dh_key: "AAAA".into(),
+            signed_prekey: SignedPrekey { key_id: 1, public_key: "AAAA".into(), signature: "AAAA".into() },
+            one_time_prekeys: vec![], pq_prekey };
+        assert!(valid_pq_prekey(&pq(1, MLKEM768_PUBLIC_KEY_BYTES)));
+        assert!(!valid_pq_prekey(&pq(1, 1183)) && !valid_pq_prekey(&pq(1, 1568)), "only ML-KEM-768 keys");
+        assert!(st.store_bundle("alice", &bundle(Some(pq(1, 100)))).await.is_err(), "a malformed key refuses the bundle");
+        // No private half stored yet: the bundle is published without the key.
+        st.store_bundle("alice", &bundle(Some(pq(5, MLKEM768_PUBLIC_KEY_BYTES)))).await.unwrap();
+        assert!(!st.bundle_has_pq_prekey("alice").await);
+        assert!(st.fetch_bundle("alice", "bob").await.unwrap().pq_prekey.is_none());
+        assert!(st.store_pq_prekey("alice", &pq(5, MLKEM768_PUBLIC_KEY_BYTES)).await.is_err(), "private half missing");
+        // With the private half stored it is added to the existing bundle and handed out.
+        st.store_session("alice", "__pqspk__5", "e2e3.pq").await.unwrap();
+        st.store_pq_prekey("alice", &pq(5, MLKEM768_PUBLIC_KEY_BYTES)).await.unwrap();
+        assert!(st.bundle_has_pq_prekey("alice").await);
+        let fetched = st.fetch_bundle("alice", "bob").await.unwrap();
+        assert_eq!(fetched.pq_prekey.map(|p| p.key_id), Some(5));
+        // A republished bundle keeps a key whose private half exists.
+        st.store_bundle("alice", &bundle(Some(pq(5, MLKEM768_PUBLIC_KEY_BYTES)))).await.unwrap();
+        assert!(st.bundle_has_pq_prekey("alice").await);
+        // Earlier bundles (no pq_prekey field on disk) still load.
+        let base = std::path::Path::new(&d).join("e2e/carol");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("bundle.json"), r#"{"identity_sign_key":"AAAA","identity_dh_key":"AAAA","signed_prekey":{"key_id":1,"public_key":"AAAA","signature":"AAAA"},"one_time_prekeys":[]}"#).unwrap();
+        assert!(st.fetch_bundle("carol", "bob").await.is_some_and(|b| b.pq_prekey.is_none()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// r8 (codex P1 e2e.rs:658): private halves of one-time prekeys that were handed out by
     /// bundle fetches whose handshake never came used to pile up until the account's
     /// session cap (4096 files) was full; then every new session and every new private half
@@ -2859,6 +3170,7 @@ mod srv_b_r8_otpk_tests {
             identity_sign_key: "sig".into(), identity_dh_key: "dh".into(),
             signed_prekey: SignedPrekey { key_id: 1, public_key: "spk".into(), signature: "s".into() },
             one_time_prekeys: vec![],
+            pq_prekey: None,
         }).unwrap()).unwrap();
         std::fs::write(base.join("otpk/7.json"), serde_json::to_string(&opk(7)).unwrap()).unwrap();
         st.store_session("victim", "__otpk__7", "e2e2.p7").await.unwrap();
@@ -2910,6 +3222,7 @@ mod srv_b_r8_otpk_tests {
             identity_sign_key: "AAAA".into(), identity_dh_key: "AAAA".into(),
             signed_prekey: SignedPrekey { key_id: 1, public_key: "AAAA".into(), signature: "AAAA".into() },
             one_time_prekeys: vec![opk(21), opk(22)],
+            pq_prekey: None,
         }).await.unwrap();
         assert!(otpk.join("21.json").exists());
         assert!(!otpk.join("22.json").exists(), "a bundle published a key whose private half is missing");

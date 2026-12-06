@@ -41,7 +41,10 @@ const ctx = {
   crypto: webcrypto, atob, btoa, TextEncoder, TextDecoder, Uint8Array, Map, Promise, console,
   E2E: {trustStore: Object.create(null), _lockGen: 1, _fpCache: new Map(), _fpLegacyCache: new Map()},
   stateWrites: [],
-  _e2eDmKey: (nick) => String(nick).toLowerCase(),
+  _e2eK: (nick) => String(nick).toLowerCase(),
+  _e2eIsChan: () => false,
+  _e2eDmScope: () => null,
+  _e2eHints: () => ({dm: []}),
   _e2eBootStale: () => false,
   e2eConfirmNewIdentity: async () => true,
   _e2eStateSetTrust: (k) => { ctx.stateWrites.push(k); },
@@ -51,7 +54,8 @@ vm.createContext(ctx);
 const names = ['base64ToBytes', 'bytesToBase64', 'concat', 'importPub', 'computeFingerprint',
   'computeIdentityFingerprint', 'e2eLegacyIdentityFingerprint', 'e2eValidIdentityKeys', 'e2eIsLegacyFingerprint',
   'e2ePinMatchesIdentity', 'e2eLegacyDhOnlyPinMatches', 'e2eCheckTrust', '_e2eSessFpKey', '_e2eSessFpCached', '_e2eSessFp', '_e2eSessPinIs',
-  '_e2eSessPinMismatch', '_e2eFingerprintHex', 'safetyPhrase', 'safetyPhraseV2', 'bytesToMnemonic'];
+  '_e2eSessPinMismatch', '_e2eFingerprintHex', '_e2eDmKeyExact', '_e2eDmKeyRaw',
+  'safetyPhrase', 'safetyPhraseV2', 'bytesToMnemonic'];
 const consts = ['E2E_FP_V2_DOMAIN', 'E2E_FP_V2_PREFIX', 'E2E_PHRASE_V2_DOMAIN', '_e2eLegacyPinUpgrades'];
 const missing = [];
 for (const c of consts) { try { vm.runInContext(extractConst(c), ctx); } catch (e) { missing.push(c); } }
@@ -175,6 +179,18 @@ await check('a v2 pin trusts exactly its keys', async () => {
   resetTrust({alice: v2(A)});
   assert.equal((await trust('alice', A)).status, 'verified');
   assert.equal((await trust('alice', B)).status, 'changed');
+});
+
+await check('a nick link cannot choose where a new identity is pinned', async () => {
+  resetTrust({alice: v2(A)});
+  ctx._e2eDmKey = () => 'alice';
+  try {
+    assert.equal((await trust('bob', B)).status, 'tofu');
+    assert.equal(ctx.E2E.trustStore.bob.fingerprint, v2(B));
+    assert.equal(ctx.E2E.trustStore.alice.fingerprint, v2(A));
+  } finally {
+    delete ctx._e2eDmKey;
+  }
 });
 
 await check('sessions are compared with the pin in either format, never by the DH key alone', async () => {

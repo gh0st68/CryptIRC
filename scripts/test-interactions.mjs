@@ -1408,6 +1408,106 @@ ok('a pinned Signal timeout withholds the retry command after the view or accoun
  [pinnedLookup.switchedView,pinnedLookup.switchedAccount].every(result=>!result.reason?.includes('retry /encrypt on ')));
 ok('a late offline reply cannot display a private contact nickname in the new chat',
  pinnedLookup.noOfflineNotice&&!pinnedLookup.elsewhere.reason?.includes('FixturePinned'));
+// R1-01 (owner's decision): a contact known to use encryption whose key reply is late is held
+// and the user is asked (retry, or /encrypt off to send unencrypted); never sent in plaintext.
+const knownLookup=await ev(`(async()=>{
+ const cid='preview', target='FixtureKnownPeer', draft='draft for a contact who uses encryption';
+ const key=_e2eDmKey(target,cid), input=document.getElementById('msg-input');
+ const original={view:active,input:input.value,user:currentUser,ready:E2E.keyReady,
+   refresh:_e2eRefreshAccountState,send:wsend,wsReady:_wsReady,confirm:customConfirm,pin:E2E.trustStore[key],
+   reason:E2E.lastBlockReason,boot:E2E._bootPhase,resync:E2E._resyncPending,policy:E2E.state?.dmPolicy};
+ const frames=[];
+ let deliverLookup,prompts=0;
+ try{
+  E2E.keyReady=true;
+  E2E._bootPhase='ready';
+  E2E._resyncPending=false;
+  delete E2E.trustStore[key];
+  _e2eRefreshAccountState=async()=>true;
+  _wsReady=()=>true;
+  customConfirm=async()=>{prompts++;return false;};
+  wsend=frame=>{
+   frames.push(frame);
+   if(frame.type==='e2e_fetch_bundle'&&frame.username===target) deliverLookup(frame);
+   return true;
+  };
+  setActive(cid,target);
+  input.value=draft;
+  const lookup=new Promise(resolve=>{deliverLookup=resolve;});
+  const submitted=doSend();
+  const request=await Promise.race([lookup,new Promise(resolve=>setTimeout(()=>resolve(null),2000))]);
+  if(request) await e2eHandleEvent({type:'e2e_bundle_missing',conn_id:cid,req:request.req,reason:'unconfirmed-known'});
+  await submitted;
+  const held={asked:!!request,firstLookup:request?.wait_for_peer===false,draft:input.value===draft,reason:E2E.lastBlockReason,
+    sentChat:frames.some(frame=>frame.type==='send'&&frame.raw?.includes(' '+target+' :'))};
+  await new Promise(resolve=>setTimeout(resolve,225));
+  // A late key reply after a plaintext release warns once; one with no release says nothing.
+  const probeKey=_e2eChatProbeKey(cid,key);
+  const before=getBuf(cid,target).length;
+  const late={type:'e2e_bundle_late',conn_id:cid,nick:target,req:request?.req,plaintext_sent:true};
+  const newer=e2ePrepareChatProbe(target,cid);
+  await e2eHandleEvent(late);
+  const silentLate=getBuf(cid,target).length===before;
+  const keptNewer=_e2eChatProbeCurrent(newer)&&!!newer.finish;
+  const cached=e2ePrepareChatProbe(target,cid)||newer;
+  if(cached) await e2eHandleEvent({type:'e2e_bundle_missing',conn_id:cid,req:cached.req,reason:'unconfirmed'});
+  await e2eHandleEvent({type:'e2e_bridge_peer_known',conn_id:cid,nick:target});
+  const droppedCached=!!cached&&!_e2eChatProbeCurrent(cached);
+  if(newer) _e2eDropChatProbe(newer);
+  _e2eNoteUnansweredPlain(probeKey,request?.req);
+  await e2eHandleEvent({...late,req:'0'.repeat(32)});
+  const ignoredOther=getBuf(cid,target).length===before;
+  await e2eHandleEvent({...late,plaintext_sent:false});
+  const silentUnsent=getBuf(cid,target).length===before;
+  _e2eNoteUnansweredPlain(probeKey,request?.req);
+  await e2eHandleEvent(late);
+  const warned=getBuf(cid,target).slice(before).filter(row=>String(row.text||'').includes('went unencrypted')).length;
+  await e2eHandleEvent(late);
+  const warnedOnce=getBuf(cid,target).slice(before).filter(row=>String(row.text||'').includes('went unencrypted')).length===1;
+  const cleared=!_e2eUnansweredPlain.has(probeKey)&&!_e2eUnansweredPlain.has(request?.req);
+  return {held,prompts,silentLate,keptNewer,droppedCached,ignoredOther,silentUnsent,warned,warnedOnce,cleared};
+ }finally{
+  currentUser=original.user;
+  E2E.keyReady=original.ready;
+  E2E._bootPhase=original.boot;
+  E2E._resyncPending=original.resync;
+  _e2eRefreshAccountState=original.refresh;
+  wsend=original.send;
+  _wsReady=original.wsReady;
+  customConfirm=original.confirm;
+  if(original.pin) E2E.trustStore[key]=original.pin;
+  else delete E2E.trustStore[key];
+  _e2ePlainConnections.delete(cid);
+  E2E.lastBlockReason=original.reason;
+  if(original.view) setActive(original.view.conn_id,original.view.target);
+  input.value=original.input;
+ }
+})()`);
+ok('R1-01: a late key reply from a contact known to use encryption holds the draft and asks (retry or /encrypt off)',
+ knownLookup.held.asked&&knownLookup.held.firstLookup&&knownLookup.held.draft&&!knownLookup.held.sentChat&&knownLookup.prompts===0&&
+ knownLookup.held.reason?.includes('retry /encrypt on FixtureKnownPeer')&&knownLookup.held.reason?.includes('/encrypt off FixtureKnownPeer'),knownLookup);
+ok('R1-01: keys that arrive after a plaintext release warn once, and only then',
+ knownLookup.silentLate&&knownLookup.warned===1&&knownLookup.warnedOnce&&knownLookup.cleared,knownLookup);
+ok('R1-01: a delayed result does not cancel a newer key lookup for the same contact',knownLookup.keptNewer,knownLookup);
+ok('R1-01: a contact observed using encryption invalidates a cached unanswered lookup',knownLookup.droppedCached,knownLookup);
+ok('R1-01: a late reply warns only for a matching plaintext handoff',knownLookup.ignoredOther&&knownLookup.silentUnsent,knownLookup);
+const overlappingLateNotices=await ev(`(async()=>{
+ const cid='preview', target='FixtureLatePeer';
+ const key=_e2eChatProbeKey(cid,_e2eDmKey(target,cid));
+ const first='1'.repeat(32), second='2'.repeat(32), before=getBuf(cid,target).length;
+ const late={type:'e2e_bundle_late',conn_id:cid,nick:target,plaintext_sent:true};
+ const notices=()=>getBuf(cid,target).slice(before).filter(row=>row.text?.includes('went unencrypted')).length;
+ _e2eNoteUnansweredPlain(key,first);
+ _e2eNoteUnansweredPlain(key,second);
+ await e2eHandleEvent({...late,req:first});
+ const firstNotice=notices()===1;
+ await e2eHandleEvent({...late,req:first});
+ const deduplicated=notices()===1;
+ await e2eHandleEvent({...late,req:second});
+ return {firstNotice,deduplicated,secondNotice:notices()===2};
+})()`);
+ok('R1-01: separate timeout sends to the same chat each retain their notice until their reply arrives',
+ overlappingLateNotices.firstNotice&&overlappingLateNotices.deduplicated&&overlappingLateNotices.secondNotice);
 const restartProof=await ev(`(async()=>{
  const peer='fixture-restart-proof',cid='fixture-network';
  const original={keys:E2E.identityKeys,pin:E2E.trustStore[peer]};
@@ -1573,6 +1673,243 @@ ok('turning off Signal preserves an unread row when its delayed receipt arrives'
 ok('a sibling with an installed signed session can share its authenticated message before its DM setting arrives',receiptTiming.published);
 ok('an explicit Signal opt-out prevents the sibling from publishing a receipt',receiptTiming.sourceOff);
 ok('a foreground profile requires explicit Signal enablement before opening a receipt',receiptTiming.receiverImplicit);
+async function checkPassiveSiblingReceive() {
+ const saved={identityKeys:E2E.identityKeys,identityReady:E2E.identityReady,keyReady:E2E.keyReady,
+   e2eEncKey:E2E.e2eEncKey,state:E2E.state,stateOps:E2E._stateOps};
+ const fetchSession=_e2eFetchSession,saveState=e2eSaveState,clock=performance.now;
+ const ecdhPair=()=>crypto.subtle.generateKey({name:'ECDH',namedCurve:'P-256'},true,['deriveBits']);
+ const identity=async()=>({dhKeyPair:await ecdhPair(),
+   signKeyPair:await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify'])});
+ const pub=pair=>exportPub(pair.publicKey,'ECDH');
+ const server=new Map(),peers=[];
+ try {
+   const [own,contact]=await Promise.all([identity(),identity()]);
+   const [local,remote]=await Promise.all([own,contact].map(_e2ePublicIdentity));
+   E2E.identityKeys=own;
+   E2E.identityReady=E2E.keyReady=true;
+   E2E.e2eEncKey=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+   _e2eIdentityRevisions.set(own,'c'.repeat(64));
+   E2E.state=_e2eEmptyState();
+   E2E._stateOps=[];
+   e2eSaveState=async()=>{};
+   // The account server holds only the latest committed revision of each session.
+   _e2eFetchSession=async slot=>server.get(slot)??null;
+   const seal=(peer,session)=>{
+     const {skipped,skippedMeta,recent,restartPrev,_storeRevision,...persist}=session;
+     return aesEncryptBlob(new TextEncoder().encode(JSON.stringify({...persist,skipped:{}})),_e2eCtxSession(peer));
+   };
+   // The desktop committed its first send to a new contact (`before`). The
+   // contact's first reply arrives on both devices; the desktop opens it and
+   // commits `after` before this passive device first loads the session.
+   async function firstContact(nick,text,{pinned=true,later=null}={}) {
+     const cid=crypto.randomUUID(),peer=_e2eDmKey(nick,cid);
+     peers.push(peer);
+     const [ratchet,spk,answer,start]=await Promise.all([ecdhPair(),ecdhPair(),ecdhPair(),ecdhPair()]);
+     const startEph=await pub(start);
+     const before={nick:peer,connId:cid,RK:bytesToBase64(crypto.getRandomValues(new Uint8Array(32))),
+       CKs:bytesToBase64(crypto.getRandomValues(new Uint8Array(32))),CKr:null,Ns:1,Nr:0,PN:0,
+       DHs:{pub:await pub(ratchet),priv:await exportPriv(ratchet.privateKey)},DHr:await pub(spk),
+       theirIdentityPub:remote[0],theirSignPub:remote[1],identityAD:bytesToBase64(e2eIdentityAD(...local,...remote)),
+       skipped:{},isInitiator:true,x3dhPending:{ephemeral_pub:startEph},offerVersion:2,startEph,epoch:2};
+     // The contact derives its first reply key from its own private keys.
+     const ours=await importPub(before.DHs.pub,'ECDH');
+     const root=(await hkdf(concat(base64ToBytes(before.RK),await ecdh(spk.privateKey,ours)),'DR-Ratchet-v1',64)).slice(0,32);
+     const [mk]=await chainKeyStep((await _e2eRatchetKdf(root,answer.privateKey,ours)).slice(32,64));
+     const dh=await pub(answer);
+     const envelope={h:{d:dh,p:0,n:0},c:bytesToBase64(await messageEncrypt(mk,new TextEncoder().encode(text),
+       {dh,pn:0,n:0},base64ToBytes(before.identityAD)))};
+     let after;
+     const opened=await _ratchetDecryptInner(peer,envelope,{candidate:structuredClone(before),historySave:s=>{after=s;}});
+     if (opened!==text || after?.Nr!==1) throw new Error('The sibling fixture did not open the reply');
+     after.epoch=3;
+     const item={cid,nick,peer,text,wire:E2E_DM_PREFIX+btoa(JSON.stringify(envelope)),previous:await seal(peer,before),
+       before,fingerprint:await _e2eSessFp(before)};
+     let committed=after;
+     if (later) {
+       // The contact's next reply starts a new receive chain, which the desktop also opens.
+       const next=await ecdhPair(),theirs=await importPub(after.DHs.pub,'ECDH'),dh2=await pub(next);
+       const [mk2]=await chainKeyStep((await _e2eRatchetKdf(base64ToBytes(after.RK),next.privateKey,theirs)).slice(32,64));
+       const envelope2={h:{d:dh2,p:1,n:0},c:bytesToBase64(await messageEncrypt(mk2,new TextEncoder().encode(later),
+         {dh:dh2,pn:1,n:0},base64ToBytes(before.identityAD)))};
+       const opened2=await _ratchetDecryptInner(peer,envelope2,{candidate:structuredClone(after),historySave:s=>{committed=s;}});
+       if (opened2!==later || committed.DHr!==dh2) throw new Error('The sibling fixture did not open the second reply');
+       committed.epoch=4;
+       item.next={cid,nick,peer,text:later,wire:E2E_DM_PREFIX+btoa(JSON.stringify(envelope2)),previous:await seal(peer,after)};
+     }
+     server.set(peer,await seal(peer,committed));
+     if (pinned) E2E.trustStore[peer]={fingerprint:item.fingerprint,verified:false};
+     return item;
+   }
+   const idle=item=>_e2eEnqueue(item.cid,item.nick,()=>{});
+   let lines=0;
+   const body=async(item,id=++lines)=>{
+     handleEvent({type:'irc_message',conn_id:item.cid,from:item.nick,target:item.nick,kind:'Privmsg',
+       ts:Math.floor(Date.now()/1000),msg_id:id,text:item.wire});
+     await idle(item);
+   };
+   const sibling=(item,previous=item.previous)=>handleEvent({type:'e2e_live_receive',partner:item.peer,previous});
+   const exact=item=>getBuf(item.cid,item.nick).filter(row=>row._dmHistoryWire===item.wire);
+   const readable=item=>exact(item).filter(row=>row.text===item.text&&row._dmHistoryState==='ready').length;
+   const settle=async(item,want,tries=100)=>{
+     for (let i=0;i<tries;i++) {
+       await idle(item);
+       if (readable(item)===want) return true;
+       await new Promise(r=>setTimeout(r,20));
+     }
+     return readable(item)===want;
+   };
+   // The order seen on the live testnet: the revision, then the reply.
+   const early=await firstContact('FixturePassiveA','Reply after the sibling revision');
+   sibling(early);
+   await body(early);
+   const revisionFirst=await settle(early,1) && exact(early).length===1 && !!E2E.dmSessions[early.peer] &&
+     E2E.dmSessions[early.peer].Nr===1;
+   await body(early);
+   const replayRefused=readable(early)===1;
+   // The reply was held before the revision arrived.
+   const late=await firstContact('FixturePassiveB','Reply before the sibling revision');
+   await body(late);
+   const held=exact(late)[0];
+   const heldFirst=exact(late).length===1 && held?._dmHistoryState==='pending' && readable(late)===0;
+   const liveBefore=E2E.dmSessions[late.peer], liveState=JSON.stringify(liveBefore);
+   sibling(late);
+   const revisionLater=heldFirst && await settle(late,1) && exact(late).length===1 && exact(late)[0]===held;
+   const readOnly=!!liveBefore && E2E.dmSessions[late.peer]===liveBefore && JSON.stringify(E2E.dmSessions[late.peer])===liveState;
+   // A delayed sibling event can update a pending row only while the row exists.
+   const cleared=await firstContact('FixturePassiveH','Reply in an unloaded buffer');
+   await body(cleared);
+   const [clearedRow]=exact(cleared);
+   const wasHeld=exact(cleared).length===1 && clearedRow?._dmHistoryState==='pending';
+   const clearedBuffer=getBuf(cleared.cid,cleared.nick);
+   if (clearedRow) clearedBuffer.splice(clearedBuffer.indexOf(clearedRow),1);
+   sibling(cleared);
+   await idle(cleared);
+   const noNewRow=wasHeld && exact(cleared).length===0;
+   const history=await firstContact('FixturePassiveK','Reply held before opening history');
+   await body(history);
+   const [beforeHistory]=exact(history);
+   let historyStaysUnread=false;
+   if (beforeHistory?._dmHistoryState==='pending' && _replaceHistoryWindow(history.cid,history.nick,()=>true)) {
+     try {
+       await prependLogs(history.cid,history.nick,[{id:beforeHistory.id,ts:beforeHistory.ts,from:history.nick,
+         text:history.wire,kind:'privmsg'}]);
+       const [historicalRow]=exact(history);
+       const loaded=historicalRow && historicalRow!==beforeHistory && historicalRow._dmHistoryState==='unavailable';
+       sibling(history);
+       await idle(history);
+       historyStaysUnread=loaded && exact(history)[0]===historicalRow && historicalRow._dmHistoryState==='unavailable';
+     } finally { _exitHistoryView(); }
+   }
+   const duplicate=await firstContact('FixturePassiveL','One reply delivered twice');
+   await body(duplicate);
+   const [duplicateRow]=exact(duplicate);
+   const duplicateWasHeld=duplicateRow?._dmHistoryState==='pending';
+   const redelivered=body(duplicate,duplicateRow?.id);
+   sibling(duplicate);
+   await redelivered;
+   const duplicateOpensOriginal=duplicateWasHeld && await settle(duplicate,1) && exact(duplicate).length===1 &&
+     exact(duplicate)[0]===duplicateRow;
+   // The pin is still required; the held line opens once the pin arrives.
+   const unpinned=await firstContact('FixturePassiveC','Reply before the pin',{pinned:false});
+   sibling(unpinned);
+   await body(unpinned);
+   const pinRequired=!await settle(unpinned,1,25) && exact(unpinned).length===1;
+   E2E.state.trust[unpinned.peer]={fp:unpinned.fingerprint,n:1};
+   _e2eApplyMergedState();
+   const pinLater=pinRequired && await settle(unpinned,1) && exact(unpinned).length===1;
+   // A revision bound to another session start cannot open the line, even with usable keys.
+   const foreign=await firstContact('FixturePassiveD','Reply under another session start');
+   const elsewhere=await pub(await ecdhPair());
+   sibling(foreign,await seal(foreign.peer,{...foreign.before,startEph:elsewhere,x3dhPending:{ephemeral_pub:elsewhere}}));
+   await body(foreign);
+   const otherStart=!await settle(foreign,1,25) && exact(foreign).length===1;
+   const scoped=await firstContact('FixturePassiveI','Reply with a revision sealed in another slot');
+   sibling(scoped,await seal(foreign.peer,scoped.before));
+   await body(scoped);
+   const slotBound=!await settle(scoped,1,25) && exact(scoped).length===1;
+   sibling(scoped);
+   const correctSlot=slotBound && await settle(scoped,1) && exact(scoped).length===1;
+   const repinned=await firstContact('FixturePassiveJ','Reply held while the saved pin changes');
+   await body(repinned);
+   E2E.trustStore[repinned.peer]={fingerprint:'0'.repeat(64),verified:false};
+   let releaseRatchet;
+   const gate=new Promise(resolve=>{releaseRatchet=resolve;});
+   const locked=_withRatchetLock(repinned.peer,()=>gate), firstLock=E2E._encryptLock[repinned.peer];
+   let retryQueued=false;
+   try {
+     sibling(repinned);
+     for (let i=0;i<100&&!retryQueued;i++) {
+       retryQueued=E2E._encryptLock[repinned.peer]!==firstLock;
+       if (!retryQueued) await new Promise(r=>setTimeout(r,20));
+     }
+     E2E.state.trust[repinned.peer]={fp:repinned.fingerprint,n:1};
+     _e2eApplyMergedState();
+   } finally { releaseRatchet(); await locked; }
+   const pinWhileQueued=retryQueued && await settle(repinned,1) && exact(repinned).length===1;
+   // A revision only opens a line on the live session's current receive chain.
+   const turns=await firstContact('FixturePassiveG','Reply on a chain the account has left',{later:'Reply on the current chain'});
+   sibling(turns);
+   sibling(turns.next);
+   await body(turns);
+   const chainBound=!await settle(turns,1,25) && exact(turns).length===1;
+   await body(turns.next);
+   const currentChain=chainBound && await settle(turns.next,1) && exact(turns.next).length===1;
+   // An expired revision cannot open the line.
+   const stale=await firstContact('FixturePassiveE','Reply after the revision expired');
+   sibling(stale);
+   performance.now=()=>clock.call(performance)+61000;
+   await body(stale);
+   const expired=!await settle(stale,1,25) && exact(stale).length===1;
+   // A new delivery after expiry can still open the held line.
+   sibling(stale);
+   const renewed=expired && await settle(stale,1) && exact(stale).length===1;
+   performance.now=clock;
+   // Only a few recent revisions are retained for one conversation.
+   const crowded=_e2eDmKey('FixturePassiveF',crypto.randomUUID());
+   for (const peer of peers) _e2eForgetSessionRuntime(peer);
+   peers.push(crowded);
+   const setTimer=window.setTimeout;
+   let expiryTimers=0;
+   try {
+     window.setTimeout=(fn,ms,...args)=>{
+       if (ms===E2E_LIVE_RECEIPT_MS) expiryTimers++;
+       return setTimer(fn,ms,...args);
+     };
+     for (let i=0;i<12;i++) handleEvent({type:'e2e_live_receive',partner:crowded,previous:E2E_BLOB_PREFIX+'A'.repeat(i+1)});
+   } finally { window.setTimeout=setTimer; }
+   const bounded=typeof _e2eSiblingReceives!=='undefined' && _e2eSiblingReceives.get(crowded)?.length===8;
+   return {revisionFirst,replayRefused,heldFirst,revisionLater,readOnly,noNewRow,historyStaysUnread,duplicateOpensOriginal,
+     pinRequired,pinLater,otherStart,correctSlot,pinWhileQueued,
+     chainBound,currentChain,expired,renewed,bounded,expiryTimers};
+ } finally {
+   performance.now=clock; _e2eFetchSession=fetchSession; e2eSaveState=saveState;
+   for (const peer of peers) {
+     const scope=_e2eDmScope(peer);
+     _e2eForgetSessionRuntime(peer);
+     delete E2E.trustStore[peer]; delete E2E._orphans?.[peer]; delete E2E._lazyTried?.[peer];
+     if (scope) delete buffers[bk(scope[1],scope[2])];
+   }
+   E2E.identityKeys=saved.identityKeys; E2E.identityReady=saved.identityReady; E2E.keyReady=saved.keyReady;
+   E2E.e2eEncKey=saved.e2eEncKey; E2E.state=saved.state; E2E._stateOps=saved.stateOps;
+ }
+}
+const passiveSibling=await ev('('+checkPassiveSiblingReceive+')()');
+ok('a passive device opens a live reply that a sibling already committed when the sibling revision arrives first',passiveSibling.revisionFirst);
+ok('a repeated live copy of that reply is not opened again',passiveSibling.replayRefused);
+ok('a passive device updates its held reply exactly once when the sibling revision follows it',passiveSibling.heldFirst&&passiveSibling.revisionLater);
+ok('opening a held sibling reply preserves the installed ratchet',passiveSibling.readOnly);
+ok('a delayed sibling revision does not recreate a held reply evicted from the buffer',passiveSibling.noNewRow);
+ok('a delayed sibling revision does not open a log row that replaced the held live row',passiveSibling.historyStaysUnread);
+ok('a duplicate that queues before the sibling revision opens the original live row once',passiveSibling.duplicateOpensOriginal);
+ok('a sibling revision does not open a reply before the contact’s identity is pinned',passiveSibling.pinRequired);
+ok('the held reply opens once the pin arrives',passiveSibling.pinLater);
+ok('a sibling revision of another session start does not open the reply',passiveSibling.otherStart);
+ok('a sibling revision opens a reply only in the slot where it was sealed',passiveSibling.correctSlot);
+ok('the queued sibling retry leaves the reply available for the current pin',passiveSibling.pinWhileQueued);
+ok('a sibling revision opens only a reply on the live session’s current receive chain',passiveSibling.chainBound&&passiveSibling.currentChain);
+ok('an expired sibling revision does not open the reply, and a current one does',passiveSibling.expired&&passiveSibling.renewed);
+ok('only a bounded number of sibling revisions are retained per conversation',passiveSibling.bounded);
+ok('sibling revision updates share one expiry timer',passiveSibling.expiryTimers===1);
 const legacyOff=await ev(`(async()=>{
  const nick='LegacyOffFixture', cid='preview', key=_e2eDmKey(nick,cid);
  const saved={state:E2E.state,keyReady:E2E.keyReady,e2eEncKey:E2E.e2eEncKey,_resyncPending:E2E._resyncPending};
@@ -1625,19 +1962,21 @@ const siblingSignal=await ev(`(async()=>{
   Object.assign(E2E,{keyReady:true,identityReady:true,identityKeys:await identity(),
     e2eEncKey:await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']),
     state:_e2eEmptyState(),_serverLocked:false});
-  const peer=await identity(), spk=await identity();
-  const spkPub=await exportPub(spk.dhKeyPair.publicKey,'ECDH');
-  const spkSig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},peer.signKeyPair.privateKey,base64ToBytes(spkPub));
-  const bundle={identity_dh_key:await exportPub(peer.dhKeyPair.publicKey,'ECDH'),
-    identity_sign_key:await exportPub(peer.signKeyPair.publicKey,'ECDSA'),signed_prekey:{
-      key_id:1,public_key:spkPub,signature:bytesToBase64(new Uint8Array(spkSig))}};
-  const pinned=await computeIdentityFingerprint(bundle.identity_dh_key,bundle.identity_sign_key);
-  const seed=await x3dhInitiate(bundle);
-  const root=bytesToBase64(seed.sharedSecret.subarray(0,32));
-  const chain=bytesToBase64(seed.sharedSecret.subarray(32));
   _e2eRefreshAccountState=async()=>true;
   const outcomes={};
   for(const [nick,command,kind] of cases){
+   // Each case is a different person (own identity): one identity under several nicks is
+   // the same person, whose chats CryptIRC links across nick changes.
+   const peer=await identity(), spk=await identity();
+   const spkPub=await exportPub(spk.dhKeyPair.publicKey,'ECDH');
+   const spkSig=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},peer.signKeyPair.privateKey,base64ToBytes(spkPub));
+   const bundle={identity_dh_key:await exportPub(peer.dhKeyPair.publicKey,'ECDH'),
+     identity_sign_key:await exportPub(peer.signKeyPair.publicKey,'ECDSA'),signed_prekey:{
+       key_id:1,public_key:spkPub,signature:bytesToBase64(new Uint8Array(spkSig))}};
+   const pinned=await computeIdentityFingerprint(bundle.identity_dh_key,bundle.identity_sign_key);
+   const seed=await x3dhInitiate(bundle);
+   const root=bytesToBase64(seed.sharedSecret.subarray(0,32));
+   const chain=bytesToBase64(seed.sharedSecret.subarray(32));
    const key=_e2eDmKey(nick,cid), isInitiator=kind!=='responder';
    const winner={nick:key,connId:cid,epoch:8,RK:root,CKs:chain,CKr:chain,Ns:1,Nr:1,PN:0,
      DHs:{pub:spkPub,priv:await exportPriv(spk.dhKeyPair.privateKey)},DHr:spkPub,
@@ -2023,6 +2362,36 @@ ok('split pane rows use their own network for self styling, prefixes and nick hi
  split.count===3&&split.ownSelf&&split.ownPfx==='+'&&split.opPfx==='@'&&!split.mainNickSelf&&!split.mainNickPfx&&
  JSON.stringify(split.mentions)==='["phantom"]');
 if(checks.at(-1).pass===false)console.error(JSON.stringify(split));
+const splitPrivacy=await ev(`(()=>{
+ const savedTarget=_splitTarget,savedLock=_deviceLocked;
+ const target='#split-fixture', cid='preview', key=bk(cid,target);
+ const area=document.getElementById('split-chat-area');
+ const ts=Math.floor(Date.now()/1000);
+ const chunks=[
+  {id:9001,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'an encrypted '+String.fromCharCode(0x2063)},
+  {id:9002,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'channel message'},
+ ];
+ try{
+  buffers[key]=chunks;
+  _splitTarget=cid+'/'+target;
+  renderSplitChat();
+  const rows=area.querySelectorAll('.msg-row');
+  const joined=rows.length===1&&rows[0].querySelector('.msg-body')?.textContent==='an encrypted channel message';
+  _deviceLocked=true;
+  renderSplitChat();
+  const hidden=area.childElementCount===0;
+  _deviceLocked=false;
+  renderSplitChat();
+  const restored=area.querySelectorAll('.msg-row').length>0;
+  return {joined,hidden,restored};
+ }finally{
+  delete buffers[key];
+  _splitTarget=savedTarget;_deviceLocked=savedLock;
+  renderSplitChat();
+ }
+})()`);
+ok('split view assembles encrypted channel continuations like the main view',splitPrivacy.joined);
+ok('split view stays empty while the device is locked and renders again after unlock',splitPrivacy.hidden&&splitPrivacy.restored);
 // Opt-in encryption for private messages: the server's policy gates automatic encryption,
 // the one-time question shows once (recorded as "off" when shown), and its answers apply.
 const optIn=await ev(`(async()=>{
@@ -2290,6 +2659,75 @@ ok('a chat with a saved session drops to plain only with proof it is the same id
 ok('your encryption setting is resent after a reconnect until the server confirms it',
  pair.firstSend===1&&pair.noDuplicate&&pair.resentAfterReconnect&&pair.confirmed);
 if(checks.slice(-5).some(c=>!c.pass))console.error('PAIR',JSON.stringify(pair));
+const notepad=await ev(`(async()=>{
+ const originalSend=wsend;
+ const saves=[];
+ let connected=true;
+ wsend=frame=>{
+  if(frame.type==='save_notepad') saves.push({content:frame.content,connected});
+  return connected;
+ };
+ const open=()=>{showNotepad();return document.getElementById('notepad-area');};
+ const load=content=>handleEvent({type:'notepad',content});
+ const edit=(ta,value)=>{ta.value=value;ta.dispatchEvent(new Event('input'));};
+ try{
+  let ta=open();
+  const waitsForLoad=ta.readOnly;
+  load('A saved note');
+  const loaded=!ta.readOnly&&ta.value==='A saved note';
+  closeNotepad();
+  const noWriteOnClose=saves.length===0;
+  saves.length=0;
+  ta=open();load('A saved note');
+  edit(ta,'');
+  load('An earlier snapshot');
+  const keepsEdit=ta.value==='';
+  closeNotepad();
+  const savesClear=saves.length===1&&saves[0].content==='';
+  saves.length=0;
+  ta=open();load('A saved note');
+  connected=false;
+  edit(ta,'An offline edit');
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  const showsFailure=!document.getElementById('notepad-status').textContent.includes('Saved');
+  connected=true;
+  closeNotepad();
+  const retriesOnClose=saves.length===2&&saves[1].connected&&saves[1].content==='An offline edit';
+  return {waitsForLoad,loaded,noWriteOnClose,keepsEdit,savesClear,showsFailure,retriesOnClose};
+ }finally{closeNotepad();wsend=originalSend;}
+})()`);
+ok('notepad waits for the initial load before enabling edits',notepad.waitsForLoad&&notepad.loaded);
+ok('closing an untouched notepad does not write its loaded snapshot',notepad.noWriteOnClose);
+ok('a broadcast snapshot cannot replace an unsaved edit, including clearing the note',notepad.keepsEdit&&notepad.savesClear);
+ok('notepad marks a refused socket send and retries the edit on close',notepad.showsFailure&&notepad.retriesOnClose);
+const passwordSave=await ev(`(()=>{
+ const originalSend=wsend;
+ const stored={items:_pwSafe,base:_pwSafeBase,loaded:_pwSafeLoaded,dirty:_pwSafeDirty,user:_pwSafeUser};
+ const writes=[];
+ let accepted=false;
+ wsend=frame=>{
+  if(frame.type==='save_passwords'){writes.push(frame);return accepted;}
+  return true;
+ };
+ try{
+  _pwSafeUser=currentUser;
+  _pwSafe=[{id:'fixture',name:'Fixture',user:'alice',pass:'fixture secret'}];
+  _pwSafeBase=null;
+  _pwSafeDirty=true;
+  handlePasswordSafeData('[]');
+  const stillDirty=_pwSafeDirty;
+  accepted=true;
+  handlePasswordSafeData('[]');
+  return {stillDirty,retried:writes.length===2&&writes[0].data===writes[1].data&&!_pwSafeDirty};
+ }finally{
+  wsend=originalSend;
+  _pwSafe=stored.items;_pwSafeBase=stored.base;_pwSafeLoaded=stored.loaded;
+  _pwSafeDirty=stored.dirty;_pwSafeUser=stored.user;
+ }
+})()`);
+ok('password safe keeps a rejected socket write dirty and retries the same change',passwordSave.stillDirty&&passwordSave.retried);
+ok('fallback news distinguishes Signal encryption from the server-readable unlocked vault',
+ (await ev(`NEWS_DEFAULT.posts.some(post=>post.body.some(line=>line.includes('end-to-end encrypted')&&line.includes('server can read while it is unlocked')))`))===true);
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

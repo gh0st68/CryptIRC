@@ -65,7 +65,7 @@ const ctx = {
 vm.createContext(ctx);
 const names = ['_e2eCounterOk', '_e2eOtpkIdOk', '_e2eEnvelopeOk', '_e2eOtpkRetireList', '_e2eSetOtpkRetire',
   '_e2eStageOtpkRetire', '_e2eCarryOtpkRetire', '_e2eForgetOtpkRetire', '_e2eRetireOneTimePrekeys',
-  '_e2eRetryOtpkRetirements'];
+  '_e2eRetryOtpkRetirements', '_e2eRecordAlternateStart', '_e2eSameSessionIdentity'];
 const missing = [];
 try { vm.runInContext(extractConst('E2E_OTPK_RETIRE_MAX'), ctx); } catch (_) { missing.push('E2E_OTPK_RETIRE_MAX'); }
 for (const n of names) { try { vm.runInContext(extract(n), ctx); } catch (_) { missing.push(n); } }
@@ -159,6 +159,46 @@ await check('a session without either field stays unchanged (older blobs)', () =
   const s = session();
   call('_e2eStageOtpkRetire', s);
   eq(Object.keys(s).sort(), ['RK', 'epoch', 'nick']);
+});
+
+await check('an authenticated alternate start records replay and retirement before deleting its prekey', async () => {
+  reset();
+  server.slots.add('__otpk__81');
+  server.mode = 'hold';
+  const main = session({establishEph: 'main'});
+  const alternate = session({establishEph: 'alternate', pendingOtpkId: 81});
+  ctx.E2E.dmSessions.bob = main;
+  ctx.E2E._glareAlt = {bob: alternate};
+  let saved;
+  ctx.saveSession = async (nick, updated) => {
+    assert.equal(nick, 'bob');
+    assert.deepEqual(server.requests, []);
+    assert.equal(ctx.E2E.dmSessions.bob, main);
+    saved = sealed(updated);
+    ctx.E2E.dmSessions.bob = updated;
+  };
+  await call('_e2eRecordAlternateStart', 'bob', alternate);
+  eq(saved.priorEstablishEphs, ['alternate']);
+  eq(saved.otpkRetire, [81]);
+  assert.equal(saved.establishEph, 'main');
+  assert.deepEqual(server.requests, ['__otpk__81']);
+  for (const reply of server.pending.splice(0)) reply();
+  await settle();
+  assert.equal(server.slots.has('__otpk__81'), false);
+});
+
+await check('an alternate start keeps its prekey when the installed-session save fails', async () => {
+  reset();
+  server.slots.add('__otpk__82');
+  const main = session({establishEph: 'main'});
+  const alternate = session({establishEph: 'alternate', pendingOtpkId: 82});
+  ctx.E2E.dmSessions.bob = main;
+  ctx.saveSession = async () => { throw new Error('test storage unavailable'); };
+  await call('_e2eRecordAlternateStart', 'bob', alternate);
+  assert.equal(ctx.E2E.dmSessions.bob, main);
+  assert.equal(alternate.pendingOtpkId, 82);
+  assert.deepEqual(server.requests, []);
+  assert.equal(server.slots.has('__otpk__82'), true);
 });
 
 // ── Authentication branch ───────────────────────────────────────────────────────

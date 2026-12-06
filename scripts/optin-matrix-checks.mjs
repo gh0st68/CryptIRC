@@ -72,6 +72,11 @@ export async function checkOptInMatrix(h) {
         fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,
         rows:getBuf(${q(from.cid)},_dmTarget(${q(to.nick)})).slice(-4).map(m=>[m.from,m.text,m.sendState||''])})`).catch(e => String(e))),
         JSON.stringify(to.ws.events.filter(e => e.type === 'irc_message' && e.from === from.nick).slice(-3).map(e => e.text.slice(0, 60))));
+      console.log('MATRIX-RECIPIENT', JSON.stringify(await to.page.evaluate(`(()=>{const rows=getBuf(${q(to.cid)},_dmTarget(${q(from.nick)})).slice(-6).map(m=>[m.from,String(m.text).slice(0,140),m.kind]);
+        const sys=Object.keys(typeof queryBufs!=='undefined'&&queryBufs[${q(to.cid)}]?Object.fromEntries(queryBufs[${q(to.cid)}]):{});
+        return {nick:getNick(${q(to.cid)}),rows,bufs:sys,sessions:Object.keys(E2E.dmSessions),orphans:Object.keys(E2E._orphans||{}),
+          pendingHdr:Object.keys(E2E._pendingIncomingX3DH||{}),trust:Object.fromEntries(Object.entries(E2E.trustStore).map(([k,v])=>[k,{fp:(v.fingerprint||'').slice(0,12),changed:!!v.keyChanged,pending:!!v.pendingFingerprint}])),
+          dialog:document.querySelector('#e2e-id-dialog,#e2e-fix-dialog')?.textContent?.slice(0,200)||null,errors:(window.__pageErrors||[]).slice(-3)};})()`).catch(e => String(e))));
       throw error;
     });
     await pause(300);
@@ -135,8 +140,22 @@ export async function checkOptInMatrix(h) {
     !await alice.page.evaluate("!!document.getElementById('e2e-id-dialog')") && !await bob.page.evaluate("!!document.getElementById('e2e-id-dialog')"));
   check('they are told once, in plain words, that the chat is encrypted',
     await bob.page.evaluate(`getBuf(${q(bob.cid)},_dmTarget(${q(alice.nick)})).some(m=>m.text===${q(`🔐 Messages with ${alice.nick} are now end-to-end encrypted.`)})`));
+  // PQXDH: on one CryptIRC server both bundles carry the post-quantum prekey, so the session
+  // is set up with ML-KEM-768 mixed in; its first-contact header says so and verifies.
+  const pqOf = (user, peer) => user.page.evaluate(`E2E.dmSessions[_e2eDmKey(${q(peer.nick)},${q(user.cid)})]?.pqxdh===1`);
+  check('same CryptIRC server: the session was set up with post-quantum protection (PQXDH) on both sides',
+    await pqOf(alice, bob) && await pqOf(bob, alice));
   await say(alice, erin, 'hello erin ' + stamp, 'encrypted');
   await say(erin, alice, 'hi from server two ' + stamp, 'encrypted');
+  // Across CryptIRC servers the post-quantum prekey travels through the IRC bridge when both
+  // CryptIRC servers and the IRC servers' cryptirc-e2e module (1.2.0+) support it; with an
+  // older peer server (CRYPTIRC_PEER_BIN, e.g. the previous release) it stays classic X3DH.
+  if (process.env.CRYPTIRC_PEER_BIN)
+    check('across CryptIRC servers with an older peer server the session uses classic X3DH (still encrypted)',
+      !await pqOf(alice, erin) && !await pqOf(erin, alice));
+  else
+    check('across CryptIRC servers the session is set up with post-quantum protection too (PQXDH over the IRC bridge)',
+      await pqOf(alice, erin) && await pqOf(erin, alice));
 
   // 3. One side off: ordinary IRC both ways, and the person who keeps it off sees nothing.
   await say(alice, carol, 'hello carol ' + stamp, 'plain');
@@ -172,6 +191,29 @@ export async function checkOptInMatrix(h) {
   await waitFor(async () => !JSON.parse(await policyOf(alice)).plain.some(k => k.endsWith(':' + bob.nick.toLowerCase())), 'alice learns bob encrypts again');
   await say(alice, bob, 'encrypted again ' + stamp, 'encrypted');
 
+  // 5c. A phone brings the app back from the background: the web connection reconnects and
+  // the browser's storage (IndexedDB) fails at first, or stays broken until a reload (iOS
+  // drops it in the background). Encryption must not lock itself; messages stay encrypted.
+  for (const [label, failures] of [['fails twice', 2], ['stays broken', 100000]]) {
+    await alice.page.evaluate(`(()=>{
+      const real=window._realIdbOpen||(window._realIdbOpen=indexedDB.open.bind(indexedDB));
+      let left=${failures};
+      indexedDB.open=function(...args){
+        if(left-->0){const r={};setTimeout(()=>{r.error=new DOMException('Connection to Indexed Database server lost. Refresh the page to try again','UnknownError');r.onerror&&r.onerror();},5);return r;}
+        return real(...args);
+      };
+      ws.close();})()`);
+    await waitFor(() => alice.page.evaluate('_wsAuthed===true&&ws.readyState===1'), 'alice reconnected', 90000);
+    await waitFor(() => alice.page.evaluate('E2E.keyReady&&!E2E._resyncPending||E2E._lockReason==="continuity"'), 'alice re-synced', 60000)
+      .catch(async error => { console.log('MATRIX-RESUME', label, JSON.stringify(await alice.page.evaluate('({lock:E2E._lockReason,pending:E2E._resyncPending,keyReady:E2E.keyReady})'))); throw error; });
+    const lock = await alice.page.evaluate('E2E._lockReason');
+    if (lock) console.log('MATRIX-RESUME', label, lock, await alice.page.evaluate("getBuf(active.conn_id,active.target).slice(-3).map(m=>m.text).join(' | ')"));
+    check(`after the app comes back and storage ${label}, encryption stays unlocked`, lock !== 'continuity');
+    await say(alice, bob, `after resume (storage ${label}) ` + stamp, 'encrypted');
+    await say(bob, alice, `reply after resume (storage ${label}) ` + stamp, 'encrypted');
+    await alice.page.evaluate('indexedDB.open=window._realIdbOpen');
+  }
+
   // 6. Across CryptIRC servers: erin turns encryption off. Her CryptIRC asks alice's to send
   // normally, but a notice can't prove it came from erin, so alice's verified chat stays
   // encrypted until alice chooses: one pop-up, Run "/encrypt off erin" (confirmed). Erin
@@ -187,7 +229,11 @@ export async function checkOptInMatrix(h) {
   await alice.page.evaluate("document.querySelector('#e2e-fix-dialog .e2e-fix-run').click()");
   await waitFor(() => alice.page.evaluate("[...document.querySelectorAll('button')].some(b=>b.textContent==='Continue'&&b.offsetWidth)"), 'confirm sending normally');
   await alice.page.evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent==='Continue'&&b.offsetWidth).click()");
-  await waitFor(() => alice.page.evaluate(`E2E.state?.dm?.[_e2eDmKey(${q(erin.nick)},${q(alice.cid)})]?.on===0&&!_sendLock`), 'encryption with erin turned off');
+  await waitFor(() => alice.page.evaluate(`(()=>{
+    const key=_e2eDmKey(${q(erin.nick)},${q(alice.cid)});
+    return E2E.state?.dm?.[key]?.on===0&&!E2E._pendingOn?.[key]&&!_sendLock&&
+      getBuf(${q(alice.cid)},${q(erin.nick)}).some(row=>row.text===${q('🔓 Encryption disabled for '+erin.nick)});
+  })()`), 'encryption with erin turned off and the close was confirmed');
   await say(alice, erin, 'now plain to erin ' + stamp, 'plain');
   await say(erin, alice, 'erin replies plainly ' + stamp, 'plain');
   check('erin is never asked about encryption', await erin.page.evaluate(`!document.querySelector('.modal-overlay.open,#e2e-fix-dialog,#e2e-id-dialog')`));
@@ -255,6 +301,47 @@ export async function checkOptInMatrix(h) {
     if (result.posts !== 1) console.log('MATRIX-UPLOAD', user.name, JSON.stringify(result));
     check(`${user.name} (${user === alice2 ? 'locked device' : user.mode}) can upload a file to a plain channel right after reconnecting`,
       result.posts === 1 && !result.toasts.some(t => /encrypt/i.test(t)));
+  }
+
+  // 11. A nick change in the middle of an encrypted chat (both on): messages to and from the
+  // new nick stay encrypted, are read by the right person, and nobody is asked anything.
+  {
+    const renamed = 'mbn' + stamp;
+    const rename = async (nick) => {
+      // IRC servers throttle quick nick changes: ask again until it is taken.
+      let asked = 0;
+      await waitFor(async () => {
+        if (await bob.page.evaluate(`getNick(${q(bob.cid)})===${q(nick)}`)) return true;
+        if (Date.now() - asked > 10000) { asked = Date.now(); bob.ws.send({type: 'send', conn_id: bob.cid, raw: 'NICK ' + nick}); }
+        return false;
+      }, `bob is now ${nick}`, 120000);
+      await waitFor(() => alice.ws.events.some(e => e.type === 'nick' && e.conn_id === alice.cid && e.new_nick === nick) ||
+        alice.page.evaluate(`!!getBuf(${q(alice.cid)},${q(nick)})`), `alice sees bob become ${nick}`, 20000).catch(() => {});
+      await pause(1000);
+    };
+    await rename(renamed);
+    const bobRenamed = {...bob, nick: renamed};
+    await say(alice, bobRenamed, 'to the new nick ' + stamp, 'encrypted');
+    await say(bobRenamed, alice, 'from the new nick ' + stamp, 'encrypted');
+    check('a nick change mid-chat asks nobody anything',
+      !await alice.page.evaluate("!!document.querySelector('#e2e-id-dialog,#e2e-fix-dialog')") &&
+      !await bob.page.evaluate("!!document.querySelector('#e2e-id-dialog,#e2e-fix-dialog')"));
+    await rename(bob.nick);
+    await say(alice, bob, 'back to the old nick ' + stamp, 'encrypted');
+    await say(bob, alice, 'old nick replies ' + stamp, 'encrypted');
+    // The renamed person writes first this time (no shared channel: alice never sees the
+    // nick change), right after a key update on their side.
+    const away = 'mbx' + stamp;
+    await rename(away);
+    const bobAway = {...bob, nick: away};
+    await say(bobAway, alice, 'renamed and writing first ' + stamp, 'encrypted');
+    await say(alice, bobAway, 'reply to the renamed nick ' + stamp, 'encrypted');
+    check('the renamed person is recognised without a new key exchange or any question',
+      !await alice.page.evaluate("!!document.querySelector('#e2e-id-dialog,#e2e-fix-dialog')") &&
+      !await bob.page.evaluate("!!document.querySelector('#e2e-id-dialog,#e2e-fix-dialog')"));
+    await rename(bob.nick);
+    await say(alice, bob, 'and back again ' + stamp, 'encrypted');
+    await say(bob, alice, 'still one chat ' + stamp, 'encrypted');
   }
 
   // 9. Nothing above left a dialog or pop-up on anyone who keeps encryption off.

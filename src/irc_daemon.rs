@@ -22,7 +22,7 @@
 
 use crate::ipc::{ClientIdentity, ConnLifecycle, DialParams, IpcMessage, WebVersionCell};
 use crate::ircproto::{
-    channel_key_change, channel_key_from_modes, channel_key_lookup_cm, nick_from_prefix, CaseMapping, ChanModes,
+    cap_ack_effect, channel_key_change, channel_key_from_modes, channel_key_lookup_cm, nick_from_prefix, CaseMapping, ChanModes,
     params_from, parse_irc, strip_crlf, truncate_chars, CappedLine, CappedLineReader, MAX_IRC_LINE_LEN,
 };
 use anyhow::Result;
@@ -37,7 +37,6 @@ use tokio::{
     time::{sleep, timeout, Duration, Instant},
 };
 use tracing::{info, warn};
-use zeroize::Zeroize;
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(90);
@@ -1160,10 +1159,7 @@ where
                 let _ = ssl_builder.set_default_verify_paths();
             }
             let x509 = openssl::x509::X509::from_pem(cert_pem.as_bytes())?;
-            let mut key_pem_owned = key_pem.clone();
-            let pkey = openssl::pkey::PKey::private_key_from_pem(key_pem_owned.as_bytes())?;
-            // F26 (carried over): scrub the plaintext key PEM once PKey holds a copy.
-            key_pem_owned.zeroize();
+            let pkey = openssl::pkey::PKey::private_key_from_pem(key_pem.as_bytes())?;
             ssl_builder.set_certificate(&x509)?;
             ssl_builder.set_private_key(&pkey)?;
             unsafe { openssl_sys::SSL_CTX_set_post_handshake_auth(ssl_builder.as_ptr() as *mut _, 1); }
@@ -1465,6 +1461,12 @@ where
                     .min(INBOUND_RATE_BURST) - 1.0;
                 inbound_refill_at = now;
                 read_deadline.as_mut().reset(now + READ_TIMEOUT);
+                // P2-IRC-2: any line received proves the server→us path alive, as a PONG does.
+                // The token bucket reads a big legitimate burst (WHO replies, bouncer
+                // playback) slowly, and the server's PONG waits behind it in the same stream:
+                // timing out on the PONG alone tore such a live connection down. A server that
+                // goes silent still hits PONG_TIMEOUT / READ_TIMEOUT from its last line.
+                last_pong = now;
                 let line = match res {
                     Ok(CappedLine::Line(l)) => l,
                     // InspIRCd's own registration timeout (`<connect timeout>`, 20 s in its
@@ -1606,9 +1608,14 @@ where
                                 // One reply per CAP REQ; only its final line counts.
                                 if !is_multiline { cap_reqs_outstanding = cap_reqs_outstanding.saturating_sub(1); }
                                 {
+                                    // P2-IRC-4: exact tokens, and a `-cap` ACK (a disable the web
+                                    // requested) turns the flag OFF — a substring match used to turn
+                                    // it on. A change is propagated at once, like DEL below.
                                     let mut c = conn.lock().await;
-                                    if caps.contains("message-tags") { c.message_tags = true; }
-                                    if caps.contains("echo-message") { c.echo_message_enabled = true; }
+                                    let before = (c.message_tags, c.echo_message_enabled);
+                                    if let Some(on) = cap_ack_effect(&caps, "message-tags") { c.message_tags = on; }
+                                    if let Some(on) = cap_ack_effect(&caps, "echo-message") { c.echo_message_enabled = on; }
+                                    if (c.message_tags, c.echo_message_enabled) != before { sync(&c, registered, true, None); }
                                 }
                                 if cap_list_has(&caps, "sasl") && sasl_state == SaslState::CapReqSent {
                                     let method = match &sasl_method {
@@ -1673,8 +1680,8 @@ where
                                 info!("[{}] CAP DEL: {}", conn_id, caps);
                                 let mut c = conn.lock().await;
                                 let mut changed = false;
-                                if caps.contains("message-tags") { c.message_tags = false; changed = true; }
-                                if caps.contains("echo-message") { c.echo_message_enabled = false; changed = true; }
+                                if cap_list_has(&caps, "message-tags") { c.message_tags = false; changed = true; }
+                                if cap_list_has(&caps, "echo-message") { c.echo_message_enabled = false; changed = true; }
                                 // Propagate immediately rather than waiting for the next
                                 // unrelated sync() (JOIN/PART/NICK) — a stale true in the
                                 // meantime is exactly the bug this handler exists to fix.
@@ -2421,6 +2428,100 @@ mod tests {
         assert!(last.enabled_caps.is_empty() && last.caps.is_empty());
     }
 
+    /// P2-IRC-2: a legitimate reply burst (WHO for big channels, bouncer playback) larger than
+    /// the inbound token bucket's burst is read at INBOUND_RATE_REFILL lines/s, and the server
+    /// queued its PONG behind it (a FIFO sendq, like a real ircd). Lines kept arriving the whole
+    /// time, so the connection is alive: it must not be torn down as "PONG timeout".
+    #[tokio::test(start_paused = true)]
+    async fn throttled_reply_burst_is_not_a_pong_timeout() {
+        use tokio::io::AsyncBufReadExt;
+        let params: DialParams = serde_json::from_value(serde_json::json!({
+            "server":"irc.test", "port":6667, "tls":false, "tls_accept_invalid_certs":false,
+            "nick":"me", "username":"me", "realname":"me", "password":null, "sasl_plain":null,
+            "sasl_external":false, "client_identity":null, "oper_login":null, "oper_pass":null,
+            "nickserv_pass":null, "auto_identify":false, "auto_join":[], "channel_keys":{},
+            "perform_commands":[], "disabled_caps":[], "label":"test", "auto_reconnect":true
+        })).unwrap();
+        // Long enough to need well over PONG_TIMEOUT of throttled reading.
+        let burst_lines = INBOUND_RATE_BURST as usize + (INBOUND_RATE_REFILL as usize) * (PONG_TIMEOUT.as_secs() as usize + 60);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (tx, mut rx) = mpsc::channel(8);
+        let emit = |_m| {};
+        let (mut stopped, mut registered) = (false, false);
+        let (mut channels, mut keys, mut parted) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut cm = CaseMapping::default();
+        let version = Arc::new(WebVersionCell::default());
+        let started = Instant::now();
+        let run = run_loop("c", &params, &emit, client, &mut rx, &mut stopped, &mut registered,
+            &mut channels, &mut keys, &mut parted, &mut cm, &version);
+        let (read, mut write) = tokio::io::split(server);
+        // (A write fails only once the daemon has dropped the connection.)
+        let server_writes = async move {
+            let mut ok = write.write_all(b":irc 001 me :hi\r\n").await.is_ok();
+            for i in 0..burst_lines {
+                if !ok { break; }
+                let l = format!(":irc 352 me #big{} ~u{i} host{i}.example irc nick{i} H :0 Real Name\r\n", i % 20);
+                ok = write.write_all(l.as_bytes()).await.is_ok();
+            }
+            // The answer to the heartbeat, behind the burst; then a marker.
+            if ok { let _ = write.write_all(b":irc PONG irc :hb-1\r\nPING :finished\r\n").await; }
+            write
+        };
+        let server_reads = async {
+            let mut read = BufReader::new(read);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if read.read_line(&mut line).await.unwrap() == 0 { return false; }
+                if line.trim_end() == "PONG :finished" { break; }
+            }
+            tx.send(DaemonCmd::Reconnect).await.ok().unwrap();
+            while { line.clear(); read.read_line(&mut line).await.unwrap() > 0 } {}
+            true
+        };
+        let (result, _write, finished) = timeout(Duration::from_secs(3600), async { tokio::join!(run, server_writes, server_reads) }).await.unwrap();
+        assert!(result.is_ok(), "the live connection was torn down: {:?}", result.err());
+        assert!(finished, "the daemon read the whole burst and the marker");
+        assert!(started.elapsed() > PONG_TIMEOUT, "the burst really was throttled past PONG_TIMEOUT");
+
+        // A server that goes silent after registering is still detected as before.
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_tx, mut rx) = mpsc::channel(8);
+        let (mut stopped, mut registered) = (false, false);
+        let (mut channels, mut keys, mut parted) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let started = Instant::now();
+        let run = run_loop("c", &params, &emit, client, &mut rx, &mut stopped, &mut registered,
+            &mut channels, &mut keys, &mut parted, &mut cm, &version);
+        let (read, mut write) = tokio::io::split(server);
+        write.write_all(b":irc 001 me :hi\r\n").await.unwrap();
+        let drain = async {
+            let mut read = BufReader::new(read);
+            let mut line = String::new();
+            while { line.clear(); read.read_line(&mut line).await.map_or(false, |n| n > 0) } {}
+        };
+        let (result, ()) = timeout(Duration::from_secs(3600), async { tokio::join!(run, drain) }).await.unwrap();
+        let err = result.expect_err("a silent server must be dropped").to_string();
+        assert!(err.contains("PONG timeout") || err.contains("Read timeout"), "{err}");
+        assert!(started.elapsed() <= READ_TIMEOUT + PING_INTERVAL, "detected after {:?}", started.elapsed());
+        drop(write);
+    }
+
+    /// P2-IRC-4: `CAP ACK :-echo-message` / `-message-tags` (a disable the web asked for)
+    /// turns the SessionSync flags OFF — a substring match used to turn them ON.
+    #[tokio::test]
+    async fn negative_cap_ack_clears_the_sessionsync_flags() {
+        let flags = |messages: &[IpcMessage]| messages.iter().rev().find_map(|m| match m {
+            IpcMessage::SessionSync { message_tags, echo_message_enabled, .. } => Some((*message_tags, *echo_message_enabled)),
+            _ => None,
+        }).unwrap();
+        let off = registration_session(":irc 001 me :hi\r\n:irc CAP me ACK :-echo-message -message-tags\r\n").await;
+        assert_eq!(flags(&off), (false, false), "a negative ACK never enables");
+        let on_off = registration_session(":irc CAP me ACK :message-tags echo-message\r\n:irc 001 me :hi\r\n:irc CAP me ACK :-echo-message\r\n").await;
+        assert_eq!(flags(&on_off), (true, false), "a negative ACK disables only its own cap, at once");
+        let other = registration_session(":irc 001 me :hi\r\n:irc CAP me ACK :draft/message-tags-0.2\r\n").await;
+        assert_eq!(flags(&other), (false, false), "only the exact token counts");
+    }
+
     #[test]
     fn stable_registered_session_resets_backoff_on_any_exit() {
         let long = Duration::from_secs(7 * 24 * 3600);
@@ -2756,7 +2857,7 @@ mod tests {
             registration: Some(worst_registration_facts()),
             dial_server: clean_dial_server(&"s".repeat(255)),
             // r8: the largest CHANMODES/PREFIX ChanModes::learn accepts.
-            chanmodes: Some(format!("CHANMODES={a},{a},{a},{a} PREFIX=({p})", a = "a".repeat(64), p = "o".repeat(16))),
+            chanmodes: Some(format!("CHANMODES={a},{a},{a},{a} PREFIX=({p}){s}", a = "a".repeat(64), p = "o".repeat(16), s = "!".repeat(16))),
             dial_port: u16::MAX,
         };
         let body = serde_json::to_vec(&msg).unwrap();

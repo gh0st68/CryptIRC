@@ -938,10 +938,12 @@ if [[ ! -f "$SETTINGS_FILE" ]]; then
     # the file is created O_CREAT|O_EXCL|O_NOFOLLOW relative to a descriptor for the data dir
     # (never through a symlink, e.g. a dangling one to a system file) and gets its owner and
     # mode with fchown/fchmod on the open descriptor, 0600 from the start (it holds the code).
+    # The descriptor is for DATA_DIR_REAL: a symlinked data dir (allowed, see above) would fail
+    # O_NOFOLLOW (ENOTDIR), and the answers given above would be dropped.
     _seed_rc=0
     _seed_out="$(CRYPTIRC_S_OPEN="$REG_OPEN" CRYPTIRC_S_CODE="$REG_CODE" \
     CRYPTIRC_S_EMAILREQ="$EMAIL_REQUIRED" CRYPTIRC_S_CAPTCHA="$CAPTCHA_ENABLED" \
-    python3 -I - "$DATA_DIR" "$(id -u "$SERVICE_USER")" "$(id -g "$SERVICE_USER")" <<'PY'
+    python3 -I - "$DATA_DIR_REAL" "$(id -u "$SERVICE_USER")" "$(id -g "$SERVICE_USER")" <<'PY'
 import errno, json, os, stat, sys
 data_dir, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 b = lambda v: v == "true"
@@ -1770,11 +1772,16 @@ CADDY
         }
         # Keep one-time secrets out of the access log: email-verify / password-reset
         # tokens and paste passwords travel in the query string (and the Referer of a
-        # page opened from such a link would repeat them).
+        # page opened from such a link would repeat them). So do the links being
+        # previewed — from any chat, encrypted ones included — and the signed X media
+        # links (INSTALL.md, "X post previews").
         format filter {
             request>uri query {
                 replace token REDACTED
                 replace password REDACTED
+                replace url REDACTED
+                replace sig REDACTED
+                replace a REDACTED
             }
             request>headers>Referer delete
         }
@@ -2584,12 +2591,31 @@ if (( ${#BACKUPS[@]} )); then
 fi
 
 # ── Firewall ───────────────────────────────────────────────────────────────────
-# ufw / firewalld when ACTIVE; otherwise nftables / iptables chains that actually block
-# (policy drop or a drop/reject rule) get an accept INSERTED at the top, so a trailing
-# reject can't shadow it. iptables-nft's own tables are left to iptables so its tooling
-# keeps working. Only ever adds allow rules — it can't lock anyone out.
+# ufw / firewalld when ACTIVE; otherwise every nftables / iptables input chain that would stop
+# a new connection to 80/443 (policy drop, or a drop/reject rule that can match one — directly
+# or in a chain it jumps to) gets an accept placed right BEFORE the first such rule, or at the
+# end when only the policy drops. Everything above that point keeps applying first, so ban
+# rules (fail2ban, CrowdSec, sshguard, or anything else that drops by source address) still
+# cover 80/443, and the ban managers' own tables are never touched. When that first rule
+# hands the connection to another chain whose own ban rules come before its drop/reject, the
+# accept goes into that chain, right before that drop/reject (likewise for nested jumps; what
+# can come back out of it, through a return or a jump that applies only to some traffic, gets
+# an accept further down as well) — but only if nothing but this input path jumps to that
+# chain. Otherwise (a chain also jumped to from elsewhere, a ban manager's chain) the accept
+# goes before that jump, as it always did, so 80/443 still open, and the installer warns that
+# the bans behind the jump do not cover 80/443 and says how to change that by hand (the rule to
+# add after them, and the one to delete). An accept an older installer put ahead of ban rules
+# (at the top of a chain, or before such a jump) is moved below them. Required openings for
+# a backend are installed before its misplaced rules are removed.
+# iptables-nft's own tables are left to iptables so its
+# tooling keeps working. Only allow rules for 80/443 are added, and only CryptIRC's own
+# misplaced ones are removed — it can't lock anyone out.
 open_firewall() {
-    local -a opened=(); local fam tbl name ipt rules hint_nft=false hint_ipt=false
+    local -a opened=() fixed=() spec=(-p tcp -m multiport --dports 80,443 -m comment --comment cryptirc-web -j ACCEPT)
+    local -a removals=()
+    local -A placed=()
+    local fam tbl name act pos dels at why h new ipt rules plan nbad i removal
+    local hint_nft=false hint_ipt=false insert_failed=false any_insert_failed=false
     # (Listings go through variables, not `| grep -q`: with pipefail, grep quitting early on
     # a big ruleset SIGPIPEs the lister and the whole test reads as "no match".)
     rules="$(ufw status 2>/dev/null || true)"
@@ -2604,43 +2630,633 @@ open_firewall() {
         firewall-cmd --reload >/dev/null 2>&1 || true
         ok "Opened ports 80 and 443 (firewalld)"; return 0
     fi
+    # Each plan line: <family> <table> <chain> insert <handle>|add|keep <handle of ours>|clean <-> <handles
+    # of CryptIRC's own misplaced rules to remove, or ->. Then the warnings: <family> <table> <chain>
+    # note <handle> - <chain2> <why> — the accept in <chain> sits before a jump whose ban rules it
+    # skips, as <chain2> (where it would go, before the rule with that handle) is shared; <family>
+    # <table> <chain> shared - - - <why> — a rule of CryptIRC's sits in a shared chain.
     if command -v nft >/dev/null 2>&1; then
-        while read -r fam tbl name; do
-            [[ -n "$name" ]] || continue
-            [[ ( "$fam" == ip || "$fam" == ip6 ) && "$tbl" == filter && "$name" == INPUT ]] && continue
-            rules="$(nft list chain "$fam" "$tbl" "$name" 2>/dev/null || true)"
-            [[ "$rules" =~ (^|[[:space:]])(drop|reject)([[:space:]]|\;|$) ]] || continue
-            if [[ "$rules" != *cryptirc-web* ]]; then
-                nft insert rule "$fam" "$tbl" "$name" tcp dport '{ 80, 443 }' ct state new accept comment '"cryptirc-web"' 2>/dev/null || continue
+        while read -r fam tbl name act pos dels at why; do
+            [[ -n "$dels" ]] || continue
+            case "$act" in
+                insert|add)
+                    local -a position=()
+                    if [[ "$act" == insert ]]; then position=(position "$pos"); fi
+                    if ! new="$(nft -e -a "$act" rule "$fam" "$tbl" "$name" "${position[@]}" tcp dport '{ 80, 443 }' ct state new accept comment '"cryptirc-web"')"; then
+                        warn "nftables $fam $tbl $name: could not install the 80/443 rule"
+                        insert_failed=true
+                        continue
+                    fi ;;
+                keep)   new="# handle $pos" ;;
+                clean) ;;
+                shared) warn "nftables $fam $tbl $name: CryptIRC's 80/443 rule there was left as it is, but $why — check that only incoming traffic reaches it"
+                        continue ;;
+                note)   h="${placed["$fam $tbl $name"]:-}"
+                        [[ -n "$h" ]] || continue
+                        warn "nftables $fam $tbl $name: ban rules behind its jump do NOT cover ports 80/443 — $why. CryptIRC's accept went before that jump instead, so 80/443 are open, but those bans don't apply to them."
+                        echo -e "    ${DIM}To have them cover 80/443, add the rule after them yourself (in $at, before the rule with handle $pos), then delete the one before the jump:${NC}"
+                        echo -e "    ${DIM}  nft insert rule $fam $tbl $at position $pos tcp dport '{ 80, 443 }' ct state new accept comment '\"cryptirc-web\"'${NC}"
+                        if [[ "$h" == - ]]; then h="<its handle, from: nft -a list chain $fam $tbl $name>"; fi
+                        echo -e "    ${DIM}  nft delete rule $fam $tbl $name handle $h${NC}"
+                        continue ;;
+                *) continue ;;
+            esac
+            if [[ "$act" != clean ]]; then   # its handle, for the warnings (nft -e -a echoes "… # handle N")
+                h="${new#*# handle }"
+                h="${h%%[!0-9]*}"
+                placed["$fam $tbl $name"]="${h:--}"
             fi
-            opened+=("nftables $fam $tbl $name"); hint_nft=true
-        done < <(nft -j list chains 2>/dev/null | python3 -I -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(0)
-for o in data.get("nftables", []):
+            if [[ "$dels" != - ]]; then removals+=("$fam $tbl $name $dels"); fi
+            if [[ "$act" != clean ]]; then opened+=("nftables $fam $tbl $name"); hint_nft=true; fi
+        done < <(python3 -I -c '
+import json, subprocess, sys
+MARK = "cryptirc-web"
+BAN_TOOLS = ("crowdsec", "f2b", "fail2ban", "sshguard")
+WEB = [(80, "http"), (443, "https")]
+NOT_TCP = ("udp", "udplite", "icmp", "icmpv6", "sctp", "dccp", "esp", "ah", "comp", "igmp", "gre")
+VERDICTS = ("drop", "reject", "jump", "goto")
+
+def nft_json(*args):
+    try:
+        out = subprocess.run(["nft", "-j"] + list(args), capture_output=True, text=True, timeout=60).stdout
+        return json.loads(out).get("nftables", [])
+    except Exception:
+        return []
+
+def candidate(c):
+    """An input-hook chain this handles (iptables-nft INPUT chains are left to iptables)."""
+    return isinstance(c, dict) and c.get("hook") == "input" and c.get("family") in ("inet", "ip", "ip6") \
+        and not (c["family"] in ("ip", "ip6") and c.get("table") == "filter" and c.get("name") == "INPUT")
+
+# Only the tables holding such a chain are listed (with their sets and jump targets) — not
+# the whole ruleset: the tables of iptables-nft, whose only input chain is INPUT, are never parsed.
+tables = []
+for o in nft_json("list", "chains"):
     c = o.get("chain")
-    if c and c.get("hook") == "input" and c.get("family") in ("inet", "ip", "ip6"):
-        print(c["family"], c["table"], c["name"])
+    if candidate(c) and (c["family"], c["table"]) not in tables:
+        tables.append((c["family"], c["table"]))
+
+def walk(x):
+    if isinstance(x, dict):
+        yield x
+        for v in x.values():
+            yield from walk(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from walk(v)
+
+chains, rules, refs = {}, {}, {}
+for o in [o for fam, tbl in tables for o in nft_json("list", "table", fam, tbl)]:
+    if isinstance(o.get("chain"), dict):
+        c = o["chain"]
+        chains[(c["family"], c["table"], c["name"])] = c
+    elif isinstance(o.get("rule"), dict):
+        r = o["rule"]
+        rules.setdefault((r["family"], r["table"], r["chain"]), []).append(r)
+    # Who jumps to a chain: the chain of a rule, or None for a verdict map.
+    x = next(iter(o.values()), None)
+    for d in walk(x if isinstance(x, dict) and "table" in x else []):
+        for v in ("jump", "goto"):
+            if isinstance(d.get(v), dict):
+                refs.setdefault((x["family"], x["table"], d[v].get("target")), []).append(x.get("chain") if "rule" in o else None)
+
+def covers(right, want):
+    """True/False: the match value takes one of `want`; None: cannot tell (a named set...)."""
+    if isinstance(right, bool):
+        return None
+    if isinstance(right, str):
+        return None if right.startswith("@") else right in want
+    if isinstance(right, int):
+        return right in want
+    if isinstance(right, dict) and "set" in right:
+        right = right["set"]
+    if isinstance(right, dict) and isinstance(right.get("range"), list) and len(right["range"]) == 2:
+        lo, hi = right["range"]
+        if isinstance(lo, int) and isinstance(hi, int):
+            return any(isinstance(w, int) and lo <= w <= hi for w in want)
+        return None
+    if isinstance(right, list):
+        seen = [covers(e, want) for e in right]
+        if True in seen:
+            return True
+        return False if seen and all(s is False for s in seen) else None
+    return None
+
+def excludes(op, right, groups):
+    """A match with this op/value can never take any of the groups (each one value spelled several ways)."""
+    if op == "!=":
+        return all(covers(right, g) is True for g in groups)
+    if op in ("==", "in"):
+        return all(covers(right, g) is False for g in groups)
+    return False
+
+def may_hit_web(r):
+    """Can rule r match a NEW tcp connection to port 80 or 443?"""
+    for st in r.get("expr", []):
+        if not isinstance(st, dict):
+            continue
+        vm = st.get("vmap")
+        key = vm.get("key") if isinstance(vm, dict) else None
+        payload = key.get("payload") if isinstance(key, dict) else None
+        if isinstance(payload, dict) and payload.get("protocol") in NOT_TCP:
+            return False
+        m = st.get("match")
+        if not isinstance(m, dict) or not isinstance(m.get("left"), dict):
+            continue
+        left, op, right = m["left"], m.get("op", "=="), m.get("right")
+        pl, ct, meta = left.get("payload"), left.get("ct"), left.get("meta")
+        if isinstance(pl, dict) and pl.get("protocol") in NOT_TCP:
+            return False
+        if isinstance(pl, dict) and pl.get("protocol") in ("tcp", "th") and pl.get("field") == "dport" and excludes(op, right, WEB):
+            return False
+        if isinstance(ct, dict) and ct.get("key") == "state" and excludes(op, right, [("new",)]):
+            return False
+        proto = (isinstance(meta, dict) and meta.get("key") == "l4proto") or (isinstance(pl, dict) and (pl.get("protocol"), pl.get("field")) in (("ip", "protocol"), ("ip6", "nexthdr")))
+        if proto and excludes(op, right, [("tcp", 6)]):
+            return False
+    return True
+
+def verdicts(r):
+    """(verdict, jump target) pairs rule r can give such a connection; for an inline verdict
+    map only the entries that can apply to it. A named map is assumed to drop."""
+    out = []
+    def take(v):
+        for k in VERDICTS:
+            if isinstance(v, dict) and k in v:
+                out.append((k, v[k].get("target") if isinstance(v[k], dict) else None))
+    for st in r.get("expr", []):
+        take(st)
+        vm = st.get("vmap") if isinstance(st, dict) else None
+        if not isinstance(vm, dict):
+            continue
+        key, d = vm.get("key"), vm.get("data")
+        if not (isinstance(d, dict) and isinstance(d.get("set"), list)):
+            out.append(("drop", None))
+            continue
+        kct = isinstance(key, dict) and isinstance(key.get("ct"), dict) and key["ct"].get("key") == "state"
+        kport = isinstance(key, dict) and isinstance(key.get("payload"), dict) and key["payload"].get("field") == "dport"
+        kproto = isinstance(key, dict) and ((isinstance(key.get("meta"), dict) and key["meta"].get("key") == "l4proto")
+                                            or (isinstance(key.get("payload"), dict) and (key["payload"].get("protocol"), key["payload"].get("field")) in (("ip", "protocol"), ("ip6", "nexthdr"))))
+        for e in d["set"]:
+            if not (isinstance(e, list) and len(e) == 2):
+                continue
+            if (kct and covers(e[0], ("new",)) is False) or (kport and covers(e[0], (80, 443, "http", "https")) is False) \
+               or (kproto and covers(e[0], ("tcp", 6)) is False):
+                continue
+            take(e[1])
+    return out
+
+def by_source(r):
+    return any(isinstance(d.get("payload"), dict) and d["payload"].get("field") == "saddr" for d in walk(r.get("expr", [])))
+
+def sub(k, target):
+    return rules.get((k[0], k[1], target), [])
+
+def blocks(k, r, depth=0):
+    """r stops a new connection to 80/443 from an address no rule singles out."""
+    if depth > 16 or by_source(r) or not may_hit_web(r):
+        return False
+    return any(v in ("drop", "reject") or (t and any(blocks(k, x, depth + 1) for x in sub(k, t))) for v, t in verdicts(r))
+
+def bans(k, r, depth=0):
+    """r drops/rejects by source address, or hands over to a chain that does (a ban)."""
+    if depth > 16 or not may_hit_web(r):
+        return False
+    vs = verdicts(r)
+    if vs and by_source(r):
+        return True
+    return any(t and any(bans(k, x, depth + 1) for x in sub(k, t)) for _, t in vs)
+
+def leaves(r):
+    """Can rule r send a new connection to 80/443 back out of its chain (return, goto)?"""
+    return may_hit_web(r) and any("return" in d or "goto" in d for d in walk(r.get("expr", [])))
+
+NEG = {"==": "!=", "in": "!=", "!=": "=="}
+
+def always(r):
+    """Does rule r apply to every new tcp connection to port 80 and 443 (no other condition)?"""
+    for st in r.get("expr", []):
+        if isinstance(st, dict) and set(st) <= {"counter", "log", "jump", "goto"}:
+            continue
+        m = st.get("match") if isinstance(st, dict) else None
+        left = m.get("left") if isinstance(m, dict) else None
+        if not isinstance(left, dict) or m.get("op", "==") not in NEG:
+            return False
+        pl, ct, meta = left.get("payload"), left.get("ct"), left.get("meta")
+        if isinstance(pl, dict) and pl.get("protocol") in ("tcp", "th") and pl.get("field") == "dport":
+            want = WEB
+        elif isinstance(ct, dict) and ct.get("key") == "state":
+            want = [("new",)]
+        elif isinstance(meta, dict) and meta.get("key") == "l4proto":
+            want = [("tcp", 6)]
+        else:
+            return False
+        if not excludes(NEG[m.get("op", "==")], m.get("right"), want):
+            return False
+    return True
+
+def shared(k, t, via):
+    """Why an accept in chain t could let in more than the new connections that reach it from
+    the input chain through `via` (the chains on the way there), or None."""
+    if any(b in t.lower() for b in BAN_TOOLS):
+        return t + " belongs to a ban manager, and CryptIRC adds no rules there"
+    for f in refs.get((k[0], k[1], t), []):
+        if f is None:
+            return "a verdict map also jumps to " + t + ", so an accept in " + t + " could apply to other traffic too"
+        if f not in via:
+            hook = chains.get((k[0], k[1], f), {}).get("hook")
+            return "chain " + f + (" (hook " + hook + ")" if hook else "") + " also jumps to " + t + ", so an accept in " + t + " would apply to that traffic too"
+    return None
+
+def placed(c, s, e):
+    """CryptIRC rules in chain c that are in place for its rules s up to e (None: the end):
+    no ban comes after one of them before e."""
+    rs = rules.get(c, [])
+    end = len(rs) if e is None else e
+    return [i for i in range(s, end) if rs[i].get("comment") == MARK
+            and not any(bans(c, rs[j]) for j in range(i + 1, end) if rs[j].get("comment") != MARK)]
+
+def route(k, name, s=0, via=(), depth=0):
+    """Where the accept goes for a new connection to 80/443 that enters chain `name` at rule s:
+    right before the first rule that would block it, or, when that rule hands it to a chain
+    where a ban rule comes first, inside that chain (and before the next such rule here for
+    what can come back out of it). Returns (spots, back, banned). spots: (chain, start, index
+    of the rule to go before or None for the end, True for a spot or False for a way through,
+    why that chain is shared when one of ours is already there or None, the spots left to the
+    operator when the accept goes before a jump instead: ((chain, start, index, why), ...));
+    back: it can leave this chain unaccepted; banned: a ban rule comes first on the way."""
+    c = (k[0], k[1], name)
+    rs = rules.get(c, [])
+    i = next((j for j in range(s, len(rs)) if rs[j].get("comment") != MARK and blocks(c, rs[j])), None)
+    seg = [r for r in rs[s:i] if r.get("comment") != MARK]
+    # (Only a ban that can match a new connection to 80/443 has to come before the accept.)
+    banned, back = any(bans(c, r) and may_hit_web(r) for r in seg), any(leaves(r) for r in seg)
+    if i is None:
+        if c != k:
+            return [], True, banned        # the end of a jumped-to chain: back to the caller
+        return ([(name, s, None, True, None, ())] if chains[k].get("policy") == "drop" else []), False, banned
+    to = set(verdicts(rs[i]))
+    pairs = sorted((v, t) for v, t in to if t and (k[0], k[1], t) in chains and not chains[(k[0], k[1], t)].get("hook"))
+    if depth < 16 and pairs:
+        subs = [route(k, t, 0, via + (name,), depth + 1) for _, t in pairs]
+        if any(sb[2] for sb in subs):
+            # Before this rule the accept would skip those bans: it goes in there instead, if
+            # nothing but this input path reaches that chain (or one of ours is there already).
+            sub_spots = [p for sb in subs for p in sb[0]]
+            here = [p for p in sub_spots if p[3]]
+            if len(to) == 1:
+                why = shared(k, pairs[0][1], via + (name,))
+            else:
+                why = "the rule with handle " + str(rs[i]["handle"]) + " in " + name + " hands 80/443 to more than one chain"
+            if why and not (len(pairs) == len(to) and here and all(placed((k[0], k[1], x), a, b) for x, a, b, _, _, _ in here)):
+                # Not safe: the accept goes before this rule, as it always did, so 80/443 still
+                # open; the operator is told where it would go behind those bans instead.
+                left = tuple(m for x, a, b, _, _, ms in here for m in (ms or ((x, a, b, why),)))
+                return [(name, s, i, True, None, left)], back, True
+            out = [(name, s, i, False, None, ())] + [(x, a, b, spot, (w or why) if spot else None, ms) for x, a, b, spot, w, ms in sub_spots]
+            back = back or any(sb[1] for (v, _), sb in zip(pairs, subs) if v == "goto")
+            if always(rs[i]) and not any(sb[1] for (v, _), sb in zip(pairs, subs) if v == "jump"):
+                return out, back, True
+            more, more_back, _ = route(k, name, i + 1, via, depth + 1)
+            return out + more, back or more_back, True
+    return [(name, s, i, True, None, ())], back, banned
+
+def settle(c, parts):
+    """CryptIRC rules to remove from chain c, and its spot: (index or None, why it is shared,
+    the index of one of ours already there or None, the spots left to the operator)."""
+    rs = rules.get(c, [])
+    mine = [i for i, r in enumerate(rs) if r.get("comment") == MARK]
+    bad, spot = [], None
+    for s, e, is_spot, why, left in parts:
+        end = len(rs) if e is None else e
+        # One of ours is in place when no ban comes after it before `end`; any above it (an
+        # older installer put its accept at the very top) lets banned addresses through. On a
+        # way through to a chain with bans, every one of ours does.
+        good = placed(c, s, e) if is_spot else []
+        bad += [i for i in mine if s <= i < (good[0] if good else end)]
+        if is_spot:
+            spot = (e, why, good[0] if good else None, left)
+    return bad, spot
+
+opens, rest = [], []
+for k, c in chains.items():
+    fam, tbl, name = k
+    if not candidate(c):
+        continue
+    tool = any(b in tbl.lower() or b in name.lower() for b in BAN_TOOLS)
+    spots = [] if tool else route(k, name)[0]
+    if not spots:   # a chain that needs no opening
+        rs = rules.get(k, [])
+        mine = [i for i, r in enumerate(rs) if r.get("comment") == MARK]
+        others = [i for i in range(len(rs)) if i not in mine]
+        bad = [i for i in mine if any(bans(k, rs[j]) for j in others if j > i)]
+        if bad:
+            rest.append((fam, tbl, name, "clean", "-", ",".join(str(rs[i]["handle"]) for i in bad)))
+        continue
+    parts = {}
+    for x, s, e, is_spot, why, left in spots:
+        if (s, e, is_spot, why, left) not in parts.setdefault(x, []):
+            parts[x].append((s, e, is_spot, why, left))
+    for x, p in parts.items():
+        bad, sp = settle((fam, tbl, x), p)
+        rs = rules.get((fam, tbl, x), [])
+        dels = ",".join(str(rs[i]["handle"]) for i in bad) or "-"
+        if sp is None:
+            if bad:
+                rest.append((fam, tbl, x, "clean", "-", dels))
+            continue
+        e, why, held, left = sp
+        if held is not None:
+            opens.append((fam, tbl, x, "keep", rs[held]["handle"], dels))
+        else:
+            opens.append((fam, tbl, x, "add", "-", dels) if e is None else (fam, tbl, x, "insert", rs[e]["handle"], dels))
+        if why:
+            rest.append((fam, tbl, x, "shared", "-", "-", "-", why))
+        for y, a, b, w in left:
+            ys = rules.get((fam, tbl, y), [])
+            if any(r.get("comment") == MARK for r in ys):
+                rest.append((fam, tbl, y, "shared", "-", "-", "-", w))
+            if not placed((fam, tbl, y), a, b):
+                rest.append((fam, tbl, x, "note", ys[b]["handle"], "-", y, w))
+for p in dict.fromkeys(opens + rest):     # the accepts first, then removals and warnings
+    print(*p)
 ' 2>/dev/null || true)
+        # An opening may move from one chain to another. Install all of the
+        # replacements before deleting any rules from the original paths.
+        if [[ "$insert_failed" == true ]]; then
+            any_insert_failed=true
+            warn "nftables: existing CryptIRC firewall rules were kept because an opening failed"
+        else
+            for removal in "${removals[@]}"; do
+                read -r fam tbl name dels <<< "$removal"
+                for h in ${dels//,/ }; do
+                    if nft delete rule "$fam" "$tbl" "$name" handle "$h"; then
+                        fixed+=("nftables $fam $tbl $name")
+                    else
+                        warn "nftables $fam $tbl $name: could not remove the earlier rule with handle $h"
+                    fi
+                done
+            done
+        fi
     fi
     for ipt in iptables ip6tables; do
         command -v "$ipt" >/dev/null 2>&1 || continue
-        rules="$("$ipt" -S INPUT 2>/dev/null || true)"
-        [[ "$rules" =~ -P\ INPUT\ (DROP|REJECT)|-j\ (DROP|REJECT) ]] || continue
-        "$ipt" -C INPUT -p tcp -m multiport --dports 80,443 -m comment --comment cryptirc-web -j ACCEPT 2>/dev/null \
-            || "$ipt" -I INPUT 1 -p tcp -m multiport --dports 80,443 -m comment --comment cryptirc-web -j ACCEPT 2>/dev/null \
-            || continue
-        opened+=("$ipt"); hint_ipt=true
+        rules="$("$ipt" -S 2>/dev/null || true)"
+        [[ -n "$rules" ]] || continue
+        removals=()
+        insert_failed=false
+        placed=()
+        # Plan, a line per chain: <chain> insert <rule number>|add|keep|clean <-> <how many of
+        # CryptIRC's own rules there, from the top, to remove>; or, where the accept is left to the
+        # operator: <chain> manual <rule number it goes before, or - when one of ours is there> 0 <why>.
+        plan="$(printf '%s\n' "$rules" | python3 -I -c '
+import shlex, sys
+MARK = "cryptirc-web"
+BAN_TOOLS = ("crowdsec", "f2b", "fail2ban", "sshguard")
+pol, chains = {}, {}
+for line in sys.stdin:
+    try:
+        t = shlex.split(line)
+    except ValueError:
+        continue
+    if len(t) >= 3 and t[0] == "-P":
+        pol[t[1]] = t[2]
+        chains.setdefault(t[1], [])
+    elif len(t) >= 2 and t[0] == "-N":
+        chains.setdefault(t[1], [])
+    elif len(t) >= 2 and t[0] == "-A":
+        chains.setdefault(t[1], []).append(t[2:])
+
+def opt(t, *names):
+    """(value, negated) of the first of these options in rule t, or (None, False)."""
+    for i, x in enumerate(t):
+        if x in names and i + 1 < len(t):
+            return t[i + 1], i > 0 and t[i - 1] == "!"
+    return None, False
+
+def target(t):
+    return opt(t, "-j", "--jump")[0] or opt(t, "-g", "--goto")[0]
+
+def ours(t):
+    return opt(t, "--comment")[0] == MARK and target(t) == "ACCEPT"
+
+def by_source(t):
+    if opt(t, "-s", "--source", "--src-range", "--src-cc")[0] is not None:
+        return True
+    return any(x == "--match-set" and i + 2 < len(t) and "src" in t[i + 2].split(",") for i, x in enumerate(t))
+
+def port_in(spec, port):
+    """Does a --dport/--dports value (22, 1:1024, 22,80,8000:8100) include port? None: cannot tell."""
+    try:
+        for part in spec.split(","):
+            lo, colon, hi = part.partition(":")
+            lo = int(lo) if lo else 0
+            hi = int(hi) if hi else (65535 if colon else lo)
+            if lo <= port <= hi:
+                return True
+        return False
+    except ValueError:
+        return None
+
+def may_hit_web(t):
+    """Can rule t match a NEW tcp connection to port 80 or 443?"""
+    p, neg = opt(t, "-p", "--protocol")
+    if p is not None and p.lower() not in ("all", "0") and (p.lower() in ("tcp", "6")) == neg:
+        return False
+    for names in (("--dport", "--destination-port"), ("--dports", "--destination-ports")):
+        v, neg = opt(t, *names)
+        if v is not None:
+            hits = [port_in(v, 80), port_in(v, 443)]
+            if (not neg and hits == [False, False]) or (neg and hits == [True, True]):
+                return False
+    v, neg = opt(t, "--state", "--ctstate")
+    if v is not None and ("NEW" in v.upper().split(",")) == neg:
+        return False
+    return opt(t, "--icmp-type", "--icmpv6-type")[0] is None
+
+def userchain(j):
+    return j in chains and j not in pol
+
+def blocks(t, depth=0):
+    if depth > 16 or by_source(t) or not may_hit_web(t):
+        return False
+    j = target(t)
+    return j in ("DROP", "REJECT") or (userchain(j) and any(blocks(x, depth + 1) for x in chains[j]))
+
+def bans(t, depth=0):
+    if depth > 16:
+        return False
+    j = target(t)
+    if by_source(t) and (j in ("DROP", "REJECT") or userchain(j)):
+        return True
+    return userchain(j) and any(bans(x, depth + 1) for x in chains[j])
+
+def leaves(t):
+    """Can rule t send a new connection to 80/443 back out of its chain (RETURN, goto)?"""
+    return may_hit_web(t) and (target(t) == "RETURN" or opt(t, "-g", "--goto")[0] is not None)
+
+def always(t):
+    """Does rule t apply to every new tcp connection to port 80 and 443 (no other condition)?"""
+    for i in range(0, len(t), 2):
+        x, v = t[i], t[i + 1] if i + 1 < len(t) else ""
+        if not (x in ("-m", "--match", "-j", "--jump", "-g", "--goto", "--comment")
+                or x in ("-p", "--protocol") and v.lower() in ("tcp", "6")
+                or x in ("--dport", "--destination-port", "--dports", "--destination-ports") and port_in(v, 80) and port_in(v, 443)
+                or x in ("--state", "--ctstate") and "NEW" in v.upper().split(",")):
+            return False
+    return True
+
+def shared(j, via):
+    """Why an ACCEPT in user chain j could let in more than the new connections that reach it
+    from INPUT through `via` (the chains on the way there), or None."""
+    if any(b in j.lower() for b in BAN_TOOLS):
+        return j + " belongs to a ban manager, and CryptIRC adds no rules there"
+    other = sorted(c for c, rs in chains.items() if c not in via and any(target(t) == j for t in rs))
+    return other[0] + " also jumps to " + j + ", so an ACCEPT in " + j + " would apply to that traffic too" if other else None
+
+def placed(name, s, e):
+    """CryptIRC rules in chain `name` that are in place for its rules s up to e (None: the end)."""
+    rs = chains.get(name, [])
+    end = len(rs) if e is None else e
+    return [i for i in range(s, end) if ours(rs[i]) and not any(bans(rs[j]) for j in range(i + 1, end) if not ours(rs[j]))]
+
+def route(name, s=0, via=(), depth=0):
+    """As for nftables: where the accept goes for a new connection to 80/443 that enters chain
+    `name` at rule s, as (spots, back, banned)."""
+    rs = chains.get(name, [])
+    i = next((j for j in range(s, len(rs)) if not ours(rs[j]) and blocks(rs[j])), None)
+    seg = [t for t in rs[s:i] if not ours(t)]
+    banned, back = any(bans(t) and may_hit_web(t) for t in seg), any(leaves(t) for t in seg)
+    if i is None:
+        if name not in pol:
+            return [], True, banned        # the end of a user chain: back to the caller
+        return ([(name, s, None, True, None, ())] if pol[name] == "DROP" else []), False, banned
+    j = target(rs[i])
+    if depth < 16 and userchain(j):
+        sub_spots, sub_back, sub_banned = route(j, 0, via + (name,), depth + 1)
+        if sub_banned:
+            # Before this rule the accept would skip those bans: it goes in there instead, if
+            # nothing but INPUT (through this path) reaches that chain (or one of ours is there).
+            why = shared(j, via + (name,))
+            here = [p for p in sub_spots if p[3]]
+            if why and not (here and all(placed(x, a, b) for x, a, b, _, _, _ in here)):
+                # Not safe: the accept goes before this rule, as it always did, so 80/443 still
+                # open; the operator is told where it would go behind those bans instead.
+                left = tuple(m for x, a, b, _, _, ms in here for m in (ms or ((x, a, b, why),)))
+                return [(name, s, i, True, None, left)], back, True
+            out = [(name, s, i, False, None, ())] + [(x, a, b, spot, (w or why) if spot else None, ms) for x, a, b, spot, w, ms in sub_spots]
+            goto = opt(rs[i], "-g", "--goto")[0] is not None
+            back = back or (goto and sub_back)
+            if always(rs[i]) and not (sub_back and not goto):
+                return out, back, True
+            more, more_back, _ = route(name, i + 1, via, depth + 1)
+            return out + more, back or more_back, True
+    return [(name, s, i, True, None, ())], back, banned
+
+def settle(name, parts):
+    """How many CryptIRC rules to remove from chain `name` (from the top), and its spot:
+    (index or None, why it is shared, the index of one of ours already there or None, the
+    spots left to the operator)."""
+    rs = chains.get(name, [])
+    mine = [i for i, t in enumerate(rs) if ours(t)]
+    bad, spot = 0, None
+    for s, e, is_spot, why, left in parts:
+        end = len(rs) if e is None else e
+        good = placed(name, s, e) if is_spot else []
+        bad += len([i for i in mine if s <= i < (good[0] if good else end)])
+        if is_spot:
+            spot = (e, why, good[0] if good else None, left)
+    return bad, spot
+
+spots = route("INPUT")[0]
+if not spots:
+    rs = chains.get("INPUT", [])
+    mine = [i for i, t in enumerate(rs) if ours(t)]
+    others = [i for i in range(len(rs)) if i not in mine]
+    print("INPUT", "clean", "-", len([i for i in mine if any(bans(rs[j]) for j in others if j > i)]))
+    sys.exit(0)
+parts = {}
+for x, s, e, is_spot, why, left in spots:
+    if (s, e, is_spot, why, left) not in parts.setdefault(x, []):
+        parts[x].append((s, e, is_spot, why, left))
+opens, rest = [], []
+for x, p in parts.items():
+    bad, sp = settle(x, p)
+    if sp is None:
+        if bad:
+            rest.append((x, "clean", "-", bad))
+        continue
+    e, why, held, left = sp
+    if held is not None:
+        opens.append((x, "keep", "-", bad))
+    else:
+        opens.append((x, "add", "-", bad) if e is None else (x, "insert", e + 1, bad))
+    if why:
+        rest.append((x, "shared", "-", 0, "-", why))
+    for y, a, b, w in left:
+        if any(ours(t) for t in chains.get(y, [])):
+            rest.append((y, "shared", "-", 0, "-", w))
+        if not placed(y, a, b):
+            rest.append((x, "note", b + 1, 0, y, w))
+for p in dict.fromkeys(opens + rest):
+    print(*p)
+' 2>/dev/null || true)"
+        while read -r name act pos nbad at why; do
+            [[ "${nbad:-}" =~ ^[0-9]+$ ]] || continue
+            case "$act" in
+                insert|add)
+                    local -a placement=(-A "$name")
+                    if [[ "$act" == insert ]]; then placement=(-I "$name" "$pos"); fi
+                    if ! "$ipt" "${placement[@]}" "${spec[@]}"; then
+                        warn "$ipt $name: could not install the 80/443 rule"
+                        insert_failed=true
+                        continue
+                    fi ;;
+                keep|clean) ;;
+                shared) warn "$ipt $name: CryptIRC's 80/443 rule there was left as it is, but $why — check that only incoming traffic reaches it"
+                        continue ;;
+                note)   [[ -n "${placed["$name"]:-}" ]] || continue
+                        warn "$ipt $name: ban rules behind its jump do NOT cover ports 80/443 — $why. CryptIRC's accept went before that jump instead, so 80/443 are open, but those bans don't apply to them."
+                        echo -e "    ${DIM}To have them cover 80/443, add the rule after them yourself (in $at, before rule $pos), then delete the one before the jump:${NC}"
+                        echo -e "    ${DIM}  $ipt -I $at $pos ${spec[*]}${NC}"
+                        echo -e "    ${DIM}  $ipt -D $name ${spec[*]}${NC}"
+                        continue ;;
+                *) continue ;;
+            esac
+            if (( nbad > 0 )); then removals+=("$name $nbad"); fi
+            if [[ "$act" != clean ]]; then
+                placed["$name"]=true
+                opened+=("$ipt $name")
+                hint_ipt=true
+            fi
+        done <<<"$plan"
+        if [[ "$insert_failed" == true ]]; then
+            any_insert_failed=true
+            warn "$ipt: existing CryptIRC firewall rules were kept because an opening failed"
+        else
+            for removal in "${removals[@]}"; do
+                read -r name nbad <<< "$removal"
+                # Deletion by rule spec removes the first exact match each time.
+                for (( i = 0; i < nbad; i++ )); do
+                    if "$ipt" -D "$name" "${spec[@]}"; then
+                        fixed+=("$ipt $name")
+                    else
+                        warn "$ipt $name: could not remove the earlier 80/443 rule"
+                        break
+                    fi
+                done
+            done
+        fi
     done
+    if (( ${#fixed[@]} )); then
+        ok "Moved CryptIRC's earlier 80/443 rule below the ban rules it was bypassing (${fixed[*]})"
+    fi
     if (( ${#opened[@]} )); then
         ok "Opened ports 80 and 443 (${opened[*]})"
         warn "Those firewall rules are live now but NOT saved — they're gone after a reboot unless you persist them:"
-        [[ "$hint_nft" == true ]] && echo -e "    ${DIM}nftables: add  tcp dport { 80, 443 } accept  to the input chain in /etc/nftables.conf${NC}"
+        [[ "$hint_nft" == true ]] && echo -e "    ${DIM}nftables: add  tcp dport { 80, 443 } accept  to those same chains in /etc/nftables.conf (after any ban rules, before the drop/reject)${NC}"
         [[ "$hint_ipt" == true ]] && echo -e "    ${DIM}iptables: save them with your tool (Debian/Ubuntu: iptables-persistent · Arch: iptables-save > /etc/iptables/iptables.rules + enable iptables.service)${NC}"
-    else
+    elif [[ "$any_insert_failed" != true ]]; then
         ok "No local firewall is blocking ports 80/443 — nothing to open."
     fi
     echo -e "  ${DIM}(A cloud firewall / security group must also allow TCP 80 and 443.)${NC}"
@@ -2726,6 +3342,27 @@ fi
 
 rm -f "$RUN_LOG" 2>/dev/null || true
 
+# The self-signed certificate's SHA-256 fingerprint, for the summary below. A browser's warning
+# looks the same for ANY certificate it doesn't know — this one, or one presented by someone on
+# the network path (HSTS is off on a self-signed install, so nothing else catches that) — so users
+# compare the fingerprint in the warning's certificate details with this one before proceeding.
+ss_fingerprint_lines() {
+    local fp
+    fp="$(openssl x509 -in "$SS_DIR/cert.pem" -noout -fingerprint -sha256 2>/dev/null || true)"
+    fp="${fp#*=}"
+    if [[ "$fp" =~ ^([0-9A-F]{2}:){31}[0-9A-F]{2}$ ]]; then
+        echo -e "${CYAN}║${NC}  Proceed ONLY if the certificate's SHA-256 fingerprint"
+        echo -e "${CYAN}║${NC}  (in the warning's certificate details) is:"
+        echo -e "${CYAN}║${NC}    ${BOLD}${fp:0:47}${NC}"
+        echo -e "${CYAN}║${NC}    ${BOLD}${fp:48}${NC}"
+        echo -e "${CYAN}║${NC}  ${DIM}A different one is not this server's certificate — don't proceed.${NC}"
+    else
+        echo -e "${CYAN}║${NC}  Proceed ONLY if the certificate's SHA-256 fingerprint"
+        echo -e "${CYAN}║${NC}  (in the warning's certificate details) matches this server's:"
+    fi
+    echo -e "${CYAN}║${NC}  ${DIM}sudo openssl x509 -in $SS_DIR/cert.pem -noout -fingerprint -sha256${NC}"
+}
+
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${CYAN}╔══════════════════════════════════════════════════════╗${NC}"
@@ -2771,7 +3408,7 @@ if [[ "$SELF_SIGNED" == false ]] && command -v curl >/dev/null 2>&1 \
 fi
 if [[ "$SELF_SIGNED" == true ]]; then
 echo -e "${CYAN}║${NC}  ${YELLOW}Self-signed cert:${NC} your browser shows a one-time warning."
-echo -e "${CYAN}║${NC}  ${DIM}Click \"Advanced\" → \"Proceed\" — that's expected & safe.${NC}"
+ss_fingerprint_lines
 fi
 if [[ "$SETTINGS_KEPT" == true ]]; then
     echo -e "${CYAN}║${NC}  Registration: ${DIM}unchanged (existing settings kept — change in Settings → Admin)${NC}"

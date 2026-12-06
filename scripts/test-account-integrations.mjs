@@ -1060,10 +1060,11 @@ async function runIntegration() {
   }
 
   const network=async (key,nick,port,label)=>{
-    await tool(key,'irc_network',{action:'add',settings:{server:IRC_HOST,port:Number(port),nick,
+    const added=await tool(key,'irc_network',{action:'add',settings:{server:IRC_HOST,port:Number(port),nick,
       label,tls:false,username:nick,realname:'CryptIRC test',auto_reconnect:false}});
     const state=await tool(key,'irc_state');
     const {id}=state.networks.find(n=>n.label===label);
+    check('MCP add returns the id of the network it created ('+label+')',added.accepted===true&&added.network===id);
     return id;
   };
   const networkA=await network(token,owner,IRC_PORT,'Hub');
@@ -1085,6 +1086,18 @@ async function runIntegration() {
   check('MCP cannot see a second account’s network',(await tool(token,'irc_state')).networks.every(n=>n.id!==networkB));
   check('MCP cannot read a second account’s history',/unknown network/i.test(await tool(token,'irc_history',{network:networkB,target:channel},true)));
   check('MCP cannot disconnect a second account',/unknown network/i.test(await tool(token,'irc_network',{action:'disconnect',network:networkB},true)));
+  // DS-1-1: a connect the server defers because the vault is locked says so instead of
+  // a bare "accepted".
+  const lockedDial=await network(token,owner,IRC_PORT,'Locked dial');
+  await tool(token,'irc_network',{action:'update',network:lockedDial,settings:{password:'locked-dial-secret-'+stamp}});
+  ownerWs.send({type:'lock_vault'});
+  await ownerWs.wait(e=>e.type==='vault_locked','vault lock before a deferred MCP connect');
+  const deferred=await tool(token,'irc_network',{action:'connect',network:lockedDial});
+  check('MCP connect reports a dial the locked vault deferred',deferred.accepted===true&&/vault locked/i.test(deferred.deferred||''));
+  await tool(token,'irc_network',{action:'remove',network:lockedDial});
+  check('the deferred network is gone before the unlock',(await tool(token,'irc_state')).networks.every(n=>n.id!==lockedDial));
+  ownerWs.send({type:'unlock_vault',passphrase:vault});
+  await ownerWs.wait(e=>e.type==='vault_unlocked','vault unlock after a deferred MCP connect');
   await tool(token,'irc_network',{action:'connect',network:networkA});
   await tool(otherKey,'irc_network',{action:'connect',network:networkB});
   await ownerWs.wait(e=>e.type==='connected'&&e.conn_id===networkA,'hub registration');
@@ -1540,8 +1553,9 @@ async function runIntegration() {
       networkA,networkB,channel,stamp,request,ownerSession,echoGate:delayOwnEcho?reactionGate:null});
     // Opt-in encryption for private messages: with it turned off, an established Signal chat
     // goes back to ordinary messages (no unlock needed), peers are not handed the keys, and
-    // turning it on again resumes the saved session.
-    {
+    // turning it on again resumes the saved session. (The full suite only: a focused Signal
+    // scenario returns from checkE2eChat before any private chat is set up.)
+    if(process.env.CRYPTIRC_TEST_SIGNAL_FOCUSED!=='1'){
       const policy=on=>ownerWs.send({type:'e2e_set_dm_policy',enabled:on});
       const otherMode=`e2eTargetState(${JSON.stringify(other)},{conn_id:${JSON.stringify(networkA)}}).mode`;
       check('the account turned encryption on in this suite',await browser.evaluate('E2E.dmPolicy?.enabled===true')&&

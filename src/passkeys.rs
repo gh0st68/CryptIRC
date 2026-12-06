@@ -20,8 +20,17 @@ use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
 const MAX_PASSKEYS: usize = 10;
-const MAX_PENDING: usize = 2048;
+/// Pending ceremonies are kept in two pools: unauthenticated login starts and (password
+/// verified) registrations, so a flood of one never crowds out the other. A full pool drops
+/// its OLDEST pending ceremony to make room (P2-AUTH-1): it used to refuse every new one —
+/// a burst of login starts made every passkey login and enrollment fail for 5 minutes.
+const MAX_PENDING_LOGINS: usize = 2048;
+const MAX_PENDING_REGISTRATIONS: usize = 512;
+/// Registrations one account may have pending at once (a newer one replaces its oldest).
+const MAX_PENDING_REGISTRATIONS_PER_USER: usize = 4;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
+/// DS-2-2: an unknown passkey user handle rescans the account files at most this often.
+const HANDLE_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 const LOGIN_FAILED: &str = "Unable to sign in with a passkey.";
 const SESSION_EXPIRED: &str = "Sign in again to manage passkeys.";
 const INVALID_CHALLENGE: &str = "This passkey request expired. Start again.";
@@ -63,7 +72,14 @@ enum Ceremony {
 pub(crate) struct Service {
     webauthn: Option<Webauthn>,
     pending: Mutex<HashMap<Uuid, (Instant, Ceremony)>>,
-    account_scans: tokio::sync::Semaphore,
+    /// DS-2-2: passkey user handle -> account, so a passkey login that names no username
+    /// (or an email) finds its account without reading every user file. Registration adds
+    /// entries; an unknown handle triggers a full rescan at most once per
+    /// HANDLE_RESCAN_INTERVAL (so a restored backup still converges). login_finish re-checks
+    /// the account's own handle, so a stale entry never signs anyone in.
+    handles: Mutex<HashMap<Uuid, String>>,
+    /// When the last rescan started; held while one runs, so logins waiting on it re-check.
+    handle_scan: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl Service {
@@ -79,16 +95,39 @@ impl Service {
         Self {
             webauthn,
             pending: Mutex::new(HashMap::new()),
-            account_scans: tokio::sync::Semaphore::new(4),
+            handles: Mutex::new(HashMap::new()),
+            handle_scan: tokio::sync::Mutex::new(None),
         }
+    }
+
+    fn remember_handle(&self, handle: Uuid, username: &str) {
+        if let Ok(mut handles) = self.handles.lock() {
+            handles.insert(handle, username.to_owned());
+        }
+    }
+
+    fn handle_owner(&self, handle: Uuid) -> Option<String> {
+        self.handles.lock().ok()?.get(&handle).cloned()
     }
 
     fn start(&self, ceremony: Ceremony) -> Option<Uuid> {
         let mut pending = self.pending.lock().ok()?;
         let now = Instant::now();
         pending.retain(|_, (expires, _)| now < *expires);
-        if pending.len() >= MAX_PENDING {
-            return None;
+        match &ceremony {
+            Ceremony::Login(_) => {
+                evict_oldest(&mut pending, MAX_PENDING_LOGINS, |c| {
+                    matches!(c, Ceremony::Login(_))
+                });
+            }
+            Ceremony::Register(new) => {
+                evict_oldest(&mut pending, MAX_PENDING_REGISTRATIONS_PER_USER, |c| {
+                    matches!(c, Ceremony::Register(r) if r.username == new.username)
+                });
+                evict_oldest(&mut pending, MAX_PENDING_REGISTRATIONS, |c| {
+                    matches!(c, Ceremony::Register(_))
+                });
+            }
         }
         let id = Uuid::new_v4();
         pending.insert(id, (now + CHALLENGE_TTL, ceremony));
@@ -98,6 +137,29 @@ impl Service {
     fn take(&self, id: Uuid) -> Option<Ceremony> {
         let (expires, pending) = self.pending.lock().ok()?.remove(&id)?;
         (Instant::now() < expires).then_some(pending)
+    }
+}
+
+/// Drop the oldest pending ceremonies of one kind until fewer than `cap` of them remain, so
+/// the one about to be added fits. Every ceremony lives CHALLENGE_TTL, so the earliest
+/// expiry is the oldest start.
+fn evict_oldest(
+    pending: &mut HashMap<Uuid, (Instant, Ceremony)>,
+    cap: usize,
+    kind: impl Fn(&Ceremony) -> bool,
+) {
+    let mut count = pending.values().filter(|(_, c)| kind(c)).count();
+    while count >= cap.max(1) {
+        let Some(oldest) = pending
+            .iter()
+            .filter(|(_, (_, c))| kind(c))
+            .min_by_key(|(_, (expires, _))| *expires)
+            .map(|(id, _)| *id)
+        else {
+            return;
+        };
+        pending.remove(&oldest);
+        count -= 1;
     }
 }
 
@@ -362,11 +424,13 @@ async fn register_finish(
         counter: 0,
         added_at: chrono::Utc::now().timestamp(),
     });
+    let handle = keys.handle;
     state
         .auth
         .write_user_atomic(&held, &username, &user)
         .await
         .map_err(|_| auth_busy_response())?;
+    state.passkeys.remember_handle(handle, &username);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -463,22 +527,16 @@ async fn login_finish(
     if body.username.len() > 320 {
         return Err(refuse());
     }
-    let username = if body.username.trim().is_empty() {
-        let _permit = state
-            .passkeys
-            .account_scans
-            .try_acquire()
-            .map_err(|_| auth_busy_response())?;
-        find_account_by_handle(&state, handle)
+    // DS-2-2: no username, or an email: the account comes from the passkey's user handle
+    // (an index, not a scan of every account); an email must then be that account's email.
+    let email = body
+        .username
+        .contains('@')
+        .then(|| body.username.trim().to_lowercase());
+    let username = if body.username.trim().is_empty() || email.is_some() {
+        find_account_by_handle(&state.passkeys, &state.auth, &state.data_dir, handle)
             .await
             .ok_or_else(refuse)?
-    } else if body.username.contains('@') {
-        let _permit = state
-            .passkeys
-            .account_scans
-            .try_acquire()
-            .map_err(|_| auth_busy_response())?;
-        state.auth.canonical_login_id(&body.username).await
     } else {
         body.username.trim().to_ascii_lowercase()
     };
@@ -494,6 +552,7 @@ async fn login_finish(
         .get_user(&username)
         .await
         .filter(|u| u.verified && !u.disabled)
+        .filter(|u| email.as_ref().map_or(true, |e| u.email == *e))
         .ok_or_else(refuse)?;
     let keys = user
         .passkeys
@@ -532,24 +591,181 @@ async fn login_finish(
     Ok(Json(AuthOkBody { token, username }))
 }
 
-async fn find_account_by_handle(state: &AppState, handle: Uuid) -> Option<String> {
-    let path = std::path::Path::new(&state.data_dir).join("users");
-    let mut entries = tokio::fs::read_dir(path).await.ok()?;
-    while let Some(entry) = entries.next_entry().await.ok()? {
-        let path = entry.path();
-        let Some(username) = path.file_stem().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if path.extension().is_some_and(|ext| ext == "json")
-            && auth::is_safe_username(username)
-            && state
-                .auth
-                .get_user(username)
-                .await
-                .is_some_and(|user| user.passkeys.is_some_and(|keys| keys.handle == handle))
-        {
-            return Some(username.to_owned());
+/// DS-2-2: the account a passkey user handle belongs to. A known handle is answered from
+/// memory. An unknown one rescans the account files, at most once per
+/// HANDLE_RESCAN_INTERVAL: forged handles cost one scan per interval in total instead of
+/// one each, and a login that waited on a running scan sees its result.
+async fn find_account_by_handle(
+    passkeys: &Service,
+    accounts: &auth::AuthManager,
+    data_dir: &str,
+    handle: Uuid,
+) -> Option<String> {
+    if let Some(username) = passkeys.handle_owner(handle) {
+        return Some(username);
+    }
+    let mut last_scan = passkeys.handle_scan.lock().await;
+    if let Some(username) = passkeys.handle_owner(handle) {
+        return Some(username);
+    }
+    if last_scan.is_some_and(|at| at.elapsed() < HANDLE_RESCAN_INTERVAL) {
+        return None;
+    }
+    *last_scan = Some(Instant::now());
+    let path = std::path::Path::new(data_dir).join("users");
+    if let Ok(mut entries) = tokio::fs::read_dir(path).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Some(username) = path.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !path.extension().is_some_and(|ext| ext == "json") || !auth::is_safe_username(username) {
+                continue;
+            }
+            if let Some(keys) = accounts.get_user(username).await.and_then(|user| user.passkeys) {
+                passkeys.remember_handle(keys.handle, username);
+            }
         }
     }
-    None
+    passkeys.handle_owner(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service() -> Service {
+        Service::new("https://chat.example.com")
+    }
+
+    fn login(s: &Service) -> Ceremony {
+        let (_, authentication) = s
+            .webauthn
+            .as_ref()
+            .expect("webauthn")
+            .start_discoverable_authentication()
+            .expect("login challenge");
+        Ceremony::Login(Box::new(PendingLogin { authentication }))
+    }
+
+    fn register(s: &Service, user: &str) -> Ceremony {
+        let (_, registration) = s
+            .webauthn
+            .as_ref()
+            .expect("webauthn")
+            .start_passkey_registration(Uuid::new_v4(), user, user, None)
+            .expect("registration challenge");
+        Ceremony::Register(Box::new(PendingRegistration {
+            username: user.into(),
+            token: "token".into(),
+            epoch: 0,
+            handle: Uuid::new_v4(),
+            name: "key".into(),
+            password_verified: (String::new(), 0),
+            registration,
+        }))
+    }
+
+    fn pause() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// DS-2-2: a passkey login without a username finds its account from the handle index.
+    /// An unknown (forged) handle rescans the account files at most once per interval, so a
+    /// flood of them can no longer keep the server reading every account; registration
+    /// makes a new handle known at once, and a later rescan still picks up files added
+    /// behind the server's back.
+    #[tokio::test]
+    async fn handle_lookup_scans_at_most_once_per_interval() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-handles-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("users")).unwrap();
+        let data_dir = dir.to_str().unwrap();
+        let accounts = auth::AuthManager::new(data_dir).unwrap();
+        let write_user = |name: &str, handle: Uuid| {
+            let user = json!({
+                "username": name, "email": format!("{name}@example.com"), "password_hash": "x",
+                "verified": true, "created_at": 1, "admin": false, "can_upload": false, "last_login": 0,
+                "lastfm_user": "", "lastfm_key": "", "disabled": false, "sessions_valid_after": 0,
+                "passkeys": {"handle": handle, "entries": []}, "mcp_token_hash": null
+            });
+            std::fs::write(dir.join("users").join(format!("{name}.json")), user.to_string()).unwrap();
+        };
+        let (alice, bob, carol) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        write_user("alice", alice);
+        let s = service();
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, alice).await.as_deref(), Some("alice"),
+                   "the first lookup scans and finds the account");
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, Uuid::new_v4()).await, None);
+        // bob's file appears after that scan: forged handles inside the interval did not
+        // rescan, so bob is not found yet (nothing re-read the account files).
+        write_user("bob", bob);
+        for _ in 0..50 {
+            assert_eq!(find_account_by_handle(&s, &accounts, data_dir, Uuid::new_v4()).await, None);
+        }
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, bob).await, None,
+                   "no rescan inside the interval");
+        // Registration makes a handle known at once.
+        write_user("carol", carol);
+        s.remember_handle(carol, "carol");
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, carol).await.as_deref(), Some("carol"));
+        // Once the interval has passed, an unknown handle rescans and finds bob.
+        *s.handle_scan.lock().await = Some(Instant::now() - HANDLE_RESCAN_INTERVAL);
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, bob).await.as_deref(), Some("bob"));
+        assert_eq!(find_account_by_handle(&s, &accounts, data_dir, alice).await.as_deref(), Some("alice"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// P2-AUTH-1: a full login pool drops its oldest pending login instead of refusing new
+    /// starts, and a flood of login starts never touches pending registrations.
+    #[test]
+    fn login_flood_evicts_the_oldest_and_never_blocks_registration() {
+        let s = service();
+        let registration = s.start(register(&s, "alice")).expect("registration");
+        let first = s.start(login(&s)).expect("first login");
+        pause();
+        let second = s.start(login(&s)).expect("second login");
+        for _ in 2..MAX_PENDING_LOGINS {
+            s.start(login(&s)).expect("fill");
+        }
+        let newest = s.start(login(&s)).expect("a start is still accepted when the pool is full");
+        assert!(s.take(first).is_none(), "the oldest pending login made room");
+        assert!(matches!(s.take(second), Some(Ceremony::Login(_))), "the others are kept");
+        assert!(matches!(s.take(newest), Some(Ceremony::Login(_))));
+        assert!(
+            matches!(s.take(registration), Some(Ceremony::Register(_))),
+            "registrations have their own pool"
+        );
+        assert!(s.start(register(&s, "bob")).is_some());
+    }
+
+    /// P2-AUTH-1: registrations are bounded per account (a newer one replaces that account's
+    /// oldest) and in total, without refusing anyone.
+    #[test]
+    fn registrations_are_bounded_per_account_and_in_total() {
+        let s = service();
+        let mut alice = Vec::new();
+        for _ in 0..MAX_PENDING_REGISTRATIONS_PER_USER {
+            alice.push(s.start(register(&s, "alice")).expect("alice"));
+            pause();
+        }
+        let bob = s.start(register(&s, "bob")).expect("bob");
+        let newer = s.start(register(&s, "alice")).expect("alice again");
+        assert!(s.take(alice[0]).is_none(), "alice's oldest registration was replaced");
+        for id in &alice[1..] {
+            assert!(s.take(*id).is_some());
+        }
+        assert!(s.take(newer).is_some());
+        assert!(s.take(bob).is_some(), "another account's registration is kept");
+
+        let s = service();
+        let oldest = s.start(register(&s, "user0")).expect("first");
+        pause();
+        for i in 1..MAX_PENDING_REGISTRATIONS {
+            s.start(register(&s, &format!("user{i}"))).expect("fill");
+        }
+        let last = s.start(register(&s, "late")).expect("accepted when the pool is full");
+        assert!(s.take(oldest).is_none(), "the oldest registration made room");
+        assert!(s.take(last).is_some());
+        assert!(s.start(login(&s)).is_some(), "logins are unaffected");
+    }
 }

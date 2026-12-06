@@ -118,8 +118,18 @@ const ARGON2_P: u32 = 1;
 /// being world-traversable (audit #7) cannot leak salts/canary/master-key
 /// material to other local users. On non-unix the mode is a no-op.
 async fn write_secret(path: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     let path = path.as_ref();
-    tokio::fs::write(path, bytes).await?;
+    // Created owner-only (never readable with the umask's mode, even briefly); an existing
+    // file keeps its mode, so it is tightened as before.
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut f = opts.open(path).await?;
+    f.write_all(bytes).await?;
+    f.flush().await?;
+    drop(f);
     set_secret_mode(path).await;
     Ok(())
 }
@@ -189,6 +199,20 @@ and nothing was changed. Try again.")
     }
 }
 impl std::error::Error for LockedMeanwhile {}
+
+/// DS-7-3: a legacy vault's salt file is missing, so the vault cannot be opened whatever the
+/// passphrase. Typed so the unlock prompt can show it instead of "Incorrect passphrase".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingVaultSalt;
+
+impl std::fmt::Display for MissingVaultSalt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This vault's salt file (vault.salt) is missing on the server, so the vault cannot be opened. \
+Restore vault.salt from a backup; your passphrase is not the problem.")
+    }
+}
+
+impl std::error::Error for MissingVaultSalt {}
 
 impl CryptoManager {
     pub fn new(data_dir: &str) -> Result<Self> {
@@ -279,6 +303,25 @@ impl CryptoManager {
         self.vault_dir(username).join("vault.mkey")
     }
 
+    /// Marks a vault that has (had) a vault.mkey. Without vault.mkey such a vault can't be
+    /// opened: the legacy path would take the passphrase key as the master key, which is
+    /// the wrong key once the master was re-wrapped, and existing data would stop opening.
+    fn mkey_required_path(&self, username: &str) -> PathBuf {
+        self.vault_dir(username).join("vault.mkey.required")
+    }
+
+    async fn note_mkey_required(&self, username: &str) {
+        let marker = self.mkey_required_path(username);
+        if tokio::fs::metadata(&marker).await.is_err() { let _ = write_secret(&marker, b"1").await; }
+    }
+
+    async fn refuse_if_mkey_required(&self, username: &str) -> Result<()> {
+        if tokio::fs::metadata(self.mkey_required_path(username)).await.is_ok() {
+            bail!("The vault key file (vault.mkey) is missing. Restore it from a backup; nothing was changed.");
+        }
+        Ok(())
+    }
+
     // ─── Vault operations ─────────────────────────────────────────────────────
 
     pub async fn unlock(&self, username: &str, passphrase: &str) -> Result<()> {
@@ -307,6 +350,7 @@ impl CryptoManager {
             Ok(bundle) => {
                 let master = unwrap_master_bundle(&bundle, passphrase)
                     .map_err(|_| anyhow::anyhow!("Incorrect passphrase"))?;
+                self.note_mkey_required(username).await;
                 // r4 C1-4: not if the vault was locked meanwhile.
                 return self.install_key_since(username, master, since, false);
             }
@@ -323,6 +367,7 @@ impl CryptoManager {
         }
 
         // ── Legacy vault (no mkey yet) ───────────────────────────────────────
+        self.refuse_if_mkey_required(username).await?;
         // Verify the passphrase against the existing canary, then adopt the
         // passphrase-derived KDF key as the master key so every blob existing
         // users already wrapped under it stays decryptable. Materialize the
@@ -410,6 +455,7 @@ impl CryptoManager {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e.into());
         }
+        self.note_mkey_required(username).await;
         Ok(())
     }
 
@@ -481,6 +527,7 @@ impl CryptoManager {
                 return Err(anyhow::anyhow!("Reading vault.mkey: {}", e));
             }
             Err(_) => {
+            self.refuse_if_mkey_required(username).await?;
             // Legacy vault with no bundle yet: verify the old passphrase against
             // the canary and adopt the old KDF key as the master.
             //
@@ -604,21 +651,48 @@ impl CryptoManager {
 
     async fn get_or_create_salt(&self, username: &str) -> Result<[u8; SALT_LEN]> {
         let path = self.salt_path(username);
-        if path.exists() {
-            let bytes = tokio::fs::read(&path).await?;
+        let parse = |bytes: Vec<u8>| -> Result<[u8; SALT_LEN]> {
             if bytes.len() != SALT_LEN { bail!("Corrupt salt file"); }
             let mut arr = [0u8; SALT_LEN];
             arr.copy_from_slice(&bytes);
             Ok(arr)
-        } else {
-            let dir = self.vault_dir(username);
-            tokio::fs::create_dir_all(&dir).await?;
-            set_dir_mode(&dir).await;
-            let mut salt = [0u8; SALT_LEN];
-            OsRng.fill_bytes(&mut salt);
-            // Salt is sensitive (enables offline KDF attacks) — write 0600 (#7).
-            write_secret(&path, &salt).await?;
-            Ok(salt)
+        };
+        // DS-7-3: only a salt that is really absent is created. Any other failure to read
+        // it is reported: `exists()` used to turn every stat error into "absent", and the
+        // fresh salt was then written over the real one.
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => return parse(bytes),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow::anyhow!("Reading vault.salt: {}", e));
+            }
+            Err(_) => {}
+        }
+        // A vault that already has its canary was set up with a salt; a new one can never
+        // open it, and the user used to be told the passphrase was wrong. Say what is wrong.
+        if tokio::fs::metadata(self.canary_path(username)).await.is_ok() {
+            return Err(anyhow::Error::new(MissingVaultSalt));
+        }
+        let dir = self.vault_dir(username);
+        tokio::fs::create_dir_all(&dir).await?;
+        set_dir_mode(&dir).await;
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        // Salt is sensitive (enables offline KDF attacks) — created 0600 (#7), and never
+        // over an existing file: if another unlock created it meanwhile, that one is used.
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&path).await {
+            Ok(mut f) => {
+                use tokio::io::AsyncWriteExt;
+                f.write_all(&salt).await?;
+                f.flush().await?;
+                f.sync_all().await?;
+                Ok(salt)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => parse(tokio::fs::read(&path).await?),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -858,6 +932,61 @@ mod kdf_param_tests {
         // the untouched bundle still unlocks
         std::fs::write(&p, good.to_string()).unwrap();
         cm.unlock("alice", "correct horse").await.unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn lost_vault_mkey_is_refused_not_replaced() {
+        let d = std::env::temp_dir().join(format!("cryptirc-mkey-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let cm = CryptoManager::new(&dir).unwrap();
+        cm.unlock("alice", "correct horse").await.unwrap();
+        cm.lock("alice").await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(cm.mkey_path("alice")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "vault.mkey is owner-only");
+        }
+        assert!(std::fs::metadata(cm.mkey_required_path("alice")).is_ok());
+        std::fs::remove_file(cm.mkey_path("alice")).unwrap();
+        // The legacy path would adopt the wrong master key: refused, and nothing is rewritten.
+        assert!(cm.unlock("alice", "correct horse").await.is_err());
+        assert!(cm.change_passphrase("alice", "correct horse", "new pass").await.is_err());
+        assert!(std::fs::metadata(cm.mkey_path("alice")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// DS-7-3: a legacy vault (salt + canary, no vault.mkey) whose salt file is missing is
+    /// refused with a message naming the missing file, and no new salt is written; once the
+    /// salt is restored it opens. A brand-new vault still gets its salt created.
+    #[tokio::test]
+    async fn missing_legacy_salt_is_named_not_replaced() {
+        let d = std::env::temp_dir().join(format!("cryptirc-salt-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let cm = CryptoManager::new(&dir).unwrap();
+        std::fs::create_dir_all(cm.vault_dir("alice")).unwrap();
+        let orig_salt = [7u8; SALT_LEN];
+        std::fs::write(cm.salt_path("alice"), orig_salt).unwrap();
+        let legacy_key = derive_key("correct horse", &orig_salt).unwrap();
+        std::fs::write(cm.canary_path("alice"), encrypt_with_key(&legacy_key, CANARY_PT).unwrap()).unwrap();
+        std::fs::remove_file(cm.salt_path("alice")).unwrap();
+
+        let e = cm.unlock("alice", "correct horse").await.unwrap_err().to_string();
+        assert!(e.contains("vault.salt") && !e.contains("Incorrect passphrase"), "{e}");
+        let e = cm.change_passphrase("alice", "correct horse", "new pass").await.unwrap_err().to_string();
+        assert!(e.contains("vault.salt"), "{e}");
+        assert!(std::fs::metadata(cm.salt_path("alice")).is_err(), "no stray salt is written");
+        assert!(std::fs::metadata(cm.mkey_path("alice")).is_err());
+
+        std::fs::write(cm.salt_path("alice"), orig_salt).unwrap();
+        assert!(cm.unlock("alice", "correct horse").await.is_ok(), "the restored salt opens the vault");
+
+        // A brand-new vault (no canary) still gets a fresh salt.
+        cm.unlock("bob", "another passphrase").await.unwrap();
+        assert_eq!(std::fs::read(cm.salt_path("bob")).unwrap().len(), SALT_LEN);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

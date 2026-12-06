@@ -1,5 +1,24 @@
 # CryptIRC changelog
 
+## v0.5.46 (December 2026)
+
+Security release: a full multi-model audit of CryptIRC's encryption, server, IRC core, terminal app and installers, with every fix tested on a private IRC testnet.
+
+- **Post-quantum encryption for new chats.** Private chats now start with PQXDH (Signal's post-quantum key agreement, ML-KEM-768 plus X3DH) when both sides support it. Older apps and CryptIRC servers without it keep working with classic X3DH, and you are warned if a server quietly strips the post-quantum part.
+- **Encrypted chats follow nick changes.** When a contact goes from bob to bob|away and back, the chat keeps the same encryption instead of breaking, but only when the nick change is proven (the IRC server announced it, or the message opens with that chat's keys). A different person who takes the nick is treated as a stranger.
+- **First message to someone with encryption on.** If their key hasn't arrived yet (slow or linked IRC servers), CryptIRC holds the message and asks you instead of sending it in plain text. People without CryptIRC still get your message normally, at most 4 seconds later, and right away on IRC servers without the encryption module.
+- **Fixed encryption leaks and tricks:** a malicious server could no longer make your app resend messages you received, claim another account's keys to switch your verified chats to plain text, forge lock icons, or misattribute messages through nick tricks. A draft typed in an encrypted chat is no longer sent in plain text to another chat when you switch, and recalling a hidden line from your input history (a channel key, oper or NickServ password) no longer sends the dots in its place.
+- **Phones:** unlocking encryption survives storage hiccups and reconnects after the app comes back from the background. With the app's device lock on, push notifications show no message text until you unlock.
+- **Typing indicator:** "is typing" goes to the chat you are typing in, and stops when you switch chats or send.
+- **Fonts are now served by your CryptIRC server.** The built-in fonts (DM Sans, JetBrains Mono, Syne) no longer load from Google on every page; Google Fonts is only contacted if you choose one of its other fonts.
+- **Password reset:** asking for a reset link again within 5 minutes no longer cancels the link you were already sent.
+- **Vault:** if the server's vault salt file is missing, the unlock prompt says so instead of "Incorrect passphrase", and the salt is never silently replaced. Vault files are stored owner-only.
+- **IRC core:** steadier reconnects and replays after the web service restarts (no lost or duplicated lines), negative CAP answers honoured, any line from the server counts as alive, and InspIRCd's `!` status prefix understood.
+- **Server hardening:** limits against floods of uploads, avatars, link previews, log requests and push lookups; passkey logins no longer scan every account; key requests from other IRC servers share a small daily budget, so they can't use up someone's one-time keys.
+- **MCP:** `irc_network add` returns the new network's id, and `irc_network connect` says when the connection waits for the vault to be unlocked.
+- **Terminal app:** a vault passphrase retyped while unlocking never reaches the channel, `HTTP://` server addresses are warned about in any letter case, invisible characters in names are shown, and scrolled-up history stays put when new lines arrive.
+- **Installers:** the firewall rule that opens the web ports is placed after your ban rules, so banned addresses stay banned.
+
 ## v0.5.45 (December 2026)
 
 - Sharing files and pastes in unencrypted chats works again right after the app reconnects. On a device that hadn't unlocked encryption (for example a phone that came back from the background), uploads in a plain channel were refused with "This server does not support end-to-end encrypted file uploads" until you sent a text message. CryptIRC now checks whether the chat is encrypted on the spot, waits a moment if it is still checking, and only refuses chats that really are encrypted, with a message that says why.

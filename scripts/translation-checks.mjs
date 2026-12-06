@@ -171,6 +171,7 @@ export async function checkTranslation({
   check('encrypted text is skipped automatically',!calls.some(c=>c.text==='Private German test'));
   await ev("document.querySelector('#translation-protected-fixture button').click()");
   check('manual encrypted translation asks for consent',await ev("document.body.textContent.includes('Send this text from an encrypted conversation')"));
+  check('the consent names both the CryptIRC server and the provider',await ev("document.body.textContent.includes('through your CryptIRC server to your translation provider')"));
   await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
   await cdp('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
   check('declining encrypted translation shares no text',!calls.some(c=>c.text==='Private German test'));

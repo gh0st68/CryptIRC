@@ -1286,23 +1286,60 @@ _regmig_undo() {
 # ── Keep one-time secrets out of Caddy's access log (installs made before 0.5.8) ─
 # Since 0.5.8 the installers' Caddy site gives CryptIRC's access log a filter that redacts
 # the reset / verification token and paste password in the query string and drops the
-# Referer. An older site (the 0.5.7 installers' main Caddyfile, an older INSTALL.md copy)
-# keeps logging live reset links. Every `log { … }` block that writes
-# /var/log/caddy/cryptirc.log and has no `format` of its own gets that filter; a block with
-# its own format is only pointed out. Each changed file is backed up first, the result must
-# `caddy validate`, and Caddy reloads (or restarts, for a config with `admin off`); any
-# failure puts the old files back. Never touches irc-core.
+# Referer; it now also redacts the previewed link (`url`) and the signed X media values
+# (`sig`, `a`). An older site (the 0.5.7 installers' main Caddyfile, an older INSTALL.md
+# copy) keeps logging live reset links. Every `log { … }` block that writes
+# /var/log/caddy/cryptirc.log and has no `format` of its own gets that filter; one with an
+# earlier installer's filter (it redacts `token`) gets the `url`, `sig` and `a` lines it
+# lacks; any other format is only pointed out. Each changed file is backed up first, the
+# result must `caddy validate`, and Caddy reloads (or restarts, for a config with
+# `admin off`); any failure puts the old files back. Never touches irc-core.
 _caddy_redact_awk() {
     awk '
 function strip(l) { sub(/#.*/, "", l); return l }
+function trim(l) { gsub(/^[ \t]+|[ \t\r]+$/, "", l); return l }
 { L[NR] = $0 }
 END {
-    depth = 0; inlog = 0
+    # Pass 1: in each log block writing cryptirc.log, a `request>uri query { … }` that redacts
+    # token: which of url / sig / a it still lacks (added just before its closing brace).
+    depth = 0; inlog = 0; inq = 0
     for (i = 1; i <= NR; i++) {
-        l = strip(L[i]); t = l
-        gsub(/^[ \t]+|[ \t\r]+$/, "", t)
+        l = strip(L[i]); t = trim(l)
         o = gsub(/\{/, "{", l); c = gsub(/\}/, "}", l)
         nd = depth + o - c
+        if (!inlog && t ~ /^log[ \t]*\{$/) { inlog = 1; ld = depth; ours = 0; nq = 0; inq = 0; depth = nd; continue }
+        if (inlog && depth == ld + 1 && t ~ /^output[ \t]+file[ \t]+\/var\/log\/caddy\/cryptirc\.log([ \t{]|$)/) ours = 1
+        if (inlog && !inq && t ~ /^request>uri[ \t]+query[ \t]*\{$/) {
+            inq = 1; qd = depth; tok = 0; hu = 0; hs = 0; ha = 0; depth = nd; continue
+        }
+        if (inq && nd <= qd) {
+            inq = 0
+            if (tok && !(hu && hs && ha)) { nq++; QE[nq] = i; QI[nq] = qind; QM[nq] = (hu ? "" : " url") (hs ? "" : " sig") (ha ? "" : " a") }
+        } else if (inq) {
+            if (t ~ /^replace[ \t]+token[ \t]+REDACTED$/) { tok = 1; match(L[i], /^[ \t]*/); qind = substr(L[i], 1, RLENGTH) }
+            if (t ~ /^(replace|delete|hash)[ \t]+url([ \t]|$)/) hu = 1
+            if (t ~ /^(replace|delete|hash)[ \t]+sig([ \t]|$)/) hs = 1
+            if (t ~ /^(replace|delete|hash)[ \t]+a([ \t]|$)/) ha = 1
+        }
+        if (inlog && nd <= ld) {
+            if (ours) for (k = 1; k <= nq; k++) ADD[QE[k]] = QI[k] SUBSEP QM[k]
+            inlog = 0; inq = 0
+        }
+        depth = nd
+    }
+    # Pass 2: print, with those lines added — and the whole filter added to a log block
+    # writing cryptirc.log that has no format of its own.
+    depth = 0; inlog = 0
+    for (i = 1; i <= NR; i++) {
+        l = strip(L[i]); t = trim(l)
+        o = gsub(/\{/, "{", l); c = gsub(/\}/, "}", l)
+        nd = depth + o - c
+        if (i in ADD) {
+            split(ADD[i], add, SUBSEP); n = split(add[2], keys, " ")
+            print add[1] "# link / X previews: the link being previewed and the signed media values"
+            for (k = 1; k <= n; k++) print add[1] "replace " keys[k] " REDACTED"
+            changed++
+        }
         if (!inlog && t ~ /^log[ \t]*\{$/) {
             inlog = 1; ld = depth; ours = 0; fmt = 0; red = 0
             match(L[i], /^[ \t]*/); ind = substr(L[i], 1, RLENGTH) "    "
@@ -1320,11 +1357,15 @@ END {
                 s = ind
                 print s "# Keep one-time secrets out of the access log: email-verify / password-reset"
                 print s "# tokens and paste passwords travel in the query string (and the Referer of a"
-                print s "# page opened from such a link would repeat them)."
+                print s "# page opened from such a link would repeat them). So do the links being"
+                print s "# previewed and the signed X media links."
                 print s "format filter {"
                 print s "    request>uri query {"
                 print s "        replace token REDACTED"
                 print s "        replace password REDACTED"
+                print s "        replace url REDACTED"
+                print s "        replace sig REDACTED"
+                print s "        replace a REDACTED"
                 print s "    }"
                 print s "    request>headers>Referer delete"
                 print s "}"
@@ -1353,7 +1394,7 @@ _caddy_log_redaction() {
     for f in "${files[@]}"; do
         tmp=$(mktemp "$(dirname "$f")/.$(basename "$f").XXXXXX") || continue
         custom=$(_caddy_redact_awk < "$f" 2>&1 >"$tmp")
-        [[ -n "$custom" ]] && echo -e "  ${YELLOW}⚠ $f: CryptIRC's access log there sets its own format, so reset links may still be logged — add the token filter from INSTALL.md to it.${NC}"
+        [[ -n "$custom" ]] && echo -e "  ${YELLOW}⚠ $f: CryptIRC's access log there sets its own format, so reset links and previewed links may still be logged — add the query filter from INSTALL.md to it.${NC}"
         if [[ -s "$tmp" ]] && ! cmp -s "$tmp" "$f"; then
             chown --reference="$f" "$tmp" && chmod --reference="$f" "$tmp" \
                 && cp -p "$f" "/etc/caddy/$(basename "$f").bak.$ts" && baks+=("/etc/caddy/$(basename "$f").bak.$ts") \
@@ -1397,7 +1438,7 @@ _caddy_log_redaction() {
             return 0
         fi
     fi
-    echo -e "  ${GREEN}✓ Caddy access log: reset / verification tokens and paste passwords are now redacted${NC} ${DIM}(${changed[*]}; previous: ${baks[*]})${NC}"
+    echo -e "  ${GREEN}✓ Caddy access log: reset / verification tokens, paste passwords and previewed links are now redacted${NC} ${DIM}(${changed[*]}; previous: ${baks[*]})${NC}"
 }
 
 # ── The data floor (DATA_FLOOR, _ver_ge, _floor_crossed, _user_data_snapshot, _user_data_changed):

@@ -106,10 +106,68 @@ pub(crate) fn attached_link_of(current: u64, attached: u64) -> u64 { if current 
 /// r8 (codex P2 ipc_client.rs:339): tell a `hold_ack` daemon that this numbered line is held
 /// (not durable yet) — sent by irc::log_line the moment the line is queued, so it always
 /// precedes the Released a flush may send, and the reader's Processed (which parks it).
+/// P2-IRC-1: while this link's Attach replay runs, the Held seqs are batched (HELD_BATCH) and
+/// go out before the next Processed or Released — see queue_held.
 pub(crate) fn announce_held(link: u64, seq: u64) {
     if seq == 0 || link != current_link() || !DAEMON_HOLD_ACK.load(std::sync::atomic::Ordering::Acquire) { return; }
     let guard = CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = guard.as_ref() { let _ = tx.send(IpcMessage::Held { seqs: vec![seq] }); }
+    // Re-checked under the lock: CURRENT_OUT is then this link's sender.
+    if link != current_link() { return; }
+    if let Some(tx) = guard.as_ref() {
+        let replaying = ATTACHED_LINK.load(std::sync::atomic::Ordering::Acquire) != link;
+        queue_held(&mut HELD_BATCH.lock().unwrap_or_else(|e| e.into_inner()), tx, seq, replaying);
+    }
+}
+
+/// P2-IRC-1: acknowledgements during an Attach replay. Inline, the replay used to block an
+/// irc-core's IPC reader, and one Processed (plus, with a locked vault, one Held) per replayed
+/// line filled the socket until the web's writer timed out and the link died. While the
+/// replay runs (until AttachComplete) the reader acknowledges every ACK_BATCH lines
+/// (Processed is cumulative) and Held seqs are batched — the protocol carries a list. A Held
+/// still goes out before any Processed or Released that covers its line. Live lines after
+/// AttachComplete are acknowledged one by one, as before. Kept small: lines handled but not
+/// yet acknowledged when the link dies mid-replay are replayed (as backlog) once more.
+const ACK_BATCH: usize = 64;
+/// Most seqs in one Held frame (as release_held chunks Released).
+const HELD_BATCH_MAX: usize = 1000;
+/// Held seqs of the live link not sent yet (only during its replay). Locked only while
+/// CURRENT_OUT's lock is held, and cleared whenever the link changes.
+static HELD_BATCH: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Add `seq` to the Held batch; it goes out at once outside a replay, else when the batch is full.
+fn queue_held(batch: &mut Vec<u64>, tx: &mpsc::UnboundedSender<IpcMessage>, seq: u64, replaying: bool) {
+    batch.push(seq);
+    if !replaying || batch.len() >= HELD_BATCH_MAX { flush_held(batch, tx); }
+}
+
+/// Send the batched Held seqs (before a Processed / Released that may cover them).
+fn flush_held(batch: &mut Vec<u64>, tx: &mpsc::UnboundedSender<IpcMessage>) {
+    if !batch.is_empty() { let _ = tx.send(IpcMessage::Held { seqs: std::mem::take(batch) }); }
+}
+
+/// The reader's pending cumulative acknowledgement (see ACK_BATCH).
+#[derive(Default)]
+struct AckBatch { upto: u64, lines: usize }
+
+impl AckBatch {
+    /// Numbered line `seq` was handled: the Processed to send now, if any.
+    fn line(&mut self, seq: u64, replaying: bool) -> Option<u64> {
+        self.upto = self.upto.max(seq);
+        self.lines += 1;
+        if replaying && self.lines < ACK_BATCH { None } else { self.flush() }
+    }
+    /// Whatever is pending (before any other frame is handled, and at AttachComplete).
+    fn flush(&mut self) -> Option<u64> {
+        self.lines = 0;
+        (self.upto > 0).then(|| std::mem::take(&mut self.upto))
+    }
+}
+
+/// Send Processed { upto } on this link — after any batched Held seqs.
+fn send_processed(out_tx: &mpsc::UnboundedSender<IpcMessage>, upto: u64) {
+    let guard = CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.as_ref() { flush_held(&mut HELD_BATCH.lock().unwrap_or_else(|e| e.into_inner()), tx); }
+    let _ = out_tx.send(IpcMessage::Processed { upto });
 }
 
 /// r5: tell a `hold_ack` daemon that these held lines (link generation, seq) are now logged —
@@ -120,9 +178,17 @@ pub(crate) fn release_held(acks: &[(u64, u64)]) {
     if cur == 0 || !DAEMON_HOLD_ACK.load(std::sync::atomic::Ordering::Acquire) { return; }
     let seqs: Vec<u64> = acks.iter().filter(|(l, _)| *l == cur).map(|(_, s)| *s).collect();
     if seqs.is_empty() { return; }
+    send_released(cur, &seqs);
+}
+
+fn send_released(link: u64, seqs: &[u64]) {
     let guard = CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    // Sequence numbers are local to the link that prepared these releases.
+    if link != current_link() { return; }
     if let Some(tx) = guard.as_ref() {
-        for chunk in seqs.chunks(1000) { let _ = tx.send(IpcMessage::Released { seqs: chunk.to_vec() }); }
+        // P2-IRC-1: a batched Held always precedes the Released of its line.
+        flush_held(&mut HELD_BATCH.lock().unwrap_or_else(|e| e.into_inner()), tx);
+        for chunk in seqs.chunks(HELD_BATCH_MAX) { let _ = tx.send(IpcMessage::Released { seqs: chunk.to_vec() }); }
     }
 }
 
@@ -270,9 +336,188 @@ fn socket_is_colocated(sock_path: &str, data_dir: &str) -> bool {
     sock.file_name().map_or(false, |n| n == "irc-core.sock") && sock.parent() == Some(dir.as_path())
 }
 
+/// P2-IRC-3: the text of a caught panic, for the log (bounded).
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let s = payload.downcast_ref::<&str>().copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(non-text panic payload)");
+    s.chars().take(300).collect()
+}
+
+/// P2-IRC-3: run one dispatched IPC message's handling and contain a panic in it. This
+/// single reader serves every account's IRC, so an uncaught panic in one message's handling
+/// (one network's line, one user's state) used to end the IPC client for everyone until the
+/// web restarted. Logged (which message kind / network); the next message is handled as
+/// usual. Returns false if it panicked.
+async fn contain_panic<F: std::future::Future<Output = ()>>(kind: &str, conn_id: Option<&str>, fut: F) -> bool {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(()) => true,
+        Err(p) => {
+            tracing::error!("[{}] irc-core IPC: handling a {} message panicked ({}) — skipped, the link stays up",
+                conn_id.unwrap_or("-"), kind, panic_text(&*p));
+            false
+        }
+    }
+}
+
+/// The variant name and network of a daemon→web message, for contain_panic's log line
+/// (never its content).
+fn msg_kind(m: &IpcMessage) -> (&'static str, Option<&str>) {
+    match m {
+        IpcMessage::RawLine { conn_id, .. } => ("RawLine", Some(conn_id)),
+        IpcMessage::ConnStatus { conn_id, .. } => ("ConnStatus", Some(conn_id)),
+        IpcMessage::SessionSync { conn_id, .. } => ("SessionSync", Some(conn_id)),
+        IpcMessage::SendDropped { conn_id, .. } => ("SendDropped", Some(conn_id)),
+        IpcMessage::AttachComplete {} => ("AttachComplete", None),
+        IpcMessage::Hello { .. } => ("Hello", None),
+        _ => ("other", None),
+    }
+}
+
+/// P2-IRC-3: run the IPC client task, restarting it after a panic outside the per-message
+/// containment (contain_panic) — logged, after a 1 s pause — instead of leaving every account
+/// without IRC until the web restarts. Returns when the task ends without panicking.
+pub async fn run_supervised<F, Fut>(mut start: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        match tokio::spawn(start()).await {
+            Err(e) if e.is_panic() => {
+                tracing::error!("irc-core IPC client task panicked ({}) — restarting it", panic_text(&*e.into_panic()));
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Aborts the task when dropped (the link writer must not outlive its link).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+/// The IPC link's writer. Runs until a write fails (timeout or dead socket) and then returns
+/// what it was handed but never wrote: the frame that failed and everything still queued.
+/// The queue is closed first, so a later send fails at once ("irc-core link is down") rather
+/// than being accepted into a queue nobody writes any more (P2-IRC-1).
+async fn write_link<W: tokio::io::AsyncWrite + Unpin>(
+    mut write_half: W,
+    mut out_rx: mpsc::UnboundedReceiver<IpcMessage>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<IpcMessage> {
+    let mut unsent = Vec::new();
+    'write: loop {
+        let msg = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            msg = out_rx.recv() => match msg {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
+        // r4 C2-4: consecutive Processed acks already queued collapse into the newest.
+        let (msg, next) = match msg {
+            IpcMessage::Processed { mut upto } => {
+                let mut next = None;
+                while let Ok(m) = out_rx.try_recv() {
+                    match m {
+                        IpcMessage::Processed { upto: u } => upto = upto.max(u),
+                        other => { next = Some(other); break; }
+                    }
+                }
+                (IpcMessage::Processed { upto }, next)
+            }
+            other => (other, None),
+        };
+        let mut batch = std::iter::once(msg).chain(next);
+        while let Some(m) = batch.next() {
+            // If the reader closes the link during a partial write, this frame
+            // and any frame taken ahead during ack coalescing are still ours.
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop => None,
+                result = write_frame(&mut write_half, &m) => Some(result),
+            };
+            match result {
+                Some(Ok(())) => continue,
+                Some(Err(e)) => warn!("irc-core IPC write failed ({}) — closing the link", e),
+                None => {}
+            }
+            unsent.extend(std::iter::once(m).chain(batch));
+            break 'write;
+        }
+    }
+    out_rx.close();
+    while let Ok(m) = out_rx.try_recv() { unsent.push(m); }
+    unsent
+}
+
+/// The link ended on the read side while the writer may still hold frames. A dead socket
+/// fails the writer's next write at once, and it hands everything back; give it a moment to,
+/// otherwise ask it to return both the in-flight frame and everything still queued.
+async fn collect_unsent(writer: &mut tokio::task::JoinHandle<Vec<IpcMessage>>,
+                        stop: tokio::sync::oneshot::Sender<()>) -> Vec<IpcMessage> {
+    let result = match tokio::time::timeout(std::time::Duration::from_millis(250), &mut *writer).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = stop.send(());
+            writer.await
+        }
+    };
+    result.unwrap_or_else(|e| {
+        warn!("irc-core IPC writer exited while closing the link: {}", e);
+        Vec::new()
+    })
+}
+
+/// P2-IRC-1: the chat lines (PRIVMSG / NOTICE — what the web shows as sent) a failed link
+/// never handed to irc-core are reported like irc-core's own SendDropped: one notice per
+/// network. Other unsent frames need nothing here: the next Attach re-sends what still
+/// matters (re-Dial / re-Drop reconciliation) and unacknowledged lines replay as backlog.
+fn report_unsent(state: &AppState, unsent: Vec<IpcMessage>) {
+    for (conn_id, reason) in unsent_chat_lines(&unsent) {
+        warn!("[{}] the irc-core link failed before an outgoing line was handed over", conn_id);
+        notify_send_dropped(state, conn_id, &reason);
+    }
+}
+
+/// Per network (in order): the reason a SendDropped-style notice gives for its unsent chat
+/// lines — the first one's target, and how many more there were.
+fn unsent_chat_lines(unsent: &[IpcMessage]) -> Vec<(String, String)> {
+    let mut per_conn: Vec<(String, String, usize)> = Vec::new();
+    for m in unsent {
+        let IpcMessage::RawSend { conn_id, line } = m else { continue };
+        let Some(target) = cryptirc::ipc_server::chat_line_target(line) else { continue };
+        match per_conn.iter_mut().find(|(c, _, _)| c == conn_id) {
+            Some(e) => e.2 += 1,
+            None => per_conn.push((conn_id.clone(), target.chars().take(64).collect(), 1)),
+        }
+    }
+    per_conn.into_iter().map(|(conn_id, target, n)| {
+        let more = if n > 1 { format!(" and {} more", n - 1) } else { String::new() };
+        (conn_id, format!("the link to irc-core failed before it was handed over; message to {}{}", target, more))
+    }).collect()
+}
+
+fn attach_queue() -> (mpsc::UnboundedSender<IpcMessage>, mpsc::UnboundedReceiver<IpcMessage>) {
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    // Queue Attach before the sender is published. A concurrent Disconnect
+    // must reach the core after it has taken the replay snapshot.
+    let _ = out_tx.send(IpcMessage::Attach {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build: option_env!("CRYPTIRC_BUILD").unwrap_or("dev").to_string(),
+        features: cryptirc::ipc::WEB_FEATURES.iter().map(|f| f.to_string()).collect(),
+    });
+    (out_tx, out_rx)
+}
+
 async fn handle_connection(stream: UnixStream, state: &AppState, colocated: bool) -> anyhow::Result<()> {
     let (mut read_half, write_half) = stream.into_split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcMessage>();
+    let (out_tx, out_rx) = attach_queue();
 
     // Install this connection's sender as the one every IrcConnection::send_raw
     // (and the Dial/RawSend/Drop senders below) will use.
@@ -282,31 +527,17 @@ async fn handle_connection(stream: UnixStream, state: &AppState, colocated: bool
     // r5: a new link generation (held lines of earlier links are settled at AttachComplete).
     let link = LINK_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     CURRENT_LINK.store(link, std::sync::atomic::Ordering::Release);
-    *CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(out_tx.clone());
+    {
+        let mut out = CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        *out = Some(out_tx.clone());
+        HELD_BATCH.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 
-    let mut write_half = write_half;
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            // r4 C2-4: consecutive Processed acks already queued collapse into the newest.
-            let (msg, next) = match msg {
-                IpcMessage::Processed { mut upto } => {
-                    let mut next = None;
-                    while let Ok(m) = out_rx.try_recv() {
-                        match m {
-                            IpcMessage::Processed { upto: u } => upto = upto.max(u),
-                            other => { next = Some(other); break; }
-                        }
-                    }
-                    (IpcMessage::Processed { upto }, next)
-                }
-                other => (other, None),
-            };
-            if write_frame(&mut write_half, &msg).await.is_err() { break; }
-            if let Some(m) = next {
-                if write_frame(&mut write_half, &m).await.is_err() { break; }
-            }
-        }
-    });
+    // P2-IRC-1: the writer's end is the link's end (see write_link); aborted if this function
+    // ends (or unwinds) first. On read-side teardown it returns what it never wrote.
+    let (stop_writer, writer_stop) = tokio::sync::oneshot::channel();
+    let mut writer_task = AbortOnDrop(tokio::spawn(write_link(write_half, out_rx, writer_stop)));
+    let mut writer_done = false;
 
     // Snapshot of conn_ids we believe should be live BEFORE this Attach cycle —
     // compared against what the daemon actually reports once AttachComplete
@@ -323,19 +554,22 @@ async fn handle_connection(stream: UnixStream, state: &AppState, colocated: bool
     // Re-cased (non-canonical id) sessions reported in this Attach cycle (see SessionSync).
     let mut noncanonical_seen: HashSet<String> = HashSet::new();
 
-    // Announce our own compiled version/build every (re)connect — the daemon caches
-    // this and prefers it for CTCP VERSION over its own (possibly stale, since it's
-    // intentionally not restarted on a routine web-only redeploy) compiled-in
-    // version. See `ipc::WebVersionCell` / `ipc::IpcMessage::Attach`.
-    out_tx.send(IpcMessage::Attach {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        build: option_env!("CRYPTIRC_BUILD").unwrap_or("dev").to_string(),
-        // r4: proc_ack (C2-4) + send_dropped (C1-9); an older daemon ignores the field.
-        features: cryptirc::ipc::WEB_FEATURES.iter().map(|f| f.to_string()).collect(),
-    }).ok();
-
+    let mut acks = AckBatch::default();
     let result = loop {
-        match read_frame(&mut read_half).await {
+        // P2-IRC-1: a dead writer is a dead link. It used to end alone while this reader went
+        // on: every later send failed ("irc-core link is down"), the lines it had been handed
+        // were lost although they had already been shown as sent, and the link was never
+        // re-established. Now the link is closed (run() reconnects and re-Attaches) and the
+        // chat lines it never handed over are reported as not sent.
+        let frame = tokio::select! {
+            r = read_frame(&mut read_half) => r,
+            unsent = &mut writer_task.0 => {
+                writer_done = true;
+                report_unsent(state, unsent.unwrap_or_default());
+                break Err(anyhow::anyhow!("the IPC writer failed — closing the link"));
+            }
+        };
+        match frame {
             Ok(Some(msg)) => {
                 // r4 C2-4 (codex P2 ipc_server.rs:681): a numbered line is acknowledged only
                 // AFTER it was handled (dispatched, and logged where it is logged), so the
@@ -347,24 +581,41 @@ async fn handle_connection(stream: UnixStream, state: &AppState, colocated: bool
                 // is queued (announce_held), no longer here after dispatch — a flush running
                 // meanwhile could have released it already, and a late Held parked it forever.
                 let (ack, replay) = match &msg { IpcMessage::RawLine { seq, replayed, .. } => (*seq, *replayed), _ => (0, false) };
+                // P2-IRC-3: a panic while handling one message is contained (and logged).
+                let (kind, conn) = msg_kind(&msg);
+                let conn = conn.map(str::to_string);
                 if ack > 0 {
                     let ctx = irc::AckCtx { link, seq: ack, replay };
-                    irc::ACK_CTX.scope(std::cell::Cell::new(ctx), async {
+                    contain_panic(kind, conn.as_deref(), irc::ACK_CTX.scope(std::cell::Cell::new(ctx), async {
                         handle_message(msg, state, &expected, &mut seen, &mut noncanonical_seen, colocated, &out_tx).await;
-                    }).await;
-                    let _ = out_tx.send(IpcMessage::Processed { upto: ack });
+                    })).await;
+                    // Acknowledged even if it panicked: replayed, it would only panic again.
+                    // P2-IRC-1: batched while this link's Attach replay runs (see ACK_BATCH).
+                    let replaying = ATTACHED_LINK.load(std::sync::atomic::Ordering::Acquire) != link;
+                    if let Some(upto) = acks.line(ack, replaying) { send_processed(&out_tx, upto); }
                 } else {
-                    handle_message(msg, state, &expected, &mut seen, &mut noncanonical_seen, colocated, &out_tx).await;
+                    // Lines handled so far are acknowledged before anything else (AttachComplete
+                    // above all) is handled.
+                    if let Some(upto) = acks.flush() { send_processed(&out_tx, upto); }
+                    contain_panic(kind, conn.as_deref(),
+                        handle_message(msg, state, &expected, &mut seen, &mut noncanonical_seen, colocated, &out_tx)).await;
                 }
             }
             Ok(None) => break Ok(()),
             Err(e) => break Err(anyhow::Error::from(e)),
         }
     };
-    writer_task.abort();
+    // Phase 3: a link that ended on the READ side (irc-core went away) — chat lines the writer
+    // still held were dropped unreported, although the web had already shown them as sent.
+    if !writer_done { report_unsent(state, collect_unsent(&mut writer_task.0, stop_writer).await); }
+    writer_task.0.abort();
     // r5: no link is up now — held lines of this link wait for the next link's settlement.
     CURRENT_LINK.store(0, std::sync::atomic::Ordering::Release);
-    *CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    {
+        let mut out = CURRENT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        *out = None;
+        HELD_BATCH.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     result
 }
 
@@ -762,6 +1013,7 @@ async fn handle_message(
                     state.send_to_user(&username, ServerEvent::Connected {
                         conn_id: conn_id.clone(), server, nick: connected_nick,
                     });
+                    crate::forget_plain_marks_on_register(state, &username);
                 }
                 if let Some((enabled, dislike, middle, any)) = reaction_change {
                     state.send_to_user(&username, ServerEvent::ReactionSupport { conn_id: conn_id.clone(), enabled, dislike, middle, any });
@@ -973,15 +1225,7 @@ async fn handle_message(
         // r4 (codex P1 main.rs:5882): irc-core dropped an outgoing line of ours AFTER this
         // process had handed it over (and echoed it as sent): send queue full while the
         // IRC socket is stalled, over the tag limit, or no such session. Tell the user.
-        IpcMessage::SendDropped { conn_id, reason } => {
-            let Some(username) = state.conn_owners.get(&conn_id).map(|r| r.clone()) else { return };
-            let reason: String = crate::strip_crlf(&reason).chars().filter(|c| !c.is_control()).take(200).collect();
-            state.send_to_user(&username, ServerEvent::IrcMessage {
-                replayed: false, conn_id, from: "*".into(), target: "status".into(),
-                text: format!("⚠ irc-core did not send an outgoing line on this network ({}) — a message you just sent may not have reached IRC.", reason),
-                ts: chrono::Utc::now().timestamp(), kind: crate::MessageKind::Notice, msg_id: 0, prefix: None,
-            });
-        }
+        IpcMessage::SendDropped { conn_id, reason } => notify_send_dropped(state, conn_id, &reason),
 
         // Web → daemon variants; the client never receives its own outbound
         // messages. `DaemonControl` is web-originated too. `Unknown` is the
@@ -991,6 +1235,18 @@ async fn handle_message(
         | IpcMessage::Drop { .. } | IpcMessage::DaemonControl { .. } | IpcMessage::Processed { .. }
         | IpcMessage::Held { .. } | IpcMessage::Released { .. } | IpcMessage::Unknown => {}
     }
+}
+
+/// The status-window notice for an outgoing line of ours that never reached IRC (irc-core's
+/// SendDropped, or a link that failed before handing it over — P2-IRC-1).
+fn notify_send_dropped(state: &AppState, conn_id: String, reason: &str) {
+    let Some(username) = state.conn_owners.get(&conn_id).map(|r| r.clone()) else { return };
+    let reason: String = crate::strip_crlf(reason).chars().filter(|c| !c.is_control()).take(200).collect();
+    state.send_to_user(&username, ServerEvent::IrcMessage {
+        replayed: false, conn_id, from: "*".into(), target: "status".into(),
+        text: format!("⚠ irc-core did not send an outgoing line on this network ({}) — a message you just sent may not have reached IRC.", reason),
+        ts: chrono::Utc::now().timestamp(), kind: crate::MessageKind::Notice, msg_id: 0, prefix: None,
+    });
 }
 
 /// v-irc I1: re-cased-id sessions kept alive because they are their network's only
@@ -1467,6 +1723,220 @@ mod tests {
         assert_eq!(enabled_reaction_label(&facts), None);
         facts.caps.pop();
         assert_eq!(enabled_reaction_label(&facts), Some(false));
+    }
+
+    /// P2-IRC-1: when the link writer fails it hands back everything it never wrote (and
+    /// refuses further sends at once); the unsent chat lines become one notice per network.
+    #[tokio::test]
+    async fn a_failed_link_writer_returns_what_it_never_wrote() {
+        let (web, core) = UnixStream::pair().unwrap();
+        let (_web_read, web_write) = web.into_split();
+        let mut core = core;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let raw = |c: &str, l: &str| IpcMessage::RawSend { conn_id: c.into(), line: l.into() };
+        tx.send(IpcMessage::Processed { upto: 1 }).unwrap();
+        tx.send(raw("c0", "PRIVMSG #a :written")).unwrap();
+        let (_stop, writer_stop) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(write_link(web_write, rx, writer_stop));
+        assert!(matches!(read_frame(&mut core).await.unwrap(), Some(IpcMessage::Processed { upto: 1 })));
+        assert!(matches!(read_frame(&mut core).await.unwrap(), Some(IpcMessage::RawSend { ref line, .. }) if line == "PRIVMSG #a :written"));
+        drop(core); // irc-core goes away: the next write fails
+        for m in [raw("c0", "PRIVMSG #a :lost 1"), IpcMessage::Processed { upto: 2 }, raw("c1", "NOTICE bob :lost 2"),
+                  raw("c0", "WHO #a"), raw("c0", "@label=x PRIVMSG #b :lost 3")] {
+            tx.send(m).unwrap();
+        }
+        let unsent = tokio::time::timeout(std::time::Duration::from_secs(5), writer).await.expect("the writer must end").unwrap();
+        let lines: Vec<String> = unsent.iter().map(|m| match m {
+            IpcMessage::RawSend { line, .. } => line.clone(), other => format!("{other:?}"),
+        }).collect();
+        assert_eq!(lines.iter().filter(|l| l.contains("lost") || l.starts_with("WHO")).count(), 4, "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("written")));
+        assert!(tx.send(raw("c0", "PRIVMSG #a :later")).is_err(), "a send after the failure must fail at once");
+        assert_eq!(unsent_chat_lines(&unsent), vec![
+            ("c0".to_string(), "the link to irc-core failed before it was handed over; message to #a and 1 more".to_string()),
+            ("c1".to_string(), "the link to irc-core failed before it was handed over; message to bob".to_string()),
+        ]);
+        assert!(unsent_chat_lines(&[IpcMessage::Processed { upto: 3 }, raw("c2", "MODE #a")]).is_empty());
+    }
+
+    /// Phase 3: when the link ends on the read side (irc-core went away), the chat lines the
+    /// writer had not written yet are collected for the not-sent notice instead of vanishing
+    /// with the aborted writer — whether the writer fails on its own (dead socket) or is stuck
+    /// on a peer that stopped reading. A link whose writer is idle reports nothing.
+    #[tokio::test]
+    async fn a_link_ending_on_the_read_side_reports_what_it_never_wrote() {
+        let raw = |c: &str, l: String| IpcMessage::RawSend { conn_id: c.into(), line: l };
+        // A peer that stopped reading: the writer is stuck behind a full socket.
+        let (web, core) = UnixStream::pair().unwrap();
+        let (_web_read, web_write) = web.into_split();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (stop, writer_stop) = tokio::sync::oneshot::channel();
+        let mut writer = tokio::spawn(write_link(web_write, rx, writer_stop));
+        let filler = "x".repeat(400);
+        for i in 0..4000 { tx.send(raw("c0", format!("PRIVMSG #a :{i} {filler}"))).unwrap(); }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let unsent = collect_unsent(&mut writer, stop).await;
+        assert!(unsent.len() > 100, "the queued lines were collected ({} of 4000)", unsent.len());
+        assert!(unsent.last().is_some_and(|m| matches!(m, IpcMessage::RawSend { line, .. } if line.starts_with("PRIVMSG #a :3999 "))));
+        assert_eq!(unsent_chat_lines(&unsent).len(), 1, "one notice for the network");
+        assert!(tx.send(raw("c0", "PRIVMSG #a :later".into())).is_err(), "a send afterwards fails at once");
+        drop(core);
+
+        // A dead peer: the writer fails on its own and hands the lines back.
+        let (web, core) = UnixStream::pair().unwrap();
+        let (_web_read, web_write) = web.into_split();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (stop, writer_stop) = tokio::sync::oneshot::channel();
+        let mut writer = tokio::spawn(write_link(web_write, rx, writer_stop));
+        drop(core);
+        tx.send(raw("c1", "NOTICE bob :lost".into())).unwrap();
+        let unsent = collect_unsent(&mut writer, stop).await;
+        assert_eq!(unsent_chat_lines(&unsent).len(), 1, "{unsent:?}");
+
+        // An idle writer: nothing to report.
+        let (web, _core) = UnixStream::pair().unwrap();
+        let (_web_read, web_write) = web.into_split();
+        let (tx, rx) = mpsc::unbounded_channel::<IpcMessage>();
+        let (stop, writer_stop) = tokio::sync::oneshot::channel();
+        let mut writer = tokio::spawn(write_link(web_write, rx, writer_stop));
+        assert!(collect_unsent(&mut writer, stop).await.is_empty());
+        assert!(tx.send(IpcMessage::Processed { upto: 1 }).is_err());
+    }
+
+    #[tokio::test]
+    async fn reader_exit_reports_the_in_flight_and_queued_chat_frames() {
+        use tokio::io::AsyncReadExt;
+
+        // One byte proves the writer has started the frame and cannot complete it.
+        let (web, mut peer) = tokio::io::duplex(1);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let raw = |target| IpcMessage::RawSend {
+            conn_id: "c0".into(),
+            line: format!("PRIVMSG {target} :hello"),
+        };
+        tx.send(raw("#first")).unwrap();
+        tx.send(raw("#second")).unwrap();
+        let (stop, writer_stop) = tokio::sync::oneshot::channel();
+        let mut writer = tokio::spawn(write_link(web, rx, writer_stop));
+        tokio::time::timeout(std::time::Duration::from_secs(5), peer.read_u8())
+            .await.unwrap().unwrap();
+
+        let unsent = collect_unsent(&mut writer, stop).await;
+        assert_eq!(unsent_chat_lines(&unsent), vec![(
+            "c0".into(),
+            "the link to irc-core failed before it was handed over; message to #first and 1 more".into(),
+        )]);
+    }
+
+    #[test]
+    fn an_immediate_disconnect_queues_behind_attach() {
+        let (tx, mut rx) = attach_queue();
+        tx.send(IpcMessage::Drop { conn_id: "c".into(), reason: "User requested".into() }).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), IpcMessage::Attach { .. }));
+        assert!(matches!(rx.try_recv().unwrap(), IpcMessage::Drop { conn_id, .. } if conn_id == "c"));
+    }
+
+    /// P2-IRC-3: a panic while one message is handled is contained — the following messages
+    /// are still handled (inside the per-line ACK_CTX scope too) — and logged.
+    #[tokio::test]
+    async fn a_panic_in_one_dispatch_leaves_the_reader_running() {
+        let handled = std::sync::atomic::AtomicUsize::new(0);
+        let dispatch = |i: usize| {
+            let handled = &handled;
+            async move {
+                if i == 1 { panic!("P2-IRC-3 test panic in dispatch {i}"); }
+                handled.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let mut results = Vec::new();
+        for i in 0..3 {
+            let ctx = irc::AckCtx { link: 1, seq: i as u64 + 1, replay: false };
+            results.push(contain_panic("RawLine", Some("c0"), irc::ACK_CTX.scope(std::cell::Cell::new(ctx), dispatch(i))).await);
+        }
+        assert_eq!(results, [true, false, true]);
+        assert_eq!(handled.load(std::sync::atomic::Ordering::Relaxed), 2, "the messages after the panic were handled");
+        assert_eq!(panic_text(&"x".repeat(1000) as &(dyn std::any::Any + Send)).len(), 300);
+        let raw = IpcMessage::RawLine { conn_id: "c9".into(), line: "secret".into(), replayed: false, backlog: false, recv_ts: 0, seq: 1 };
+        assert_eq!(msg_kind(&raw), ("RawLine", Some("c9")), "the log names the kind and network, never the content");
+    }
+
+    /// P2-IRC-3: the IPC client task is restarted after a panic, and only then.
+    #[tokio::test(start_paused = true)]
+    async fn the_ipc_client_task_is_restarted_after_a_panic() {
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let s = starts.clone();
+        run_supervised(move || {
+            let n = s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { if n < 2 { panic!("P2-IRC-3 test panic in run #{n}"); } }
+        }).await;
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 3, "two panics → two restarts; a clean end stops");
+    }
+
+    /// P2-IRC-1: during the Attach replay Processed is cumulative and batched; afterwards (live)
+    /// every line is acknowledged at once; anything pending goes out before other frames.
+    #[test]
+    fn replay_acknowledgements_are_batched() {
+        let mut a = AckBatch::default();
+        let n = ACK_BATCH as u64;
+        let sent: Vec<u64> = (1..=2 * n + 10).filter_map(|s| a.line(s, true)).collect();
+        assert_eq!(sent, vec![n, 2 * n]);
+        assert_eq!(a.flush(), Some(2 * n + 10), "the rest goes out before the next non-line frame");
+        assert_eq!(a.flush(), None);
+        assert_eq!(a.line(3 * n, false), Some(3 * n), "live lines: at once");
+        assert_eq!(a.line(3 * n + 1, true), None);
+        assert_eq!(a.line(3 * n + 2, false), Some(3 * n + 2), "a live line also carries what was pending");
+    }
+
+    /// P2-IRC-1: Held seqs batched during a replay still precede the Processed / Released that
+    /// cover their lines; outside a replay a Held goes out at once (as before).
+    #[test]
+    fn batched_held_seqs_precede_their_acknowledgements() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut batch = Vec::new();
+        queue_held(&mut batch, &tx, 5, true);
+        queue_held(&mut batch, &tx, 7, true);
+        assert!(rx.try_recv().is_err(), "batched during the replay");
+        flush_held(&mut batch, &tx); // what send_processed / release_held do first
+        tx.send(IpcMessage::Processed { upto: 7 }).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(IpcMessage::Held { ref seqs }) if seqs == &[5, 7]));
+        assert!(matches!(rx.try_recv(), Ok(IpcMessage::Processed { upto: 7 })));
+        flush_held(&mut batch, &tx);
+        assert!(rx.try_recv().is_err(), "nothing left to flush");
+        for s in 0..HELD_BATCH_MAX as u64 { queue_held(&mut batch, &tx, 100 + s, true); }
+        assert!(matches!(rx.try_recv(), Ok(IpcMessage::Held { ref seqs }) if seqs.len() == HELD_BATCH_MAX), "bounded frames");
+        queue_held(&mut batch, &tx, 9, false);
+        assert!(matches!(rx.try_recv(), Ok(IpcMessage::Held { ref seqs }) if seqs == &[9]), "live: at once");
+    }
+
+    #[test]
+    fn held_release_cannot_cross_an_ipc_link_replacement() {
+        use std::sync::atomic::Ordering;
+
+        const OLD_LINK: u64 = 10;
+        const NEW_LINK: u64 = 11;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (old_link, old_out, old_batch) = {
+            let mut out = CURRENT_OUT.lock().unwrap();
+            let mut batch = HELD_BATCH.lock().unwrap();
+            (CURRENT_LINK.swap(NEW_LINK, Ordering::AcqRel), out.replace(tx), std::mem::replace(&mut *batch, vec![1]))
+        };
+
+        // A release for line 1 was prepared on the old link. The replacement link
+        // has its own held line 1, which must wait for its own release.
+        send_released(OLD_LINK, &[1]);
+        let stale = rx.try_recv();
+        send_released(NEW_LINK, &[1]);
+        let current: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+
+        {
+            let mut out = CURRENT_OUT.lock().unwrap();
+            CURRENT_LINK.store(old_link, Ordering::Release);
+            *out = old_out;
+            *HELD_BATCH.lock().unwrap() = old_batch;
+        }
+        assert!(stale.is_err(), "the old release emitted a frame on the new link: {stale:?}");
+        assert!(matches!(&current[..], [IpcMessage::Held { seqs: held }, IpcMessage::Released { seqs: released }]
+            if held == &[1] && released == &[1]), "current-link frames: {current:?}");
     }
 
     #[test]

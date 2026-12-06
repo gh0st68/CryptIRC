@@ -373,7 +373,7 @@ fn tool_list() -> Vec<Value> {
             json!({"network":string,"channel":string,"key":string}), &["network","channel"], false, false),
         tool("irc_part", "Leave a channel and remove it from auto-join.",
             json!({"network":string,"channel":string}), &["network","channel"], false, true),
-        tool("irc_network", "Get network settings or add, update, remove, connect, or disconnect a network. Add requires server and nick. Update changes supplied fields and applies dial settings at the next connect. Credentials are write-only. Supply replacements or clear saved credentials when changing the endpoint or TLS policy.",
+        tool("irc_network", "Get network settings or add, update, remove, connect, or disconnect a network. Add requires server and nick and returns the new network id. Connect reports `deferred` when a locked vault holds the dial until unlock. Update changes supplied fields and applies dial settings at the next connect. Credentials are write-only. Supply replacements or clear saved credentials when changing the endpoint or TLS policy.",
             json!({"network":string,"action":{"enum":["get","add","update","remove","connect","disconnect"]},
               "settings":{"type":"object","additionalProperties":false,"properties":{
                 "server":string,"nick":string,"label":string,"username":string,"realname":string,
@@ -434,14 +434,23 @@ fn ready_to_send(state: &AppState, user: &str, id: &str) -> Result<(), String> {
 }
 
 async fn dispatch(state: &AppState, user: &str, command: ClientMessage) -> ToolResult {
+    dispatch_events(state, user, command).await?;
+    Ok(json!({"accepted":true}))
+}
+
+/// Run one command for the MCP caller and return the events it answered with; an
+/// `Error` event becomes the tool error.
+async fn dispatch_events(state: &AppState, user: &str, command: ClientMessage) -> Result<Vec<ServerEvent>, String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     handle_command(command, user, state, &tx, crate::CommandSource::Mcp).await;
+    let mut events = Vec::new();
     while let Ok(event) = rx.try_recv() {
         if let ServerEvent::Error { message } = event {
             return Err(message);
         }
+        events.push(event);
     }
-    Ok(json!({"accepted":true}))
+    Ok(events)
 }
 
 async fn call(state: &AppState, user: &str, name: &str, args: &Value) -> ToolResult {
@@ -543,7 +552,7 @@ async fn send(state: &AppState, user: &str, args: &Value) -> ToolResult {
         "action" => format!("PRIVMSG {target} :\u{1}ACTION {text}\u{1}"),
         _ => return Err("Invalid message kind.".into()),
     };
-    dispatch(state, user, ClientMessage::Send { conn_id: id, raw, e2e_identity_revision: None, e2e_plain_revision: None }).await
+    dispatch(state, user, ClientMessage::Send { conn_id: id, raw, e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None }).await
 }
 
 async fn check_message_target(state: &AppState, user: &str, conn_id: &str, target: &str) -> Result<(), String> {
@@ -595,6 +604,7 @@ async fn irc_command(state: &AppState, user: &str, args: &Value) -> ToolResult {
         ClientMessage::Send {
             e2e_identity_revision: None,
             e2e_plain_revision: None,
+            e2e_lookup_timeout: None,
             conn_id: id,
             raw: line.into(),
         },
@@ -731,9 +741,27 @@ async fn manage_network(state: &AppState, user: &str, args: &Value) -> ToolResul
                 .ok_or("Unknown network.")?;
             return public_network_settings(&network);
         }
-        "add" => ClientMessage::AddNetwork {
-            network: network_patch(&NetworkConfig::default(), &args["settings"])?,
-        },
+        "add" => {
+            // DS-1-2: report the id of the network this call created. The server
+            // generates it, so compare this account's networks before and after; a
+            // concurrent add elsewhere (more than one new id) leaves the id out
+            // rather than guessing.
+            let network = network_patch(&NetworkConfig::default(), &args["settings"])?;
+            let before: std::collections::HashSet<String> =
+                state.load_user_configs(user).await.into_iter().map(|n| n.id).collect();
+            dispatch(state, user, ClientMessage::AddNetwork { network }).await?;
+            let added: Vec<String> = state
+                .load_user_configs(user)
+                .await
+                .into_iter()
+                .map(|n| n.id)
+                .filter(|id| !before.contains(id))
+                .collect();
+            return Ok(match added.as_slice() {
+                [id] => json!({"accepted":true,"network":id}),
+                _ => json!({"accepted":true}),
+            });
+        }
         "update" => {
             if !state.crypto.is_unlocked(user).await {
                 return Err(VAULT_LOCKED.into());
@@ -749,7 +777,23 @@ async fn manage_network(state: &AppState, user: &str, args: &Value) -> ToolResul
             .await?;
             return Ok(json!({"accepted":true}));
         }
-        "connect" => ClientMessage::Connect { id },
+        "connect" => {
+            // DS-1-1: the server can decline to dial right away. Report that instead
+            // of a plain "accepted": a locked vault defers the dial until the unlock
+            // (the request still counts), anything else refuses it.
+            let events = dispatch_events(state, user, ClientMessage::Connect { id: id.clone() }).await?;
+            for event in events {
+                if let ServerEvent::Disconnected { conn_id, reason } = event {
+                    if conn_id == id {
+                        if reason == crate::VAULT_LOCKED_CONNECT_REASON {
+                            return Ok(json!({"accepted":true,"deferred":reason}));
+                        }
+                        return Err(reason);
+                    }
+                }
+            }
+            return Ok(json!({"accepted":true}));
+        }
         "disconnect" => ClientMessage::Disconnect {
             id,
             reason: None,

@@ -576,7 +576,7 @@ impl NotificationManager {
         // POST to. Without validation an authenticated user could register an
         // internal target and turn the server into a blind-SSRF probe. Require
         // https and reject loopback/private/link-local/internal hosts.
-        validate_push_endpoint(&sub.endpoint).await?;
+        validate_push_endpoint(username, &sub.endpoint).await?;
 
         // Serialize the load→mutate→write window per user so a concurrent
         // subscribe and a notify-time dead-endpoint prune cannot clobber each
@@ -820,7 +820,7 @@ impl NotificationManager {
         payload: &str,
     ) -> Vec<String> {
         let sends = subs.iter().map(|sub| async move {
-            match self.send_push(sub, payload).await {
+            match self.send_push(username, sub, payload).await {
                 Ok(()) => None,
                 Err(PushSendError::Gone) => {
                     warn!("Push endpoint gone for {}, pruning", username);
@@ -893,8 +893,8 @@ impl NotificationManager {
     /// Send one push. Classifies a 410/404 response as `PushSendError::Gone` so
     /// the caller prunes on the HTTP STATUS CODE (#116), never on an error
     /// substring (the endpoint URL is attacker-controlled).
-    async fn send_push(&self, sub: &PushSubscription, payload: &str) -> std::result::Result<(), PushSendError> {
-        match self.send_push_raw(sub, payload).await {
+    async fn send_push(&self, username: &str, sub: &PushSubscription, payload: &str) -> std::result::Result<(), PushSendError> {
+        match self.send_push_raw(username, sub, payload).await {
             Ok(status) if status.is_success() => Ok(()),
             Ok(status)
                 if status == reqwest::StatusCode::GONE
@@ -915,7 +915,7 @@ impl NotificationManager {
 
     /// Perform the actual signed/encrypted POST, returning the HTTP status (or a
     /// transport/build error). Status classification is the caller's job.
-    async fn send_push_raw(&self, sub: &PushSubscription, payload: &str) -> Result<reqwest::StatusCode> {
+    async fn send_push_raw(&self, username: &str, sub: &PushSubscription, payload: &str) -> Result<reqwest::StatusCode> {
         // #83: re-validate the endpoint at SEND time, not just at registration,
         // AND pin the connection to the exact public IPs we validated. The
         // registration-time check is a TOCTOU window: a DNS name validated as
@@ -926,7 +926,7 @@ impl NotificationManager {
         // We now resolve+validate once and pin reqwest to those addresses (same
         // approach as preview::build_pinned_client). Legit public push services
         // (FCM/Mozilla/Apple) resolve to public IPs, so this is transparent.
-        let pinned = resolve_and_validate_push_endpoint(&sub.endpoint).await?;
+        let pinned = resolve_and_validate_push_endpoint(username, &sub.endpoint).await?;
 
         let subscription_info = SubscriptionInfo::new(
             &sub.endpoint,
@@ -1206,8 +1206,8 @@ struct PinnedEndpoint {
 /// Require https and reject hosts that resolve to a private/internal address
 /// literal (loopback, RFC1918, link-local incl. cloud metadata, CGNAT, ...)
 /// or obvious internal names, so the endpoint cannot be used as an SSRF probe.
-async fn validate_push_endpoint(endpoint: &str) -> Result<()> {
-    resolve_and_validate_push_endpoint(endpoint).await.map(|_| ())
+async fn validate_push_endpoint(owner: &str, endpoint: &str) -> Result<()> {
+    resolve_and_validate_push_endpoint(owner, endpoint).await.map(|_| ())
 }
 
 /// r9 (astra P1 notifications.rs:1013): a push endpoint as it may appear in a log or an
@@ -1231,7 +1231,7 @@ fn endpoint_label(endpoint: &str) -> String {
 /// TOCTOU window where a name validated as public is re-pointed at an internal
 /// address before the POST connects. Mirrors preview::resolve_and_validate_host
 /// and reuses preview::is_private_ip so both SSRF paths share audited logic.
-async fn resolve_and_validate_push_endpoint(endpoint: &str) -> Result<PinnedEndpoint> {
+async fn resolve_and_validate_push_endpoint(owner: &str, endpoint: &str) -> Result<PinnedEndpoint> {
     let parsed = reqwest::Url::parse(endpoint)
         .map_err(|_| anyhow::anyhow!("Invalid push endpoint URL"))?;
     if parsed.scheme() != "https" {
@@ -1281,7 +1281,7 @@ async fn resolve_and_validate_push_endpoint(endpoint: &str) -> Result<PinnedEndp
     // so this is transparent for real endpoints. (#83, mirrors
     // preview::resolve_and_validate_host.)
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs = resolve_push_host(host, port, system_resolve).await?;
+    let addrs = resolve_push_host(owner, host, port, system_resolve).await?;
     if addrs.is_empty() {
         bail!("Push endpoint host is not allowed");
     }
@@ -1336,20 +1336,76 @@ fn system_resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::Socket
     Ok((host, port).to_socket_addrs()?.collect())
 }
 
-/// Resolve `host:port` with `resolver` on the blocking pool, bounded as described above.
-async fn resolve_push_host(host: &str, port: u16, resolver: fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>)
+// P2-FILE-PUSH1: one account's endpoints (up to MAX_SUBSCRIPTIONS_PER_USER, sent to at once)
+// on a slow name server could take every process-wide slot and starve everyone's pushes. Now
+// an account has at most PUSH_DNS_PER_USER lookups running (held, like the global slot, until
+// the blocking call returns), and a successful lookup is reused for PUSH_DNS_CACHE_TTL — the
+// callers still validate the addresses every time and pin the connection to them, so the
+// cache never weakens the SSRF checks; common push services are then rarely looked up at all.
+const PUSH_DNS_PER_USER: usize = 2;
+const PUSH_DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const PUSH_DNS_CACHE_MAX: usize = 1024;
+
+fn push_dns_user_slots() -> &'static DashMap<String, Arc<tokio::sync::Semaphore>> {
+    static M: OnceLock<DashMap<String, Arc<tokio::sync::Semaphore>>> = OnceLock::new();
+    M.get_or_init(DashMap::new)
+}
+
+fn push_dns_cache() -> &'static DashMap<(String, u16), (Vec<std::net::SocketAddr>, Instant)> {
+    static M: OnceLock<DashMap<(String, u16), (Vec<std::net::SocketAddr>, Instant)>> = OnceLock::new();
+    M.get_or_init(DashMap::new)
+}
+
+fn push_dns_cached(host: &str, port: u16) -> Option<Vec<std::net::SocketAddr>> {
+    let key = (host.to_ascii_lowercase(), port);
+    let hit = push_dns_cache().get(&key).filter(|e| e.1.elapsed() < PUSH_DNS_CACHE_TTL).map(|e| e.0.clone());
+    if hit.is_none() { push_dns_cache().remove_if(&key, |_, e| e.1.elapsed() >= PUSH_DNS_CACHE_TTL); }
+    hit
+}
+
+fn push_dns_remember(host: &str, port: u16, addrs: &[std::net::SocketAddr]) {
+    if addrs.is_empty() { return; }
+    let cache = push_dns_cache();
+    if cache.len() >= PUSH_DNS_CACHE_MAX { cache.retain(|_, e| e.1.elapsed() < PUSH_DNS_CACHE_TTL); }
+    if cache.len() < PUSH_DNS_CACHE_MAX { cache.insert((host.to_ascii_lowercase(), port), (addrs.to_vec(), Instant::now())); }
+}
+
+/// Resolve `host:port` for `owner` with `resolver` on the blocking pool, bounded as described
+/// above (per account, process-wide, deadline; recent answers reused).
+async fn resolve_push_host(owner: &str, host: &str, port: u16, resolver: fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>>)
     -> Result<Vec<std::net::SocketAddr>>
 {
+    if let Some(addrs) = push_dns_cached(host, port) { return Ok(addrs); }
+    let busy = || anyhow::anyhow!("Push endpoint host resolution is busy — try again in a moment");
+    let users = push_dns_user_slots();
+    if users.len() > 1024 { users.retain(|_, s| Arc::strong_count(s) > 1); }
+    let user_slots = users.entry(owner.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PUSH_DNS_PER_USER))).clone();
+    let user_permit = tokio::time::timeout(PUSH_DNS_TIMEOUT, user_slots.acquire_owned()).await
+        .map_err(|_| busy())?
+        .map_err(|_| anyhow::anyhow!("Push endpoint host resolution failed"))?;
+    // Answered while this one waited (an account's devices mostly share one push service)?
+    if let Some(addrs) = push_dns_cached(host, port) { return Ok(addrs); }
     let permit = tokio::time::timeout(PUSH_DNS_TIMEOUT, push_dns_slots().clone().acquire_owned()).await
-        .map_err(|_| anyhow::anyhow!("Push endpoint host resolution is busy — try again in a moment"))?
+        .map_err(|_| busy())?
         .map_err(|_| anyhow::anyhow!("Push endpoint host resolution failed"))?;
     let h = host.to_string();
-    let task = tokio::task::spawn_blocking(move || { let _slot = permit; resolver(&h, port) });
-    match tokio::time::timeout(PUSH_DNS_TIMEOUT, task).await {
+    // The answer is cached before the slots are released, so a lookup that was waiting for
+    // this account's slot finds it.
+    let task = tokio::task::spawn_blocking(move || {
+        let (_slot, _user) = (permit, user_permit);
+        let answer = resolver(&h, port);
+        if let Ok(addrs) = &answer { push_dns_remember(&h, port, addrs); }
+        answer
+    });
+    let out = match tokio::time::timeout(PUSH_DNS_TIMEOUT, task).await {
         Ok(Ok(Ok(addrs))) => Ok(addrs),
-        Ok(_) => bail!("Push endpoint host resolution failed"),
-        Err(_) => bail!("Push endpoint host resolution timed out"),
-    }
+        Ok(_) => Err(anyhow::anyhow!("Push endpoint host resolution failed")),
+        Err(_) => Err(anyhow::anyhow!("Push endpoint host resolution timed out")),
+    };
+    // Only the map holds it (no lookup running or waiting): drop the account's entry.
+    users.remove_if(owner, |_, s| Arc::strong_count(s) == 1);
+    out
 }
 
 /// Convert raw 32-byte P-256 private key to PEM format for web-push crate.
@@ -1365,9 +1421,9 @@ fn pem_from_raw_key(raw: &[u8]) -> Result<Vec<u8>> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let bn    = BigNum::from_slice(raw)?;
     // Derive public key point from private key scalar
-    let ctx = openssl::bn::BigNumContext::new()?; // #93: ctx is not mutated
+    let mut ctx = openssl::bn::BigNumContext::new()?;
     let mut pub_point = openssl::ec::EcPoint::new(&group)?;
-    pub_point.mul_generator(&group, &bn, &ctx)?;
+    pub_point.mul_generator2(&group, &bn, &mut ctx)?;
     let key   = EcKey::from_private_components(&group, &bn, &pub_point)?;
     Ok(key.private_key_to_pem()?)
 }
@@ -1375,6 +1431,20 @@ fn pem_from_raw_key(raw: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod push_filter_tests {
     use super::*;
+
+    #[test]
+    fn vapid_pem_preserves_the_p256_public_key() {
+        use openssl::ec::{EcKey, PointConversionForm};
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+
+        let mut raw = [0u8; 32];
+        raw[31] = 2;
+        let expected = p256::SecretKey::from_slice(&raw).unwrap().public_key().to_encoded_point(false);
+        let key = EcKey::private_key_from_pem(&pem_from_raw_key(&raw).unwrap()).unwrap();
+        let mut ctx = openssl::bn::BigNumContext::new().unwrap();
+        let point = key.public_key().to_bytes(key.group(), PointConversionForm::UNCOMPRESSED, &mut ctx).unwrap();
+        assert_eq!(point, expected.as_bytes());
+    }
 
     fn prefs() -> NotifPrefs {
         NotifPrefs { enabled: true, trigger: "mentions_and_dms".into(), ..Default::default() }
@@ -1432,7 +1502,7 @@ mod push_filter_tests {
     async fn r3_push_endpoint_trailing_dot_internal_names_refused() {
         for ep in ["https://localhost./p", "https://localhost../p", "https://svc.internal./p",
                    "https://printer.local./p", "https://a.localhost./p", "https://LOCALHOST./p"] {
-            let e = validate_push_endpoint(ep).await.unwrap_err().to_string();
+            let e = validate_push_endpoint("tester", ep).await.unwrap_err().to_string();
             assert!(e.contains("not allowed") || e.contains("Invalid push endpoint URL"), "{ep}: {e}");
         }
     }
@@ -1443,13 +1513,13 @@ mod push_filter_tests {
     async fn u4_push_endpoint_must_use_port_443() {
         for ep in ["https://8.8.8.8:8443/p", "https://8.8.8.8:22/p", "https://[2001:4860:4860::8888]:80/p",
                    "https://fcm.googleapis.com:8080/fcm/send/x"] {
-            let e = validate_push_endpoint(ep).await.unwrap_err().to_string();
+            let e = validate_push_endpoint("tester", ep).await.unwrap_err().to_string();
             assert!(e.contains("port 443"), "{ep}: {e}");
-            let e = resolve_and_validate_push_endpoint(ep).await.err().expect(ep).to_string();
+            let e = resolve_and_validate_push_endpoint("tester", ep).await.err().expect(ep).to_string();
             assert!(e.contains("port 443"), "{ep}: {e}");
         }
         for ep in ["https://8.8.8.8/p", "https://8.8.8.8:443/p", "https://[2001:4860:4860::8888]:443/p"] {
-            assert!(validate_push_endpoint(ep).await.is_ok(), "{ep}");
+            assert!(validate_push_endpoint("tester", ep).await.is_ok(), "{ep}");
         }
     }
 
@@ -1689,12 +1759,26 @@ mod r5_push_dns_tests {
         Ok(vec![])
     }
 
-    /// 40 lookups against a stalled resolver: every caller gets an answer within the deadline
-    /// (timed out / busy), and at most PUSH_DNS_MAX_CONCURRENT blocking resolutions ever run.
+    /// The tests below share the process-wide lookup slots: one at a time, each starting with
+    /// every slot free again (a stalled lookup keeps its slot until its blocking call returns).
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    async fn all_slots_free() {
+        for _ in 0..100 {
+            if push_dns_slots().available_permits() == PUSH_DNS_MAX_CONCURRENT { return; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("lookup slots still held");
+    }
+
+    /// 40 lookups (by 40 accounts) against a stalled resolver: every caller gets an answer
+    /// within the deadline (timed out / busy), and at most PUSH_DNS_MAX_CONCURRENT blocking
+    /// resolutions ever run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stalled_dns_is_bounded_and_times_out() {
+        let _serial = SERIAL.lock().await;
+        all_slots_free().await;
         let t0 = Instant::now();
-        let hs: Vec<_> = (0..40).map(|_| tokio::spawn(resolve_push_host("slow.example", 443, stalled))).collect();
+        let hs: Vec<_> = (0..40).map(|i| tokio::spawn(async move { resolve_push_host(&format!("acct{i}"), "slow.example", 443, stalled).await })).collect();
         let mut errs = Vec::new();
         for h in hs { errs.push(h.await.unwrap().unwrap_err().to_string()); }
         let took = t0.elapsed();
@@ -1702,6 +1786,85 @@ mod r5_push_dns_tests {
         assert!(took < Duration::from_millis(1400), "{took:?}");
         assert!(errs.iter().all(|e| e.contains("timed out") || e.contains("busy")), "{errs:?}");
         assert!(PEAK.load(Ordering::SeqCst) <= PUSH_DNS_MAX_CONCURRENT);
+        all_slots_free().await;
+    }
+
+    static ONE_RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static ONE_PEAK: AtomicUsize = AtomicUsize::new(0);
+    fn one_account_stalled(_h: &str, _p: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        let n = ONE_RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+        ONE_PEAK.fetch_max(n, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1000));
+        ONE_RUNNING.fetch_sub(1, Ordering::SeqCst);
+        Ok(vec![])
+    }
+    static QUICK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn quick(_h: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        QUICK_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))])
+    }
+
+    /// P2-FILE-PUSH1: one account's stalled endpoints hold at most PUSH_DNS_PER_USER of the
+    /// process-wide slots, so another account's push still resolves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_account_cannot_take_every_lookup_slot() {
+        let _serial = SERIAL.lock().await;
+        all_slots_free().await;
+        let hs: Vec<_> = (0..20).map(|i| tokio::spawn(async move {
+            resolve_push_host("greedy", &format!("slow{i}.example"), 443, one_account_stalled).await
+        })).collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let other = resolve_push_host("someone-else", "push-other-account.example", 443, quick).await;
+        assert!(other.is_ok_and(|a| a.len() == 1), "another account is not starved");
+        for h in hs { assert!(h.await.unwrap().is_err()); }
+        assert!(ONE_PEAK.load(Ordering::SeqCst) <= PUSH_DNS_PER_USER, "peak {}", ONE_PEAK.load(Ordering::SeqCst));
+        all_slots_free().await;
+    }
+
+    static SAME_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn same_service(_h: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        SAME_CALLS.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        Ok(vec![std::net::SocketAddr::from(([93, 184, 216, 34], port))])
+    }
+
+    /// P2-FILE-PUSH1: an account's devices on one push service (sent to at once) all resolve:
+    /// the lookups waiting for the account's slots take the first answer from the cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_accounts_devices_on_one_push_service_share_the_lookup() {
+        let _serial = SERIAL.lock().await;
+        all_slots_free().await;
+        let host = format!("push-{}.example", uuid::Uuid::new_v4().simple());
+        let hs: Vec<_> = (0..MAX_SUBSCRIPTIONS_PER_USER).map(|_| {
+            let host = host.clone();
+            tokio::spawn(async move { resolve_push_host("many-devices", &host, 443, same_service).await })
+        }).collect();
+        for h in hs { assert!(h.await.unwrap().is_ok_and(|a| a.len() == 1)); }
+        assert!(SAME_CALLS.load(Ordering::SeqCst) <= PUSH_DNS_PER_USER, "{}", SAME_CALLS.load(Ordering::SeqCst));
+        all_slots_free().await;
+    }
+
+    /// P2-FILE-PUSH1: a successful lookup is reused for PUSH_DNS_CACHE_TTL (the addresses are
+    /// still validated and pinned by the callers); empty answers are never kept.
+    #[tokio::test]
+    async fn successful_lookups_are_reused_briefly() {
+        let _serial = SERIAL.lock().await;
+        all_slots_free().await;
+        let host = format!("cached-{}.example", uuid::Uuid::new_v4().simple());
+        let before = QUICK_CALLS.load(Ordering::SeqCst);
+        let a = resolve_push_host("u1", &host, 443, quick).await.unwrap();
+        let b = resolve_push_host("u2", &host.to_uppercase(), 443, quick).await.unwrap();
+        assert_eq!(a, b);
+        assert_eq!(QUICK_CALLS.load(Ordering::SeqCst) - before, 1, "answered from the cache");
+        push_dns_cache().get_mut(&(host.clone(), 443)).unwrap().1 = Instant::now().checked_sub(PUSH_DNS_CACHE_TTL).unwrap();
+        resolve_push_host("u1", &host, 443, quick).await.unwrap();
+        assert_eq!(QUICK_CALLS.load(Ordering::SeqCst) - before, 2, "looked up again once expired");
+        push_dns_remember("empty.example", 443, &[]);
+        assert!(push_dns_cached("empty.example", 443).is_none());
+        // A resolved private address from the cache is still refused by the validation.
+        push_dns_remember("internal-cached.example", 443, &[std::net::SocketAddr::from(([10, 0, 0, 5], 443))]);
+        let e = resolve_and_validate_push_endpoint("u1", "https://internal-cached.example/p").await.err().unwrap().to_string();
+        assert!(e.contains("not allowed"), "{e}");
     }
 
     /// Per-account admission before any lookup.

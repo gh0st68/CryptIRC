@@ -85,6 +85,35 @@ pub fn clean(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Default_Ignorable_Code_Point (minus the bidi controls `clean` already drops): drawn as
+/// nothing by ratatui, so in a NAME they make two different identifiers look identical.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// `clean`, plus: invisible characters in an identifier (nick, channel, network label) are
+/// shown as U+FFFD, so `#cryp\u{200B}to` can never pass for `#crypto`. What an emoji is made
+/// of stays: a presentation selector after a symbol (`#❤️`) and a joiner between two (a ZWJ
+/// family). Message text keeps all of them.
+pub fn ident(s: &str) -> String {
+    let cs: Vec<char> = clean(s).chars().collect();
+    // A pictograph-like char: not ASCII, not a letter or digit (so `é\u{FE0F}`, `a\u{200D}b`
+    // and `日\u{FE0F}` are still flagged), and not invisible itself.
+    let symbol = |c: Option<&char>| c.is_some_and(|&c| !c.is_ascii() && !c.is_alphanumeric() && !is_invisible(c));
+    // The char an emoji part attaches to: the one before it, past presentation selectors.
+    let base = |i: usize| cs[..i].iter().rev().find(|&&c| !matches!(c, '\u{FE0E}' | '\u{FE0F}'));
+    cs.iter().enumerate().map(|(i, &c)| {
+        let emoji_part = match c {
+            '\u{FE0E}' | '\u{FE0F}' => symbol(i.checked_sub(1).and_then(|j| cs.get(j))),
+            '\u{200D}' => symbol(base(i)) && symbol(cs.get(i + 1)),
+            _ => false,
+        };
+        if is_invisible(c) && !emoji_part { '\u{FFFD}' } else { c }
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::clean;
@@ -165,5 +194,32 @@ mod tests {
             let t: String = s.chars().take(cut).collect();
             assert!(safe(&clean(&t)));
         }
+    }
+
+    /// P2-PLAT-TUI3: an invisible character in a NAME is shown, so a look-alike window,
+    /// nick or network can't pass for the real one.
+    #[test]
+    fn invisible_chars_in_names_are_shown() {
+        use super::ident;
+        for s in ["#cryp\u{200B}to", "#cryp\u{200C}to", "#cryp\u{200D}to", "#cryp\u{2060}to", "#cryp\u{FEFF}to",
+                  "#cryp\u{00AD}to", "#cryp\u{034F}to", "#cryp\u{180E}to", "#cryp\u{3164}to", "#cryp\u{FE0F}to",
+                  "#cryp\u{FE00}to", "#cryp\u{E0041}to", "#cryp\u{1D173}to", "#cryp\u{115F}to", "#cryp\u{FFA0}to"] {
+            let shown = ident(s);
+            assert_ne!(shown, "#crypto", "{s:?}");
+            assert_eq!(shown, "#cryp\u{FFFD}to", "{s:?}");
+        }
+        // Next to letters (any script) a selector or joiner hides nothing it could be part of.
+        assert_eq!(ident("caf\u{e9}\u{FE0F}"), "caf\u{e9}\u{FFFD}");
+        assert_eq!(ident("\u{65e5}\u{FE0F}"), "\u{65e5}\u{FFFD}");
+        assert_eq!(ident("a\u{200D}b"), "a\u{FFFD}b");
+        // Still `clean` underneath.
+        assert_eq!(ident("al\x1b]0;x\x07ice\u{202E}"), "al]0;xice");
+        // Ordinary names are untouched, emoji included.
+        for s in ["#crypto", "alice", "#caf\u{e9}", "#\u{65e5}\u{672c}", "#\u{2764}\u{FE0F}", "#\u{2764}\u{FE0E}",
+                  "#\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "#\u{2764}\u{FE0F}\u{200D}\u{1F525}", "#\u{1F44D}\u{1F3FD}"] {
+            assert_eq!(ident(s), s, "{s:?}");
+        }
+        // Message text is not an identifier: clean() keeps them.
+        assert_eq!(clean("cryp\u{200B}to"), "cryp\u{200B}to");
     }
 }

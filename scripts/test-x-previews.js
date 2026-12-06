@@ -348,7 +348,7 @@ async function testServiceWorker() {
     let writes = 0;
     const source = fs.readFileSync(path.join(root, 'static/sw.js'), 'utf8').replaceAll('/cryptirc', prefix);
     vm.runInNewContext(source, {
-      self: {addEventListener: (name, fn) => handlers.set(name, fn)},
+      self: {location: {origin: 'https://local.test'}, addEventListener: (name, fn) => handlers.set(name, fn)},
       caches: {match: async () => undefined, open: async () => ({put: () => writes++})},
       fetch: async () => new Response('{"schema_version":1}', {headers: {'Content-Type': 'application/json'}}),
       URL, Response, console,

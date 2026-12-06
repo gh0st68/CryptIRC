@@ -139,6 +139,7 @@ _rotate_backups() {
 _bk_clean() { printf '%s' "$1" | LC_ALL=C tr -cd '\040-\133\135-\176'; }    # printable ASCII only, no backslash
 _backup_data() {
     local src="$1" out="$2" msg="$3" owner kind p t bad="" lim="${CRYPTIRC_BACKUP_TIMEOUT:-1800}" rc=0 cntf n
+    local scan_fd scan_pid scan_rc=0
     [[ "$lim" =~ ^[1-9][0-9]*$ ]] || lim=1800
     : > "$msg"
     owner=$(stat -c %U -- "$src" 2>/dev/null) || owner=""
@@ -146,16 +147,30 @@ _backup_data() {
         printf '%s\n' "the data directory's owner has no account name — it can't be archived as that account" >> "$msg"
         return 3
     fi
+    exec {scan_fd}< <(cd / && exec runuser -u "$owner" -- setpriv --no-new-privs timeout --kill-after=10 "$lim" find -L "$src" -mindepth 1 \
+                 \( -xtype l -printf 'L %p\0' \) -o \
+                 \( \( -type c -o -type b -o -type p -o -type s \) ! -path "$src/irc-core.sock" -printf 'S %p\0' \) 2>/dev/null)
+    scan_pid=$!
     while IFS= read -r -d '' p; do
         kind="${p%% *}"; p="${p#* }"
         if [[ "$kind" == S ]]; then bad="$p"; break; fi
         t=$(readlink -f -- "$p" 2>/dev/null) || continue
         case "$t" in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) bad="$p -> $t"; break ;; esac
-    done < <(cd / && runuser -u "$owner" -- setpriv --no-new-privs timeout "$lim" find -L "$src" -mindepth 1 \
-                 \( -xtype l -printf 'L %p\0' \) -o \
-                 \( \( -type c -o -type b -o -type p -o -type s \) ! -path "$src/irc-core.sock" -printf 'S %p\0' \) 2>/dev/null)
+    done <&"$scan_fd"
+    exec {scan_fd}<&-
     if [[ -n "$bad" ]]; then
+        kill "$scan_pid" 2>/dev/null || true
+        wait "$scan_pid" 2>/dev/null || true
         printf '%s\n' "it holds (or links to) a device, FIFO or socket, or a link into /proc, /sys or /dev: $(_bk_clean "$bad") — remove it, then retry" >> "$msg"
+        return 3
+    fi
+    wait "$scan_pid" || scan_rc=$?
+    if (( scan_rc == 124 || scan_rc == 137 )); then
+        printf '%s\n' "the safety scan didn't finish within ${lim}s (CRYPTIRC_BACKUP_TIMEOUT)" >> "$msg"
+        return 124
+    fi
+    if (( scan_rc != 0 )); then
+        printf '%s\n' "the safety scan could not inspect the data directory (exit $scan_rc) — check permissions and links, then retry" >> "$msg"
         return 3
     fi
     cntf=$(mktemp) || return 2

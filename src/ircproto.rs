@@ -416,6 +416,8 @@ pub fn channel_key_lookup<'a>(keys: &'a HashMap<String, String>, channel: &str) 
 pub struct ChanModes {
     groups: Option<[String; 4]>,
     prefix: Option<String>,
+    /// P2-IRC-7: the PREFIX symbols, one per `prefix` mode (`!~&@%+` on InspIRCd with ojoin).
+    symbols: Option<String>,
 }
 
 /// Channel modes taken to have no parameter while the server's CHANMODES is unknown.
@@ -435,9 +437,20 @@ impl ChanModes {
                     if self.groups != new { self.groups = new; changed = true; }
                 }
             } else if k.eq_ignore_ascii_case("PREFIX") {
-                if let Some(modes) = v.strip_prefix('(').and_then(|r| r.split_once(')')).map(|(m, _)| m) {
-                    if modes.len() <= 16 && modes.chars().all(|c| c.is_ascii_alphabetic()) && self.prefix.as_deref() != Some(modes) {
-                        self.prefix = Some(modes.to_string()); changed = true;
+                if let Some((modes, symbols)) = v.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                    if modes.len() <= 16 && modes.chars().all(|c| c.is_ascii_alphabetic()) {
+                        let modes_changed = self.prefix.as_deref() != Some(modes);
+                        if modes_changed {
+                            self.prefix = Some(modes.to_string()); changed = true;
+                        }
+                        // P2-IRC-7: the symbols too, when they pair up with the modes (plain
+                        // punctuation only — never a quote, backslash, comma or colon). An older
+                        // irc-core's SessionSync form `PREFIX=(modes)` names none: not told.
+                        let ok = symbols.len() == modes.len()
+                            && symbols.chars().all(|c| c.is_ascii_punctuation() && !"\"\\,:".contains(c));
+                        let new = if symbols.is_empty() && !modes.is_empty() && !modes_changed { self.symbols.clone() }
+                            else { ok.then(|| symbols.to_string()) };
+                        if self.symbols != new { self.symbols = new; changed = true; }
                     }
                 }
             }
@@ -449,13 +462,16 @@ impl ChanModes {
     /// the conventional `ovhaq` until it has said?
     pub fn is_prefix_mode(&self, c: char) -> bool { self.prefix.as_deref().unwrap_or("ovhaq").contains(c) }
 
+    /// P2-IRC-7: the server's PREFIX symbols, None while it has not said.
+    pub fn prefix_symbols(&self) -> Option<&str> { self.symbols.as_deref() }
+
     /// r8 (codex P2 ipc_client.rs:1101): what was learned, as ISUPPORT tokens
     /// (`CHANMODES=…`, `PREFIX=(…)`), for the SessionSync; `learn` reads them back. None
     /// while nothing was learned.
     pub fn isupport(&self) -> Option<String> {
         let mut t = Vec::new();
         if let Some([a, b, c, d]) = &self.groups { t.push(format!("CHANMODES={},{},{},{}", a, b, c, d)); }
-        if let Some(p) = &self.prefix { t.push(format!("PREFIX=({})", p)); }
+        if let Some(p) = &self.prefix { t.push(format!("PREFIX=({}){}", p, self.symbols.as_deref().unwrap_or(""))); }
         (!t.is_empty()).then(|| t.join(" "))
     }
 
@@ -548,7 +564,29 @@ pub fn statusmsg_target<'a>(target: &'a str, statusmsg: Option<&str>) -> Option<
     })
 }
 
-pub fn strip_pfx(n: &str) -> &str { let s = n.trim_start_matches(|c: char| "@+~&%".contains(c)); if s.is_empty() { n } else { s } }
+/// P2-IRC-7: member status symbols stripped from a NAMES entry whatever the server's PREFIX
+/// says: the common ones plus InspIRCd's `!` (ojoin). No nick can start with any of them.
+pub const DEFAULT_PREFIX_SYMBOLS: &str = "~&@%+!";
+
+/// The status symbols a member-list entry keeps (the ones the web UI ranks and shows).
+const SHOWN_PREFIX_SYMBOLS: &str = "~&@%+";
+
+pub fn strip_pfx(n: &str) -> &str { let s = n.trim_start_matches(|c: char| DEFAULT_PREFIX_SYMBOLS.contains(c)); if s.is_empty() { n } else { s } }
+
+/// P2-IRC-7: one RPL_NAMREPLY (353) entry as the member list keeps it — the status symbols
+/// the UI knows (`~&@%+`, in the server's order) and the nick, with a userhost-in-names
+/// `!user@host` cut off only AFTER the status symbols: an entry whose prefix holds a `!`
+/// (InspIRCd ojoin, `!@nick!u@h`) used to be cut down to an empty member. Status symbols are
+/// the server's PREFIX symbols (`server_symbols`, when known) and DEFAULT_PREFIX_SYMBOLS.
+/// None for an entry without a nick.
+pub fn names_entry(raw: &str, server_symbols: Option<&str>) -> Option<String> {
+    let is_symbol = |c: char| DEFAULT_PREFIX_SYMBOLS.contains(c) || server_symbols.map_or(false, |s| s.contains(c));
+    let rest = raw.trim_start_matches(is_symbol);
+    let nick = rest.split('!').next().unwrap_or("");
+    if nick.is_empty() { return None; }
+    let shown: String = raw[..raw.len() - rest.len()].chars().filter(|c| SHOWN_PREFIX_SYMBOLS.contains(*c)).collect();
+    Some(format!("{}{}", shown, nick))
+}
 
 /// modes, all additive). Only param-taking modes consume a param, in letter order (per `cm`,
 /// see ChanModes); returns the key if present and not masked ('*'). Best-effort: lets us
@@ -641,6 +679,45 @@ mod tests {
         assert!(back.learn(&insp.isupport().unwrap().split(' ').map(str::to_string).collect::<Vec<_>>()));
         assert_eq!(back, insp);
         assert_eq!(ChanModes::default().isupport(), None);
+    }
+
+    /// P2-IRC-7: InspIRCd's ojoin `!` status symbol (PREFIX=(Yqaohv)!~&@%+) — a NAMES entry
+    /// `!@nick!user@host` used to be cut at its first `!`, i.e. to an empty member.
+    #[test]
+    fn names_entries_understand_the_ojoin_prefix() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut insp = ChanModes::default();
+        assert!(insp.learn(&p(&["me", "PREFIX=(Yqaohv)!~&@%+", "are supported"])));
+        assert_eq!(insp.prefix_symbols(), Some("!~&@%+"));
+        assert!(insp.isupport().unwrap().contains("PREFIX=(Yqaohv)!~&@%+"));
+        // An older irc-core's SessionSync form names no symbols: the known ones are kept …
+        assert!(!insp.learn(&p(&["PREFIX=(Yqaohv)"])));
+        assert_eq!(insp.prefix_symbols(), Some("!~&@%+"));
+        // … unless the modes change; malformed symbols are not learned (the modes still are).
+        assert!(insp.learn(&p(&["PREFIX=(ov)"])));
+        assert_eq!(insp.prefix_symbols(), None);
+        let mut bad = ChanModes::default();
+        assert!(bad.learn(&p(&["PREFIX=(ov)@\""])));
+        assert!(bad.is_prefix_mode('o') && bad.prefix_symbols().is_none());
+        assert!(!bad.learn(&p(&["PREFIX=(ov)@+x"])));
+        assert_eq!(bad.prefix_symbols(), None, "symbols must pair up with the modes");
+
+        let syms = Some("!~&@%+");
+        for (raw, want) in [
+            ("!@alice!a@host", Some("@alice")), ("!alice", Some("alice")), ("!alice!a@h", Some("alice")),
+            ("@+bob!b@h", Some("@+bob")), ("~carol", Some("~carol")), ("dave!d@h", Some("dave")), ("erin", Some("erin")),
+            ("!", None), ("@", None), ("", None),
+        ] {
+            assert_eq!(names_entry(raw, syms).as_deref(), want, "{raw}");
+            assert_eq!(names_entry(raw, None).as_deref(), want, "{raw} (PREFIX unknown: `!` is stripped by default)");
+        }
+        // A custom symbol the server announced is a status symbol too (not shown).
+        assert_eq!(names_entry("$@frank!f@h", Some("$~&@%+")).as_deref(), Some("@frank"));
+        assert_eq!(names_entry("$frank", None).as_deref(), Some("$frank"), "unannounced: unchanged");
+        // strip_pfx (member matching) understands `!` as well.
+        assert_eq!(strip_pfx("!@alice"), "alice");
+        assert_eq!(strip_pfx("~&@%+alice"), "alice");
+        assert_eq!(strip_pfx("alice"), "alice");
     }
 
     #[test]
@@ -851,6 +928,21 @@ mod tests {
         let body = serde_json::to_vec(&frame).unwrap();
         assert!(body.len() < crate::ipc_framing::MAX_FRAME_LEN as usize, "{} bytes", body.len());
     }
+
+    /// P2-IRC-4: a negative ACK disables the cap; only the exact token counts.
+    #[test]
+    fn cap_ack_effect_is_exact_and_honours_the_minus() {
+        assert_eq!(cap_ack_effect("echo-message", "echo-message"), Some(true));
+        assert_eq!(cap_ack_effect("server-time echo-message batch", "echo-message"), Some(true));
+        assert_eq!(cap_ack_effect("-echo-message", "echo-message"), Some(false));
+        assert_eq!(cap_ack_effect("-message-tags", "message-tags"), Some(false));
+        assert_eq!(cap_ack_effect("message-tags=x", "message-tags"), Some(true));
+        assert_eq!(cap_ack_effect("draft/message-tags-0.2", "message-tags"), None);
+        assert_eq!(cap_ack_effect("draft/echo-message-x", "echo-message"), None);
+        assert_eq!(cap_ack_effect("--echo-message", "echo-message"), None);
+        assert_eq!(cap_ack_effect("", "echo-message"), None);
+        assert_eq!(cap_ack_effect("echo-message -echo-message", "echo-message"), Some(false), "the last mention wins");
+    }
 }
 
 /// Shared avatar classification for live web registration and daemon snapshots. Evidence
@@ -879,6 +971,16 @@ pub fn caps_name_a_bouncer(caps: &str) -> bool {
     caps.split_whitespace().any(|cap| {
         let name = cap.split('=').next().unwrap_or(cap).to_ascii_lowercase();
         PREFIXES.iter().any(|p| name.starts_with(p)) || CAPS.contains(&name.as_str())
+    })
+}
+
+/// P2-IRC-4: what a `CAP ACK` list does to `cap` — Some(true) enables it, Some(false) a
+/// `-cap` token disables it, None: not named. Exact token match (a `=value` is ignored), so
+/// `-echo-message` or a longer name that merely contains `cap` never turns it on.
+pub fn cap_ack_effect(list: &str, cap: &str) -> Option<bool> {
+    list.split_whitespace().rev().find_map(|t| {
+        let (on, name) = match t.strip_prefix('-') { Some(n) => (false, n), None => (true, t) };
+        (name.split('=').next() == Some(cap)).then_some(on)
     })
 }
 

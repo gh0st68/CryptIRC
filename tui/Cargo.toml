@@ -23,6 +23,7 @@ chrono = "0.4"
 dirs = "5"
 rpassword = "7"
 unicode-width = "0.1"
+unicode-segmentation = "1"   # already in Cargo.lock via ratatui
 
 [profile.release]
 opt-level = 2

@@ -955,7 +955,12 @@ pub(crate) async fn send(
     let stored = if matches!(reaction, ReactionSend::Plain { .. }) && !protected {
         state.logger.reaction_anchors(username, conn_id, target).await
     } else { Default::default() };
-    let mut c = conn.lock().await;
+    // The account's user and slot locks are held here: wait for the connection only as long
+    // as an ordinary send would (a stalled connection must not hold every E2E write, send
+    // and MCP call of the account).
+    let Some(mut c) = crate::lock_for_irc_handoff(&conn, true).await else {
+        return Err("Reaction not sent: the IRC connection is busy. Try again in a moment.");
+    };
     let channel_target = incoming_channel_target(&c, target);
     if !available(&c)
         || !state.owns_conn(username, conn_id)

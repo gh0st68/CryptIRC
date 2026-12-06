@@ -1343,9 +1343,7 @@ impl EncryptedLogger {
         let record = serde_json::json!({ "id": msg_id, "ref": reference, "enc": encrypted }).to_string();
         let Ok(enc) = self.crypto.encrypt_aad(username, record.as_bytes(), &aad).await else { return };
         let _guard = anchor_write_lock().lock().await;
-        if let Some(parent) = path.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() { return; }
-        }
+        if !conversation_dir_exists(&path).await { return; }
         let Ok(mut file) = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await else { return };
         if file.write_all(format!("{}\n", enc).as_bytes()).await.is_err() { return; }
         let _ = file.flush().await;
@@ -1404,9 +1402,7 @@ impl EncryptedLogger {
         let Ok(record) = serde_json::to_string(op) else { return };
         let Ok(enc) = self.crypto.encrypt_aad(username, record.as_bytes(), &aad).await else { return };
         let _guard = anchor_write_lock().lock().await;
-        if let Some(parent) = path.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() { return; }
-        }
+        if !conversation_dir_exists(&path).await { return; }
         let Ok(mut file) = tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await else { return };
         if file.write_all(format!("{}\n", enc).as_bytes()).await.is_err() { return; }
         let _ = file.flush().await;
@@ -1927,6 +1923,19 @@ fn anchor_write_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// P2-FILE-LG2: the reaction sidecars (`side_file` = …/logs/<conn>/<target>/<sidecar>) are
+/// written only into a conversation directory that already exists — made by that
+/// conversation's own log lines, which are subject to the daily new-target budget
+/// (irc.rs). They used to create it, so reactions from many unknown nicks made one log
+/// directory each past that budget; and the anchor of a line routed to *overflow* made a
+/// directory under its original target (which holds no such line).
+async fn conversation_dir_exists(side_file: &Path) -> bool {
+    match side_file.parent() {
+        Some(dir) => tokio::fs::metadata(dir).await.map_or(false, |m| m.is_dir()),
+        None => false,
+    }
+}
+
 fn log_aad(enc_conn: &str, enc_target: &str, date: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(12 + enc_conn.len() + enc_target.len() + date.len());
     for part in [enc_conn, enc_target, date] {
@@ -2214,6 +2223,31 @@ mod ws_fix_tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("Ref1"), "stored encrypted");
         assert!(lg.delete_target("alice", CONN, "#chan").await.unwrap());
         assert!(!path.exists(), "deleted with the conversation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P2-FILE-LG2: reaction sidecars never create a conversation directory (that is left to
+    /// the budgeted log lines); once the conversation exists they are written as before.
+    #[tokio::test]
+    async fn reaction_sidecars_never_create_a_conversation_directory() {
+        let (lg, dir) = setup("sidecar-nodir", &["alice"]).await;
+        let op = ReactionOp { reference: "Ref1".into(), emoji: "❤️".into(), actor: "stranger".into(), from: "stranger".into(), remove: false, ts: 10 };
+        lg.append_reaction_anchor("alice", CONN, "newnick", 42, "Ref1", false).await;
+        lg.append_reaction_op("alice", CONN, "stranger", &op).await;
+        lg.append_reaction_anchor("alice", CONN, "#unlogged", 43, "Ref2", false).await;
+        let conn_dir = PathBuf::from(&lg.data_dir).join("logs").join(encode_path_component(CONN).unwrap());
+        for target in ["newnick", "stranger", "#unlogged"] {
+            assert!(!conn_dir.join(encode_path_component(target).unwrap()).exists(), "{target}: no directory made");
+        }
+        assert!(lg.reaction_anchors("alice", CONN, "newnick").await.is_empty());
+        assert!(lg.reaction_ops("alice", CONN, "stranger").await.is_empty());
+        // The conversation's first logged line makes the directory; then the sidecars work.
+        let id = lg.append("alice", CONN, "newnick", 1_700_000_000, "newnick", "hi", "privmsg").await;
+        assert!(id > 0);
+        lg.append_reaction_anchor("alice", CONN, "newnick", id, "Ref1", false).await;
+        lg.append_reaction_op("alice", CONN, "newnick", &op).await;
+        assert_eq!(lg.reaction_anchors("alice", CONN, "newnick").await.get(&id), Some(&("Ref1".to_string(), false)));
+        assert_eq!(lg.reaction_ops("alice", CONN, "newnick").await.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -251,7 +251,7 @@ async fn legacy_body_read<T, E: Into<anyhow::Error>>(read: impl std::future::Fut
 pub async fn handle_upload(upload_dir: &str, mut multipart: Multipart, max_bytes: usize) -> Result<UploadResult> {
     let limit = if max_bytes > 0 { max_bytes } else { DEFAULT_MAX_UPLOAD_BYTES };
     let (started, mut received) = (tokio::time::Instant::now(), 0u64);
-    while let Some(mut field) = legacy_body_read(multipart.next_field(), legacy_body_wait(started, received)).await? {
+    if let Some(mut field) = legacy_body_read(multipart.next_field(), legacy_body_wait(started, received)).await? {
         let original_name = field.file_name().unwrap_or("upload").to_string();
         // Clamp original_name length
         let original_name: String = original_name.chars().take(255).collect();
@@ -3085,6 +3085,19 @@ mod srv_b_r9_upload_tests {
         assert_eq!(r.size, 5);
         assert!(std::path::Path::new(&d).join(&r.filename).exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn legacy_upload_stores_only_the_first_field() {
+        let d = tmpdir();
+        let second = HEAD.replace("a.txt", "b.txt");
+        let body = format!("{HEAD}first\r\n{second}second\r\n--XB--\r\n");
+        let body = futures_util::stream::iter([Ok(axum::body::Bytes::from(body))]);
+        let upload = handle_upload(&d, multipart(body).await, 1 << 20).await.unwrap();
+        assert_eq!(upload.original_name, "a.txt");
+        assert_eq!(std::fs::read(std::path::Path::new(&d).join(&upload.filename)).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }
 

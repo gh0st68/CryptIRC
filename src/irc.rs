@@ -725,7 +725,8 @@ fn held_logs() -> &'static dashmap::DashMap<String, HeldLogs> {
 /// exist are never limited: "status", a tracked channel the user chose (r6: joined through
 /// this web or on the saved auto-join list — not one a server JOINed us to), and any target
 /// with a log directory already (an earlier conversation — including everything the user
-/// wrote: their own lines are logged with log_own_line, which creates the directory). Only
+/// wrote: their own lines are logged with log_own_line, which creates the directory within
+/// its own budget, NEW_OWN_TARGETS_PER_CONN_DAY). Only
 /// NEW targets count, per connection and UTC day, in two budgets (DM partners; other channel
 /// names); past a
 /// budget a line is not dropped but written to ONE per-connection overflow target
@@ -733,10 +734,16 @@ fn held_logs() -> &'static dashmap::DashMap<String, HeldLogs> {
 /// user gets one status notice per connection and day.
 const NEW_DM_TARGETS_PER_CONN_DAY: usize = 256;
 const NEW_CHAN_TARGETS_PER_CONN_DAY: usize = 64;
+/// P2-FILE-LG1: the user's OWN lines (log_own_line) to a target with no log directory yet
+/// have a separate, generous budget per connection and UTC day — far above any manual use;
+/// past it they go to *overflow* too (prefixed with their target), with one status notice.
+/// They were never budgeted, so a script sending to unique names (or labelled echoes a
+/// server sends back for them) made one new directory each without limit.
+const NEW_OWN_TARGETS_PER_CONN_DAY: usize = 1024;
 pub(crate) const OVERFLOW_TARGET: &str = "*overflow*";
 
 #[derive(Default)]
-struct TargetBudget { day: i64, dms: HashSet<String>, chans: HashSet<String>, noticed: bool }
+struct TargetBudget { day: i64, dms: HashSet<String>, chans: HashSet<String>, noticed: bool, own: HashSet<String>, own_noticed: bool }
 
 fn log_targets() -> &'static dashmap::DashMap<String, TargetBudget> {
     static M: std::sync::OnceLock<dashmap::DashMap<String, TargetBudget>> = std::sync::OnceLock::new();
@@ -759,6 +766,21 @@ fn new_target_budget(conn_id: &str, target: &str) -> Result<(), bool> {
     if set.len() < cap { set.insert(key); return Ok(()); }
     let first = !b.noticed;
     b.noticed = true;
+    Err(first)
+}
+
+/// P2-FILE-LG1: the budget for the user's own lines (NEW_OWN_TARGETS_PER_CONN_DAY), keyed
+/// like new_target_budget, with the same Ok / Err(first) contract and its own notice flag.
+/// A target either budget already counted today costs nothing.
+fn new_own_target_budget(conn_id: &str, target: &str) -> Result<(), bool> {
+    let day = chrono::Utc::now().timestamp().div_euclid(86_400);
+    let key = crate::logs::encode_path_component(target).unwrap_or_else(|_| target.to_string());
+    let mut b = log_targets().entry(conn_id.to_string()).or_default();
+    if b.day != day { *b = TargetBudget { day, ..Default::default() }; }
+    if b.own.contains(&key) || b.dms.contains(&key) || b.chans.contains(&key) { return Ok(()); }
+    if b.own.len() < NEW_OWN_TARGETS_PER_CONN_DAY { b.own.insert(key); return Ok(()); }
+    let first = !b.own_noticed;
+    b.own_noticed = true;
     Err(first)
 }
 
@@ -798,11 +820,42 @@ async fn existing_log_target(state: &AppState, conn_id: &str, target: &str) -> O
             }
         }
     }
+    log_dir_exists(state, conn_id, target).await.then(|| target.to_string())
+}
+
+/// Whether `target` of `conn_id` already has its log directory (an earlier conversation).
+async fn log_dir_exists(state: &AppState, conn_id: &str, target: &str) -> bool {
+    if target == "status" || target == OVERFLOW_TARGET { return true; }
     let canon = crate::auth::validate_uuid(conn_id);
     let (Ok(enc_conn), Ok(enc_target)) = (crate::logs::encode_path_component(canon.as_deref().unwrap_or(conn_id)),
-                                          crate::logs::encode_path_component(target)) else { return None };
+                                          crate::logs::encode_path_component(target)) else { return false };
     let dir = std::path::Path::new(state.logger.data_dir()).join("logs").join(enc_conn).join(enc_target);
-    tokio::fs::metadata(&dir).await.map(|m| m.is_dir()).unwrap_or(false).then(|| target.to_string())
+    tokio::fs::metadata(&dir).await.map(|m| m.is_dir()).unwrap_or(false)
+}
+
+/// P2-FILE-LG1: where the user's OWN line for `target` is logged — under `target` itself, as
+/// before, when its directory exists or today's own-line budget allows a new one; past that
+/// budget, *overflow* with the target in front of the text (one status notice per day).
+async fn route_own_log_target<'a>(state: &AppState, username: &str, conn_id: &str, target: &'a str, text: &'a str)
+    -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    if log_dir_exists(state, conn_id, target).await {
+        return (Cow::Borrowed(target), Cow::Borrowed(text));
+    }
+    match new_own_target_budget(conn_id, target) {
+        Ok(()) => (Cow::Borrowed(target), Cow::Borrowed(text)),
+        Err(first) => {
+            if first {
+                warn!("[{}] own lines to new log targets over today's budget — further ones go to {}", conn_id, OVERFLOW_TARGET);
+                state.send_to_user(username, ServerEvent::IrcMessage {
+                    replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: "status".into(),
+                    text: format!("⚠ Logging limited: you wrote to too many new names on this network today. Your further lines to new names are saved under {} — open it with /query {}. Nothing is lost; known conversations and your channels are logged as usual.", OVERFLOW_TARGET, OVERFLOW_TARGET),
+                    ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
+                });
+            }
+            (Cow::Borrowed(OVERFLOW_TARGET), Cow::Owned(format!("[{}] {}", target, text)))
+        }
+    }
 }
 
 /// Where a line for `target` is logged: itself, or — a new target past today's budget —
@@ -845,10 +898,11 @@ pub(crate) async fn log_line(state: &AppState, username: &str, conn_id: &str, ta
 /// logger.append directly, which writes nothing while the vault is locked (the user's side
 /// of the conversation was lost) and, right after an unlock, could be written before the
 /// lines still held from the locked period. Now it takes the same hold path as every other
-/// line — held while locked, flushed in arrival order; written only after what is held — but
-/// it is never budgeted or routed to *overflow*: what the user wrote lands in its own
-/// conversation. Returns the log id (0 while held: the browser's id-less echo row is stamped
-/// when the flushed line comes back from history, r4/web IRC-H2).
+/// line — held while locked, flushed in arrival order; written only after what is held — and
+/// what the user wrote lands in its own conversation. P2-FILE-LG1: a NEW conversation costs
+/// a slot of the separate, generous own-line budget (route_own_log_target); only past it does
+/// the line go to *overflow*. Returns the log id (0 while held: the browser's id-less echo
+/// row is stamped when the flushed line comes back from history, r4/web IRC-H2).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn log_own_line(state: &AppState, username: &str, conn_id: &str, target: &str, ts: i64, from: &str, text: &str, kind: &str) -> u64 {
     log_line_as(state, username, conn_id, target, ts, from, text, kind, true, Some(target), None).await
@@ -857,7 +911,7 @@ pub(crate) async fn log_own_line(state: &AppState, username: &str, conn_id: &str
 #[allow(clippy::too_many_arguments)]
 async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &str, ts: i64, from: &str, text: &str, kind: &str, own: bool, wire_target: Option<&str>, pm_prefix: Option<&str>) -> u64 {
     let (target, text) = if own {
-        (std::borrow::Cow::Borrowed(target), std::borrow::Cow::Borrowed(text))
+        route_own_log_target(state, username, conn_id, target, text).await
     } else {
         route_log_target(state, username, conn_id, target, text).await
     };
@@ -1791,7 +1845,9 @@ pub async fn dispatch_line(
                 }
                 "ACK" => {
                     // L43: Set capability flags on ACK, not on REQ
-                    if caps.contains("echo-message") { conn.lock().await.echo_message_enabled = true; }
+                    // P2-IRC-4: exact token; `-echo-message` turns it off (a substring match
+                    // used to turn it ON).
+                    if let Some(on) = cryptirc::ircproto::cap_ack_effect(&caps, "echo-message") { conn.lock().await.echo_message_enabled = on; }
                     if caps.split_ascii_whitespace().any(|cap| cap == "message-tags") {
                         conn.lock().await.message_tags = true;
                     } else if !replayed && caps.split_ascii_whitespace().any(|cap| cap == "-message-tags") {
@@ -1811,7 +1867,7 @@ pub async fn dispatch_line(
                     }
                 }
                 "DEL" => {
-                    if caps.contains("echo-message") { conn.lock().await.echo_message_enabled = false; }
+                    if caps.split_ascii_whitespace().any(|cap| cap == "echo-message") { conn.lock().await.echo_message_enabled = false; }
                     let mut c = conn.lock().await;
                     if !replayed && caps.split_ascii_whitespace().any(|cap| cap == "message-tags") {
                         c.message_tags = false;
@@ -1919,7 +1975,7 @@ pub async fn dispatch_line(
             // message: they accept encryption again, so ours resumes automatically.
             if !replayed && !p.tags.contains_key("batch") && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]"))
                 && same_nick(&target, &user_nick) && !same_nick(&from, &user_nick) && crate::e2e_bridge::valid_nick(&from) {
-                crate::note_peer_encrypts(state, username, conn_id, &from).await;
+                crate::irc_peer_signal(state, username, conn_id, &from, false);
             }
             // echo-message: if server echoes our own PRIVMSG, skip it here —
             // the Send handler already broadcasts IrcEcho for multi-device sync.
@@ -2024,7 +2080,16 @@ pub async fn dispatch_line(
             let is_statusmsg = chan_target.as_ref().map_or(false, |(_, st)| *st);
             let pm_prefix = p.prefix.as_deref().filter(|prefix| chan_target.is_none() && prefix.contains('!')
                 && same_nick(&target, &user_nick) && !same_nick(&from, &user_nick));
-            let display_target = chan_target.map_or_else(|| from.clone(), |(ch, _)| ch);
+            // DS-5-2: our own private message replayed by a bouncer (a playback batch, or a
+            // self-message without echo-message) belongs to the conversation with its
+            // recipient, as our own NOTICEs already do — not to one named after us. Our own
+            // Signal ciphertext cannot be opened by us (the sending device keeps the text),
+            // so it is not shown or logged as if someone had sent it to us.
+            let own_pm = chan_target.is_none() && same_nick(&from, &user_nick) && !same_nick(&target, &user_nick);
+            if own_pm && (clean.starts_with("[e2edm") || clean.starts_with("[e2ex3dh]")) {
+                return Ok(());
+            }
+            let display_target = chan_target.map_or_else(|| if own_pm { target.clone() } else { from.clone() }, |(ch, _)| ch);
             // I1: never re-append replayed ring history to the on-disk log — it already
             // exists, and re-appending mints a fresh msg_id per unlocked re-Attach →
             // duplicate chat on the next page load + unbounded log growth. On replay,
@@ -2097,7 +2162,7 @@ pub async fn dispatch_line(
             // notice): send to them normally from now on. Handled, not shown.
             if !in_batch && same_nick(&target, &own) && !same_nick(&from, &own) && crate::e2e_bridge::valid_nick(&from)
                 && crate::e2e_bridge::encryption_help_notice("plain", &from).is_some_and(|fixed| fixed == text) {
-                if !replayed { crate::note_peer_plain(state, username, conn_id, &from, None, None).await; }
+                if !replayed { crate::irc_peer_signal(state, username, conn_id, &from, true); }
                 return Ok(());
             }
             if text == crate::e2e_bridge::SIGNAL_SUGGESTION && !replayed && !in_batch && ts >= received - 60
@@ -2672,13 +2737,13 @@ pub async fn dispatch_line(
             let buffered: usize = c.names_buf.values().map(|v| v.len()).sum();
             if tracked && (c.names_buf.len() < NAMES_BUF_MAX_CHANNELS || c.names_buf.contains_key(&chan_key)) {
                 let mut room = NAMES_BUF_MAX_TOTAL.saturating_sub(buffered);
+                // userhost-in-names: strip !user@host from entries like @nick!user@host —
+                // P2-IRC-7: after the status symbols (the server's PREFIX ones too), so
+                // InspIRCd's `!` (ojoin) no longer turns an entry into an empty member.
+                let symbols = c.chanmodes.prefix_symbols().map(str::to_string);
                 let names: Vec<String> = p.params.get(3).cloned().unwrap_or_default()
                     .split_whitespace()
-                    // userhost-in-names: strip !user@host from entries like @nick!user@host
-                    .map(|s| {
-                        if let Some(bang) = s.find('!') { s[..bang].to_string() }
-                        else { s.to_string() }
-                    })
+                    .filter_map(|s| cryptirc::ircproto::names_entry(s, symbols.as_deref()))
                     .filter(|n| n.len() <= NAMES_ENTRY_MAX_BYTES)
                     .collect();
                 // Key the buffer by the case-folded channel name. IRC channels are
@@ -3342,6 +3407,28 @@ mod tests {
         assert_eq!(new_target_budget("r5-cap-test-other", "flood1"), Ok(()), "per connection");
     }
 
+    /// P2-FILE-LG1: the user's own lines to new targets have their own, generous budget per
+    /// connection and day (they were never budgeted); a target already counted by either
+    /// budget costs nothing; the first refusal is reported once.
+    #[test]
+    fn own_lines_to_new_targets_have_their_own_budget() {
+        assert!(NEW_OWN_TARGETS_PER_CONN_DAY >= 4 * NEW_DM_TARGETS_PER_CONN_DAY, "generous: no normal use comes near it");
+        let cid = "p2-own-cap-test-conn";
+        assert_eq!(new_target_budget(cid, "incoming"), Ok(()));
+        for i in 0..NEW_OWN_TARGETS_PER_CONN_DAY { assert_eq!(new_own_target_budget(cid, &format!("n{i}")), Ok(())); }
+        assert_eq!(new_own_target_budget(cid, "n0"), Ok(()), "already counted today");
+        assert_eq!(new_own_target_budget(cid, "incoming"), Ok(()), "counted by the other budget");
+        assert_eq!(new_own_target_budget(cid, "flood1"), Err(true), "first refusal: notice");
+        assert_eq!(new_own_target_budget(cid, "flood2"), Err(false), "notice only once");
+        assert_eq!(new_target_budget(cid, "other-incoming"), Ok(()), "the incoming budgets are separate");
+        assert_eq!(new_own_target_budget("p2-own-cap-test-other", "flood1"), Ok(()), "per connection");
+        // log_line_as routes own lines through that budget (it used to skip routing for them).
+        let src = include_str!("irc.rs");
+        let body = &src[src.find(concat!("async fn log_line", "_as(")).unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains(concat!("route_own_log_target", "(state, username, conn_id, target, text)")));
+    }
+
     /// UnrealIRCd announces our own nick change as `:old NICK :new` (no user@host). After
     /// our user@host is known, that genuine change must still be adopted (it was refused
     /// since v0.5.8), while a full prefix from another ident stays refused.
@@ -3644,5 +3731,123 @@ mod tests {
         // Other long lines go out as before (irc-core cuts them; nothing of them is logged).
         let topic = format!("TOPIC #c :{}", "t".repeat(600));
         assert_eq!(fit_outgoing_line(&topic, "n", "").unwrap(), vec![topic.clone()]);
+    }
+
+    async fn ds52_state(dir: &str) -> crate::AppState {
+        use std::sync::Arc;
+        let base = "http://127.0.0.1:1".to_string();
+        let crypto = Arc::new(crate::crypto::CryptoManager::new(dir).unwrap());
+        let certs = Arc::new(crate::certs::CertStore::new(dir, crypto.clone()));
+        let logger = Arc::new(crate::logs::EncryptedLogger::new(dir, crypto.clone()));
+        let auth = Arc::new(crate::auth::AuthManager::new(dir).unwrap());
+        let vapid = crate::notifications::load_or_generate_vapid(dir).unwrap();
+        let notifier = Arc::new(crate::notifications::NotificationManager::new(dir, vapid));
+        let e2e_store = Arc::new(crate::e2e::E2EStore::new(dir));
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let user_events: crate::UserEventMap = Arc::new(dashmap::DashMap::new());
+        crate::AppState {
+            connections: Arc::new(dashmap::DashMap::new()),
+            conn_owners: Arc::new(dashmap::DashMap::new()),
+            bots: Arc::new(dashmap::DashMap::new()),
+            disconnect_requests: Arc::new(dashmap::DashSet::new()),
+            pending_dials: Arc::new(dashmap::DashSet::new()),
+            connect_tasks: Arc::new(dashmap::DashMap::new()),
+            ipc_out: Arc::new(tokio::sync::Mutex::new(None)),
+            crypto, certs, logger, auth, notifier, e2e_store,
+            paste_store: Arc::new(crate::paste::PasteStore::new(dir)),
+            preview_service: Arc::new(crate::preview::PreviewService::new(dir, sem.clone())),
+            link_preview_cache: Arc::new(Default::default()),
+            user_events: user_events.clone(),
+            active_sessions: Arc::new(dashmap::DashMap::new()),
+            passkeys: Arc::new(crate::passkeys::Service::new(&base)),
+            upload_dir: format!("{}/uploads", dir), base_url: base.clone(), from_email: "x@y".into(),
+            data_dir: dir.to_string(),
+            registration_open: Arc::new(tokio::sync::RwLock::new(false)),
+            registration_code: Arc::new(tokio::sync::RwLock::new(String::new())),
+            max_upload_mb: Arc::new(tokio::sync::RwLock::new(1)),
+            email_required: Arc::new(tokio::sync::RwLock::new(false)),
+            captcha_enabled: Arc::new(tokio::sync::RwLock::new(true)),
+            lastfm_enabled: Arc::new(tokio::sync::RwLock::new(false)),
+            lastfm_api_key: Arc::new(tokio::sync::RwLock::new(String::new())),
+            captchas: Arc::new(dashmap::DashMap::new()),
+            admin_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
+            guest: Arc::new(crate::guest::Service::from_env(false, false, None, &base)),
+            base_path: "/".into(),
+            static_index: Arc::new(String::new()), static_manifest: Arc::new(String::new()),
+            static_sw: Arc::new(String::new()), static_app_js: Arc::new(String::new()),
+            preview_sem: sem.clone(),
+            preview_rate: Arc::new(dashmap::DashMap::new()),
+            gif_provider: Arc::new(tokio::sync::RwLock::new("giphy".into())),
+            gif_mode: Arc::new(tokio::sync::RwLock::new("user".into())),
+            giphy_server_key: Arc::new(tokio::sync::RwLock::new(String::new())),
+            tenor_server_key: Arc::new(tokio::sync::RwLock::new(String::new())),
+            gif_rate: Arc::new(dashmap::DashMap::new()),
+            gif_client: reqwest::Client::new(),
+            news_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            avatars: Arc::new(crate::avatar::AvatarStore::load(dir, false).await),
+            avatar_remote: Arc::new(crate::avatar::remote::RemoteAvatars::new(dir, sem, user_events, &base)),
+        }
+    }
+
+    fn ds52_events(rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                crate::ServerEvent::IrcMessage { from, target, text, msg_id, .. } =>
+                    out.push(format!("IrcMessage from={from} target={target} msg_id={msg_id} text={text}")),
+                crate::ServerEvent::IrcEcho { from, target, text, msg_id, .. } =>
+                    out.push(format!("IrcEcho from={from} target={target} msg_id={msg_id} text={text}")),
+                _ => out.push("other-event".into()),
+            }
+        }
+        out
+    }
+
+    /// DS-5-2: a bouncer's playback of our own private message lands in the conversation
+    /// with its recipient (as our own NOTICE already did), not in one named after us; our
+    /// own Signal ciphertext from playback is neither shown nor logged; other people's
+    /// playback is unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn playback_of_own_private_message_goes_to_its_recipient() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-ds52-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tmp.to_str().unwrap().to_string();
+        let state = ds52_state(&dir).await;
+        let user = "alice";
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.nick = "me".into();
+        c.echo_message_enabled = true;
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        let mut rx = state.user_subscribe(user);
+        let now = chrono::Utc::now();
+        let t = (now - chrono::Duration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let recv = now.timestamp();
+        let line = |l: String| l;
+
+        dispatch_line(&state, user, conn_id, &conn, &line(format!("@batch=pb1;time={t} :me!u@h PRIVMSG bob :hi bob from my phone")), false, false, recv).await.unwrap();
+        let own = ds52_events(&mut rx);
+        dispatch_line(&state, user, conn_id, &conn, &line(format!("@batch=pb1;time={t} :me!u@h PRIVMSG bob :[e2edm2]QUJDREVGR0g=")), false, false, recv).await.unwrap();
+        let own_signal = ds52_events(&mut rx);
+        dispatch_line(&state, user, conn_id, &conn, &line(format!("@batch=pb1;time={t} :bob!u@h PRIVMSG me :hi me")), false, false, recv).await.unwrap();
+        let theirs = ds52_events(&mut rx);
+        dispatch_line(&state, user, conn_id, &conn, &line(format!("@time={t} :me!u@h PRIVMSG bob :live echo")), false, false, recv).await.unwrap();
+        let live_echo = ds52_events(&mut rx);
+
+        assert!(own.iter().any(|e| e.contains("from=me target=bob") && e.contains("hi bob from my phone")), "{own:?}");
+        assert!(own_signal.is_empty(), "our own Signal ciphertext is not shown: {own_signal:?}");
+        assert!(theirs.iter().any(|e| e.contains("from=bob target=bob")), "{theirs:?}");
+        assert!(live_echo.is_empty(), "a live echo is still handled by the echo path: {live_echo:?}");
+        let me_log = state.logger.read_logs(user, conn_id, "me", 50).await.unwrap_or_default();
+        let bob_log = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap_or_default();
+        assert!(me_log.is_empty(), "nothing is filed under our own nick: {:?}", me_log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(bob_log.iter().any(|l| l.text == "hi bob from my phone" && l.from == "me"));
+        assert!(bob_log.iter().any(|l| l.text == "hi me" && l.from == "bob"));
+        assert!(!bob_log.iter().any(|l| l.text.starts_with("[e2edm")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -72,6 +72,12 @@ const UPLOAD_BODIES_MAX: usize = 4;
 /// A body must keep arriving (each chunk within the idle limit) and be complete in time.
 const UPLOAD_IDLE: Duration = Duration::from_secs(15);
 const UPLOAD_TOTAL: Duration = Duration::from_secs(60);
+/// P2-FILE-AV3: after UPLOAD_GRACE a body must keep up an average of UPLOAD_MIN_RATE bytes/s
+/// (a byte every few seconds used to hold one of the few body slots for the whole minute),
+/// and one client address receives one body at a time. A 2 MB picture already needs ~35 KB/s
+/// to finish within UPLOAD_TOTAL.
+const UPLOAD_GRACE: Duration = Duration::from_secs(10);
+const UPLOAD_MIN_RATE: u64 = 4 * 1024;
 const PRIVATE_NO_STORE: &str = "private, no-store";
 /// user@host observations kept per connection.
 const SEEN_HOSTS_MAX: usize = 4096;
@@ -535,6 +541,8 @@ pub struct AvatarStore {
     /// Upload bodies being received: process-wide slots, and the accounts receiving one.
     upload_bodies: Arc<Semaphore>,
     uploading: Arc<DashMap<String, ()>>,
+    /// Client addresses (rate-limit keys) receiving a body (P2-FILE-AV3).
+    uploading_from: Arc<DashMap<String, ()>>,
     /// conn_id → what that connection negotiated (see `SessionRecord`), and where it is kept.
     sessions: Arc<DashMap<String, SessionRecord>>,
     sessions_file: Option<PathBuf>,
@@ -575,6 +583,7 @@ impl AvatarStore {
             lookup_rate: DashMap::new(),
             upload_bodies: Arc::new(Semaphore::new(UPLOAD_BODIES_MAX)),
             uploading: Arc::new(DashMap::new()),
+            uploading_from: Arc::new(DashMap::new()),
             sessions: Arc::new(DashMap::new()),
             sessions_file: None,
             sessions_write_pending: Arc::new(AtomicBool::new(false)),
@@ -784,8 +793,10 @@ impl AvatarStore {
         self.locks.remove_if(user, |_, l| Arc::strong_count(l) == 1);
     }
 
-    /// Store a processed avatar for `user` (replacing any previous one). The token and the
-    /// visibility choice are kept across replacements. `epoch` is the account generation
+    /// Store a processed avatar for `user` (replacing any previous one). The visibility choice
+    /// is kept across replacements; the token is not (P2-FILE-AV4: a token kept across
+    /// pictures let anyone who saw it link the owner's old and new picture, e.g. across
+    /// networks and nicks — every picture gets a fresh one). `epoch` is the account generation
     /// (AuthManager::account_epoch) when the request was accepted: an upload that outlives
     /// its account (deleted, perhaps re-registered under the same name meanwhile) is refused
     /// — checked before writing and again before committing.
@@ -829,7 +840,7 @@ impl AvatarStore {
             None => (false, String::new()),
         };
         let meta = AvatarMeta {
-            token: prev.as_ref().map(|m| m.token.clone()).unwrap_or_else(new_token),
+            token: new_token(),
             v: p.version.clone(),
             visible: prev.as_ref().map_or(true, |m| m.visible),
             share,
@@ -1398,26 +1409,36 @@ fn api_user(state: &AvatarRouteState, headers: &HeaderMap) -> Option<String> {
     state.auth.validate_session(&token)
 }
 
-/// Holds one of the process-wide upload-body slots and the account's single upload slot.
+/// Holds one of the process-wide upload-body slots, the account's single upload slot and the
+/// client address's single upload slot (when the address is known).
 struct UploadSlot {
     _body: tokio::sync::OwnedSemaphorePermit,
     user: String,
     uploading: Arc<DashMap<String, ()>>,
+    from: Option<(String, Arc<DashMap<String, ()>>)>,
 }
 impl Drop for UploadSlot {
     fn drop(&mut self) {
         self.uploading.remove(&self.user);
+        if let Some((addr, uploading_from)) = self.from.take() {
+            uploading_from.remove(&addr);
+        }
     }
 }
 
-/// Read an upload body under a hard byte cap, an idle limit per chunk and a total deadline.
+/// Read an upload body under a hard byte cap, an idle limit per chunk, a minimum average rate
+/// after a grace period (P2-FILE-AV3) and a total deadline.
 async fn read_upload(body: Body) -> Result<Vec<u8>, AvatarError> {
     use futures_util::StreamExt;
     let mut stream = body.into_data_stream();
     let mut out: Vec<u8> = Vec::new();
-    let deadline = tokio::time::Instant::now() + UPLOAD_TOTAL;
+    let started = tokio::time::Instant::now();
+    let deadline = started + UPLOAD_TOTAL;
     loop {
-        let wait = deadline.saturating_duration_since(tokio::time::Instant::now()).min(UPLOAD_IDLE);
+        let now = tokio::time::Instant::now();
+        // The moment the bytes received so far stop covering UPLOAD_MIN_RATE.
+        let behind = started + UPLOAD_GRACE + Duration::from_millis((out.len() as u64).saturating_mul(1000) / UPLOAD_MIN_RATE);
+        let wait = deadline.min(behind).saturating_duration_since(now).min(UPLOAD_IDLE);
         match tokio::time::timeout(wait, stream.next()).await {
             Err(_) => return Err(AvatarError::Slow),
             Ok(None) => return Ok(out),
@@ -1480,14 +1501,26 @@ pub async fn route_me_upload(State(state): State<AvatarRouteState>, Query(params
     if state.auth.check_user_create_rate_limit(&user, "avatar").is_err() {
         return json_message(StatusCode::TOO_MANY_REQUESTS, "Too many avatar changes — try again in a minute.");
     }
-    // One body in flight per account, a few process-wide; each is bounded in size and time.
+    // One body in flight per account and per client address (P2-FILE-AV3), a few
+    // process-wide; each is bounded in size, rate and time.
     if state.store.uploading.insert(user.clone(), ()).is_some() {
         return json_message(StatusCode::TOO_MANY_REQUESTS, "An avatar upload is already in progress.");
     }
+    let from = crate::client_ip(&headers);
+    if let Some(addr) = &from {
+        if state.store.uploading_from.insert(addr.clone(), ()).is_some() {
+            state.store.uploading.remove(&user);
+            return json_message(StatusCode::TOO_MANY_REQUESTS, "Another avatar upload from your network is in progress — try again in a moment.");
+        }
+    }
+    let from = from.map(|addr| (addr, state.store.uploading_from.clone()));
     let slot = match state.store.upload_bodies.clone().try_acquire_owned() {
-        Ok(permit) => UploadSlot { _body: permit, user: user.clone(), uploading: state.store.uploading.clone() },
+        Ok(permit) => UploadSlot { _body: permit, user: user.clone(), uploading: state.store.uploading.clone(), from },
         Err(_) => {
             state.store.uploading.remove(&user);
+            if let Some((addr, uploading_from)) = from {
+                uploading_from.remove(&addr);
+            }
             return json_message(AvatarError::Busy.status(), AvatarError::Busy.message());
         }
     };

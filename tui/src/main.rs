@@ -126,7 +126,7 @@ fn load_config() -> Result<Config> {
     }
 
     if base.is_empty() { bail!("no server URL — pass --server, set CRYPTIRC_URL, or write ~/.config/cryptirc-tui/config.toml (see --help)"); }
-    let base = base.trim_end_matches('/').to_string();
+    let base = server_base(&base)?;
     if base.starts_with("http://") {
         // The password and session token cross the network in the clear.
         eprintln!("warning: {} is not HTTPS — your password and session token are sent unencrypted", base);
@@ -140,18 +140,31 @@ fn load_config() -> Result<Config> {
     Ok(Config { base, username, password, theme: theme_name })
 }
 
+const LOGIN_RESPONSE_LIMIT: usize = 64 * 1024;
+
 /// Log in over HTTP and return the session token the WebSocket needs.
 async fn login(cfg: &Config) -> Result<String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
-    let resp = client
+    let mut resp = client
         .post(format!("{}/auth/login", cfg.base))
         .json(&serde_json::json!({ "username": cfg.username, "password": cfg.password }))
         .send().await
         .with_context(|| format!("connecting to {}", cfg.base))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    if resp.content_length().is_some_and(|len| len > LOGIN_RESPONSE_LIMIT as u64) {
+        bail!("login response is too large");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("reading login response")? {
+        if chunk.len() > LOGIN_RESPONSE_LIMIT - bytes.len() {
+            bail!("login response is too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let body = String::from_utf8_lossy(bytes);
     if !status.is_success() {
         // The server answers a wrong password and an unverified account with the
         // SAME generic message on purpose (anti-enumeration) — pass it through
@@ -170,6 +183,65 @@ async fn login(cfg: &Config) -> Result<String> {
     let v: serde_json::Value = serde_json::from_str(&body).context("login response was not JSON")?;
     v.get("token").and_then(|t| t.as_str()).map(str::to_string)
         .ok_or_else(|| anyhow!("login response contained no token"))
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn login_with_response(response: Vec<u8>) -> Result<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            // The oversized-response case may close before the whole body is written.
+            let _ = socket.write_all(&response).await;
+        });
+        let result = login(&Config {
+            base: format!("http://{address}"),
+            username: "fixture".into(),
+            password: "fixture password".into(),
+            theme: String::new(),
+        })
+        .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn login_accepts_a_small_json_response() {
+        let body = b"\xef\xbb\xbf{\"token\":\"fixture-session\"}";
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body);
+        assert_eq!(login_with_response(response).await.unwrap(), "fixture-session");
+    }
+
+    #[tokio::test]
+    async fn login_rejects_large_responses_with_and_without_a_length() {
+        let len = LOGIN_RESPONSE_LIMIT + 1;
+        for headers in [format!("Content-Length: {len}"), "Connection: close".into()] {
+            let mut response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n").into_bytes();
+            response.extend(std::iter::repeat_n(b' ', len));
+            let error = login_with_response(response).await.unwrap_err();
+            assert_eq!(error.to_string(), "login response is too large");
+        }
+    }
+}
+
+/// The server URL without trailing slashes and with its scheme in lower case — checked
+/// BEFORE the password is sent (P2-PLAT-TUI2): reqwest accepts `HTTP://…` and logged in
+/// over plaintext, while the not-HTTPS warning and ws_url() only knew the lowercase spelling.
+fn server_base(base: &str) -> Result<String> {
+    let base = base.trim_end_matches('/');
+    for scheme in ["https://", "http://"] {
+        if base.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme)) {
+            return Ok(format!("{}{}", scheme, &base[scheme.len()..]));
+        }
+    }
+    bail!("server URL must start with http:// or https://")
 }
 
 fn ws_url(base: &str) -> Result<String> {
@@ -514,7 +586,7 @@ fn status_view_for(target: &str) -> Option<String> {
 /// lines, and NOTICEs sent by `status` itself — minus anything server-origin.
 /// A missing kind is a PRIVMSG, as the server's own parser reads it.
 fn is_status_query_line(l: &LogLine) -> bool {
-    if is_server_origin(&l.from) { return false; }
+    if is_status_server_origin(&l.from) { return false; }
     let kind = l.kind.to_ascii_lowercase();
     match kind.as_str() {
         "" | "privmsg" | "action" => true,
@@ -532,6 +604,12 @@ fn maybe_page_history(app: &mut App, tx: &mpsc::UnboundedSender<ClientMessage>) 
     // the page lands).
     if b.scroll + 1 < b.total_rows.max(b.lines.len()) { return; }
     if !b.history_asked || b.page_pending || b.history_end { return; }
+    // A window holds at most SCROLLBACK_PAGED lines (app.rs Buffer::push): a page past
+    // that would only push the oldest lines — the ones on screen — out again.
+    if b.lines.len() + HISTORY_PAGE > crate::app::SCROLLBACK_PAGED {
+        app.status = format!("scrollback limit reached ({} lines) — older history is in the web app", b.lines.len());
+        return;
+    }
     let oldest = b.lines.iter().map(|l| l.ts).min().unwrap_or(0);
     if oldest == 0 { return; }
     // The exact cursor: the lowest id among the lines of that oldest second. The
@@ -543,10 +621,13 @@ fn maybe_page_history(app: &mut App, tx: &mpsc::UnboundedSender<ClientMessage>) 
     b.page_pending = true;
     let _ = tx.send(ClientMessage::GetLogs {
         conn_id: b.conn_id.clone(), target: b.target.clone(),
-        limit: Some(200), before: Some(oldest), before_id,
+        limit: Some(HISTORY_PAGE), before: Some(oldest), before_id,
         status_view: status_view_for(&b.target),
     });
 }
+
+/// Lines per older-history page (GetLogs `limit`).
+const HISTORY_PAGE: usize = 200;
 
 /// A channel name (the TUI's channel test everywhere: /kick, /close, /cycle, …).
 fn is_channel_name(t: &str) -> bool { t.starts_with(['#', '&', '+', '!']) }
@@ -616,13 +697,13 @@ fn status_line(app: &mut App, conn_id: &str, target: &str, text: String) {
 /// message from that user arrives with target "status" too (target = sender).
 /// So the network buffer ("" here) is used only when `from` is server-origin,
 /// exactly the values irc.rs uses for its own lines: "*" (no prefix, numerics,
-/// WHOIS), a server name (contains '.'; nicks cannot), or the "links" relay of
-/// 364/365. A real nick gets its own query buffer instead, so it can never pass
-/// for server output.
+/// WHOIS), a server name (contains '.'; nicks cannot), the "links" relay of
+/// 364/365, or "server" (its LIST errors). A real nick gets its own query buffer
+/// instead, so it can never pass for server output.
 /// One fallback stays: a target that is our OWN nick still goes to the sender.
 fn display_buffer(target: &str, from: &str, our_nick: &str) -> String {
     if target == "status" {
-        if is_server_origin(from) { return String::new(); }
+        if is_status_server_origin(from) { return String::new(); }
         // Our own notice to a user called "status" (no echo-message) keeps its
         // recipient; anyone else goes to their own buffer.
         return if from.eq_ignore_ascii_case(our_nick) { target.to_string() } else { from.to_string() };
@@ -638,6 +719,15 @@ fn display_buffer(target: &str, from: &str, our_nick: &str) -> String {
 /// A `from` that src/irc.rs only ever uses for lines the SERVER produced.
 fn is_server_origin(from: &str) -> bool {
     from.is_empty() || from == "*" || from.contains('.') || from == "links"
+}
+
+/// The same, for a line addressed to "status": there src/irc.rs also uses "server" (its
+/// LIST errors, 416 / 263 / 421 — P2-PLAT-TUI5: they opened a fake private window named
+/// "server", and what was typed there went to an IRC user of that name). Only there: a
+/// real user called "server" never sends to "status" (a private message's target is its
+/// sender), so everywhere else "server" stays an ordinary nick.
+fn is_status_server_origin(from: &str) -> bool {
+    is_server_origin(from) || from == "server"
 }
 
 /// How long a /cycle waits for its State before it is dropped (it must never
@@ -753,7 +843,15 @@ fn handle_event(app: &mut App, ev: ServerEvent) {
             app.unlock_submitted = false;
             // Our own submission completed (VaultUnlocked goes only to the socket that sent
             // the passphrase). A "vault unlocked elsewhere" prompt stays until Enter/Esc.
-            if app.prompt.as_ref().is_some_and(|p| p.kind == PromptKind::Vault) { app.prompt = None; }
+            // Keys typed AFTER the submit (a retry while the unlock was in flight) must not
+            // spill into the chat line: keep capturing them, masked, and discard them.
+            if let Some(p) = app.prompt.as_mut().filter(|p| p.kind == PromptKind::Vault) {
+                if p.value.is_empty() { app.prompt = None; } else {
+                    p.value.clear();
+                    p.kind = PromptKind::VaultUnlockedElsewhere;
+                    p.label = "vault unlocked — Enter/Esc to close (anything typed here is discarded):".into();
+                }
+            }
             app.status = "vault unlocked".into();
             // Logs are encrypted, so any history requested while the vault was
             // locked came back empty. Re-arm those buffers rather than leaving
@@ -1051,8 +1149,12 @@ fn handle_event(app: &mut App, ev: ServerEvent) {
                         _ => true,
                     }
                 });
+                if was_page && hist.is_empty() { b.history_end = true; }
+                // Live traffic may have used the space available when this page was requested.
+                // Keep the newest part of the page so the remaining history stays contiguous.
+                let room = crate::app::SCROLLBACK_PAGED.saturating_sub(b.lines.len());
+                hist.drain(..hist.len().saturating_sub(room));
                 let n = hist.len();
-                if was_page && n == 0 { b.history_end = true; }
                 hist.extend(b.lines.drain(..));
                 b.lines = hist;
                 // Anchor on what the user was reading. `scroll` is in ROWS and we
@@ -1127,7 +1229,7 @@ fn handle_key(app: &mut App, k: KeyEvent, tx: &mpsc::UnboundedSender<ClientMessa
             KeyCode::Enter => {
                 // An empty submit is never a real attempt (it is what a paste that
                 // went astray used to produce) — don't spend an unlock on it.
-                if p.value.is_empty() {
+                if p.value.is_empty() && p.kind == PromptKind::Vault {
                     app.status = "type the vault passphrase, or Esc to leave it locked".into();
                     return;
                 }
@@ -2403,5 +2505,148 @@ mod tests {
         handle_event(&mut app, ServerEvent::BotResult { bot: "ai".into(), text: "line one\r\nline two\n\nline three".into() });
         let texts: Vec<&str> = app.buffers[i].lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, vec!["🤖 ai line one", "   line two", "   line three"]);
+    }
+
+    /// P2-PLAT-TUI1: the passphrase prompt stays up (empty) after Enter until the server
+    /// answers. A user who starts typing it again meanwhile must not have the rest of the
+    /// passphrase land in the chat line when the answer closes the prompt mid-word.
+    #[test]
+    fn unlock_answer_mid_retype_never_sends_the_passphrase_to_the_channel() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = app_with_net();
+        handle_event(&mut app, ev(r##"{"type":"state","vault_unlocked":false,"networks":[{"config":{"id":"n1","label":"Net"},"connected":true,"nick":"me","channels":[{"name":"#t","topic":"","names":["@me"]}]}]}"##));
+        let typ = |app: &mut App, s: &str| for c in s.chars() { handle_key(app, key(KeyCode::Char(c)), &tx); };
+        typ(&mut app, "correct-horse");
+        handle_key(&mut app, key(KeyCode::Enter), &tx);
+        assert_eq!(drain(&mut rx), vec![r#"{"type":"unlock_vault","passphrase":"correct-horse"}"#.to_string()]);
+        assert!(app.prompt.is_some() && app.unlock_submitted);
+        typ(&mut app, "correct-");                                  // retyping…
+        handle_event(&mut app, ServerEvent::VaultUnlocked { e2e_enc_key: String::new() });   // …answer lands
+        let p = app.prompt.as_ref().expect("the prompt keeps the keyboard");
+        assert!(p.kind == PromptKind::VaultUnlockedElsewhere && p.value.is_empty() && p.masked);
+        typ(&mut app, "horse");
+        handle_key(&mut app, key(KeyCode::Enter), &tx);
+        assert!(drain(&mut rx).is_empty(), "nothing sent: no PRIVMSG, no second unlock");
+        assert!(app.prompt.is_none() && app.input.is_empty(), "closed, chat line untouched");
+        assert!(app.vault_unlocked);
+        // Nothing typed after the submit: the answer closes the prompt as before.
+        handle_event(&mut app, ev(r##"{"type":"vault_locked"}"##));
+        typ(&mut app, "pw");
+        handle_key(&mut app, key(KeyCode::Enter), &tx);
+        drain(&mut rx);
+        handle_event(&mut app, ServerEvent::VaultUnlocked { e2e_enc_key: String::new() });
+        assert!(app.prompt.is_none());
+    }
+
+    /// P2-PLAT-TUI7: the "unlocked elsewhere" prompt says Enter closes it — also when nothing
+    /// was typed into it.
+    #[test]
+    fn enter_closes_an_empty_unlocked_elsewhere_prompt() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new("u".into());
+        ask_vault(&mut app);
+        handle_event(&mut app, ev(r##"{"type":"state","vault_unlocked":true,"networks":[]}"##));
+        assert!(app.prompt.as_ref().is_some_and(|p| p.kind == PromptKind::VaultUnlockedElsewhere && p.value.is_empty()));
+        handle_key(&mut app, key(KeyCode::Enter), &tx);
+        assert!(app.prompt.is_none(), "closed");
+        assert!(drain(&mut rx).is_empty());
+        // An empty passphrase prompt still is not submitted (empty_vault_submit_is_not_sent).
+        ask_vault(&mut app);
+        handle_key(&mut app, key(KeyCode::Enter), &tx);
+        assert!(app.prompt.as_ref().is_some_and(|p| p.kind == PromptKind::Vault));
+    }
+
+    /// P2-PLAT-TUI2: `HTTP://` is plaintext too — normalised before the password is sent, so
+    /// the not-HTTPS warning (and the WebSocket URL) see it.
+    #[test]
+    fn server_url_scheme_is_matched_case_insensitively() {
+        assert_eq!(server_base("HTTP://h.example/x").unwrap(), "http://h.example/x");
+        assert!(server_base("HTTP://h.example/x").unwrap().starts_with("http://"), "gets the plaintext warning");
+        assert_eq!(server_base("Https://h.example/x//").unwrap(), "https://h.example/x");
+        assert_eq!(server_base("https://h.example").unwrap(), "https://h.example");
+        assert_eq!(server_base("hTtP://h.example").unwrap(), "http://h.example");
+        assert_eq!(ws_url(&server_base("HTTPS://h.example/c").unwrap()).unwrap(), "wss://h.example/c/ws");
+        assert_eq!(ws_url(&server_base("HTTP://h.example").unwrap()).unwrap(), "ws://h.example/ws");
+        for bad in ["ftp://h.example", "h.example", "\u{e9}", "http\u{e9}://h", "http:/h", "https:", " https://h.example", "wss://h"] {
+            assert!(server_base(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// P2-PLAT-TUI5: the server's own LIST errors (from "server", target "status") belong in
+    /// the network buffer — not in a private window with an IRC user called "server".
+    #[test]
+    fn server_list_errors_stay_in_the_network_buffer() {
+        let mut app = app_with_net();
+        handle_event(&mut app, ev(r##"{"type":"irc_message","conn_id":"n1","from":"server","target":"status","text":"Too many LIST requests","kind":"Notice","ts":1}"##));
+        assert!(texts(&app, "n1", "").iter().any(|t| t == "Too many LIST requests"));
+        assert!(app.find_buf("n1", "server").is_none(), "no window for a user called server");
+        // A real user called "server" still has an ordinary private conversation.
+        handle_event(&mut app, ev(r##"{"type":"irc_message","conn_id":"n1","from":"server","target":"server","text":"hi there","kind":"Privmsg","ts":2,"msg_id":9}"##));
+        let q = app.find_buf("n1", "server").expect("their window");
+        assert_eq!(texts(&app, "n1", "server"), vec!["hi there".to_string()]);
+        assert_eq!(app.buffers[q].activity, 2, "a private message is a highlight");
+        // History of the user "status": the server's LIST errors are not theirs.
+        let l: LogLine = serde_json::from_value(serde_json::json!({"id": 1, "ts": 1, "from": "server", "text": "x", "kind": "notice"})).unwrap();
+        assert!(!is_status_query_line(&l));
+    }
+
+    /// P2-PLAT-TUI6: history paged in by scrolling up is not thrown away by the next live
+    /// line while it is being read; back at the bottom the window is trimmed as before.
+    #[test]
+    fn paged_history_survives_live_lines_while_it_is_read() {
+        let mut app = app_with_net();
+        let i = app.find_buf("n1", "#t").unwrap();
+        app.buffers[i].scroll = 30;                        // the user is reading scrollback
+        let mut id = 1u64;
+        for p in 0..40i64 {
+            let rows: Vec<(u64, i64, &str, &str)> = (0..200i64).map(|k| { id += 1; (id, 1_000_000 - p * 200 - 199 + k, "a", "x") }).collect();
+            page(&mut app, &rows);
+        }
+        assert_eq!(app.buffers[i].lines.len(), 8000);
+        let live = |app: &mut App, n: u64| handle_event(app, ev(&format!(
+            r##"{{"type":"irc_message","conn_id":"n1","from":"bob","target":"#t","text":"live","kind":"Privmsg","ts":2000000,"msg_id":{}}}"##, 900_000 + n)));
+        live(&mut app, 1);
+        assert_eq!(app.buffers[i].lines.len(), 8001, "nothing trimmed under the reader");
+        assert_eq!(app.buffers[i].lines[0].ts, 1_000_000 - 39 * 200 - 199, "the oldest page is still there");
+        // At the bottom again: the next line trims back to SCROLLBACK, and paging can
+        // bring the trimmed lines back.
+        app.buffers[i].history_end = true;
+        app.scroll_to_bottom();
+        live(&mut app, 2);
+        assert_eq!(app.buffers[i].lines.len(), crate::app::SCROLLBACK);
+        assert!(!app.buffers[i].history_end);
+        // Paging stops at SCROLLBACK_PAGED instead of pushing the top of the screen out.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let b = &mut app.buffers[i];
+        let filler: Vec<crate::app::Line> = (0..crate::app::SCROLLBACK_PAGED - b.lines.len())
+            .map(|k| crate::app::Line { ts: 1 + k as i64, from: "a".into(), text: "y".into(), kind: crate::app::LineKind::Msg, id: 0 }).collect();
+        b.lines.splice(0..0, filler);
+        b.scroll = b.lines.len();
+        maybe_page_history(&mut app, &tx);
+        assert!(drain(&mut rx).is_empty(), "no page past the limit");
+        assert!(app.status.contains("scrollback limit"), "{}", app.status);
+        // Below the limit a page is asked for as before.
+        app.buffers[i].lines.drain(0..1000);
+        app.buffers[i].scroll = app.buffers[i].lines.len();
+        maybe_page_history(&mut app, &tx);
+        assert_eq!(drain(&mut rx).len(), 1);
+    }
+
+    #[test]
+    fn live_lines_during_a_history_request_do_not_overrun_the_scrollback_limit() {
+        let mut app = app_with_net();
+        let i = app.find_buf("n1", "#t").unwrap();
+        let b = &mut app.buffers[i];
+        b.scroll = 30;
+        b.page_pending = true;
+        b.lines = (0..crate::app::SCROLLBACK_PAGED - 1)
+            .map(|_| Line { ts: 10, from: "a".into(), text: "live".into(), kind: LineKind::Msg, id: 0 })
+            .collect();
+        page(&mut app, &[(101, 5, "a", "oldest"), (102, 6, "a", "next older")]);
+        let b = &app.buffers[i];
+        assert_eq!(b.lines.len(), crate::app::SCROLLBACK_PAGED);
+        assert_eq!(b.lines[0].text, "next older");
+        assert!(!b.page_pending);
+        assert!(!b.history_end);
     }
 }

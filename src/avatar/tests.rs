@@ -385,10 +385,14 @@ async fn store_saves_replaces_reloads_and_removes() {
     assert_eq!(f.store.owner_of(&first.token).as_deref(), Some("alice"));
     let dir = f.dir.join("users/alice");
     assert_eq!(files_of(&dir), vec![format!("avatar-{}-128.png", first.v), format!("avatar-{}-48.png", first.v), "avatar.json".to_string()]);
-    // Replace: same token, new version, old pictures gone, the visibility choice kept.
+    // Replace: new token (P2-FILE-AV4: the old one no longer names the owner), new version,
+    // old pictures gone, the visibility choice kept.
     f.store.set_visible("alice", false).await.unwrap();
     let second = f.give_avatar("alice", [0, 200, 0]).await;
-    assert_eq!(second.token, first.token);
+    assert!(valid_token(&second.token));
+    assert_ne!(second.token, first.token);
+    assert!(f.store.owner_of(&first.token).is_none(), "the previous picture's token is forgotten");
+    assert_eq!(f.store.owner_of(&second.token).as_deref(), Some("alice"));
     assert_ne!(second.v, first.v);
     assert!(!second.visible);
     assert_eq!(files_of(&dir), vec![format!("avatar-{}-128.png", second.v), format!("avatar-{}-48.png", second.v), "avatar.json".to_string()]);
@@ -830,6 +834,63 @@ async fn upload_bodies_are_bounded_in_size_and_time() {
     assert_eq!(read_upload(stream_body(big)).await.err(), Some(AvatarError::TooLarge));
     let ok = stream::iter(vec![Ok(axum::body::Bytes::from_static(b"ab")), Ok(axum::body::Bytes::from_static(b"cd"))]);
     assert_eq!(read_upload(stream_body(ok)).await.unwrap(), b"abcd");
+}
+
+/// P2-FILE-AV3: a body that never idles but trickles is cut off soon after the grace period
+/// (it used to hold one of the four body slots for the whole minute); a slow but steady
+/// upload still completes.
+#[tokio::test(start_paused = true)]
+async fn trickling_upload_bodies_are_cut_off_after_the_grace_period() {
+    use futures_util::{stream, StreamExt};
+    let trickle = stream::unfold((), |_| async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Some((Ok(axum::body::Bytes::from_static(b"x")), ()))
+    });
+    let started = tokio::time::Instant::now();
+    assert_eq!(read_upload(stream_body(trickle)).await.err(), Some(AvatarError::Slow));
+    assert!(started.elapsed() <= UPLOAD_GRACE + Duration::from_secs(3), "{:?}", started.elapsed());
+    // 8 KiB/s for 40 s (a slow mobile link): accepted.
+    let steady = stream::iter(0..40).then(|_| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(axum::body::Bytes::from(vec![0u8; 8 * 1024]))
+    });
+    assert_eq!(read_upload(stream_body(steady)).await.unwrap().len(), 40 * 8 * 1024);
+    // A small picture that arrives slowly but within the grace period: accepted.
+    let small = stream::iter(0..8).then(|_| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Ok(axum::body::Bytes::from(vec![0u8; 512]))
+    });
+    assert_eq!(read_upload(stream_body(small)).await.unwrap().len(), 8 * 512);
+}
+
+/// P2-FILE-AV3: one avatar body at a time per client address (several accounts on one
+/// address used to be able to hold every body slot); the slots are released afterwards.
+#[tokio::test]
+async fn one_avatar_upload_body_per_client_address() {
+    let f = fixture();
+    let bob = f.auth.issue_session("bob");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router(f.route_state(), "");
+    let _server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let me = format!("http://{address}/api/avatar/me");
+    let png = encode(&two_tone(64, 48), ImageFormat::Png);
+    f.store.uploading_from.insert("198.51.100.20".into(), ());
+    let r = client.post(&me).bearer_auth(&bob).header(crate::CLIENT_KEY_HEADER, "198.51.100.20").body(png.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 429, "that address is already sending a body");
+    assert!(f.store.uploading.is_empty(), "the account's slot was released");
+    let r = client.post(&me).bearer_auth(&bob).header(crate::CLIENT_KEY_HEADER, "198.51.100.21").body(png.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 200, "another address is served");
+    assert_eq!(f.store.uploading_from.len(), 1, "the finished upload released its address");
+    f.store.uploading_from.remove("198.51.100.20");
+    let permits = f.store.upload_bodies.clone().try_acquire_many_owned(UPLOAD_BODIES_MAX as u32).unwrap();
+    let r = client.post(&me).bearer_auth(&bob).header(crate::CLIENT_KEY_HEADER, "198.51.100.21").body(png.clone()).send().await.unwrap();
+    assert_eq!(r.status(), 503);
+    drop(permits);
+    assert!(f.store.uploading.is_empty() && f.store.uploading_from.is_empty(), "a refused request leaves no slot behind");
 }
 
 #[test]

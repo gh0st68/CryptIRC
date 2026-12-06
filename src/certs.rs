@@ -14,7 +14,7 @@ use rcgen::{Certificate, CertificateParams, DistinguishedName, DnType, PKCS_ECDS
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::crypto::{CryptoManager, VaultDomain};
 
@@ -94,7 +94,6 @@ impl CertStore {
         let cert = Certificate::from_params(params)?;
 
         let cert_pem = cert.serialize_pem()?;
-        let mut key_pem = cert.get_key_pair().serialize_pem();
         // r3 (found with C1-10's tests): the fingerprint must be that of the certificate
         // we STORE. rcgen re-signs on every serialize_* call and ECDSA signatures are
         // randomised, so the old `compute_fingerprint(&cert.serialize_der()?)` described a
@@ -111,10 +110,10 @@ impl CertStore {
         // files are fully written + fsynced as temp files; then key.enc is renamed into
         // place first and cert.pem right after, all under the per-dir lock.
         let slot = Self::cert_slot(cert_id);
-        let key_enc = self.crypto.seal_vault_blob(username, VaultDomain::CertificateKey(&slot), key_pem.as_bytes(), existing.as_deref());
-        // Scrub the plaintext private-key PEM from memory once encrypted (audit #142).
-        key_pem.zeroize();
-        let key_enc = key_enc?;
+        let key_enc = {
+            let key_pem = Zeroizing::new(cert.get_key_pair().serialize_pem());
+            self.crypto.seal_vault_blob(username, VaultDomain::CertificateKey(&slot), key_pem.as_bytes(), existing.as_deref())?
+        };
 
         // key.enc is the vault-encrypted client TLS key, cert.pem the public cert (0600
         // anyway — only the service reads it; #7): both owner-only (audit #7).
@@ -198,14 +197,8 @@ impl CertStore {
         let (cert_bytes, key_enc) = self.read_pair(cert_id).await
             .map_err(|_| anyhow::anyhow!("Certificate not found"))?;
         let cert_pem = String::from_utf8(cert_bytes).map_err(|_| anyhow::anyhow!("Certificate not readable"))?;
-        let key_pem_bytes = self.open_key(username, cert_id, &key_enc)?;
-        let mut key_pem = String::from_utf8(key_pem_bytes)?;
-
-        // native-tls needs PKCS#12; we build it via openssl
-        let identity = build_identity(&cert_pem, &key_pem)?;
-        // Scrub the decrypted plaintext private-key PEM from memory (audit #142).
-        key_pem.zeroize();
-        Ok(identity)
+        let key_pem = Zeroizing::new(self.open_key(username, cert_id, &key_enc)?);
+        build_identity(&cert_pem, &key_pem)
     }
 
     /// Delete a stored certificate.
@@ -461,29 +454,26 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>> {
 /// an empty one, so the private key is never wrapped unencrypted in the DER blob that
 /// briefly lives in memory. The same random pass is used for both build and parse, then
 /// the DER buffer is zeroized once the Identity has been constructed.
-fn build_identity(cert_pem: &str, key_pem: &str) -> Result<native_tls::Identity> {
+fn build_identity(cert_pem: &str, key_pem: &[u8]) -> Result<native_tls::Identity> {
     use openssl::{pkcs12::Pkcs12, pkey::PKey, rand::rand_bytes, x509::X509};
 
     // 32 random bytes -> hex passphrase, used only for this in-memory round-trip.
-    let mut raw = [0u8; 32];
-    rand_bytes(&mut raw).map_err(|e| anyhow::anyhow!("RNG failure: {}", e))?;
-    let mut pass: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
-    raw.zeroize();
+    let pass: Zeroizing<String> = {
+        let mut raw = Zeroizing::new([0u8; 32]);
+        rand_bytes(&mut raw[..]).map_err(|e| anyhow::anyhow!("RNG failure: {}", e))?;
+        Zeroizing::new(raw.iter().map(|b| format!("{:02x}", b)).collect())
+    };
 
     let cert  = X509::from_pem(cert_pem.as_bytes())?;
-    let pkey  = PKey::private_key_from_pem(key_pem.as_bytes())?;
+    let pkey  = PKey::private_key_from_pem(key_pem)?;
     let p12   = Pkcs12::builder()
         .name("cryptirc-client")
         .pkey(&pkey)
         .cert(&cert)
         .build2(&pass)?;
-    let mut der = p12.to_der()?;
-    let ident = native_tls::Identity::from_pkcs12(&der, &pass)
-        .map_err(|e| anyhow::anyhow!("Identity build failed: {}", e))?;
-    // Scrub the encrypted DER and the ephemeral passphrase from memory.
-    der.zeroize();
-    pass.zeroize();
-    Ok(ident)
+    let der = Zeroizing::new(p12.to_der()?);
+    native_tls::Identity::from_pkcs12(&der, &pass)
+        .map_err(|e| anyhow::anyhow!("Identity build failed: {}", e))
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -491,6 +481,7 @@ fn build_identity(cert_pem: &str, key_pem: &str) -> Result<native_tls::Identity>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroize;
 
     #[test]
     fn test_fingerprint_format() {
@@ -517,6 +508,18 @@ mod tests {
     }
 
     const ID: &str = "11111111-2222-3333-4444-555555555555";
+
+    #[test]
+    fn native_tls_identity_accepts_a_matching_pem_pair_and_refuses_invalid_material() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.serialize_pem().unwrap();
+        let key = Zeroizing::new(cert.serialize_private_key_pem());
+        let wrong_key = Zeroizing::new(other.serialize_private_key_pem());
+        assert!(build_identity(&pem, key.as_bytes()).is_ok());
+        assert!(build_identity(&pem, wrong_key.as_bytes()).is_err());
+        assert!(build_identity(&pem, b"invalid test key").is_err());
+    }
 
     /// The fingerprint generate() reports is the stored certificate's (load_info's).
     #[tokio::test]
@@ -729,10 +732,8 @@ mod tests {
     async fn via_dial_path(c: &CertStore) -> Result<()> {
         let (cert_bytes, key_enc) = c.read_pair(ID).await?;
         let key = c.open_key("alice", ID, &key_enc)?;
-        let mut key_pem = String::from_utf8(key)?;
-        let r = build_identity(&String::from_utf8_lossy(&cert_bytes), &key_pem).map(|_| ());
-        key_pem.zeroize();
-        r
+        let key = Zeroizing::new(key);
+        build_identity(&String::from_utf8_lossy(&cert_bytes), &key).map(|_| ())
     }
 
     /// GetCertInfo / State: the fingerprint shown is that of the certificate returned.

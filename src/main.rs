@@ -100,6 +100,7 @@ pub struct AppState {
     pub e2e_store:           Arc<E2EStore>,
     pub paste_store:         Arc<paste::PasteStore>,
     pub preview_service:     Arc<preview::PreviewService>,
+    link_preview_cache:       Arc<LinkPreviewCache>,
     pub user_events:         UserEventMap,
     /// Count of non-idle WS sessions per user. Push fires when this is 0.
     pub active_sessions:     Arc<DashMap<String, Arc<AtomicUsize>>>,
@@ -573,6 +574,21 @@ mod purge_guard_tests {
         assert!(!purge_disk_conn_id_ok("freenode"));
         assert!(!purge_disk_conn_id_ok("../x"));
     }
+    /// P2-FILE-CERT1: RemoveNetwork deletes certs/<id>/ together with logs/<id>/ — only in
+    /// the sole-owner branch (a shared legacy id keeps both, like before).
+    #[test]
+    fn remove_network_deletes_the_sole_owners_certificate() {
+        // (Needles are split with concat! so this test's own text never matches them.)
+        let src = include_str!("main.rs");
+        let start = src.find(concat!("ClientMessage::RemoveNetwork { id }", " => {")).expect("RemoveNetwork handler");
+        let end = start + src[start..].find(concat!("ClientMessage::Connect { id }", " => {")).expect("next handler");
+        let handler = &src[start..end];
+        let sole = handler.find(concat!("IdOwnership::Sole", " => {\n")).expect("sole-owner branch");
+        let shared = handler.find(concat!("IdOwnership::Shared", " => {")).expect("shared branch");
+        let cert = handler.find(concat!("state.certs.delete", "(&id).await")).expect("certificate removal");
+        let logs = handler.find(concat!("state.logger.delete_conn_logs", "(&id).await")).expect("log removal");
+        assert!(sole < logs && logs < cert && cert < shared, "the cert goes with the logs, in the sole-owner branch only");
+    }
 }
 
 impl AppState {
@@ -633,7 +649,8 @@ pub enum ClientMessage {
     // user's explicit Disconnect. See mark_lock_burst.
     Disconnect       { id: String, #[serde(default)] reason: Option<String>, #[serde(skip)] from_lock: bool },
     Send             { conn_id: String, raw: String, #[serde(default)] e2e_identity_revision: Option<String>,
-                       #[serde(default)] e2e_plain_revision: Option<String> },
+                       #[serde(default)] e2e_plain_revision: Option<String>,
+                       #[serde(default)] e2e_lookup_timeout: Option<String> },
     ListChannels     { conn_id: String, request_id: String, pattern: String },
     JoinChannel      { conn_id: String, channel: String, key: Option<String> },
     PartChannel      { conn_id: String, channel: String },
@@ -670,6 +687,10 @@ pub enum ClientMessage {
                         #[serde(default)] repair_spk: Option<(String, String)> },
     #[serde(rename = "e2e_add_otpks")]
     E2EAddOTPKs       { keys: Vec<OneTimePrekey>, #[serde(default)] v: u32 },
+    // PQXDH: add the post-quantum prekey to an existing bundle (accounts set up before it).
+    // Its private half is stored first (e2e_store_session `__pqspk__<id>`).
+    #[serde(rename = "e2e_publish_pq_prekey")]
+    E2EPublishPqPrekey { prekey: e2e::SignedPrekey, #[serde(default)] v: u32, id_hash: String },
     // conn_id (optional, F11): the connection the nick was seen on, so the lookup
     // prefers the account actually holding that nick on that network.
     #[serde(rename = "e2e_fetch_bundle")]
@@ -904,6 +925,11 @@ pub enum ServerEvent {
                        #[serde(default, skip_serializing_if = "std::ops::Not::not")] bridge: bool },
     #[serde(rename = "e2e_bundle_missing")]
     E2EBundleMissing { conn_id: String, req: String, reason: &'static str },
+    /// R1-01: a contact's key reply arrived after the request had timed out.
+    #[serde(rename = "e2e_bundle_late")]
+    E2EBundleLate { conn_id: String, nick: String, req: String, plaintext_sent: bool },
+    #[serde(rename = "e2e_bridge_peer_known")]
+    E2EBridgePeerKnown { conn_id: String, nick: String },
     #[serde(rename = "e2e_help_sent")]
     E2EHelpSent { conn_id: String, nick: String, code: String, sent: bool },
     #[serde(rename = "e2e_dm_policy")]
@@ -951,7 +977,9 @@ pub enum ServerEvent {
     // can't unlock E2E yet know which targets were encrypted (so it blocks rather than
     // sends cleartext) and whether to prompt for the passphrase.
     #[serde(rename = "e2e_keyring")]
-    E2EKeyring       { blob: String, migrated: bool, has_identity: bool, #[serde(default)] needs_legacy: bool, peers: Vec<String>, channels: Vec<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] disabled_channels: Vec<String> },
+    E2EKeyring       { blob: String, migrated: bool, has_identity: bool, #[serde(default)] needs_legacy: bool, peers: Vec<String>, channels: Vec<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] disabled_channels: Vec<String>,
+                       /// The published bundle carries a post-quantum (PQXDH) prekey.
+                       #[serde(default)] pq_prekey: bool },
     #[serde(rename = "e2e_keyring_stored")]
     E2EKeyringStored { migrated: bool,
                        // r2: CAS lost — nothing written; `blob` is the keyring to adopt.
@@ -1679,6 +1707,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
     // or an upgraded install). Best-effort, startup-once.
     harden_secret_tree(std::path::Path::new(&format!("{}/vaults", data_dir)), 0);
     harden_secret_tree(std::path::Path::new(&format!("{}/e2e", data_dir)), 0);
+    harden_vault_user_files(std::path::Path::new(&data_dir));
 
     let base_path = std::env::var("CRYPTIRC_BASE_PATH").unwrap_or_else(|_| "/cryptirc".into());
     let bp_trimmed = base_path.trim_end_matches('/');
@@ -1716,6 +1745,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         connect_tasks:       Arc::new(DashMap::new()),
         ipc_out:             Arc::new(tokio::sync::Mutex::new(None)),
         crypto, certs, logger, auth, notifier, e2e_store, paste_store, preview_service,
+        link_preview_cache:  Arc::new(LinkPreviewCache::default()),
         user_events,
         active_sessions:     Arc::new(DashMap::new()),
         passkeys: Arc::new(passkeys::Service::new(&base_url)),
@@ -1810,7 +1840,9 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
     {
         let sock_path = std::env::var("CRYPTIRC_IPC_SOCK").unwrap_or_else(|_| format!("{}/irc-core.sock", data_dir.trim_end_matches('/')));
         let s = state.clone();
-        tokio::spawn(async move { ipc_client::run(sock_path, s).await; });
+        // P2-IRC-3: restarted (logged) should it ever panic, instead of leaving every account
+        // without IRC until this process restarts.
+        tokio::spawn(ipc_client::run_supervised(move || ipc_client::run(sock_path.clone(), s.clone())));
         tokio::spawn(keepnick::poll(state.clone()));
     }
 
@@ -1897,6 +1929,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/",                      get(serve_index))
         .route("/Sortable.min.js",       get(serve_sortable_js))
         .route("/e2e.js",                get(serve_e2e_js))
+        .route("/pq-mlkem.js",           get(serve_pq_mlkem_js))
         .route("/esheep.js",             get(serve_esheep_js))
         .route("/crab.js",               get(serve_crab_js))
         .route("/ghost.js",              get(serve_ghost_js))
@@ -2038,6 +2071,7 @@ async fn serve_sw(State(state): State<AppState>) -> impl IntoResponse { ([(heade
 async fn serve_icon()     -> impl IntoResponse { ([(header::CONTENT_TYPE,"image/svg+xml")], include_str!("../static/icon.svg")) }
 async fn serve_icon_192() -> impl IntoResponse { ([(header::CONTENT_TYPE,"image/png")], include_bytes!("../static/icon-192.png").as_slice()) }
 async fn serve_icon_512() -> impl IntoResponse { ([(header::CONTENT_TYPE,"image/png")], include_bytes!("../static/icon-512.png").as_slice()) }
+async fn serve_pq_mlkem_js() -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], include_str!("../static/pq-mlkem.js")) }
 async fn serve_e2e_js()   -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], include_str!("../static/e2e.js")) }
 async fn serve_app_js(State(state): State<AppState>) -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], (*state.static_app_js).clone()) }
 async fn serve_sortable_js() -> impl IntoResponse { ([(header::CONTENT_TYPE,"application/javascript; charset=utf-8"),(header::CACHE_CONTROL,NO_CACHE)], include_str!("../static/Sortable.min.js")) }
@@ -2092,6 +2126,18 @@ async fn serve_font(Path(name): Path<String>) -> impl IntoResponse {
         "spooky-halloween.ttf" => ("font/ttf",  Some(include_bytes!("../static/fonts/spooky-halloween.ttf"))),
         "spooky-magic.ttf"     => ("font/ttf",  Some(include_bytes!("../static/fonts/spooky-magic.ttf"))),
         "spooky-mother.otf"    => ("font/otf",  Some(include_bytes!("../static/fonts/spooky-mother.otf"))),
+        // DS-6-2: the default UI fonts, served locally instead of from Google Fonts.
+        "dm-sans-latin-ext.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/dm-sans-latin-ext.woff2"))),
+        "dm-sans-latin.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/dm-sans-latin.woff2"))),
+        "jetbrains-mono-cyrillic-ext.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-cyrillic-ext.woff2"))),
+        "jetbrains-mono-cyrillic.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-cyrillic.woff2"))),
+        "jetbrains-mono-greek.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-greek.woff2"))),
+        "jetbrains-mono-latin-ext.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-latin-ext.woff2"))),
+        "jetbrains-mono-latin.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-latin.woff2"))),
+        "jetbrains-mono-vietnamese.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/jetbrains-mono-vietnamese.woff2"))),
+        "syne-greek.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/syne-greek.woff2"))),
+        "syne-latin-ext.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/syne-latin-ext.woff2"))),
+        "syne-latin.woff2" => ("font/woff2", Some(include_bytes!("../static/fonts/syne-latin.woff2"))),
         _ => ("application/octet-stream", None),
     };
     match bytes {
@@ -2157,7 +2203,10 @@ async fn serve_file(Path(name): Path<String>, headers: HeaderMap, State(state): 
 const FILE_SERVE_MAX_CONCURRENT: usize = 256;
 /// Per real-client-IP cap (X-Real-IP / XFF via client_ip). Requests without a
 /// proxy IP header only count against the global cap.
-const FILE_SERVE_MAX_PER_IP: usize = 32;
+/// P2-FILE-FILE1: a sixteenth of the global cap (it was 32 = an eighth, so eight addresses
+/// could hold every slot). Requests beyond it queue (FILE_SERVE_QUEUE_WAIT), so a page that
+/// loads many images at once is only staggered, as before.
+const FILE_SERVE_MAX_PER_IP: usize = FILE_SERVE_MAX_CONCURRENT / 16;
 /// How long a request may queue for a slot before it gets 503 + Retry-After.
 const FILE_SERVE_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Read size per body chunk (bounded RAM per in-flight response).
@@ -2395,6 +2444,25 @@ mod file_serve_tests {
     /// Per-IP slots currently held by `ip` (0 once its semaphore was reaped).
     fn ip_slots_held(ip: &str) -> usize {
         file_serve_ip_sems().get(ip).map_or(0, |s| FILE_SERVE_MAX_PER_IP - s.available_permits())
+    }
+
+    /// P2-FILE-FILE1: one address holds at most a sixteenth of the serving slots (eight
+    /// addresses used to be able to hold all of them); other addresses are still served.
+    #[tokio::test]
+    async fn one_address_holds_at_most_a_sixteenth_of_the_slots() {
+        assert!(FILE_SERVE_MAX_PER_IP * 16 <= FILE_SERVE_MAX_CONCURRENT);
+        assert!(FILE_SERVE_MAX_PER_IP >= 8, "still room for a page's parallel image loads");
+        let ip = "198.51.100.9";
+        let mut held = Vec::new();
+        for _ in 0..FILE_SERVE_MAX_PER_IP {
+            held.push(acquire_file_serve_slot(&from_ip(ip)).await.expect("slot"));
+        }
+        let more = tokio::time::timeout(std::time::Duration::from_millis(300), acquire_file_serve_slot(&from_ip(ip))).await;
+        assert!(more.is_err(), "a further request from the same address queues");
+        assert!(acquire_file_serve_slot(&from_ip("198.51.100.10")).await.is_some(), "another address is served");
+        held.pop();
+        assert!(acquire_file_serve_slot(&from_ip(ip)).await.is_some(), "a released slot is reusable");
+        drop(held);
     }
 
     /// Audit U6: /pub is not cacheable by shared caches, and only briefly by the browser.
@@ -4540,9 +4608,18 @@ async fn route_e2e_get_bundle(
     if state.auth.check_ws_kdf_rate_limit(&caller, "e2e_bundle_http").is_err() {
         return (StatusCode::TOO_MANY_REQUESTS, Json(Msg { message: "Too many key-bundle requests — slow down".into() })).into_response();
     }
+    // ASCII only, like the on-disk name (E2EStore::user_dir) and the WebSocket path: a
+    // Unicode letter would be dropped there, so `bobé` would read bob's keys under rate
+    // limits and locks keyed by another name.
     let safe: String = target_user.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(64).collect();
+    // Encryption for private messages is opt-in: this route can't tell which chat a
+    // request is for, so an account that has not turned encryption on has no bundle here
+    // (the app itself asks over the WebSocket, which also honors per-chat choices).
+    if !state.e2e_store.dm_policy(&safe).await.opted_in() {
+        return (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response();
+    }
     match state.e2e_store.fetch_bundle(&safe, &caller).await {
         Some(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
         None         => (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response(),
@@ -5036,6 +5113,50 @@ async fn paste_raw_response(state: &AppState, id: &str, headers: &HeaderMap, pw:
 
 // ─── URL shortener routes ────────────────────────────────────────────────────
 
+/// P2-FILE-SSRF3: short links one account may create per UTC day. The per-minute create
+/// limit alone allowed ~14 000 files a day per account; nobody types /shorten that often.
+const SHORTS_PER_USER_DAY: u32 = 500;
+/// Attempts at a fresh random id before giving up (a collision is already very unlikely).
+const SHORT_ID_ATTEMPTS: usize = 4;
+
+fn short_day_counts() -> &'static DashMap<String, (i64, u32)> {
+    static M: std::sync::OnceLock<DashMap<String, (i64, u32)>> = std::sync::OnceLock::new();
+    M.get_or_init(DashMap::new)
+}
+
+/// Count one short link for `user` on UTC `day`; false once today's total is reached.
+fn short_day_allow(map: &DashMap<String, (i64, u32)>, user: &str, day: i64) -> bool {
+    if map.len() > 1024 { map.retain(|_, (d, _)| *d == day); }
+    let mut e = map.entry(user.to_string()).or_insert((day, 0));
+    if e.0 != day { *e = (day, 0); }
+    if e.1 >= SHORTS_PER_USER_DAY { return false; }
+    e.1 += 1;
+    true
+}
+
+/// Write a new short link file under a fresh id (`next_id`). P2-FILE-SSRF3: created with
+/// create_new, so an id that already exists is never overwritten (create+truncate replaced
+/// the other link); a collision just draws another id.
+async fn create_short_file(dir: &std::path::Path, body: &str, mut next_id: impl FnMut() -> String) -> std::io::Result<String> {
+    use tokio::io::AsyncWriteExt;
+    for _ in 0..SHORT_ID_ATTEMPTS {
+        let id = next_id();
+        let path = dir.join(format!("{id}.json"));
+        let mut file = match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = async { file.write_all(body.as_bytes()).await?; file.flush().await }.await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e);
+        }
+        return Ok(id);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free short link id"))
+}
+
 async fn route_short_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5055,8 +5176,11 @@ async fn route_short_create(
     if url.is_empty() || url.len() > 4096 || (!url.starts_with("http://") && !url.starts_with("https://")) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Invalid URL"}))).into_response();
     }
-    let id = Uuid::new_v4().to_string().replace('-', "")[..10].to_string(); // 10-char hex ID
-    let dir = format!("{}/shorts", state.data_dir);
+    // P2-FILE-SSRF3: a daily per-account total on top of the per-minute limit above.
+    if !short_day_allow(short_day_counts(), &user, chrono::Utc::now().timestamp().div_euclid(86_400)) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"Too many short links today — try again tomorrow"}))).into_response();
+    }
+    let dir = std::path::PathBuf::from(&state.data_dir).join("shorts");
     let _ = tokio::fs::create_dir_all(&dir).await;
     let data = serde_json::json!({"url": url, "created_at": chrono::Utc::now().timestamp(), "creator": user});
     // #44: propagate serialization/write failures with a 500 instead of returning a
@@ -5065,9 +5189,10 @@ async fn route_short_create(
         Ok(b) => b,
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"Failed to create short link"}))).into_response(),
     };
-    if tokio::fs::write(format!("{}/{}.json", dir, id), body).await.is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"Failed to create short link"}))).into_response();
-    }
+    let id = match create_short_file(&dir, &body, || Uuid::new_v4().simple().to_string()[..10].to_string()).await { // 10-char hex ID
+        Ok(id) => id,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"Failed to create short link"}))).into_response(),
+    };
     let short_url = format!("{}/s/{}", state.base_url, id);
     Json(serde_json::json!({"id": id, "url": short_url, "original": url})).into_response()
 }
@@ -5717,35 +5842,117 @@ async fn route_link_preview(
         Some(u) => u,
         None => return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"Unauthorized"}))).into_response(),
     };
-    // #33: per-user rate limit — an authenticated user must not be able to loop
-    // /preview as an unthrottled SSRF/port-scan/DoS request engine.
-    if !state.preview_rate_ok(&user) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error": "Too many preview requests — slow down"}))).into_response();
-    }
     let url = match params.get("url") {
         Some(u) => u.clone(),
         None => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Missing url parameter"}))).into_response(),
     };
-    // #33: global concurrency cap — at most PREVIEW_MAX_CONCURRENT outbound preview
-    // fetches in flight process-wide, so a burst of slow (5s) fetches can't tie up
-    // unbounded sockets/DNS lookups and starve the runtime. If the cap is saturated
-    // we shed load rather than queueing (which would amplify the DoS). The permit is
-    // held only for the duration of the fetch and released on drop.
-    let _permit = match state.preview_sem.clone().try_acquire_owned() {
-        Ok(p)  => p,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "Preview unavailable"}))).into_response(),
-    };
-    match state.preview_service.fetch_preview(&url).await {
-        Ok(preview) => Json(serde_json::json!(preview)).into_response(),
-        // #33/#76: do NOT reflect the raw fetch error — distinguishing timeout vs
-        // connection-refused vs HTTP is a port-scan oracle (and can leak internals).
-        // Log the detail server-side; return one generic message.
-        Err(e) => {
-            // NEW-4 / http #13: the URL came from someone's chat, and reqwest's error text
-            // embeds the FULL URL (path + query). Log only the host and the error class.
-            info!("[preview] fetch failed for host {}: {}", preview_log_host(&url), preview_error_class(&e));
-            (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Preview unavailable"}))).into_response()
+    let fetch = || async {
+        match state.preview_service.fetch_preview(&url).await {
+            Ok(preview) => Some(serde_json::json!(preview)),
+            // #33/#76: do NOT reflect the raw fetch error — distinguishing timeout vs
+            // connection-refused vs HTTP is a port-scan oracle (and can leak internals).
+            // Log the detail server-side; return one generic message.
+            Err(e) => {
+                // NEW-4 / http #13: the URL came from someone's chat, and reqwest's error text
+                // embeds the FULL URL (path + query). Log only the host and the error class.
+                info!("[preview] fetch failed for host {}: {}", preview_log_host(&url), preview_error_class(&e));
+                None
+            }
         }
+    };
+    match state.link_preview_cache.fetch(&user, &url, &state.preview_sem, || state.preview_rate_ok(&user), fetch).await {
+        PreviewOutcome::Card(preview) => Json(preview).into_response(),
+        PreviewOutcome::Failed => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Preview unavailable"}))).into_response(),
+        PreviewOutcome::RateLimited => (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error": "Too many preview requests — slow down"}))).into_response(),
+        PreviewOutcome::Busy => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": "Preview unavailable"}))).into_response(),
+    }
+}
+
+// P2-FILE-SSRF1: the 8 process-wide preview permits (shared with remote-avatar fetches) had no
+// per-user share, so one user's previews of slow hosts could hold all of them. Now:
+// - a user has at most PREVIEW_PER_USER_CONCURRENT fetches running; further ones QUEUE (up to
+//   PREVIEW_USER_QUEUE_WAIT) instead of failing, so a page that renders many links at once
+//   still gets every card, just staggered;
+// - the answer for (user, URL) is kept briefly (PREVIEW_CACHE_OK / PREVIEW_CACHE_FAILED) and
+//   concurrent requests for the same (user, URL) share one fetch (single flight). Per user,
+//   never across users: whether someone else previewed a URL must not be observable. A cache
+//   hit makes no outbound request, so it does not count against the per-user rate limit.
+//   Saving the preview settings clears the cache.
+const PREVIEW_PER_USER_CONCURRENT: usize = 2;
+const PREVIEW_USER_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+const PREVIEW_CACHE_OK: std::time::Duration = std::time::Duration::from_secs(300);
+const PREVIEW_CACHE_FAILED: std::time::Duration = std::time::Duration::from_secs(60);
+const PREVIEW_CACHE_MAX: usize = 4096;
+
+enum PreviewOutcome { Card(serde_json::Value), Failed, RateLimited, Busy }
+
+type PreviewKey = (String, String, u64);
+#[derive(Default)]
+struct LinkPreviewCache {
+    generation: std::sync::atomic::AtomicU64,
+    cards: DashMap<PreviewKey, (Option<serde_json::Value>, std::time::Instant)>,
+    flights: DashMap<PreviewKey, Arc<Mutex<()>>>,
+    users: DashMap<String, Arc<Semaphore>>,
+}
+
+impl LinkPreviewCache {
+    fn key(&self, user: &str, url: &str) -> PreviewKey {
+        (user.to_string(), url.to_string(), self.generation.load(Ordering::Acquire))
+    }
+
+    fn ttl(card: &Option<serde_json::Value>) -> std::time::Duration {
+        if card.is_some() { PREVIEW_CACHE_OK } else { PREVIEW_CACHE_FAILED }
+    }
+
+    fn cached(&self, key: &PreviewKey) -> Option<Option<serde_json::Value>> {
+        let hit = self.cards.get(key).filter(|e| e.1.elapsed() < Self::ttl(&e.0)).map(|e| e.0.clone());
+        if hit.is_none() { self.cards.remove_if(key, |_, e| e.1.elapsed() >= Self::ttl(&e.0)); }
+        hit
+    }
+
+    fn remember(&self, key: PreviewKey, card: Option<serde_json::Value>) {
+        if self.cards.len() >= PREVIEW_CACHE_MAX { self.cards.retain(|_, e| e.1.elapsed() < Self::ttl(&e.0)); }
+        if self.cards.len() < PREVIEW_CACHE_MAX { self.cards.insert(key, (card, std::time::Instant::now())); }
+    }
+
+    /// A saved policy supersedes both cached cards and their in-flight fetches.
+    fn clear(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cards.clear();
+    }
+
+    /// One /preview request, with per-user coalescing and slots. The shared process-wide
+    /// semaphore sheds load immediately when saturated.
+    async fn fetch<R, F, Fut>(&self, user: &str, url: &str, global: &Arc<Semaphore>, rate_ok: R, fetch: F) -> PreviewOutcome
+    where R: FnOnce() -> bool, F: FnOnce() -> Fut, Fut: std::future::Future<Output = Option<serde_json::Value>> {
+        let key = self.key(user, url);
+        let policy_current = || key.2 == self.generation.load(Ordering::Acquire);
+        let answer = |card: Option<serde_json::Value>| {
+            if policy_current() { card.map_or(PreviewOutcome::Failed, PreviewOutcome::Card) } else { PreviewOutcome::Failed }
+        };
+        if let Some(card) = self.cached(&key) { return answer(card); }
+        if !rate_ok() { return PreviewOutcome::RateLimited; }
+        if self.flights.len() > 4096 { self.flights.retain(|_, l| Arc::strong_count(l) > 1); }
+        let flight = self.flights.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone();
+        let outcome = async {
+            let _flight = flight.lock().await;
+            if !policy_current() { return PreviewOutcome::Failed; }
+            if let Some(card) = self.cached(&key) { return answer(card); }
+            if self.users.len() > 4096 { self.users.retain(|_, s| Arc::strong_count(s) > 1); }
+            let mine = self.users.entry(user.to_string()).or_insert_with(|| Arc::new(Semaphore::new(PREVIEW_PER_USER_CONCURRENT))).clone();
+            let Ok(Ok(_user_slot)) = tokio::time::timeout(PREVIEW_USER_QUEUE_WAIT, mine.acquire_owned()).await else {
+                return PreviewOutcome::Busy;
+            };
+            let Ok(_permit) = global.clone().try_acquire_owned() else { return PreviewOutcome::Busy };
+            if !policy_current() { return PreviewOutcome::Failed; }
+            let card = fetch().await;
+            if policy_current() { self.remember(key.clone(), card.clone()); }
+            answer(card)
+        }.await;
+        drop(flight);
+        self.flights.remove_if(&key, |_, l| Arc::strong_count(l) == 1);
+        self.users.remove_if(user, |_, s| Arc::strong_count(s) == 1);
+        outcome
     }
 }
 
@@ -5820,8 +6027,9 @@ async fn save_preview_settings(state: &AppState, body: preview::PreviewSettings)
         tracing::error!("failed to persist admin_settings.json: {}", e);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"message":"Failed to save settings"}))).into_response();
     }
+    // The saved policy applies to all new preview requests, including cache hits.
+    state.link_preview_cache.clear();
     drop(_guard);
-    // New X policy generation now: drops cached X results the new policy may forbid.
     state.preview_service.update_tweet_policy().await;
     Json(serde_json::json!({"message":"Settings saved"})).into_response()
 }
@@ -5921,6 +6129,17 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = Option<String>> {
     }
 }
 
+/// Fetch + validate the news feed. P2-FILE-SSRF2: the body is read through the capped
+/// reader (as the GIF proxy does): the client decodes gzip, and `bytes()` used to inflate the
+/// WHOLE (third-party controlled) body into memory before the size check. An oversized
+/// Content-Length is refused before reading; at most NEWS_MAX_BYTES + 1 decoded bytes are
+/// ever buffered.
+async fn fetch_news_feed(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url)
+        .timeout(std::time::Duration::from_secs(8)).send().await.ok()?;
+    read_news_response(resp).await
+}
+
 /// GET /api/news — server-side proxy + cache for the public news feed. The client only
 /// talks to its own origin (CSP connect-src 'self'), so the server fetches the feed here,
 /// caches it for NEWS_TTL_SECS, and serves it. On a fetch/parse failure a stale cached
@@ -5937,22 +6156,24 @@ async fn route_news(State(state): State<AppState>, headers: HeaderMap) -> impl I
     let json_ct = [(axum::http::header::CONTENT_TYPE, "application/json")];
     // Fetch: size-capped, JSON-validated (must have a `posts`/`releases` array) before caching.
     let client = state.gif_client.clone();
-    let fetch = || async move {
-        let resp = client.get(NEWS_FEED_URL)
-            .timeout(std::time::Duration::from_secs(8)).send().await.ok()?;
-        if !resp.status().is_success() { return None; }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() > NEWS_MAX_BYTES { return None; }
-        let text = String::from_utf8(bytes.to_vec()).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        // Accept the site-mirror shape (`posts`) or the legacy `releases` shape.
-        if !(v.get("posts").is_some_and(|x| x.is_array()) || v.get("releases").is_some_and(|x| x.is_array())) { return None; }
-        Some(text)
-    };
+    let fetch = || async move { fetch_news_feed(&client, NEWS_FEED_URL).await };
     match news_serve(&state.news_cache, news_refresh_slot(), std::time::Duration::from_secs(NEWS_TTL_SECS), fetch).await {
         Some(text) => (json_ct, text).into_response(),
         None => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"news feed unavailable"}))).into_response(),
     }
+}
+
+async fn read_news_response(resp: reqwest::Response) -> Option<String> {
+    if !resp.status().is_success() || resp.content_length().is_some_and(|len| len > NEWS_MAX_BYTES as u64) {
+        return None;
+    }
+    let bytes = preview::read_capped_body(resp, NEWS_MAX_BYTES + 1).await.ok()?;
+    if bytes.len() > NEWS_MAX_BYTES { return None; }
+    let text = String::from_utf8(bytes).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    // Accept the site-mirror shape (`posts`) or the legacy `releases` array.
+    (value.get("posts").is_some_and(|v| v.is_array()) ||
+        value.get("releases").is_some_and(|v| v.is_array())).then_some(text)
 }
 
 async fn route_gif_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -6407,7 +6628,8 @@ async fn write_vault_user_file(crypto: &crypto::CryptoManager, username: &str, s
     };
     let encrypted = crypto.seal_vault_blob(username, VaultDomain::UserFile(slot), plaintext, existing.as_deref())?;
     if let Some(dir) = path.parent() { tokio::fs::create_dir_all(dir).await?; }
-    write_user_file_atomic(path, encrypted.as_bytes()).await?;
+    // DS-7-1: owner-only (0600) from creation, whatever the process umask.
+    write_secret_bytes_atomic(path, encrypted.as_bytes()).await?;
     Ok(())
 }
 
@@ -6569,9 +6791,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     }
     // The account's encryption choice, before anything that could send: a device with
     // encryption locked still knows whether its private messages need it.
-    let dm_policy = state.e2e_store.dm_policy(&username).await;
-    let dm_policy = serde_json::to_string(&dm_policy_event(dm_policy)).unwrap();
-    if !ws_send_bounded(&mut sender, dm_policy).await { abort_handshake!(None::<&str>); }
+    // A record that can't be read is not sent as "off" (that would turn chats plain): without
+    // a policy the browser protects every chat it has encryption state for.
+    match state.e2e_store.dm_policy_checked(&username).await {
+        Ok(dm_policy) => {
+            let dm_policy = serde_json::to_string(&dm_policy_event(dm_policy)).unwrap();
+            if !ws_send_bounded(&mut sender, dm_policy).await { abort_handshake!(None::<&str>); }
+        }
+        Err(error) => warn!("[E2E] encryption setting of an account could not be read: {}", error),
+    }
     session_still_valid!();
     let vault_unlocked = state.crypto.is_unlocked(&username).await;
     let state_snapshot = serde_json::to_string(&ServerEvent::State {
@@ -6991,7 +7219,9 @@ fn e2e_chat_line(raw: &str) -> Option<(String, String, String)> {
     if rest.starts_with(':') { rest = token(rest).1; }
     let (verb, rest) = token(rest);
     let verb = verb.to_ascii_uppercase();
-    if !matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY") { return None; }
+    // WALLCHOPS / WALLVOICES (ircu: a NOTICE to @#chan / +#chan) and KNOCK (its optional
+    // message reaches the channel's ops) carry text into a channel too.
+    if !matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY" | "WALLCHOPS" | "WALLVOICES" | "KNOCK") { return None; }
     let (targets, tail) = token(rest);
     // CPRIVMSG / CNOTICE: skip the channel parameter between the nick and the text.
     let tail = if matches!(verb.as_str(), "CPRIVMSG" | "CNOTICE") { token(tail).1 } else { tail };
@@ -7077,6 +7307,15 @@ fn e2e_text_is_cleartext(text: &str) -> bool {
     true
 }
 
+fn timeout_approved_dm<'a>(req: Option<&'a str>, line: &OutgoingLine<'a>) -> Option<(&'a str, &'a str, &'a str)> {
+    let req = req.filter(|id| e2e_bridge::valid_id(id))?;
+    let [target, body] = line.params.as_slice() else { return None };
+    // The browser supplies the marker on plaintext approved by a timeout. A
+    // literal wire prefix in that text does not replace the handoff check.
+    (matches!(line.verb.as_str(), "PRIVMSG" | "NOTICE") && e2e_bridge::valid_nick(target))
+        .then_some((req, *target, *body))
+}
+
 /// Text in the reserved E2E wire namespace (shared-key ciphertext, Signal messages,
 /// X3DH setup), by prefix. Used only where a broader match is the safer direction:
 /// refusing such lines from MCP and keeping avatar tags off them. Skipping the
@@ -7134,12 +7373,14 @@ fn e2e_x3dh_offer_ok(hdr: &serde_json::Map<String, serde_json::Value>) -> bool {
 }
 
 /// One fragment of a fragmented X3DH offer: `[e2ex3dh]~<id>~<i>~<n>~<base64>` with
-/// a 4–12 character `[a-z0-9]` id, 1 <= i <= n <= 8 and at most 600 base64 characters
+/// a 4–12 character `[a-z0-9]` id, 1 <= i <= n <= 32 (a PQXDH offer carries an ML-KEM
+/// ciphertext; long nicks leave little room per line) and at most 600 base64 characters
 /// (the browser's `_e2eHdrFragment`).
 fn e2e_x3dh_fragment_ok(rest: &str) -> bool {
     let mut parts = rest.splitn(4, '~');
     let (Some(id), Some(i), Some(n), Some(data)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-    let digit = |s: &str| (s.len() == 1).then(|| s.as_bytes()[0]).filter(|b| (b'1'..=b'8').contains(b));
+    let digit = |s: &str| (1..=2).contains(&s.len()).then_some(s).filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u8>().ok()).filter(|v| (1..=32).contains(v));
     (4..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && digit(i).zip(digit(n)).is_some_and(|(i, n)| i <= n)
         && (1..=600).contains(&data.len()) && data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
@@ -7167,7 +7408,7 @@ fn e2e_wire_structure_ok(text: &str) -> bool {
     }
     if let Some(rest) = text.strip_prefix("[e2ex3dh]") {
         if let Some(fragment) = rest.strip_prefix('~') { return e2e_x3dh_fragment_ok(fragment); }
-        return rest.len() <= 4096 && e2e_wire_json(rest).is_some_and(|hdr| e2e_x3dh_offer_ok(&hdr));
+        return rest.len() <= 8192 && e2e_wire_json(rest).is_some_and(|hdr| e2e_x3dh_offer_ok(&hdr));
     }
     false
 }
@@ -7195,8 +7436,10 @@ fn e2e_ctcp_discovery_request(text: &str) -> bool {
 /// names (plain only where unprotected, sealed only where protected).
 fn e2e_guarded_targets(raw: &str, strict: bool) -> Option<String> {
     let (verb, targets, text) = e2e_chat_line(raw)?;
-    let allowed = matches!(verb.as_str(), "PRIVMSG" | "NOTICE") && !strict
-        && (text.is_empty() || e2e_wire_structure_ok(&text) || (verb == "PRIVMSG" && e2e_ctcp_discovery_request(&text)));
+    let allowed = (matches!(verb.as_str(), "PRIVMSG" | "NOTICE") && !strict
+        && (text.is_empty() || e2e_wire_structure_ok(&text) || (verb == "PRIVMSG" && e2e_ctcp_discovery_request(&text))))
+        // A KNOCK without a message carries no text.
+        || (verb == "KNOCK" && text.is_empty());
     (!allowed).then_some(targets)
 }
 
@@ -7276,6 +7519,12 @@ async fn e2e_ordinary_send_permit(
     }
 }
 
+/// The policy key for the chat with `nick` on connection `conn_id` ("@<conn>:<nick>"), or
+/// the bare nick when the connection is not known.
+pub(crate) fn dm_peer_key(conn_id: &str, nick: &str) -> String {
+    if conn_id.is_empty() { nick.to_lowercase() } else { format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase()) }
+}
+
 pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
     ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain }
 }
@@ -7286,13 +7535,13 @@ pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
 pub(crate) async fn note_peer_plain(state: &AppState, username: &str, conn_id: &str, peer: &str, unsent_wire: Option<String>,
     identity: Option<(String, String)>) -> bool {
     let key = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
-    let policy = state.e2e_store.dm_policy(username).await;
-    let explicit = policy.explicit_for(&key);
+    // Unreadable: treated as encrypted on purpose (nothing is marked, the browser asks).
+    let explicit = state.e2e_store.dm_policy_checked(username).await.map_or(true, |policy| policy.explicit_for(&key));
     // Only someone who encrypts records who doesn't, and never for a chat with a saved
     // session: that needs the browser to confirm it is the same person (the nick alone
     // proves nothing), so a nick squatter can't turn a verified chat into plain text.
-    let session = e2e::DmPolicy::listed(&state.e2e_store.session_peers(username).await, &key);
-    if !explicit && !session && policy.opted_in() && add_peer_plain(state, username, &key).await {}
+    let session = state.e2e_store.session_peers(username).await.map_or(true, |peers| e2e::DmPolicy::listed(&peers, &key));
+    if !explicit && !session { add_peer_plain(state, username, &key).await; }
     state.send_to_user(username, ServerEvent::E2EPeerPlain { conn_id: conn_id.to_string(), nick: peer.to_string(), unsent_wire, explicit, identity, session });
     explicit
 }
@@ -7300,33 +7549,130 @@ pub(crate) async fn note_peer_plain(state: &AppState, username: &str, conn_id: &
 /// Adds `key` to the account's "they keep encryption off" list (no session, not explicit)
 /// and tells all of its devices.
 pub(crate) async fn add_peer_plain(state: &AppState, username: &str, key: &str) -> bool {
-    let policy = state.e2e_store.dm_policy(username).await;
-    if policy.explicit_for(key) || policy.peer_plain(key) || !policy.opted_in()
-        || e2e::DmPolicy::listed(&state.e2e_store.session_peers(username).await, key) { return false; }
-    match state.e2e_store.update_dm_policy(username, e2e::DmPolicyChange { plain_add: vec![key.to_string()], ..Default::default() }).await {
-        Ok(policy) => { state.send_to_user(username, dm_policy_event(policy)); true }
-        Err(_) => false,
+    // Decided and written under the account's slot lock (a session saved meanwhile counts).
+    match state.e2e_store.add_peer_plain_checked(username, key).await {
+        Ok(Some(policy)) => { state.send_to_user(username, dm_policy_event(policy)); true }
+        _ => false,
     }
 }
 
 /// This account turned encryption on: other accounts on this server that recorded it as
-/// keeping encryption off forget that, so their chats with it encrypt again.
+/// keeping encryption off forget that, so their chats with it encrypt again. Only marks for
+/// a nick this account holds now, and only on the same network (the same nick elsewhere is
+/// another person); also for accounts that are offline. Called after the setting is saved.
+/// Turned on before any of its connections registered: done when one registers. Turned on
+/// again within 10 s: done once those 10 s have passed (each run reads every policy file).
 async fn forget_plain_marks_for(state: &AppState, username: &str) {
+    if forget_plain_marks_allowed(username) { forget_plain_marks_run(state, username).await; return; }
+    let key = username.to_lowercase();
+    if forget_pending().insert(key.clone(), ()).is_none() {
+        let (state, username) = (state.clone(), username.to_string());
+        tokio::spawn(async move {
+            tokio::time::sleep(FORGET_PLAIN_WINDOW).await;
+            forget_pending().remove(&key);
+            forget_plain_marks_run(&state, &username).await;
+        });
+    }
+}
+
+const FORGET_PLAIN_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+fn forget_pending() -> &'static dashmap::DashMap<String, ()> {
+    static P: std::sync::OnceLock<dashmap::DashMap<String, ()>> = std::sync::OnceLock::new();
+    P.get_or_init(dashmap::DashMap::new)
+}
+fn forget_on_register() -> &'static dashmap::DashMap<String, ()> {
+    static P: std::sync::OnceLock<dashmap::DashMap<String, ()>> = std::sync::OnceLock::new();
+    P.get_or_init(dashmap::DashMap::new)
+}
+
+/// One of `username`'s connections registered: finish a clean-up that had no nick to use.
+pub(crate) fn forget_plain_marks_on_register(state: &AppState, username: &str) {
+    if forget_on_register().remove(&username.to_lowercase()).is_none() { return; }
+    let (state, username) = (state.clone(), username.to_string());
+    tokio::spawn(async move { forget_plain_marks_run(&state, &username).await; });
+}
+
+async fn forget_plain_marks_run(state: &AppState, username: &str) {
+    if !state.e2e_store.dm_policy_checked(username).await.is_ok_and(|p| p.opted_in()) { return; }
     // Clone the connections out first: never hold a DashMap shard guard across an await.
-    let conns: Vec<_> = state.connections.iter()
+    let mine: Vec<_> = state.connections.iter()
         .filter(|entry| state.owns_conn(username, entry.key()))
-        .map(|entry| entry.value().clone()).collect();
+        .map(|entry| (entry.key().clone(), entry.value().clone())).collect();
     let mut nicks = Vec::new();
-    for c in conns { nicks.push(c.lock().await.nick.to_lowercase()); }
-    if nicks.is_empty() { return; }
+    for (id, c) in mine {
+        // Only nicks this account holds right now (not one a dialing connection merely asks for).
+        let nick = { let c = c.lock().await; if !(c.connected && c.registered) { continue; } c.nick.to_lowercase() };
+        if nick.is_empty() { continue; }
+        if let Some(ident) = state.e2e_conn_ident(&id, username).await { nicks.push((nick, ident)); }
+    }
+    if nicks.is_empty() { forget_on_register().insert(username.to_lowercase(), ()); return; }
     for account in state.e2e_store.policy_accounts().await {
-        if account == username { continue; }
-        let policy = state.e2e_store.dm_policy(&account).await;
-        let hits: Vec<String> = nicks.iter().filter(|n| policy.peer_plain(n)).cloned().collect();
+        if account.eq_ignore_ascii_case(username) { continue; }
+        let Ok(policy) = state.e2e_store.dm_policy_checked(&account).await else { continue };
+        let mut hits = Vec::new();
+        for entry in &policy.plain {
+            let (conn, nick) = match entry.strip_prefix('@').and_then(|rest| rest.split_once(':')) {
+                Some((conn, nick)) => (Some(conn), nick),
+                None => (None, entry.as_str()),
+            };
+            for (mine, ident) in &nicks {
+                if nick != mine { continue; }
+                // A bare entry (network unknown) names the nick anywhere.
+                let same = match conn {
+                    None => true,
+                    Some(conn) => match state.e2e_conn_ident(conn, &account).await {
+                        Some(theirs) => e2e::network_match_tier(ident, &theirs) > 0,
+                        None => false,
+                    },
+                };
+                if same { hits.push(entry.clone()); break; }
+            }
+        }
         if hits.is_empty() { continue; }
         if let Ok(policy) = state.e2e_store.update_dm_policy(&account, e2e::DmPolicyChange { plain_remove: hits, ..Default::default() }).await {
             state.send_to_user(&account, dm_policy_event(policy));
         }
+    }
+}
+
+fn forget_plain_marks_allowed(username: &str) -> bool {
+    use std::time::Instant;
+    static LAST: std::sync::OnceLock<dashmap::DashMap<String, Instant>> = std::sync::OnceLock::new();
+    let map = LAST.get_or_init(dashmap::DashMap::new);
+    if map.len() > 8192 { map.retain(|_, t: &mut Instant| t.elapsed() < FORGET_PLAIN_WINDOW); }
+    let key = username.to_lowercase();
+    if map.get(&key).is_some_and(|t| t.elapsed() < FORGET_PLAIN_WINDOW) { return false; }
+    map.insert(key, Instant::now());
+    true
+}
+
+/// An IRC line from anyone (the fixed "plain" notice, an encrypted private message) about
+/// whether `peer` accepts encryption. Handled off the IRC reader (it serves every account:
+/// a busy account lock or a slow disk must not stall it), and at most one "keeps encryption
+/// off" change per contact and direction every 30 s (a stranger alternating both lines
+/// can't make an account rewrite its settings in a loop).
+pub(crate) fn irc_peer_signal(state: &AppState, username: &str, conn_id: &str, peer: &str, plain: bool) {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::OnceLock<dashmap::DashMap<String, Instant>> = std::sync::OnceLock::new();
+    let map = LAST.get_or_init(dashmap::DashMap::new);
+    if map.len() > 8192 { map.retain(|_, t: &mut Instant| t.elapsed() < Duration::from_secs(30)); }
+    let key = format!("{}\n{}\n{}\n{}", plain, username.to_lowercase(), conn_id.to_lowercase(), peer.to_lowercase());
+    let recent = move || {
+        let map = LAST.get_or_init(dashmap::DashMap::new);
+        if map.get(&key).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) { return true; }
+        map.insert(key.clone(), Instant::now());
+        false
+    };
+    let (state, username, conn_id, peer) = (state.clone(), username.to_string(), conn_id.to_string(), peer.to_string());
+    if plain {
+        if recent() { return; }
+        tokio::spawn(async move { note_peer_plain(&state, &username, &conn_id, &peer, None, None).await; });
+    } else {
+        tokio::spawn(async move {
+            let marked = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
+            if !state.e2e_store.dm_policy(&username).await.peer_plain(&marked) || recent() { return; }
+            note_peer_encrypts(&state, &username, &conn_id, &peer).await;
+        });
     }
 }
 
@@ -7656,7 +8002,9 @@ async fn handle_command(
     let report_command_errors = matches!(source, CommandSource::Mcp);
     let outdated_browser = matches!(&source, CommandSource::WebSocket { outdated_browser: true, .. });
     let send = |evt: ServerEvent| {
-        if report_command_errors && matches!(evt, ServerEvent::Error { .. }) {
+        // MCP callers also get the command's Disconnected answer (DS-1-1: a connect the
+        // server deferred or refused reports why instead of a bare "accepted").
+        if report_command_errors && matches!(evt, ServerEvent::Error { .. } | ServerEvent::Disconnected { .. }) {
             let _ = socket_tx.try_send(evt.clone());
         }
         state.send_to_user(username, evt);
@@ -7742,11 +8090,7 @@ async fn handle_command(
                     // Chat lines that arrived while the vault was locked (irc.rs log_line).
                     crate::irc::flush_held_logs(&state, username).await;
                 }
-                // r4 C1-4: locked meanwhile → say so (the passphrase was not wrong).
-                Err(e) => match e.downcast_ref::<crypto::LockedMeanwhile>() {
-                    Some(lm) => send_self(ServerEvent::VaultError { message: lm.to_string() }),
-                    None => send_self(ServerEvent::VaultError { message: "Incorrect passphrase".into() }),
-                },
+                Err(e) => send_self(ServerEvent::VaultError { message: unlock_error_message(&e) }),
             }
         }
         ClientMessage::LockVault {} => {
@@ -7947,6 +8291,12 @@ async fn handle_command(
                         // disk forever. Also removes legacy re-cased variant dirs (F2).
                         let removed_dirs = state.logger.delete_conn_logs(&id).await;
                         if removed_dirs > 0 { info!("Removed {} log dir(s) of deleted network {} for {}", removed_dirs, id, username); }
+                        // P2-FILE-CERT1: and its client certificate (certs/<id>/ — the cert
+                        // names the nick). Like the logs, nothing can reach it once the
+                        // config is gone; it used to stay on disk forever.
+                        if let Err(e) = state.certs.delete(&id).await {
+                            warn!("[{}] could not remove the client certificate of deleted network: {}", id, e);
+                        }
                     }
                     IdOwnership::Shared => {
                         // r3 C2-1: a legacy id another account's config also names: only THIS
@@ -8071,7 +8421,7 @@ async fn handle_command(
             }
         }
 
-        ClientMessage::Send { conn_id, raw, e2e_identity_revision, e2e_plain_revision } => {
+        ClientMessage::Send { conn_id, raw, e2e_identity_revision, e2e_plain_revision, e2e_lookup_timeout } => {
             if !state.owns_conn(username, &conn_id) {
                 if report_command_errors {
                     send_self(ServerEvent::Error { message: "This network is offline.".into() });
@@ -8147,9 +8497,10 @@ async fn handle_command(
                 // do not send ciphertext they cannot read. The browser resends it normally.
                 if let (Some(wire), Some(target)) = (signal_wire, out.params.first()) {
                     if e2e_bridge::valid_nick(target) {
-                        let me = conn.lock().await.nick.clone();
-                        if let Ok(Some((peer_account, _))) = state.resolve_e2e_peer(target, username, &conn_id).await {
-                            if peer_account != username && !state.e2e_store.dm_policy(&peer_account).await.allows_peer(&me) {
+                        // Only a nick this connection holds now (a dialing one keeps its saved nick).
+                        let me = { let c = conn.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } };
+                        if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(target, username, &conn_id).await {
+                            if peer_account != username && !me.is_empty() && !state.e2e_store.accepts_encryption_from(&peer_account, &dm_peer_key(&peer_conn, &me)).await {
                                 let identity = state.e2e_store.bundle_identity_keys(&peer_account).await;
                                 note_peer_plain(&state, username, &conn_id, target, Some(wire.to_string()), identity).await;
                                 return;
@@ -8218,12 +8569,27 @@ async fn handle_command(
                 // IDENTIFY/REGISTER/GHOST/REGAIN, OPER, PASS) before logging, and
                 // never log message bodies — log only verb+target+byte-count. Use a
                 // char-safe truncation so a multibyte byte at the boundary can't panic.
-                info!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
+                // A private message's target at INFO would record who talks (or encrypts)
+                // with whom: those lines are logged at DEBUG only.
+                if is_private_message_line(&safe) {
+                    tracing::debug!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
+                } else {
+                    info!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
+                }
                 let Some(mut c) = lock_for_irc_handoff(&conn, bounded).await else {
                     warn!("[{}] send not handed off: connection busy past {:?}", conn_id, IRC_HANDOFF_LOCK_WAIT);
                     handoff_timed_out();
                     return;
                 };
+                // A bridge request or late reply can identify this peer while a
+                // timeout-approved plaintext line is queued in the browser.
+                let timeout_send = timeout_approved_dm(e2e_lookup_timeout.as_deref(), &out);
+                if let Some((_, target, body)) = timeout_send.filter(|(_, target, _)| e2e_bridge::observed_encrypting(&c, target)) {
+                    drop(c);
+                    send_self(ServerEvent::IrcDeliveryWarning { conn_id: conn_id.clone(), target: target.to_owned(),
+                        unsent_wire: Some(body.to_owned()), text: format!("{target}'s encryption keys didn't arrive in time. The message was held. Retry /encrypt on {target}, or use /encrypt off {target} to send it unencrypted.") });
+                    return;
+                }
                 let nick = c.nick.clone();
                 // Our own user@host, learned from the self-JOIN prefix / CHGHOST. Used to
                 // build the owner's full mask for the bot-trigger hook below. It can be
@@ -8276,7 +8642,7 @@ async fn handle_command(
                 let mut handed_off = live || deferred_join_part;
                 let mut signal_labelled = false;
                 if handed_off {
-                    for line in &wire {
+                    for (index, line) in wire.iter().enumerate() {
                         let parsed = OutgoingLine::parse(line);
                         let signal = live && c.echo_message_enabled && c.reactions.labeled_response && parsed.verb == "PRIVMSG"
                             && parsed.params.first().is_some_and(|target| e2e_bridge::valid_nick(target))
@@ -8299,6 +8665,11 @@ async fn handle_command(
                             c.send_raw(&format!("{line}\r\n")).await
                         };
                         if result.is_err() { handed_off = false; break; }
+                        if index == 0 {
+                            if let Some((req, target, _)) = timeout_send {
+                                e2e_bridge::note_timeout_plaintext_sent(&mut c, target, req);
+                            }
+                        }
                     }
                 }
                 drop(identity_permit);
@@ -8812,6 +9183,22 @@ async fn handle_command(
                 Err(e) => send(ServerEvent::Error { message: format!("E2E publish bundle: {}", e) }),
             }
         }
+        ClientMessage::E2EPublishPqPrekey { prekey, v, id_hash } => {
+            if !state.crypto.is_unlocked(username).await {
+                send(ServerEvent::Error { message: "Vault must be unlocked to publish E2E keys".into() }); return;
+            }
+            let Some(_permit) = state.e2e_store.write_permit(username, v.max(1)).await else {
+                send_self(ServerEvent::Error { message: "E2E: this app version is out of date — reload the page".into() }); return;
+            };
+            // Only for the identity that is stored (a stale page can't attach a key nobody holds).
+            if state.e2e_store.identity_blob_hash(username).await.as_deref() != Some(id_hash.as_str()) {
+                send_self(ServerEvent::Error { message: "E2E: post-quantum key not published — your E2E identity was changed on another device; reload the page".into() });
+                return;
+            }
+            if let Err(e) = state.e2e_store.store_pq_prekey(username, &prekey).await {
+                tracing::debug!("[E2E] post-quantum prekey not published: {}", e);
+            }
+        }
         ClientMessage::E2EAddOTPKs { mut keys, v } => {
             // #14: reject OTPK writes while the vault is locked (private halves are only
             // producible by an unlocked vault).
@@ -8865,9 +9252,11 @@ async fn handle_command(
             if !state.owns_conn(username, &conn_id) || !e2e_bridge::valid_nick(&nick) { return; }
             if state.auth.check_user_create_rate_limit(username, "e2e_plain_signal").is_err() { return; }
             let Some(conn) = state.connections.get(&conn_id).map(|c| c.clone()) else { return };
-            let me = conn.lock().await.nick.clone();
+            // Only a nick this connection really holds now (a connection still dialing keeps
+            // the nick from its saved settings, which the account chose freely).
+            let me = { let c = conn.lock().await; if !(c.connected && c.registered) { return; } c.nick.clone() };
             // Only true when this account really does not accept encryption from them.
-            if state.e2e_store.dm_policy(username).await.allows_peer(&format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase())) { return; }
+            if state.e2e_store.accepts_encryption_from(username, &format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase())).await { return; }
             // Same CryptIRC server: tell their account directly (the server knows both).
             if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(&nick, username, &conn_id).await {
                 if peer_account != username {
@@ -8896,7 +9285,6 @@ async fn handle_command(
             let change = e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add };
             let changed = change.enabled.is_some() || change.asked.is_some() || !change.plain_add.is_empty()
                 || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty() || !change.plain_remove.is_empty();
-            if turned_on { forget_plain_marks_for(&state, username).await; }
             let policy = if changed {
                 match state.e2e_store.update_dm_policy(username, change).await {
                     Ok(policy) => policy,
@@ -8905,7 +9293,18 @@ async fn handle_command(
                         return;
                     }
                 }
-            } else { state.e2e_store.dm_policy(username).await };
+            } else {
+                match state.e2e_store.dm_policy_checked(username).await {
+                    Ok(policy) => policy,
+                    Err(_) => {
+                        send_self(ServerEvent::Error { message: "Could not read your encryption setting. Try again.".into() });
+                        return;
+                    }
+                }
+            };
+            // After the setting is saved: a bundle fetch in between would otherwise record the
+            // mark again from the old setting.
+            if turned_on { forget_plain_marks_for(&state, username).await; }
             let event = dm_policy_event(policy);
             if changed { state.send_to_user(username, event); } else { send_self(event); }
         }
@@ -8965,10 +9364,27 @@ async fn handle_command(
                 // sender's client sends normally), unless it encrypted this chat on purpose.
                 // Whether they accept encryption from this caller (on, or this chat on purpose).
                 let caller_nick = match conn_id.as_deref() {
-                    Some(cid) => match state.connections.get(cid).map(|c| c.clone()) { Some(c) => c.lock().await.nick.clone(), None => String::new() },
+                    // Only a nick the connection holds now (a dialing one keeps its saved nick).
+                    Some(cid) => match state.connections.get(cid).map(|c| c.clone()) {
+                        Some(c) => { let c = c.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } }
+                        None => String::new(),
+                    },
                     None => String::new(),
                 };
-                let opted_out = resolved != username && !state.e2e_store.dm_policy(&resolved).await.allows_peer(&caller_nick);
+                // The caller's connection is still connecting: its nick isn't known yet, so it
+                // can't be told whether this contact encrypts with it on purpose. Ask again in a
+                // moment (never record "keeps encryption off" on a guess).
+                if conn_id.is_some() && caller_nick.is_empty() && resolved != username {
+                    if let (Some(conn_id), Some(req)) = (conn_id, req) {
+                        send_self(ServerEvent::E2EBundleMissing { conn_id, req, reason: "reconnecting" });
+                    } else {
+                        send_self(ServerEvent::Error { message: "Still connecting to the IRC network. Try again in a moment.".into() });
+                    }
+                    return;
+                }
+                // Their explicit entries name the chat on THEIR connection: the same nick on
+                // another network is another person.
+                let opted_out = resolved != username && !state.e2e_store.accepts_encryption_from(&resolved, &dm_peer_key(&peer_conn, &caller_nick)).await;
                 needs_setup = needs_setup || opted_out;
                 // Remember it for this caller (so their sends go out normally without asking),
                 // unless they encrypt this chat on purpose.
@@ -9352,8 +9768,9 @@ async fn handle_command(
                 send_self(ServerEvent::Error { message: "Too many relay requests — slow down".into() });
                 return;
             }
-            // Bound the header: a real X3DH header is ~500 bytes of JSON.
-            if serde_json::to_string(&header).map(|s| s.len()).unwrap_or(usize::MAX) > 4096 {
+            // Bound the header: a real X3DH header is ~500 bytes of JSON, a PQXDH one ~2 KB
+            // (it carries an ML-KEM-768 ciphertext).
+            if serde_json::to_string(&header).map(|s| s.len()).unwrap_or(usize::MAX) > 8192 {
                 send_self(ServerEvent::Error { message: "E2E relay refused: header too large".into() });
                 return;
             }
@@ -9490,7 +9907,8 @@ async fn handle_command(
                 };
                 required
             };
-            send_self(ServerEvent::E2EKeyring { blob, migrated, has_identity, needs_legacy, peers, channels, disabled_channels });
+            let pq_prekey = state.e2e_store.bundle_has_pq_prekey(username).await;
+            send_self(ServerEvent::E2EKeyring { blob, migrated, has_identity, needs_legacy, peers, channels, disabled_channels, pq_prekey });
         }
         ClientMessage::E2EStoreKeyring { blob, migrated, expect } => {
             if !blob.starts_with("e2k3.") {
@@ -10688,6 +11106,41 @@ fn harden_secret_tree(path: &std::path::Path, depth: u32) {
     }
 }
 
+/// What the unlock prompt shows for a failed unlock: the two situations where the passphrase
+/// was not the problem (r4 C1-4: locked meanwhile; DS-7-3: the vault's salt file is missing),
+/// otherwise the generic answer, with no detail about why it failed.
+fn unlock_error_message(e: &anyhow::Error) -> String {
+    if let Some(locked) = e.downcast_ref::<crypto::LockedMeanwhile>() {
+        return locked.to_string();
+    }
+    if let Some(missing) = e.downcast_ref::<crypto::MissingVaultSalt>() {
+        return missing.to_string();
+    }
+    "Incorrect passphrase".into()
+}
+
+/// DS-7-1: vault user files (users/<name>/*.enc) saved before they were written owner-only
+/// may still carry the umask mode; tighten them at startup instead of waiting for the next
+/// save. Only those files are touched; symlinks are skipped. Best-effort, startup-once.
+fn harden_vault_user_files(data_dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(users) = std::fs::read_dir(data_dir.join("users")) else { return };
+    for user in users.flatten() {
+        let Ok(kind) = user.file_type() else { continue };
+        if !kind.is_dir() { continue; }
+        let Ok(files) = std::fs::read_dir(user.path()) else { continue };
+        for file in files.flatten() {
+            let path = file.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_file() && path.extension().is_some_and(|ext| ext == "enc")
+                && meta.permissions().mode() & 0o077 != 0
+            {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 /// #58: debounce unsolicited `E2EOTPKLow` pushes to a target. A third party fetching a
 /// victim's bundle drains an OTPK and would otherwise fire one E2EOTPKLow per fetch into
 /// the victim's broadcast channel; rate-limit those to at most one per minute per target.
@@ -10709,13 +11162,17 @@ fn otpk_low_should_notify(target: &str) -> bool {
 /// world-readable can't leak the secrets. Returns Err on serialize/write/rename failure
 /// so callers can surface a real error instead of silently writing an empty/partial file.
 async fn write_secret_json_atomic(path: &std::path::Path, value: &serde_json::Value) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
     let body = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_secret_bytes_atomic(path, body.as_bytes()).await
+}
+
+async fn write_secret_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     let result = async {
         let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).await?;
-        file.write_all(body.as_bytes()).await?;
+        file.write_all(bytes).await?;
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
@@ -11295,6 +11752,23 @@ fn prune_network_config_locks() {
     network_claim_locks().retain(|_, v| Arc::strong_count(v) > 1);
 }
 
+/// PRIVMSG / NOTICE / TAGMSG to a nick (not a channel).
+fn is_private_message_line(line: &str) -> bool {
+    let mut line = line.trim_start();
+    if let Some(r) = line.strip_prefix('@') { line = r.splitn(2, ' ').nth(1).unwrap_or("").trim_start(); }
+    if let Some(r) = line.strip_prefix(':') { line = r.splitn(2, ' ').nth(1).unwrap_or("").trim_start(); }
+    let mut it = line.split_whitespace();
+    let verb = it.next().unwrap_or("").to_ascii_uppercase();
+    let target = it.next().unwrap_or("");
+    let is_channel = |t: &str| {
+        let chan = |x: &str| x.starts_with(['#', '&', '+', '!']);
+        // A channel, or a STATUSMSG form of one (`@#chan`, `+#chan`).
+        chan(t) || chan(t.trim_start_matches(['~', '&', '@', '%', '+']))
+    };
+    matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY")
+        && !target.split(',').all(is_channel)
+}
+
 pub fn redact_for_log(line: &str) -> String {
     // F6: match on the real command VERB. The old plain `starts_with` on the raw line
     // was defeated by an IRCv3 `@tags ` prefix, a `:source ` prefix or leading spaces
@@ -11561,7 +12035,7 @@ mod app_js_template_tests {
         assert_ne!(a, frontend_asset_id(&["app", "e2f"]));                      // one byte changed
         assert_ne!(frontend_asset_id(&["ab", "c"]), frontend_asset_id(&["a", "bc"]));  // parts are delimited
         // build.rs hashed the static/ tree (every embedded file)
-        let sh = option_env!("CRYPTIRC_STATIC_HASH").expect("build.rs sets CRYPTIRC_STATIC_HASH");
+        let sh = env!("CRYPTIRC_STATIC_HASH");
         let (hex, n) = sh.split_once('-').expect("<hash>-<file count>");
         assert!(hex.len() == 16 && hex.chars().all(|c| c.is_ascii_hexdigit()), "{sh}");
         // exactly the files this crate embeds: count the distinct static/ include paths here
@@ -11671,7 +12145,7 @@ mod ws_fix_tests {
         assert!(!is_noncanonical_network_id("status"));
         let cmd = canonicalize_cmd_ids(ClientMessage::Connect { id: up.into() });
         assert!(matches!(cmd, ClientMessage::Connect { ref id } if id == "13dac991-6798-4923-9421-e6a174f9a8ef"));
-        let cmd = canonicalize_cmd_ids(ClientMessage::Send { conn_id: up.into(), raw: "x".into(), e2e_identity_revision: None, e2e_plain_revision: None });
+        let cmd = canonicalize_cmd_ids(ClientMessage::Send { conn_id: up.into(), raw: "x".into(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None });
         assert!(matches!(cmd, ClientMessage::Send { ref conn_id, .. } if conn_id == "13dac991-6798-4923-9421-e6a174f9a8ef"));
     }
 
@@ -11800,7 +12274,7 @@ mod ws_fix_tests {
     fn large_frames_only_for_self_capped_saves() {
         assert!(cmd_allows_large_frame(&ClientMessage::SaveStats { data: String::new() }));
         assert!(cmd_allows_large_frame(&ClientMessage::SavePreferences { prefs: String::new(), base: None }));
-        assert!(!cmd_allows_large_frame(&ClientMessage::Send { conn_id: String::new(), raw: String::new(), e2e_identity_revision: None, e2e_plain_revision: None }));
+        assert!(!cmd_allows_large_frame(&ClientMessage::Send { conn_id: String::new(), raw: String::new(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None }));
         assert!(!cmd_allows_large_frame(&ClientMessage::E2EStoreIdentity { blob: String::new(), expect: None }));
         // The transport cap must carry the largest handler cap even fully quote-escaped.
         assert!(WS_MAX_FRAME_BYTES >= 2 * 2_000_000);
@@ -11825,6 +12299,75 @@ mod ws_fix_tests {
             assert!(!stored.starts_with("vault:"), "default save changed the {} format", slot.filename());
             assert_eq!(crypto.decrypt(user, &stored).await.unwrap(), b"bridge data");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_user_files_are_owner_only_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-mode-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let user = "fixture";
+        crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
+        for slot in [UserSecretSlot::Preferences, UserSecretSlot::Notepad,
+                     UserSecretSlot::Passwords, UserSecretSlot::Stats] {
+            let path = dir.join("users").join(user).join(slot.filename());
+            // A first save and a save over an existing group/world-readable file.
+            write_vault_user_file(&crypto, user, slot, &path, b"first").await.unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0,
+                       "{} readable by others after the first save", slot.filename());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_vault_user_file(&crypto, user, slot, &path, b"second").await.unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0,
+                       "{} readable by others after a later save", slot.filename());
+            assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                             UserSecretLoad::Plain(text) if text == "second"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// DS-7-3 (re-check): the unlock prompt names a missing vault.salt instead of saying the
+    /// passphrase is wrong; every other failure stays the generic answer.
+    #[tokio::test]
+    async fn unlock_prompt_names_a_missing_salt_only() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-unlock-msg-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        crypto.unlock("alice", "correct horse battery").await.unwrap();
+        crypto.lock("alice").await;
+        let wrong = crypto.unlock("alice", "not the passphrase").await.unwrap_err();
+        assert_eq!(unlock_error_message(&wrong), "Incorrect passphrase");
+        let legacy = dir.join("legacy");
+        let cm = crypto::CryptoManager::new(legacy.to_str().unwrap()).unwrap();
+        cm.unlock("bob", "another passphrase").await.unwrap();
+        cm.lock("bob").await;
+        // A legacy vault: no vault.mkey (and no marker requiring one), salt gone.
+        let vault = legacy.join("vaults").join("bob");
+        for f in ["vault.mkey", "vault.mkey.required", "vault.salt"] { let _ = std::fs::remove_file(vault.join(f)); }
+        let missing = cm.unlock("bob", "another passphrase").await.unwrap_err();
+        let shown = unlock_error_message(&missing);
+        assert!(shown.contains("vault.salt") && !shown.contains("Incorrect passphrase"), "{shown}");
+        assert_eq!(unlock_error_message(&anyhow::anyhow!("Reading vault.mkey: denied")), "Incorrect passphrase");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_tightens_existing_vault_user_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-harden-{}", Uuid::new_v4()));
+        let user = dir.join("users").join("alice");
+        std::fs::create_dir_all(&user).unwrap();
+        let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &std::path::Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let notepad = user.join("notepad.enc");
+        let other = user.join("appearance.json");
+        let outside = dir.join("outside.enc");
+        for p in [&notepad, &other, &outside] { std::fs::write(p, b"x").unwrap(); set(p, 0o644); }
+        std::os::unix::fs::symlink(&outside, user.join("link.enc")).unwrap();
+        std::fs::write(dir.join("users").join("alice.json"), b"{}").unwrap();
+        harden_vault_user_files(&dir);
+        assert_eq!(mode(&notepad), 0o600, "an old vault file is tightened");
+        assert_eq!(mode(&other), 0o644, "other files are left alone");
+        assert_eq!(mode(&outside), 0o644, "a symlink's target is never touched");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12052,6 +12595,20 @@ mod e2e_r2_protocol_tests {
         assert!(!e2e_text_is_cleartext("[e2edm2]eyJ9"));
         assert!(!e2e_text_is_cleartext("[e2ex3dh]~abcd~1~2~AAAA"));
         assert!(!e2e_text_is_cleartext(""));
+    }
+
+    #[test]
+    fn timeout_approved_dm_rechecks_ordinary_text_with_a_wire_prefix() {
+        let req = "0123456789abcdef0123456789abcdef";
+        for body in ["ordinary text", "[e2edm] label in a support message", "sd8~ example"] {
+            let raw = format!("PRIVMSG bob :{body}");
+            let line = OutgoingLine::parse(&raw);
+            assert_eq!(timeout_approved_dm(Some(req), &line), Some((req, "bob", body)));
+            assert_eq!(timeout_approved_dm(None, &line), None);
+        }
+        let offer = OutgoingLine::parse("PRIVMSG bob :[e2ex3dh]~abcd~1~2~AAAA");
+        assert_eq!(timeout_approved_dm(None, &offer), None);
+        assert_eq!(timeout_approved_dm(Some("not-a-lookup-id"), &offer), None);
     }
 
     #[test]
@@ -12342,6 +12899,40 @@ mod r7_srv_a_news_tests {
 
     type Cache = tokio::sync::Mutex<Option<(String, Instant)>>;
 
+    #[tokio::test]
+    async fn news_rejects_oversized_bodies_before_waiting_for_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"posts":[]}"#;
+        let valid = format!("Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let too_long = format!("Connection: close\r\nContent-Length: {}\r\n\r\n", NEWS_MAX_BYTES + 1);
+        let streamed = format!("Connection: close\r\n\r\n{}", " ".repeat(NEWS_MAX_BYTES + 1));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (reply, expected) in [(valid, Some(body)), (too_long, None), (streamed, None)] {
+            let fetch = async {
+                let response = client.get(format!("http://{addr}/")).send().await.unwrap();
+                read_news_response(response).await
+            };
+            let upstream = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = [0; 4096];
+                let _ = socket.read(&mut headers).await.unwrap();
+                let reply = format!("HTTP/1.1 200 OK\r\n{reply}");
+                let _ = socket.write_all(reply.as_bytes()).await;
+                std::future::pending::<()>().await;
+            };
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    result = fetch => result,
+                    _ = upstream => unreachable!(),
+                }
+            }).await.expect("the reader waited for an oversized response to end");
+            assert_eq!(result.as_deref(), expected);
+        }
+    }
+
     async fn burst(cache: &Arc<Cache>, slot: &Arc<tokio::sync::Mutex<NewsRefresh>>, calls: &Arc<AtomicUsize>, n: usize, ok: bool) -> Vec<Option<String>> {
         let mut hs = Vec::new();
         for _ in 0..n {
@@ -12439,6 +13030,235 @@ mod r8_srv_a_news_rate_tests {
         assert_eq!(ok, 30);
         // A new window starts afresh.
         assert!(news_rate_check(&map, "carol", now + Duration::from_secs(61), w, 30));
+    }
+}
+
+#[cfg(test)]
+mod p2_preview_limit_tests {
+    //! P2-FILE-SSRF1: per-user preview slots (queued), and a per-user answer cache with one
+    //! fetch in flight per (user, URL).
+    use super::*;
+    use std::time::Duration;
+
+    fn uniq(tag: &str) -> String {
+        format!("{tag}-{}", Uuid::new_v4().simple())
+    }
+    fn card(title: &str) -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "title": title }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_user_queues_on_its_own_slots_and_never_takes_every_permit() {
+        let global = Arc::new(Semaphore::new(PREVIEW_MAX_CONCURRENT));
+        let cache = Arc::new(LinkPreviewCache::default());
+        let user = uniq("greedy");
+        let (running, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut hs = Vec::new();
+        for i in 0..6 {
+            let (global, cache, user, running, peak) = (global.clone(), cache.clone(), user.clone(), running.clone(), peak.clone());
+            hs.push(tokio::spawn(async move {
+                cache.fetch(&user, &format!("https://slow.example/{i}"), &global, || true, || async move {
+                    let n = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    card("slow")
+                }).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(global.available_permits() >= PREVIEW_MAX_CONCURRENT - PREVIEW_PER_USER_CONCURRENT, "one user holds at most its share");
+        let other = cache.fetch(&uniq("other"), "https://fast.example/", &global, || true, || async { card("fast") }).await;
+        assert!(matches!(other, PreviewOutcome::Card(_)), "another user is served at once");
+        for h in hs {
+            assert!(matches!(h.await.unwrap(), PreviewOutcome::Card(_)), "queued, not refused");
+        }
+        assert!(peak.load(Ordering::SeqCst) <= PREVIEW_PER_USER_CONCURRENT, "peak {}", peak.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn answers_are_cached_per_user_with_one_fetch_in_flight() {
+        let global = Arc::new(Semaphore::new(PREVIEW_MAX_CONCURRENT));
+        let cache = Arc::new(LinkPreviewCache::default());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let url = format!("https://example.org/{}", Uuid::new_v4().simple());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut hs = Vec::new();
+        for _ in 0..5 {
+            let (global, cache, alice, url, calls) = (global.clone(), cache.clone(), alice.clone(), url.clone(), calls.clone());
+            hs.push(tokio::spawn(async move {
+                cache.fetch(&alice, &url, &global, || true, || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    card("page")
+                }).await
+            }));
+        }
+        for h in hs {
+            assert!(matches!(h.await.unwrap(), PreviewOutcome::Card(_)));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent requests share one fetch");
+        // A cached answer: no fetch and no rate-limit charge.
+        let charged = std::sync::atomic::AtomicBool::new(false);
+        let again = cache.fetch(&alice, &url, &global, || { charged.store(true, Ordering::SeqCst); true }, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            card("page")
+        }).await;
+        assert!(matches!(again, PreviewOutcome::Card(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!charged.load(Ordering::SeqCst));
+        // Never shared across users.
+        let fetch = || async { calls.fetch_add(1, Ordering::SeqCst); card("page") };
+        assert!(matches!(cache.fetch(&bob, &url, &global, || true, fetch).await, PreviewOutcome::Card(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // A failure is remembered briefly too.
+        let broken = format!("https://broken.example/{}", Uuid::new_v4().simple());
+        assert!(matches!(cache.fetch(&alice, &broken, &global, || true, || async { calls.fetch_add(1, Ordering::SeqCst); None }).await, PreviewOutcome::Failed));
+        assert!(matches!(cache.fetch(&alice, &broken, &global, || true, || async { calls.fetch_add(1, Ordering::SeqCst); None }).await, PreviewOutcome::Failed));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // Expired: fetched again.
+        cache.cards.get_mut(&cache.key(&alice, &url)).unwrap().1 = std::time::Instant::now().checked_sub(PREVIEW_CACHE_OK).unwrap();
+        let fetch = || async { calls.fetch_add(1, Ordering::SeqCst); card("page") };
+        assert!(matches!(cache.fetch(&alice, &url, &global, || true, fetch).await, PreviewOutcome::Card(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // Rate limit and the process-wide permits still apply whenever a fetch is needed.
+        let fetch = || async { calls.fetch_add(1, Ordering::SeqCst); card("x") };
+        assert!(matches!(cache.fetch(&uniq("carol"), &url, &global, || false, fetch).await, PreviewOutcome::RateLimited));
+        let all = global.clone().try_acquire_many_owned(PREVIEW_MAX_CONCURRENT as u32).unwrap();
+        let fetch = || async { calls.fetch_add(1, Ordering::SeqCst); card("x") };
+        assert!(matches!(cache.fetch(&uniq("dave"), &url, &global, || true, fetch).await, PreviewOutcome::Busy), "a saturated pool sheds load");
+        drop(all);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// Saving the preview settings drops every cached answer (the new policy decides).
+    #[test]
+    fn saving_the_preview_settings_clears_the_cache() {
+        let cache = LinkPreviewCache::default();
+        let key = cache.key(&uniq("erin"), "https://example.net/");
+        cache.remember(key.clone(), card("old"));
+        assert!(cache.cached(&key).is_some());
+        cache.clear();
+        assert!(cache.cached(&key).is_none());
+        let src = include_str!("main.rs");
+        let save = &src[src.find(concat!("async fn save_preview_settings", "(")).unwrap()..];
+        let save = &save[..save.find("\n}\n").unwrap()];
+        assert!(save.contains(concat!("state.link_preview_cache.clear", "();")));
+    }
+
+    #[tokio::test]
+    async fn a_preview_finishing_after_settings_change_cannot_restore_the_old_answer() {
+        let global = Arc::new(Semaphore::new(PREVIEW_MAX_CONCURRENT));
+        let cache = Arc::new(LinkPreviewCache::default());
+        let user = uniq("policy-change");
+        let url = "https://example.net/old-policy";
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let global = global.clone();
+            let user = user.clone();
+            let cache = cache.clone();
+            async move {
+                cache.fetch(&user, url, &global, || true, || async {
+                    started_tx.send(()).unwrap();
+                    finish_rx.await.unwrap();
+                    card("old policy")
+                }).await
+            }
+        });
+        started_rx.await.unwrap();
+        cache.clear();
+        finish_tx.send(()).unwrap();
+        let old = task.await.unwrap();
+        let current = cache.fetch(&user, url, &global, || true, || async { None }).await;
+        assert!(matches!(current, PreviewOutcome::Failed), "the current policy must decide the next request");
+        assert!(matches!(old, PreviewOutcome::Failed), "the old result must be discarded");
+    }
+}
+
+#[cfg(test)]
+mod p2_short_link_tests {
+    //! P2-FILE-SSRF3: short link files are never overwritten, and creation has a daily cap.
+    use super::*;
+
+    #[tokio::test]
+    async fn a_colliding_id_draws_another_and_never_overwrites_a_link() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-shorts-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = "{\"url\":\"https://first.example/\"}";
+        std::fs::write(dir.join("aaaaaaaaaa.json"), first).unwrap();
+        let mut ids = vec!["bbbbbbbbbb".to_string(), "aaaaaaaaaa".to_string()];
+        let id = create_short_file(&dir, "{\"url\":\"https://second.example/\"}", || ids.pop().unwrap()).await.unwrap();
+        assert_eq!(id, "bbbbbbbbbb", "the taken id was skipped");
+        assert_eq!(std::fs::read_to_string(dir.join("aaaaaaaaaa.json")).unwrap(), first, "existing link untouched");
+        assert_eq!(std::fs::read_to_string(dir.join("bbbbbbbbbb.json")).unwrap(), "{\"url\":\"https://second.example/\"}");
+        assert!(create_short_file(&dir, "{}", || "aaaaaaaaaa".to_string()).await.is_err(), "no free id: an error, not an overwrite");
+        assert_eq!(std::fs::read_to_string(dir.join("aaaaaaaaaa.json")).unwrap(), first);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn short_links_are_capped_per_account_and_day() {
+        let map = DashMap::new();
+        for _ in 0..SHORTS_PER_USER_DAY { assert!(short_day_allow(&map, "alice", 100)); }
+        assert!(!short_day_allow(&map, "alice", 100), "today's total reached");
+        assert!(short_day_allow(&map, "bob", 100), "per account");
+        assert!(short_day_allow(&map, "alice", 101), "a new day starts afresh");
+    }
+}
+
+#[cfg(test)]
+mod p2_news_capped_reader_tests {
+    //! P2-FILE-SSRF2: the news body is read through the capped reader, so a gzip body that
+    //! inflates without end is cut at NEWS_MAX_BYTES instead of being decoded into memory.
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// One non-final deflate "stored" block (no compression needed for the test).
+    fn stored_block(data: &[u8]) -> Vec<u8> {
+        let len = data.len() as u16;
+        let mut b = vec![0x00, len as u8, (len >> 8) as u8, !len as u8, (!len >> 8) as u8];
+        b.extend_from_slice(data);
+        b
+    }
+
+    async fn feed_server(sent: Arc<AtomicUsize>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let endless_gzip = move || {
+            let sent = sent.clone();
+            async move {
+                let header = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+                let stream = futures_util::stream::unfold(Some(header), move |first| {
+                    let sent = sent.clone();
+                    async move {
+                        let chunk = first.unwrap_or_else(|| stored_block(&[b' '; 16 * 1024]));
+                        sent.fetch_add(chunk.len(), Ordering::SeqCst);
+                        Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)), None))
+                    }
+                });
+                ([(header::CONTENT_ENCODING, "gzip"), (header::CONTENT_TYPE, "application/json")], Body::from_stream(stream))
+            }
+        };
+        let app = Router::new()
+            .route("/ok", get(|| async { ([(header::CONTENT_TYPE, "application/json")], "{\"posts\":[]}") }))
+            .route("/big", get(|| async { ([(header::CONTENT_TYPE, "application/json")], " ".repeat(NEWS_MAX_BYTES + 10)) }))
+            .route("/gzip", get(endless_gzip));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        (address, tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }))
+    }
+
+    #[tokio::test]
+    async fn an_endless_gzip_feed_is_cut_at_the_cap_and_a_normal_feed_still_loads() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (address, server) = feed_server(sent.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let t0 = Instant::now();
+        assert_eq!(fetch_news_feed(&client, &format!("http://{address}/gzip")).await, None);
+        assert!(t0.elapsed() < Duration::from_secs(5), "stopped at the cap, not at the 8 s timeout ({:?})", t0.elapsed());
+        assert!(sent.load(Ordering::SeqCst) < 64 * 1024 * 1024, "the reader stopped pulling the body");
+        assert_eq!(fetch_news_feed(&client, &format!("http://{address}/big")).await, None, "oversized feed refused");
+        assert_eq!(fetch_news_feed(&client, &format!("http://{address}/ok")).await.as_deref(), Some("{\"posts\":[]}"));
+        server.abort();
     }
 }
 
@@ -13045,6 +13865,39 @@ mod e2e_send_policy_tests {
         // MCP keeps its stricter policy on the same protected names.
         assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG #enc :\u{1}VERSION\u{1}", true, false).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Text-carrying channel verbs are E2E-guarded like PRIVMSG / NOTICE ──
+
+    #[test]
+    fn channel_text_verbs_are_guarded() {
+        for (raw, verb, target, text) in [
+            ("WALLCHOPS #enc :secret", "WALLCHOPS", "#enc", "secret"),
+            ("wallvoices #enc :secret", "WALLVOICES", "#enc", "secret"),
+            ("KNOCK #enc :let me in", "KNOCK", "#enc", "let me in"),
+            ("KNOCK #enc", "KNOCK", "#enc", ""),
+        ] {
+            assert_eq!(e2e_chat_line(raw), Some((verb.to_string(), target.to_string(), text.to_string())), "{raw}");
+        }
+        assert_eq!(e2e_chat_line("JOIN #enc"), None);
+        assert!(e2e_guarded_targets("WALLCHOPS #enc :secret", false).is_some());
+        assert!(e2e_guarded_targets("KNOCK #enc :let me in", false).is_some());
+        assert!(e2e_guarded_targets("KNOCK #enc", false).is_none(), "a KNOCK without text is not a chat line to guard");
+    }
+
+    // ── PQXDH: a first-contact header with an ML-KEM ciphertext needs up to 32 lines ──
+
+    #[test]
+    fn x3dh_fragments_allow_thirty_two_parts() {
+        assert!(e2e_x3dh_fragment_ok("abcd~1~16~AAAA"));
+        assert!(e2e_x3dh_fragment_ok("abcd~16~16~AAAA"));
+        assert!(e2e_x3dh_fragment_ok("abcd~32~32~AAAA"));
+        assert!(e2e_x3dh_fragment_ok("abcd~9~12~AAAA"));
+        assert!(!e2e_x3dh_fragment_ok("abcd~33~33~AAAA"), "more than 32 parts");
+        assert!(!e2e_x3dh_fragment_ok("abcd~3~2~AAAA"), "part after the last");
+        assert!(!e2e_x3dh_fragment_ok("abcd~0~2~AAAA") && !e2e_x3dh_fragment_ok("abcd~01~2~AAAA"), "no zero or padded numbers");
+        assert!(!e2e_x3dh_fragment_ok("abcd~1~2~"), "empty data");
+        assert!(e2e_wire_structure_ok("[e2ex3dh]~abcd~10~11~AAAA"));
     }
 
     // ── Re-audit: MCP lines reserved for E2E wire never skip the strict check ──

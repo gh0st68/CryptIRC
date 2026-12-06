@@ -97,6 +97,12 @@ fn valid_nick(nick: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '-' || SPECIAL.contains(c))
 }
 
+/// Only the canonical (lower-case UUID) spelling of a server-generated network id names a
+/// network (handle_command canonicalises re-cased UUIDs; anything else is foreign).
+fn canonical_conn_id(conn_id: &str) -> bool {
+    crate::auth::validate_uuid(conn_id).as_deref() == Some(conn_id)
+}
+
 pub(crate) async fn set(
     state: &AppState,
     username: &str,
@@ -113,6 +119,13 @@ pub(crate) async fn set(
             return Ok(());
         }
         return Err("Enter a valid nick to keep or stop keeping.".into());
+    }
+    // P2-WS-1: refuse an id that cannot name one of this account's networks BEFORE the
+    // per-config lock: network_config_lock adds an entry (keyed by the raw id) to a global
+    // map, so arbitrary or very long ids used to grow it without bound. Ownership is
+    // checked again under the lock below.
+    if !canonical_conn_id(conn_id) || !state.owns_network(username, conn_id).await {
+        return Err("Unknown network.".into());
     }
     let lock = crate::network_config_lock(username, conn_id);
     let _guard = lock.lock().await;
@@ -244,5 +257,34 @@ pub(crate) async fn poll(state: AppState) {
                 conn.keepnick_retry.sent(desired);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P2-WS-1: only a canonical network UUID gets past the pre-lock check.
+    #[test]
+    fn only_canonical_network_ids_are_accepted() {
+        assert!(canonical_conn_id("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        assert!(!canonical_conn_id("0F8FAD5B-D9CB-469F-A165-70867728950E"));
+        assert!(!canonical_conn_id(&"Z".repeat(300)));
+        assert!(!canonical_conn_id(""));
+        assert!(!canonical_conn_id("../0f8fad5b-d9cb-469f-a165-70867728950e"));
+    }
+
+    /// P2-WS-1: in `set`, the id is checked (canonical + owned) before the per-config lock
+    /// is created, so an id the account does not own never adds a lock-map entry.
+    #[test]
+    fn keep_nick_checks_the_id_before_taking_the_config_lock() {
+        let src = include_str!("keepnick.rs");
+        let body = &src[src.find("pub(crate) async fn set(").expect("set")..];
+        let body = &body[..body.find("pub(crate) async fn poll(").expect("poll")];
+        let check = body
+            .find("!canonical_conn_id(conn_id) || !state.owns_network(username, conn_id).await")
+            .expect("pre-lock check");
+        let lock = body.find("network_config_lock(").expect("lock");
+        assert!(check < lock, "the id must be validated before the lock is created");
     }
 }

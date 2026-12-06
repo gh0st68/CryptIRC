@@ -74,13 +74,26 @@ impl Buffer {
         self.lines.push(l);
         // Bound memory on a long-running client. 5000 lines of scrollback is far
         // more than a terminal can show and keeps a week-long session flat.
-        if self.lines.len() > 5000 {
-            let drop = self.lines.len() - 5000;
+        // P2-PLAT-TUI6: older pages fetched from the history (scrolling up) go past that,
+        // and trimming them back to it on the next live line threw away what was being
+        // read. While the window is scrolled up the bound is SCROLLBACK_PAGED instead
+        // (paging stops there, see maybe_page_history); back at the bottom it is
+        // SCROLLBACK again, and what is trimmed can be paged back in.
+        let cap = if self.scroll > 0 { SCROLLBACK_PAGED } else { SCROLLBACK };
+        if self.lines.len() > cap {
+            let drop = self.lines.len() - cap;
             self.lines.drain(0..drop);
             self.scroll = self.scroll.saturating_sub(drop);
+            self.history_end = false;
         }
     }
 }
+
+/// Lines a window keeps (see `Buffer::push`).
+pub const SCROLLBACK: usize = 5000;
+/// Lines a window keeps while it is scrolled up into history it paged in, and the most
+/// history paging fetches.
+pub const SCROLLBACK_PAGED: usize = 50_000;
 
 pub struct App {
     pub username: String,

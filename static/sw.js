@@ -8,10 +8,43 @@ const CACHE = 'cryptirc-v210';
 // The single cache key for the app shell. Every navigation (/cryptirc, /cryptirc/,
 // /cryptirc/?conn=…&target=…, /cryptirc/?detached=1) serves the same index.html.
 const NAV_KEY = '/cryptirc/';
+function isAppPath(path) {
+  return path === NAV_KEY || path === NAV_KEY.slice(0, -1);
+}
+
+function appClientUrl(client) {
+  try {
+    const url = new URL(client.url);
+    if (url.origin === self.location.origin && isAppPath(url.pathname)) return url;
+  } catch (_) {}
+  return null;
+}
 // notif-intent cache: a fallback bridge that stores a single notification-click
 // intent so the client can read it on startup if postMessage is lost. It stores
 // only minimal opaque IDs (conn_id/target/from/ts) — no auth material (audit #75).
 const NOTIF_INTENT_CACHE = 'cryptirc-notif-intent';
+// DS-8-3: the page tells the worker while this device is locked (the per-device lock in
+// app.js). A push that arrives meanwhile keeps its title but shows no message text, like
+// the page's own notifications. Kept in the Cache API so a stopped worker still knows.
+const DEVICE_LOCK_CACHE = 'cryptirc-device-lock';
+const DEVICE_LOCK_KEY = '/cryptirc/__device-lock';
+const LOCKED_BODY = '\u{1F512} Unlock CryptIRC to read this message';
+async function setDeviceLocked(locked) {
+  try {
+    if (locked) {
+      const c = await caches.open(DEVICE_LOCK_CACHE);
+      await c.put(DEVICE_LOCK_KEY, new Response('1'));
+    } else {
+      await caches.delete(DEVICE_LOCK_CACHE);
+    }
+  } catch (err) { /* non-fatal */ }
+}
+async function deviceLocked() {
+  try {
+    const c = await caches.open(DEVICE_LOCK_CACHE);
+    return !!(await c.match(DEVICE_LOCK_KEY));
+  } catch (err) { return false; }
+}
 // push-resub bridge: when the browser rotates the push subscription in the
 // background (pushsubscriptionchange) with no app window open, the SW cannot reach
 // the server (no auth token lives here). We stash the NEW subscription JSON here so
@@ -34,7 +67,7 @@ function isCacheable(res) {
 // App scripts: needed for an offline launch to actually boot (audit #95). Served
 // network-first with a cache fallback so online deploys always take effect immediately
 // while a cached copy remains available offline.
-const APP_SCRIPTS = ['/cryptirc/app.js', '/cryptirc/e2e.js', '/cryptirc/Sortable.min.js'];
+const APP_SCRIPTS = ['/cryptirc/app.js', '/cryptirc/pq-mlkem.js', '/cryptirc/e2e.js', '/cryptirc/Sortable.min.js'];
 
 // ─── Install ──────────────────────────────────────────────────────────────────
 self.addEventListener('install', e => {
@@ -55,7 +88,7 @@ self.addEventListener('activate', e => {
   // Whitelist of caches that survive a version bump. The notif-intent cache is
   // explicitly managed here so it is no longer an orphan that survives forever
   // outside version control (audit #75).
-  const KEEP = [CACHE, NOTIF_INTENT_CACHE, PUSH_RESUB_CACHE];
+  const KEEP = [CACHE, NOTIF_INTENT_CACHE, PUSH_RESUB_CACHE, DEVICE_LOCK_CACHE];
   // r4 (codex-p3 LOW sw.js:62): CacheStorage belongs to the whole ORIGIN, not to this
   // worker's scope — another app on the same host (e.g. a PWA under /notes/) shares it.
   // Only CryptIRC's own caches are dropped: every cache any CryptIRC version created is
@@ -88,6 +121,9 @@ self.addEventListener('message', e => {
   if (e.data && e.data.type === 'clear_notif_intent') {
     e.waitUntil(Promise.all([caches.delete(NOTIF_INTENT_CACHE), pruneQueryEntries()]));
   }
+  if (e.data && e.data.type === 'device_lock') {
+    e.waitUntil(setDeviceLocked(e.data.locked === true));
+  }
 });
 
 // ─── Fetch (network-first for HTML, cache-first for static assets) ───────────
@@ -100,59 +136,36 @@ self.addEventListener('fetch', e => {
   // network error they handle. Nothing dynamic was ever cached.
   if (e.request.method !== 'GET') return;
   const url = new URL(e.request.url);
-  // Skip API calls entirely. /tweet (X preview JSON, signed media fallback) is private,
-  // per-viewer and no-store: never cached here (it is not in STATIC/APP_SCRIPTS either).
-  // /avatar pictures are per-session (private HTTP cache only) and /api answers are no-store.
-  if (['/cryptirc/ws', '/cryptirc/auth', '/cryptirc/upload', '/cryptirc/files', '/cryptirc/push', '/cryptirc/pub', '/cryptirc/tweet', '/cryptirc/avatar', '/cryptirc/api'].some(p =>
-      url.pathname.startsWith(p))) return;
+  if (url.origin !== self.location.origin) return;
+  // X preview responses and signed media are viewer-specific. Keep this
+  // exclusion even if more cacheable paths are added below.
+  if (url.pathname === '/cryptirc/tweet' || url.pathname.startsWith('/cryptirc/tweet/')) return;
+  const shell = isAppPath(url.pathname);
+  const staticAsset = STATIC.includes(url.pathname);
+  if (!shell && !staticAsset && !APP_SCRIPTS.includes(url.pathname)) return;
 
-  // Main HTML page — always network-first so deploys take effect immediately.
-  // On failure fall back to cache, and if nothing is cached synthesize an offline
-  // Response so we never resolve to undefined / a blank document (audit #136).
-  if (url.pathname === '/cryptirc/' || url.pathname === '/cryptirc') {
-    // Store/look up under NAV_KEY, never the full request URL: keying on the URL
-    // stored a ~300 KB copy per distinct query string (unbounded, and it kept DM
-    // metadata after logout), and offline a notification-click URL missed the
-    // cache and showed a bare "Offline" page instead of booting the app.
-    e.respondWith(
-      fetch(e.request).then(res => {
-        if (isCacheable(res)) { const c = res.clone(); caches.open(CACHE).then(cache => cache.put(NAV_KEY, c)); }
-        return res;
-      }).catch(async () => (await caches.match(NAV_KEY)) || (await caches.match(e.request, { ignoreSearch: true })) || offlineResponse())
-    );
-    return;
-  }
+  // The shell key omits navigation parameters, which can contain DM metadata.
+  const key = shell ? NAV_KEY : e.request;
+  const network = fetch(e.request);
+  e.waitUntil(network.then(async response => {
+    if (!isCacheable(response)) return;
+    const copy = response.clone();
+    const cache = await caches.open(CACHE);
+    await cache.put(key, copy);
+  }).catch(() => {}));
 
-  // App scripts — network-first so deploys take effect immediately, but fall back
-  // to the cached copy when offline so the PWA can still boot (audit #95). If
-  // neither is available, synthesize an offline Response (audit #136).
-  if (APP_SCRIPTS.includes(url.pathname)) {
-    e.respondWith(
-      fetch(e.request).then(res => {
-        if (isCacheable(res)) { const c = res.clone(); caches.open(CACHE).then(cache => cache.put(e.request, c)); }
-        return res;
-      }).catch(async () => (await caches.match(e.request)) || offlineResponse())
-    );
-    return;
-  }
-
-  if (url.origin !== self.location.origin || !STATIC.includes(url.pathname)) return;   // r6: not ours to cache
-  // Other static assets — stale-while-revalidate: serve the cached copy
-  // immediately (fast, offline-capable) but always kick off a background fetch
-  // to refresh the cache, so a bad/stale cache fill self-heals on the next load
-  // instead of being pinned forever (audit #73).
-  e.respondWith(
-    caches.match(e.request).then(cached => {
-      const network = fetch(e.request).then(res => {
-        if (isCacheable(res) && STATIC.includes(url.pathname)) {
-          const clone = res.clone();
-          caches.open(CACHE).then(c => c.put(e.request, clone));
-        }
-        return res;
-      }).catch(() => cached || offlineResponse());
-      return cached || network;
-    })
-  );
+  const cached = async () => {
+    try {
+      return (await caches.match(key)) ||
+        (shell ? await caches.match(e.request, { ignoreSearch: true }) : undefined);
+    } catch (_) {}
+  };
+  // The shell and scripts check the network first. Icons and the manifest can
+  // use the cached copy immediately while the network refresh runs above.
+  const response = staticAsset
+    ? cached().then(copy => copy || network.catch(offlineResponse))
+    : network.catch(async () => (await cached()) || offlineResponse());
+  e.respondWith(response);
 });
 
 // Synthesized response for the network-first paths when there is nothing cached,
@@ -171,7 +184,7 @@ self.addEventListener('push', e => {
 
   let payload;
   try {
-    payload = e.data.json();
+    payload = e.data.json() ?? {};
   } catch {
     payload = { title: 'CryptIRC', body: e.data.text() };
   }
@@ -215,13 +228,13 @@ self.addEventListener('push', e => {
 
   e.waitUntil(
     // Only show notification if no client window is focused
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
-      const focused = clients.some(c => {
-        try { const u = new URL(c.url); return u.origin === self.location.origin &&
-          (u.pathname === '/cryptirc' || u.pathname.startsWith('/cryptirc/')) &&
-          c.visibilityState === 'visible' && c.focused; } catch { return false; }
-      });
+    Promise.all([
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }),
+      deviceLocked(),
+    ]).then(([clients, locked]) => {
+      const focused = clients.some(c => appClientUrl(c) && c.visibilityState === 'visible' && c.focused);
       if (!focused) {
+        if (locked) options.body = LOCKED_BODY;   // DS-8-3
         return self.registration.showNotification(title, options);
       }
     })
@@ -237,8 +250,7 @@ self.addEventListener('notificationclick', e => {
   const data    = e.notification.data || {};
   // Only ever open our own app URL. Notifications shown without data.url (e.g. the
   // diagnostic SW test) used to open '/cryptirc/undefined'.
-  let baseUrl = self.location.origin + '/cryptirc/';
-  try { if (data.url && new URL(data.url).origin === self.location.origin) baseUrl = data.url; } catch (err) {}
+  const openUrl = new URL(NAV_KEY, self.location.origin);
   // Build the open URL by passing conn_id and target as SEPARATE, individually
   // URL-encoded query params instead of '/'-joining them. Joining was unsafe: a
   // '/' inside conn_id or target could shift the boundary between the two fields
@@ -247,12 +259,10 @@ self.addEventListener('notificationclick', e => {
   // notificationclick query-param format (app.js must match):
   //   ?conn=<encodeURIComponent(conn_id)>&target=<encodeURIComponent(target)>
   //    [&ts=<ts>][&from=<encodeURIComponent(from)>]
-  const qs      = [];
-  if (data.conn_id) qs.push(`conn=${encodeURIComponent(data.conn_id)}`);
-  if (data.target)  qs.push(`target=${encodeURIComponent(data.target)}`);
-  if (data.ts)      qs.push(`ts=${encodeURIComponent(data.ts)}`);
-  if (data.from)    qs.push(`from=${encodeURIComponent(data.from)}`);
-  const openUrl = baseUrl + (qs.length ? `?${qs.join('&')}` : '');
+  if (data.conn_id) openUrl.searchParams.set('conn', data.conn_id);
+  if (data.target) openUrl.searchParams.set('target', data.target);
+  if (data.ts) openUrl.searchParams.set('ts', data.ts);
+  if (data.from) openUrl.searchParams.set('from', data.from);
 
   // `t` tags this click: the page deletes the cache-bridge entry carrying the same
   // `t` once the postMessage arrives (extra field — older pages ignore it).
@@ -288,11 +298,8 @@ self.addEventListener('notificationclick', e => {
     // than startsWith(origin), which could match a malicious lookalike origin
     // (e.g. https://evil.example.com.attacker.test) (audit #135).
     for (const client of clientsList) {
-      let sameOrigin = false;
-      try { const u = new URL(client.url); sameOrigin = u.origin === self.location.origin &&
-        (u.pathname === '/cryptirc' || u.pathname.startsWith('/cryptirc/')) &&
-        u.searchParams.get('detached') !== '1'; } catch (err) {}
-      if (sameOrigin) {
+      const url = appClientUrl(client);
+      if (url && url.searchParams.get('detached') !== '1') {
         try { client.postMessage(payload); } catch (err) {}
         if ('focus' in client) {
           try { return await client.focus(); } catch (err) {}
@@ -301,7 +308,7 @@ self.addEventListener('notificationclick', e => {
     }
     // No existing client — open a new window at the URL with nav params
     if (self.clients.openWindow) {
-      try { return await self.clients.openWindow(openUrl); } catch (err) {}
+      try { return await self.clients.openWindow(openUrl.href); } catch (err) {}
     }
   })());
 });

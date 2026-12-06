@@ -2439,13 +2439,16 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const wires=()=>remoteWs.events.slice(arrivals).filter(e=>e.type==='irc_message'&&e.conn_id===remoteNetwork&&e.from===owner).map(e=>e.text);
     await browser.evaluate('releaseFirstContactQueue()');
     await waitFor(()=>browser.evaluate('!_rateQueue.length&&!_rateDmRetry'),'the complete earlier IRC queue is decided');
-    if(decision!=='accept')await waitFor(()=>pieces.every(text=>wires().includes(text)),'the independent IRC user receives every approved piece',16000);
+    // Opt-in (v0.5.44+): `/encrypt on` marks the chat encrypted on purpose, so lines still
+    // queued as ordinary IRC are held back whatever the identity decision (a new line typed
+    // after declining would not go out unencrypted either).
+    await waitFor(()=>browser.evaluate(`getBuf(${cid},${nick}).filter(m=>${q(pieces)}.includes(m.text)).every(m=>m.sendState==='failed')`),'every queued part is held back',16000);
     const sent=pieces.map(s=>host().filter(t=>t===s).length),received=pieces.map(s=>wires().filter(t=>t===s).length);
     const rows=await browser.evaluate(`getBuf(${cid},${nick}).filter(m=>${q(pieces)}.includes(m.text)).map(m=>m.sendState||'sent')`);
     const translated=await browser.evaluate(`firstContactTranslations.filter(t=>t===${q(draft)}).length`);
     console.log('Queued first-contact decision',JSON.stringify({decision,prior,sent,received,rows,translated}));
-    const accepted=decision==='accept',expected=accepted?0:1;
-    check('each previously approved part follows the confirmed first-contact state on the sender and independent IRC',translated===1&&rows.length===pieces.length&&rows.every(s=>s===(accepted?'failed':'sent'))&&sent.every(n=>n===expected)&&received.every(n=>n===expected));
+    const accepted=decision==='accept',expected=0;
+    check('each previously approved part follows the chat being encrypted on purpose, on the sender and independent IRC',translated===1&&rows.length===pieces.length&&rows.every(s=>s==='failed')&&sent.every(n=>n===expected)&&received.every(n=>n===expected));
     if(accepted){
       const buttons='#chat-area [data-restore-unsent]';
       await waitFor(()=>browser.evaluate(`document.querySelectorAll(${q(buttons)}).length===${pieces.length}`),'each undelivered part is recoverable from its failed row');
@@ -2663,6 +2666,13 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         return deliver(event);
       };
     })()`);
+    // Opt-in (v0.5.44): the first lookup's "not set up" answer made the server remember this
+    // contact as keeping encryption off, which skips later lookups. This scenario is about a
+    // second draft's own lookup, so forget that first.
+    await source.evaluate(`(()=>{const hits=(E2E.dmPolicy?.plain||[]).filter(k=>k===${q(target.toLowerCase())}||k.endsWith(':'+${q(target.toLowerCase())}));
+      if(hits.length)e2eSetDmPolicy({plain_remove:hits});})()`);
+    await waitFor(()=>source.evaluate(`!(E2E.dmPolicy?.plain||[]).some(k=>k===${q(target.toLowerCase())}||k.endsWith(':'+${q(target.toLowerCase())}))&&!E2E._dmPolicyPending`),
+      'the contact is not remembered as keeping encryption off');
     await compose(source,conn,target,command);
     await waitFor(()=>source.evaluate('!!window.releasePlainLookup'),'the second draft has its own real lookup answer');
     await source.evaluate('releasePlainQueue()');
@@ -2937,7 +2947,12 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         const slot=await _e2eRequestSession(${q(key)},true),psk=_e2eScopedPskSlot('status',${q(networkA)});
         return {active:!!slot?.blob,off:E2E.state.dm[${q(key)}]?.on===0,shared:!!E2E.channelKeys[psk]};})()`);
       const before=await account();
+      const typed=async(...args)=>{await new Promise(resolve=>setTimeout(resolve,150));return compose(...args);};
       const command=async(view,text,expected)=>{
+        // Typed at a person's pace: each command also switches the view (a preferences save
+        // and a history sync), and the server silently sheds commands above 40 a second on
+        // one socket (WS_MAX_CMDS_PER_SEC), which made this sequence's own requests vanish.
+        await new Promise(resolve=>setTimeout(resolve,150));
         const offset=await browser.evaluate(`getBuf(${q(networkA)},${q(view)}).length`);
         await compose(browser,networkA,view,'/encrypt '+text);
         return waitFor(()=>browser.evaluate(`getBuf(${q(networkA)},${q(view)}).slice(${offset}).some(m=>m.text.includes(${q(expected)}))`),
@@ -2973,22 +2988,22 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       await browser.evaluate('closeEncryptPanel()');
       const last='protected after console commands '+stamp;
       check('the test account still owns the nick before the protected send',await ownsNick());
-      await compose(browser,networkA,alias,last);
+      await typed(browser,networkA,alias,last);
       check('the named contact still reads an encrypted PM after console commands',await waitFor(()=>row(peer,remoteNetwork,owner,last),'the real user still decrypts'));
-      await compose(browser,networkA,alias,'/encrypt stop');
+      await typed(browser,networkA,alias,'/encrypt stop');
       check('implicit stop in the real private query closes the authenticated peer slot',await waitFor(async()=>{
         const state=await account();return state.off&&!state.active;},'the named user’s session closes'));
       await waitFor(()=>browser.evaluate('!_sendLock'),'private stop finishes');
-      await compose(browser,networkA,alias,'/encrypt keygen');
+      await typed(browser,networkA,alias,'/encrypt keygen');
       await waitPrompt(browser,waitFor,'Copy this key');
       await browser.evaluate(cancelPrompt);
       check('the real private query can create its own shared key',await waitFor(async()=>(await account()).shared,'private named key'));
       await command('status','share','Open the channel or private chat');
       check('the server console does not expose the real user’s saved shared key',!await browser.evaluate(promptOpen));
-      await compose(browser,networkA,alias,'/encrypt share');
+      await typed(browser,networkA,alias,'/encrypt share');
       await waitPrompt(browser,waitFor,'Copy this key');await browser.evaluate(cancelPrompt);
       await waitFor(()=>browser.evaluate('!_sendLock'),'private share finishes');
-      await compose(browser,networkA,'status','/encrypt off status');
+      await typed(browser,networkA,'status','/encrypt off status');
       check('an explicitly addressed console command removes the named user’s shared key',await waitFor(async()=>{
         const state=await account();return !state.shared&&state.off&&!state.active;},'explicitly named off completes'));
       return;
@@ -3011,7 +3026,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const bundlePath=path.join(remoteData,'e2e',remote,'bundle.json');
     const published=await waitFor(()=>fs.readFile(bundlePath,'utf8').then(JSON.parse).catch(()=>null),'remote public bundle');
     const first=crypto.randomUUID().replaceAll('-',''), explicit=crypto.randomUUID().replaceAll('-','');
-    const replies=id=>ownerWs.events.filter(event=>event.req===id&&event.conn_id===networkA);
+    const replies=id=>ownerWs.events.filter(event=>event.req===id&&event.conn_id===networkA&&event.type!=='e2e_bundle_late');
     // Pause only this test's disposable peer web process. Both IRC connections
     // stay registered, and both requests receive genuine delayed peer responses.
     if(!peerWeb.kill('SIGSTOP')) throw new Error('Could not pause the fixture peer web process');
@@ -3023,6 +3038,10 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       await waitFor(()=>replies(first).some(e=>e.type==='e2e_bundle_missing'&&e.reason==='unconfirmed'),
         'first-contact discovery reports a delayed peer',12000);
       check('automatic first-contact discovery expires while explicit lookup remains pending',replies(explicit).length===0);
+      const text='authorized first-contact plaintext '+stamp;
+      ownerWs.send({type:'send',conn_id:networkA,raw:`PRIVMSG ${remote} :${text}`,e2e_lookup_timeout:first});
+      await waitFor(()=>ownerWs.events.some(e=>e.type==='irc_echo'&&e.conn_id===networkA&&e.text===text),
+        'the unknown contact timeout permits an ordinary handoff');
       await new Promise(resolve=>setTimeout(resolve,Math.max(0,7500-(performance.now()-start))));
     }finally{
       peerWeb.kill('SIGCONT');
@@ -3033,6 +3052,36 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     check('a delayed explicit lookup receives the actual peer identity over linked IRC',
       received.username===remote&&received.bundle.identity_sign_key===published.identity_sign_key&&
       elapsedMs>5000&&replies(first).length===1&&replies(explicit).length===1);
+    // R1-01 (owner's decision): the first-contact reply that came after the deadline is
+    // reported as late (no keys are used from it), and that contact is remembered as using
+    // encryption: a later unanswered first-contact lookup says so, and the browser holds.
+    await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_bundle_late'&&e.conn_id===networkA&&e.nick===remote),
+      'the late first-contact key reply is reported',25000);
+    check('a late first-contact key reply is reported once and carries no keys',
+      ownerWs.events.filter(e=>e.type==='e2e_bundle_late'&&e.nick===remote).length===1&&
+      !ownerWs.events.some(e=>e.type==='e2e_bundle_late'&&'bundle' in e)&&replies(first).length===1);
+    check('the late result confirms the matching plaintext handoff',
+      ownerWs.events.some(e=>e.type==='e2e_bundle_late'&&e.req===first&&e.plaintext_sent===true));
+    const held='queued first-contact plaintext '+stamp;
+    ownerWs.send({type:'send',conn_id:networkA,raw:`PRIVMSG ${remote} :${held}`,e2e_lookup_timeout:first});
+    await waitFor(()=>ownerWs.events.some(e=>e.type==='irc_delivery_warning'&&e.unsent_wire===held),
+      'the IRC handoff rechecks an earlier timeout after observing encryption');
+    const again=crypto.randomUUID().replaceAll('-','');
+    if(!peerWeb.kill('SIGSTOP')) throw new Error('Could not pause the fixture peer web process');
+    try{
+      ownerWs.send({type:'e2e_fetch_bundle',username:remote,conn_id:networkA,req:again,wait_for_peer:false});
+      await waitFor(()=>replies(again).some(e=>e.type==='e2e_bundle_missing'),
+        'a later first-contact lookup to the same contact times out',12000);
+      check('a contact seen using encryption is reported as unconfirmed-known, so the draft is held',
+        replies(again).length===1&&replies(again)[0].reason==='unconfirmed-known');
+    }finally{
+      peerWeb.kill('SIGCONT');
+    }
+    await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_bundle_late'&&e.req===again),
+      'the second delayed reply is reported');
+    check('no plaintext reaches the known contact and its late result confirms no handoff',
+      !remoteWs.events.some(e=>e.type==='irc_message'&&e.text===held)&&
+      ownerWs.events.some(e=>e.type==='e2e_bundle_late'&&e.req===again&&e.plaintext_sent===false));
     const absent=crypto.randomUUID().replaceAll('-',''), silent=crypto.randomUUID().replaceAll('-','');
     const secondStart=performance.now();
     for(const [req,username] of [[absent,'abs'+stamp],[silent,ordinary]]){
@@ -3047,6 +3096,34 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const silentMs=Math.round(performance.now()-secondStart);
     check('an online silent client times out once after the extended window',silentMs>=24500&&replies(silent).length===1&&replies(absent).length===1);
     console.log('BRIDGE WINDOW '+JSON.stringify({elapsedMs,offlineMs,silentMs}));
+    return;
+  }
+  if(mode==='bridge-timely'){
+    await peer.evaluate(openEncryptionSettings);
+    await setUpRecovery(peer,waitFor,check);
+    const published=await waitFor(()=>fs.readFile(path.join(remoteData,'e2e',remote,'bundle.json'),'utf8')
+      .then(JSON.parse).catch(()=>null),'the independently enrolled peer publishes keys');
+    const lookup=()=>{
+      const req=crypto.randomUUID().replaceAll('-','');
+      ownerWs.send({type:'e2e_fetch_bundle',username:remote,conn_id:networkA,req,wait_for_peer:false});
+      return req;
+    };
+    const first=lookup();
+    const bundle=await waitFor(()=>ownerWs.events.find(e=>e.req===first&&e.type==='e2e_bundle'&&e.bridge),
+      'a discovery-only request receives the peer’s bundle');
+    check('the timely bundle belongs to the real peer without starting a Signal session',
+      bundle.bundle.identity_sign_key===published.identity_sign_key&&await browser.evaluate(
+        `!E2E.trustStore[_e2eDmKey(${q(remote)},${q(networkA)})]`));
+    if(!peerWeb.kill('SIGSTOP')) throw new Error('Could not pause the disposable peer web process');
+    try{
+      const second=lookup();
+      const missing=await waitFor(()=>ownerWs.events.find(e=>e.req===second&&e.type==='e2e_bundle_missing'),
+        'the earlier bundle is the only encryption evidence when a later lookup times out');
+      console.log('TIMELY BRIDGE LOOKUP '+JSON.stringify({reason:missing.reason}));
+      check('an unanswered lookup cannot authorize plaintext after a timely bundle',missing.reason==='unconfirmed-known');
+    }finally{
+      peerWeb.kill('SIGCONT');
+    }
     return;
   }
   if(mode==='bridge-ordinary'||mode==='bridge-ordinary-cold'){
@@ -3388,10 +3465,27 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       'first bridge recipient has a saved shared key');
   }
 
+  // Opt-in (v0.5.44): the plaintext send above, before the contact set up encryption, made
+  // the sender's server remember "keeps encryption off" for them. Across CryptIRC servers
+  // that clears when they send an encrypted message; this scenario is about the sender
+  // starting, so clear it the way that message would.
+  await browser.evaluate(`(()=>{const p=E2E.dmPolicy;const hits=(p?.plain||[]).filter(k=>k===${q(remote.toLowerCase())}||k.endsWith(':'+${q(remote.toLowerCase())}));
+    if(hits.length)e2eSetDmPolicy({plain_remove:hits});})()`);
+  await waitFor(()=>browser.evaluate(`!(E2E.dmPolicy?.plain||[]).some(k=>k===${q(remote.toLowerCase())}||k.endsWith(':'+${q(remote.toLowerCase())}))&&!E2E._dmPolicyPending`),
+    'the contact who just set up encryption is no longer remembered as keeping it off');
   const first = 'first encrypted cross-instance DM '+stamp;
   const framesAtStart = browser.frames.length;
   await compose(browser,networkA,remote,first);
-  await waitFor(()=>browser.evaluate("!!document.querySelector('#e2e-id-accept:not(:disabled)')"),'cross-instance automatic identity prompt');
+  await waitFor(()=>browser.evaluate("!!document.querySelector('#e2e-id-accept:not(:disabled)')"),'cross-instance automatic identity prompt')
+    .catch(async error=>{
+      console.log('BRIDGE-PROMPT',JSON.stringify(await browser.evaluate(`({policy:E2E.dmPolicy,mode:e2eTargetState(${q(remote)},{conn_id:${q(networkA)}}),
+        block:E2E.lastBlockReason,confirm:e2eConfirmsNewIdentities(),keyReady:E2E.keyReady,
+        fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,
+        status:document.getElementById('composer-encryption-status-text')?.textContent||null,
+        rows:getBuf(${q(networkA)},${q(remote)}).slice(-4).map(m=>[m.from,String(m.text).slice(0,80),m.sendState||'',!!m.encrypted])})`).catch(e=>String(e))),
+        JSON.stringify((remoteWs.events||[]).filter(e=>e.type==='irc_message').slice(-3).map(e=>String(e.text).slice(0,60))));
+      throw error;
+    });
   check('the bridge holds the first DM for identity confirmation',!remoteWs.events.some(e=>e.text?.includes(first)));
   check('a DM awaiting automatic encryption stays available in local input history without syncing',
     await browser.evaluate(`inputHistory.includes(${q(first)})&&!gatherPreferences().inputHistory.includes(${q(first)})`));
@@ -3495,8 +3589,15 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       await selected(browser,networkA,remote)==='dm'&&await selected(browser,otherA,remote)==='none'&&
       await selected(peer,remoteNetwork,owner)==='dm'&&await selected(peer,otherB,owner)==='none');
     const plainDm='ordinary-independent-'+stamp;
+    const plainEvents=ownerWs.events.length, plainStart=performance.now();
     await compose(browser,otherA,remote,plainDm);
     await waitFor(()=>records(remoteWs,count,otherB,owner).some(e=>e.text===plainDm),'an ordinary DM arrives on an IRCd without the bridge');
+    const plainMs=Math.round(performance.now()-plainStart);
+    // R1-01: an IRC server without the cryptirc-e2e module is known from its CAP list at
+    // connect, so the lookup is answered "unsupported" at once: no first-contact wait.
+    check('an IRCd without the module sends plaintext at once, without the first-contact wait',
+      plainMs<2500&&!ownerWs.events.slice(plainEvents).some(e=>e.type==='e2e_bundle_missing'&&e.conn_id===otherA&&e.reason!=='unsupported'));
+    console.log('NO-MODULE PLAIN DM '+plainMs+' ms');
     check('plaintext without a bridge sends once on its own network with no dialog',
       records(remoteWs,count,otherB,owner).filter(e=>e.text===plainDm).length===1&&
       !records(remoteWs,count,remoteNetwork,owner).some(e=>e.text===plainDm)&&
@@ -4308,6 +4409,8 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         await device.send('Input.insertText',{text});
         await clickVisible(device,'#send-btn');
       };
+      // (Chromium 158 no longer sets navigator.onLine back to true when the offline emulation
+      // ends, so "back online" waits use the app's own connection state.)
       const normal={offline:false,latency:0,downloadThroughput:-1,uploadThroughput:-1};
       for(const device of [phone,stale]){
         await device.send('Network.emulateNetworkConditions',{...normal,offline:true});
@@ -4343,7 +4446,9 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       const newest=await epoch(browser);
       check('only the open desktop has advanced the account ratchet',newest>=initial+4&&await epoch(stale)===initial);
       await phone.send('Network.emulateNetworkConditions',normal);
-      await waitFor(()=>phone.evaluate('navigator.onLine&&_wsReady()&&E2E.identityReady'),'closing phone reconnects');
+      await waitFor(()=>phone.evaluate('_wsReady()&&E2E.identityReady'),'closing phone reconnects')
+        .catch(async error=>{console.log('PHONE-RECONNECT',JSON.stringify(await phone.evaluate(`({online:navigator.onLine,ws:ws&&ws.readyState,authed:_wsAuthed,
+          identity:E2E.identityReady,keyReady:E2E.keyReady,lock:E2E._lockReason,quiet:Date.now()-_lastWsActivity,retries:_wsRetries,resync:E2E._resyncPending,boot:E2E._bootPhase})`).catch(e=>String(e))));throw error;});
       await phone.evaluate(`(()=>{
         const handle=e2eHandleEvent;
         e2eHandleEvent=event=>{
@@ -4393,7 +4498,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
           retained:document.getElementById('msg-input').value===${q(independentText)},blocked:!!E2E.lastBlockReason,
           queued:_rateQueue.length})`)}));
       await stale.send('Network.emulateNetworkConditions',normal);
-      await waitFor(()=>stale.evaluate('navigator.onLine&&_wsReady()&&E2E.identityReady&&!document.getElementById("msg-input").disabled'),
+      await waitFor(()=>stale.evaluate('_wsReady()&&E2E.identityReady&&!document.getElementById("msg-input").disabled'),
         'third device reconnects with its original session');
       check('the third device has no authenticated knowledge of the desktop advances',await epoch(stale)===initial);
       let fresh, boundary, overlapFrom, overlapPeer;
@@ -4824,7 +4929,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
         newest=await epoch(browser);
         check('offline phone misses four valid desktop ratchet advances',newest>=initial+4&&await epoch(phone)===initial);
         await phone.send('Network.emulateNetworkConditions',normal);
-        await waitFor(()=>phone.evaluate('navigator.onLine&&_wsReady()&&E2E.identityReady&&!document.getElementById("msg-input").disabled'),
+        await waitFor(()=>phone.evaluate('_wsReady()&&E2E.identityReady&&!document.getElementById("msg-input").disabled'),
           'original phone document can submit commands after reconnecting');
         await compose(phone,networkA,remote,'/encrypt off');
         if(refuse){

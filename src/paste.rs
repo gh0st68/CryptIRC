@@ -294,10 +294,9 @@ impl PasteStore {
             }
         }
         let size = json.len() as u64;
-        tokio::fs::write(&path, json).await?;
-        // audit #46: restrict the freshly written file to 0600 — it contains an
-        // Argon2 password hash and the plaintext paste body.
-        set_secret_mode(&path).await;
+        // The temporary file is private from creation; publish the final name
+        // only after its complete contents are on disk.
+        crate::write_secret_bytes_atomic(&path, json.as_bytes()).await?;
         self.index.insert(id.clone(), path);
         self.owners.insert(id.clone(), (author.to_string(), size));
 
@@ -518,20 +517,6 @@ impl PasteStore {
     }
 }
 
-/// Best-effort chmod 0600 on a freshly written paste file (audit #46): pastes
-/// hold Argon2 password hashes and plaintext bodies, and the data dir may be
-/// readable by other local users. No-op on non-unix targets. Mirrors the
-/// `set_secret_mode` helper in certs.rs.
-async fn set_secret_mode(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
-    }
-    #[cfg(not(unix))]
-    { let _ = path; }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,6 +534,34 @@ mod tests {
             expires_in: None,
             password: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paste_commit_is_private_and_keeps_failed_writes_out_of_the_index() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, dir) = test_store();
+        std::fs::set_permissions(&store.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut request = req("A private note".into(), None);
+        request.password = Some("fixture password".into());
+        let paste = store.create(&request, "alice").await.unwrap();
+        let path = store.dir.join(PasteStore::file_name(&paste.id, paste.expires_at));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let stored = store.get(&paste.id).await.unwrap().unwrap();
+        assert_eq!(stored.content, request.content);
+        assert!(stored.password_hash.is_some());
+
+        // An unwritable destination must leave the prior file and quota intact.
+        let moved = dir.join("previous");
+        tokio::fs::rename(&store.dir, &moved).await.unwrap();
+        tokio::fs::write(&store.dir, b"not a directory").await.unwrap();
+        assert!(store.create(&request, "alice").await.is_err());
+        assert_eq!(store.index.len(), 1);
+        assert_eq!(store.author_usage("alice").await.0, 1);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+        assert!(moved.join(path.file_name().unwrap()).is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn full_paste(kind: PasteKind) -> Paste {
