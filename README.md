@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.46-00b894?style=flat-square" alt="Version 0.5.46"></a>
+  <a href="#post-quantum-encrypted-private-messages"><img src="https://img.shields.io/badge/E2E-post--quantum%20PQXDH-6c5ce7?style=flat-square" alt="Post-quantum end-to-end encryption (PQXDH)"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
 </p>
@@ -21,6 +22,49 @@
 </p>
 
 CryptIRC keeps your IRC networks connected on your server while you move between devices. Catch up on encrypted history, join the conversation from a browser or app, and make the interface your own.
+
+<a id="post-quantum-encrypted-private-messages"></a>
+<h3 align="center">🛡️ Post-quantum encrypted private messages</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/handshake-PQXDH-6c5ce7?style=for-the-badge" alt="Handshake: PQXDH">
+  <img src="https://img.shields.io/badge/post--quantum-ML--KEM--768-0984e3?style=for-the-badge" alt="Post-quantum: ML-KEM-768">
+  <img src="https://img.shields.io/badge/messages-Double%20Ratchet-00b894?style=for-the-badge" alt="Messages: Double Ratchet">
+</p>
+
+> [!TIP]
+> **New in v0.5.46:** encrypted private chats now start with **PQXDH**, the post-quantum handshake Signal uses. Every new chat between up-to-date CryptIRC apps mixes an **ML-KEM-768** (FIPS 203) secret into the classic X3DH key agreement, so conversations recorded today stay sealed even if someone builds a quantum computer later. No more *harvest now, decrypt later*.
+
+<table>
+<tr>
+<td width="50%" valign="top">🔀 <strong>Hybrid by design</strong><br>The session key needs both the classic P-256 exchange <em>and</em> ML-KEM-768. Breaking one of them isn't enough.</td>
+<td width="50%" valign="top">✍️ <strong>Signed, not swappable</strong><br>Your identity key signs the post-quantum prekey, and the first message's signed header covers the post-quantum data. If a server strips it from a contact who had it, you're warned.</td>
+</tr>
+<tr>
+<td width="50%" valign="top">🌐 <strong>Works across servers</strong><br>Key bundles travel over IRC between CryptIRC servers on networks running the <code>cryptirc-e2e</code> module 1.2 or later (TwistedNET does). Older apps fall back to classic X3DH.</td>
+<td width="50%" valign="top">🔍 <strong>Audited</strong><br>Released after a full security audit of CryptIRC's encryption, server and IRC core, with every fix tested on a private IRC testnet.</td>
+</tr>
+</table>
+
+<details>
+<summary><strong>How a post-quantum chat starts</strong></summary>
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as You (CryptIRC)
+    participant N as Servers and IRC network
+    participant B as Contact (CryptIRC)
+    B->>N: Publish key bundle: identity key, signed prekey,<br/>signed ML-KEM-768 prekey, one-time prekeys
+    A->>N: Ask for the contact's bundle
+    N->>A: Bundle (over IRC if they use another CryptIRC server)
+    Note over A: Check the signatures<br/>P-256 X3DH + ML-KEM-768 encapsulation
+    A->>B: First message + ML-KEM ciphertext in a signed header
+    Note over B: Decapsulate: the same shared secret
+    A-->>B: Double Ratchet for every message after that
+```
+
+</details>
 
 <p align="center">
   <img src="screenshots/chat-reactions.webp" width="960" alt="CryptIRC on desktop and mobile showing likes, hearts, and laughs in the same IRC channel">
@@ -298,7 +342,7 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 | Protection | Scope |
 | --- | --- |
 | **Encrypted storage** | Per-user vaults protect chat logs, saved IRC credentials, and private notes with AES-256-GCM. Argon2id protects the vault master key. |
-| **End-to-end encrypted DMs** | Opt-in. Compatible clients can use Signal Protocol encryption with X3DH and Double Ratchet. Turn it on for all private messages, or for one conversation with `/encrypt on <nick>`. |
+| **End-to-end encrypted DMs** | Opt-in. Signal Protocol encryption: chats start with post-quantum **PQXDH** (ML-KEM-768 + X3DH) when both sides support it, classic X3DH with older apps, then the Double Ratchet. Turn it on for all private messages, or for one conversation with `/encrypt on <nick>`. |
 | **Shared channel encryption** | Optional AES-256-GCM encryption uses a shared channel key. |
 | **IRC connection security** | TLS and SASL PLAIN/EXTERNAL support, with client certificate management and a guard against sending SASL PLAIN over an unencrypted connection. |
 | **Account controls** | Vault locking, configurable auto-lock, session revocation, PM blocking, and administrative account controls. |
@@ -572,7 +616,7 @@ Routine web-server updates restart `cryptirc` while `irc-core` keeps running. Up
 | Server | Rust, Tokio, Axum |
 | Web client | JavaScript, Web Crypto API, CSS custom properties |
 | Desktop | Electron |
-| Encryption | AES-256-GCM, Argon2id, HKDF-SHA256, Signal Protocol |
+| Encryption | AES-256-GCM, Argon2id, HKDF-SHA256, Signal Protocol with PQXDH (ML-KEM-768) |
 | Notifications | Web Push / VAPID and desktop notifications |
 | Deployment | Caddy, systemd, optional Postfix integration |
 
