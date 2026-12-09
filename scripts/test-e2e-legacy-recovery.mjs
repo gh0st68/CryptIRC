@@ -20,7 +20,7 @@ async function fixture(cached) {
     '_e2eKringParse','_e2eKringValid','_e2eImportAesKey','_e2eDeriveV2Kek','_e2eUnwrapV2Keyring','_e2eUnwrapKeyring',
     '_e2eRecoveryKek','_e2eWrapKeyring','_e2eMasterMatchesCheck','_e2eKeyringCheck','_e2eMatchesV2Master','_e2eKeyringPin','_e2eKeyringFollows',
     '_e2eSha256Hex','_e2eIdbGetKey','_e2eOpenKeys','_e2eDecodeState','_e2eStateCheckpoint','_e2eStateFollows',
-    '_e2eEmptyState','_e2eMergeStateInto','_e2eMergeLoadedState','_e2eLoadState']) {
+    '_e2eEmptyState','_e2eMergeStateInto','_e2eMergeLoadedState','_e2eLoadState','_e2eDropHeld']) {
     const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
     assert.notEqual(start, -1, name);
     const line = source.slice(start, source.indexOf('\n', start));

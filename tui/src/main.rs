@@ -44,7 +44,7 @@ use app::{wide_fold, App, CaseMap, Line, LineKind, PendingCycle, PendingJoin, Pr
 use proto::*;
 
 struct Config {
-    base: String,       // e.g. https://frozen.gh0st.boo/cryptirc
+    base: String,       // e.g. https://cryptirc.example.com/cryptirc
     username: String,
     password: String,
     theme: String,

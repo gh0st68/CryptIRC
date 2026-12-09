@@ -500,6 +500,18 @@ impl EncryptedLogger {
         Ok(found)
     }
 
+    /// Whether the private conversation with `nick` has, among its newest `scan` lines, a
+    /// message (privmsg or action) that `nick` did not write: in a private conversation's log
+    /// that is the user's own (e2e_bridge::talked_to). Notices don't count (PM protection's
+    /// automatic "messages turned off" reply is one). False when it can't be read (vault
+    /// locked, no history).
+    pub(crate) async fn has_user_line(&self, username: &str, conn_id: &str, nick: &str, scan: usize) -> bool {
+        if nick.is_empty() || nick.starts_with(['#', '&', '+', '!', '*']) { return false; }
+        let Ok(lines) = self.read_logs(username, conn_id, nick, scan).await else { return false };
+        lines.iter().any(|l| matches!(l.kind.as_str(), "privmsg" | "action")
+            && !l.from.is_empty() && !l.from.starts_with('*') && !l.from.eq_ignore_ascii_case(nick))
+    }
+
     pub async fn read_logs(&self, username: &str, conn_id: &str, target: &str, limit: usize) -> Result<Vec<LogLine>> {
         self.read_logs_view(username, conn_id, target, limit, None).await
     }
@@ -619,7 +631,7 @@ impl EncryptedLogger {
                                 synced_run += 1;
                                 if synced_run >= SYNC_SYNCED_RUN { break; }
                             }
-                            if line.id > after_id && view.map_or(true, |v| v.keeps(&line)) {
+                            if line.id > after_id && view.map_or(true, |v| v.keeps(&line)) && shown(&line) {
                                 // r3 C1-3: newest-first, so the byte cut keeps the newest
                                 // un-synced lines (same shape as the scan cap above).
                                 reply_bytes += line_cost(&line);
@@ -927,6 +939,7 @@ impl EncryptedLogger {
                     }
                 }
                 if let Some(v) = view { if !v.keeps(&line) { continue; } }
+                if !shown(&line) { continue; }
                 reply_bytes += line_cost(&line);
                 collected.push(line);
                 if collected.len() >= limit || reply_bytes >= MAX_REPLY_BYTES { break; }
@@ -1059,7 +1072,7 @@ impl EncryptedLogger {
             let enc_line = &enc_line;
             match self.decrypt_log_line(username, enc_line, &aad).await {
                 Ok(plain) => {
-                    if let Some(line) = Self::parse_line(&plain).filter(|l| view.map_or(true, |v| v.keeps(l))) {
+                    if let Some(line) = Self::parse_line(&plain).filter(|l| view.map_or(true, |v| v.keeps(l)) && shown(l)) {
                         match classify_before(&line, before, before_id) {
                             BeforeClass::Qualifies => {
                                 ob += line_cost(&line);
@@ -1168,7 +1181,7 @@ impl EncryptedLogger {
         while let Some(enc) = rev.next_line().await {
             match self.decrypt_log_line(username, &enc, aad).await {
                 Ok(plain) => {
-                    if let Some(line) = Self::parse_line(&plain).filter(|l| view.map_or(true, |v| v.keeps(l))) {
+                    if let Some(line) = Self::parse_line(&plain).filter(|l| view.map_or(true, |v| v.keeps(l)) && shown(l)) {
                         match classify_before(&line, before, before_id) {
                             BeforeClass::Qualifies => {
                                 ob += line_cost(&line);
@@ -1436,6 +1449,11 @@ impl EncryptedLogger {
     /// The conversation's reactions, oldest first, reduced to the newest change per
     /// (message, emoji, person): replaying them in order rebuilds every device's view.
     pub async fn reaction_ops(&self, username: &str, conn_id: &str, target: &str) -> Vec<ReactionOp> {
+        newest_reaction_ops(self.recorded_reaction_ops(username, conn_id, target).await)
+    }
+
+    /// Every recorded change of the conversation's reaction log, in file order.
+    pub(crate) async fn recorded_reaction_ops(&self, username: &str, conn_id: &str, target: &str) -> Vec<ReactionOp> {
         if !self.crypto.is_unlocked(username).await { return Vec::new(); }
         let Some((path, aad)) = Self::reaction_log_file(conn_id, target, &self.data_dir) else { return Vec::new() };
         let Ok(all) = tokio::fs::read_to_string(&path).await else {
@@ -1449,12 +1467,14 @@ impl EncryptedLogger {
         }
         let newest_ts = ops.iter().map(|op| op.ts).max().unwrap_or(0);
         self.reaction_log_newest.insert(path.clone(), newest_ts);
-        let mut seen = std::collections::HashSet::new();
-        let mut newest: Vec<ReactionOp> = ops.into_iter().rev()
-            .filter(|op| seen.insert((op.reference.clone(), op.emoji.clone(), op.actor.clone())))
-            .collect();
-        newest.reverse();
-        newest
+        ops
+    }
+
+    /// Whether the conversation's reaction log already holds this change from the same IRC
+    /// line (same message, emoji, person, add or take back, and IRC time).
+    pub async fn has_reaction_op(&self, username: &str, conn_id: &str, target: &str, op: &ReactionOp) -> bool {
+        op.irc_ts != 0 && self.recorded_reaction_ops(username, conn_id, target).await.iter().any(|seen| seen.irc_ts == op.irc_ts
+            && seen.remove == op.remove && seen.reference == op.reference && seen.emoji == op.emoji && seen.actor == op.actor)
     }
 
     fn log_path(&self, conn_id: &str, target: &str, ts: i64) -> PathBuf {
@@ -1476,7 +1496,7 @@ impl EncryptedLogger {
 
 /// Per-file AAD from the file's ACTUAL date stem and parent/grandparent dir names
 /// (#11/#F7), so lines under both the new-scheme and the legacy dir decrypt.
-fn file_aad(path: &std::path::Path) -> Vec<u8> {
+pub(crate) fn file_aad(path: &std::path::Path) -> Vec<u8> {
     let date       = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let enc_target = path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
     let enc_conn   = path.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
@@ -1526,6 +1546,13 @@ impl StatusView {
             || (l.kind == "notice" && l.from.eq_ignore_ascii_case("status"));
         match self { StatusView::Query => query, StatusView::Server => !query }
     }
+}
+
+/// Whether a logged line is read back as a message. A reaction line (kind "reaction": the
+/// readable line of a plaintext reaction, kept in the log as it was sent, see
+/// reactions::receive_line) is shown as a chip from the reaction log instead.
+fn shown(line: &LogLine) -> bool {
+    line.kind != "reaction"
 }
 
 enum BeforeClass { Qualifies, Boundary, Neither }
@@ -1903,8 +1930,30 @@ pub struct ReactionOp {
     /// Their nick as shown.
     #[serde(rename = "n")] pub from: String,
     #[serde(rename = "x", default)] pub remove: bool,
-    /// When the web server recorded it (milliseconds since the epoch).
+    /// When the web server recorded it (milliseconds since the epoch; strictly increasing
+    /// within one web process, see reactions::op_stamp). A change seen only in an IRC
+    /// history batch is recorded at its IRC time instead. The newest stamp wins.
     #[serde(rename = "t", default)] pub ts: i64,
+    /// The IRC time (seconds) of the line that carried it, 0 when unknown: a bouncer's or
+    /// chathistory's playback of the same line is recognised by it and not recorded again.
+    #[serde(rename = "s", default, skip_serializing_if = "is_zero")] pub irc_ts: i64,
+}
+
+fn is_zero(value: &i64) -> bool { *value == 0 }
+
+/// The newest change per (message, emoji, person), oldest first: replaying them in order
+/// rebuilds every device's view. Newest by stamp, not by place in the file: the detached
+/// writes of an add and its take-back can land in either order (file order breaks ties).
+fn newest_reaction_ops(ops: Vec<ReactionOp>) -> Vec<ReactionOp> {
+    let mut newest: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    for (at, op) in ops.iter().enumerate() {
+        let key = (op.reference.as_str(), op.emoji.as_str(), op.actor.as_str());
+        if newest.get(&key).map_or(true, |&kept| ops[kept].ts <= op.ts) { newest.insert(key, at); }
+    }
+    let mut keep: Vec<usize> = newest.into_values().collect();
+    keep.sort_unstable();
+    let mut keep = keep.into_iter().peekable();
+    ops.into_iter().enumerate().filter_map(|(at, op)| (keep.peek() == Some(&at)).then(|| { keep.next(); op })).collect()
 }
 
 /// Per-conversation reaction log sidecar.
@@ -2195,7 +2244,7 @@ mod ws_fix_tests {
         let (lg, dir) = setup("reactlog", &["alice", "bob"]).await;
         let id = lg.append("alice", CONN, "#chan", 1_700_000_000, "carol", "hello", "privmsg").await;
         let op = |r: &str, e: &str, a: &str, x: bool, ts: i64| ReactionOp {
-            reference: r.into(), emoji: e.into(), actor: a.into(), from: if a.is_empty() { "Alice".into() } else { a.into() }, remove: x, ts };
+            reference: r.into(), emoji: e.into(), actor: a.into(), from: if a.is_empty() { "Alice".into() } else { a.into() }, remove: x, ts, irc_ts: 0 };
         assert!(lg.reactions_newer_than(CONN, "#chan", 0), "unknown until read or written");
         assert!(lg.reaction_ops("alice", CONN, "#chan").await.is_empty());
         assert_eq!(lg.reactions_newest(CONN, "#chan"), Some(0), "an absent log is known to be empty");
@@ -2226,12 +2275,58 @@ mod ws_fix_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// R2-B L2: the writes of an add and its take-back are detached and can land in either
+    /// order; the newest STAMP wins, so the reaction never ends up "still there". R2-B L4: a
+    /// change is found again by its IRC line (same IRC time), so a playback is not recorded twice.
+    #[tokio::test]
+    async fn reaction_log_keeps_the_newest_stamp_whatever_order_the_writes_landed_in() {
+        let (lg, dir) = setup("reactorder", &["alice"]).await;
+        lg.append("alice", CONN, "#chan", 1_700_000_000, "bob", "x", "privmsg").await;
+        let op = |x: bool, ts: i64, irc_ts: i64| ReactionOp { reference: "Ref1".into(), emoji: "❤️".into(), actor: "carol".into(),
+            from: "carol".into(), remove: x, ts, irc_ts };
+        // The take-back (stamped later) was written first.
+        lg.append_reaction_op("alice", CONN, "#chan", &op(true, 20, 1_700_000_002)).await;
+        lg.append_reaction_op("alice", CONN, "#chan", &op(false, 10, 1_700_000_001)).await;
+        let got = lg.reaction_ops("alice", CONN, "#chan").await;
+        assert_eq!(got.len(), 1);
+        assert!(got[0].remove, "taken back: the later change wins, not the later write");
+        assert_eq!(lg.reactions_newest(CONN, "#chan"), Some(20));
+        // Equal stamps (records from before stamps were strictly increasing): file order decides.
+        lg.append_reaction_op("alice", CONN, "#chan", &op(false, 20, 0)).await;
+        assert!(!lg.reaction_ops("alice", CONN, "#chan").await[0].remove);
+        // Found again by its IRC line; unknown IRC time is never a match.
+        assert!(lg.has_reaction_op("alice", CONN, "#chan", &op(true, 99, 1_700_000_002)).await);
+        assert!(!lg.has_reaction_op("alice", CONN, "#chan", &op(false, 99, 1_700_000_002)).await);
+        assert!(!lg.has_reaction_op("alice", CONN, "#chan", &op(false, 99, 0)).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plaintext reaction's readable line is kept in the log as it was sent (kind
+    /// "reaction"), but history, catch-up Sync, "load older" and search read only messages:
+    /// the reaction shows as a chip (reaction log) on every device instead.
+    #[tokio::test]
+    async fn reaction_lines_are_kept_but_never_read_back_as_messages() {
+        let (lg, dir) = setup("reactline", &["alice"]).await;
+        let t = 1_700_000_000;
+        let first = lg.append("alice", CONN, "#chan", t, "bob", "pizza tonight?", "privmsg").await;
+        let line = lg.append("alice", CONN, "#chan", t + 1, "carol", "hearted bob's \"pizza tonight?\"", "reaction").await;
+        let me = lg.append("alice", CONN, "#chan", t + 2, "carol", "hearted bob's \"pizza\"", "action").await;
+        assert!(first > 0 && line > first && me > line, "written, in order");
+        let ids = |lines: Vec<LogLine>| lines.into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(lg.read_logs("alice", CONN, "#chan", 50).await.unwrap()), vec![first, me], "history");
+        assert_eq!(ids(lg.read_logs("alice", CONN, "#chan", 1).await.unwrap()), vec![me]);
+        assert_eq!(ids(lg.read_logs_since("alice", CONN, "#chan", 0).await.unwrap()), vec![first, me], "catch-up Sync");
+        assert_eq!(ids(lg.read_logs_before("alice", CONN, "#chan", t + 3, 50).await.unwrap()), vec![first, me], "load older");
+        assert_eq!(ids(lg.search_logs("alice", CONN, "#chan", "hearted", 50).await.unwrap()), vec![me], "search");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// P2-FILE-LG2: reaction sidecars never create a conversation directory (that is left to
     /// the budgeted log lines); once the conversation exists they are written as before.
     #[tokio::test]
     async fn reaction_sidecars_never_create_a_conversation_directory() {
         let (lg, dir) = setup("sidecar-nodir", &["alice"]).await;
-        let op = ReactionOp { reference: "Ref1".into(), emoji: "❤️".into(), actor: "stranger".into(), from: "stranger".into(), remove: false, ts: 10 };
+        let op = ReactionOp { reference: "Ref1".into(), emoji: "❤️".into(), actor: "stranger".into(), from: "stranger".into(), remove: false, ts: 10, irc_ts: 0 };
         lg.append_reaction_anchor("alice", CONN, "newnick", 42, "Ref1", false).await;
         lg.append_reaction_op("alice", CONN, "stranger", &op).await;
         lg.append_reaction_anchor("alice", CONN, "#unlogged", 43, "Ref2", false).await;

@@ -124,51 +124,62 @@ Safety rails:
   `deploy-arch.sh`) over an install older than 0.5.8 follows the same rule — and first backs up
   the data directory to `/var/lib/cryptirc-backups/` as update.sh does (`CRYPTIRC_NO_BACKUP=1`
   skips that).
-- **Vault storage bridge (web-only):** `cryptirc` reads both untagged legacy
-  ciphertext and `vault:v1:` for `users/<user>/{preferences,notepad,passwords,stats,ai_keys}.enc`
-  and `certs/<id>/key.enc`. No change to `irc_core`, IPC, browser/TUI clients, or
-  the formats of certificate PEM, vault master/salt/canary files, IRC network
-  credentials, logs, and browser E2E stores. V1 authenticates the file type and,
-  for private keys, the canonical certificate directory ID; do not rename a v1
-  certificate directory or strip/re-label its envelope. Legacy authentication
-  proves the key, not the slot; verify provenance before saving suspect legacy data.
+- **One-time vault re-key (web-only):** on installs that still have the shared
+  legacy vault salt (`vault.salt.migrated`), each account whose vault key was
+  derived from its passphrase with that salt gets a random vault key at its next
+  successful unlock. Its `users/<user>/*.enc`, `certs/<id>/key.enc`, network
+  credentials and logs are re-encrypted during that unlock (a few seconds for
+  large logs). The old files stay hard-linked in `vaults/<user>/vault.rekey-backup/`
+  with a journal (`vault.rekey.json`) until the new key is committed; a crash or
+  a full disk is finished or undone at the next unlock. Keep free space for one
+  extra copy of the largest account's data. A binary rollback afterwards still
+  opens the vault and its files, but not an account's pre-recovery-code E2E
+  keyring or pre-upgrade E2E data, until you update again.
+- **Vault storage format v1 (web-only; the default since this release):** `cryptirc` reads
+  both untagged legacy ciphertext and `vault:v1:` for `users/<user>/{preferences,notepad,passwords,stats,ai_keys}.enc`
+  and `certs/<id>/key.enc`, and now **writes v1 by default**. No change to `irc_core`, IPC,
+  browser/TUI clients, or the formats of certificate PEM, vault master/salt/canary files, IRC
+  network credentials, logs, and browser E2E stores. V1 authenticates the file type and, for
+  private keys, the canonical certificate directory ID; do not rename a v1 certificate
+  directory or strip/re-label its envelope. Legacy authentication proves the key, not the
+  slot; verify provenance before saving suspect legacy data.
 
-  | Web setting (`CRYPTIRC_VAULT_WRITE_FORMAT`) | New or legacy record on save | Authenticated v1 record on save |
-  | --- | --- | --- |
-  | Unset or `preserve` (first stage) | Legacy | V1 |
-  | `v1` (explicit opt-in) | V1 | V1 |
+  **What changes:** each account's legacy user files and certificate keys are re-sealed as v1
+  once, at its next vault unlock (per file atomic; slot-bound: a swapped file then fails to
+  open instead of showing in the wrong place), and every save or certificate regeneration
+  writes v1. There is no downgrade.
 
-  Set the option only in the web service environment (e.g. its root-owned
-  `EnvironmentFile`). It is read at startup; an invalid value prevents startup.
-  Loads do not convert valid records. There is no bulk migration or downgrade.
-  A save (including client autosave) or certificate regeneration follows the
-  table; a successful preferences save also retires old `preferences.json`.
-  Unknown or unauthenticated typed records are not overwritten on save or
-  regeneration. Deliberate deletion still deletes the record; a later creation
-  uses the new-record rule.
+  **Rollback floor: 0.5.31.** Every release from 0.5.31 (the dual-reader bridge) through
+  0.5.46 reads and updates v1 records for all five user files and certificate keys, and keeps
+  them v1 on save. Rolling back to 0.5.31 or later stays safe. **Never put a build older than
+  0.5.31 back once this release has run:** it mistakes v1 records for damage (the notepad,
+  password safe, stats and preferences are moved aside as `*.corrupt.<time>` and shown empty,
+  saved AI keys and client certificates stop working). The
+  updaters' automatic rollback guard is the 0.5.8 data floor and does not cover this boundary,
+  so on an install still older than 0.5.31, update to 0.5.31 – 0.5.46 first, or set
+  `preserve` (below) for this update.
 
-  1. **Stage the bridge with the setting unset or `preserve`.** Keep one web
-     writer at a time, and leave the IRC daemon running unchanged. Retain the
-     exact bridge binary and its configuration as the next rollback target.
-     Close write access until the web health and vault checks pass. A binary-only
-     rollback to a legacy-only build is format-safe **only if all affected
-     records are legacy**; require positive confirmation before designating that
-     fallback. If any typed/unknown record already exists, or the format cannot
-     be verified, do not let a legacy-only build serve this data.
-  2. **Before opting in to `v1`**, rehearse saves and binary rollback on
-     disposable storage using the exact web artifacts. Set the rollback target
-     to the verified dual-reader bridge **before** allowing any v1 writes. The
-     generic updater's 0.5.8 rollback guard does not cover this boundary. Do not
-     use an automatic rollout/rollback path that can restore a legacy-only build
-     onto data with v1 records, even during a health check.
-  3. **Rollback after v1 exposure:** stop the active web writer; restart only
-     the pinned bridge in `preserve` mode on the same storage. Verify the app and
-     vault reads before reopening writes. The bridge can update v1 records
-     without downgrading them. Never roll back below the bridge to a legacy-only
-     reader after v1 writes; legacy code can mistake v1 data for damage. This
-     procedure does not restore data or authorize a daemon restart.
+  | Web setting (`CRYPTIRC_VAULT_WRITE_FORMAT`) | Legacy records at unlock | New or legacy record on save | Authenticated v1 record on save |
+  | --- | --- | --- | --- |
+  | Unset or `v1` (default) | Converted to v1 | V1 | V1 |
+  | `preserve` (opt-out) | Left as they are | Legacy | V1 |
 
-  Rehearsal: run `scripts/test-vault-bridge.py LEGACY_WEB BRIDGE_WEB TYPED_WEB`
+  Set the option only in the web service environment (e.g. its root-owned `EnvironmentFile`).
+  It is read at startup; an invalid value prevents startup. `preserve` is only for an install
+  that must keep a build older than 0.5.31 as its fallback; it does not turn records that are
+  already v1 back into legacy ones. Loads never convert records; only the unlock (default
+  format) does. A save (including client autosave) or certificate regeneration follows the
+  table; a successful preferences save also retires old `preferences.json`. Unknown or
+  unauthenticated typed records are not overwritten on save or regeneration. Deliberate
+  deletion still deletes the record; a later creation uses the new-record rule.
+
+  **Rollback after v1 exposure:** stop the active web writer; restart a 0.5.31 – 0.5.46 build
+  (or this one with `preserve`) on the same storage. Verify the app and vault reads before
+  reopening writes. Those builds update v1 records without downgrading them. This procedure
+  does not restore data or authorize a daemon restart.
+
+  Rehearsal: run `scripts/test-vault-bridge.py LEGACY_WEB BRIDGE_WEB TYPED_WEB [V1_DEFAULT_WEB]`
+  (BRIDGE_WEB: the pinned rollback build, run with `preserve`; V1_DEFAULT_WEB: this release)
   with Python `websockets` (15+) in an isolated loopback-only network namespace.
   It starts the web artifacts one at a time against fresh disposable data and
   never starts `irc_core`.

@@ -773,6 +773,12 @@ impl AuthManager {
         self.check_rate_limit_with_max(&format!("mcp:{username}"), 120)
     }
 
+    /// r2 (DSE-3-2): remembered-browser secrets (one per page load and browser, plus a
+    /// few cold checks); bounds how fast a session can ask for them.
+    pub(crate) fn check_remember_secret_rate_limit(&self, username: &str) -> Result<()> {
+        self.check_rate_limit_with_max(&format!("e2e_remember:{}", username.trim().to_lowercase()), 30)
+    }
+
     pub(crate) fn check_translation_rate_limit(&self, username: &str) -> Result<()> {
         self.check_rate_limit_with_max(&format!("translation:{username}"), 60)
     }
@@ -3935,8 +3941,19 @@ mod r6_srv_a_auth_tests {
         for _ in 0..RATE_LIMIT_MAX_ATTEMPTS { a.check_rate_limit("reauth:victim").unwrap(); }
         assert!(a.check_rate_limit("reauth:victim").is_err());
         for _ in 0..5 { a.check_rate_limit("chpass:busy").unwrap(); }
-        for i in 0..ACCOUNT_RATE_LIMIT_MAX_BUCKETS * 2 {
-            a.check_rate_limit(&format!("regemail:filler{i}@example.net")).unwrap();
+        // REVIEW-R4-B T-2: the table is filled directly (one-hit filler keys, as many new keys
+        // through check_rate_limit would leave) — 2 × 16384 calls each scanning the full table
+        // took 30–60 s in debug, and past RATE_LIMIT_WINDOW_SECS the victim's bucket expired.
+        let now = Instant::now();
+        let mut i = 0;
+        while a.rate_limits.len() < ACCOUNT_RATE_LIMIT_MAX_BUCKETS {
+            a.rate_limits.insert(format!("regemail:filler{i}@example.net"),
+                RateBucket { attempts: 1, window_start: now, max_attempts: RATE_LIMIT_MAX_ATTEMPTS });
+            i += 1;
+        }
+        // New keys on the full table: each evicts a least-used one.
+        for k in 0..200 {
+            a.check_rate_limit(&format!("regemail:newcomer{k}@example.net")).unwrap();
         }
         assert!(a.rate_limits.len() <= ACCOUNT_RATE_LIMIT_MAX_BUCKETS);
         assert!(a.check_rate_limit("reauth:victim").is_err(), "exhausted key still refused");

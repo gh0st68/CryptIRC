@@ -534,8 +534,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vault_bridge_default_keeps_legacy_certificate_writes_legacy() {
-        let (cs, dir) = store("bridge-default").await;
+    async fn vault_bridge_preserve_keeps_legacy_certificate_writes_legacy() {
+        let (_, dir) = store("bridge-preserve").await;
+        let crypto = Arc::new(CryptoManager::new(&dir).unwrap()
+            .with_vault_write_format(crate::VaultWriteFormat::Preserve));
+        crypto.unlock("alice", "vault pass for alice").await.unwrap();
+        let cs = CertStore::new(&dir, crypto);
         cs.generate("alice", ID, "alice").await.unwrap();
         let (_, first) = cs.read_pair(ID).await.unwrap();
         assert!(!first.starts_with("vault:"));
@@ -543,6 +547,17 @@ mod tests {
         let (_, second) = cs.read_pair(ID).await.unwrap();
         assert!(!second.starts_with("vault:"));
         assert!(cs.crypto.decrypt("alice", &second).await.is_ok());
+        assert!(pair_ok(&cs, ID).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// R2-J (DSE-3-6): with no setting, a new certificate key is the slot-bound v1 record.
+    #[tokio::test]
+    async fn vault_default_writes_certificate_keys_as_v1() {
+        let (cs, dir) = store("default-v1").await;
+        cs.generate("alice", ID, "alice").await.unwrap();
+        let (_, stored) = cs.read_pair(ID).await.unwrap();
+        assert!(stored.starts_with("vault:v1:"));
         assert!(pair_ok(&cs, ID).await);
         std::fs::remove_dir_all(dir).unwrap();
     }

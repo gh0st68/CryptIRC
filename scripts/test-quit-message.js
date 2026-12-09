@@ -51,7 +51,9 @@ if (/QUIT/.test(BODY.replace(/\/\/[^\n]*/g, ''))) {
 }
 
 let fails = 0, passes = 0;
-function run(label, { args, conn_id = 'c1' }, expected) {
+// DSE-7-1: `clear` = what the page's confirm answers when this connection is in a shared-key
+// channel (undefined: it is not, false: no channel shows it, true / null: the user's choice).
+async function run(label, { args, conn_id = 'c1', clear = false }, expected) {
   const sent = [];
   const notices = [];
   const ctx = {
@@ -61,12 +63,16 @@ function run(label, { args, conn_id = 'c1' }, expected) {
     networks: [{ config: { id: 'c1', quit_message: 'CONFIGURED' } }],
     wsend: m => sent.push(m),
     sysMsg: (c, t, text) => notices.push(text),
+    // app.js helpers (DSE-7-1) the arm uses to ask before a quit text goes out in clear.
+    _joinedChannelNames: () => ['#chan'],
+    _clearTextConfirm: async () => clear,
     String,
   };
   try {
-    // `break` is only legal inside a loop/switch, so wrap the verbatim body once.
+    // `break` is only legal inside a loop/switch, so wrap the verbatim body once
+    // (in an async function: the arm awaits the confirmation).
     vm.createContext(ctx);
-    new vm.Script(`do {${BODY}} while(false);`).runInContext(ctx);
+    await new vm.Script(`(async () => { do {${BODY}} while(false); })()`).runInContext(ctx);
   } catch (e) {
     console.error(`  FAIL ${label}: threw ${e.message}`);
     fails++; return;
@@ -88,6 +94,10 @@ function run(label, { args, conn_id = 'c1' }, expected) {
     console.error(`  FAIL ${label}: id ${JSON.stringify(m.id)} (expected ${JSON.stringify(conn_id)})`);
     fails++; return;
   }
+  if (!!m.reason_clear_ok !== (clear === true && expected !== null)) {
+    console.error(`  FAIL ${label}: reason_clear_ok ${JSON.stringify(m.reason_clear_ok)}`);
+    fails++; return;
+  }
   if (m.reason !== expected) {
     console.error(`  FAIL ${label}\n       expected reason ${JSON.stringify(expected)}\n       got      reason ${JSON.stringify(m.reason)}`);
     fails++; return;
@@ -100,31 +110,37 @@ function run(label, { args, conn_id = 'c1' }, expected) {
   console.log(`  ok   ${label}  ->  reason ${JSON.stringify(m.reason)}`);
 }
 
+(async () => {
 console.log('/quit tests (real shipped code):');
 
 // The actual ask: a typed multi-word message must survive intact.
-run('typed multi-word reason', { args: ['see', 'you', 'tomorrow'] }, 'see you tomorrow');
-run('typed single-word reason', { args: ['bye'] }, 'bye');
+await run('typed multi-word reason', { args: ['see', 'you', 'tomorrow'] }, 'see you tomorrow');
+await run('typed single-word reason', { args: ['bye'] }, 'bye');
 
 // No message typed -> send null, so the SERVER falls back to the network's
 // configured Quit Message (or the default advert). Deliberately not resolved
 // client-side: DEFAULT_QUIT_MESSAGE lives in Rust and a JS copy would drift.
-run('bare /quit defers to server', { args: [] }, null);
-run('whitespace-only reason defers', { args: ['  ', ' '] }, null);
+await run('bare /quit defers to server', { args: [] }, null);
+await run('whitespace-only reason defers', { args: ['  ', ' '] }, null);
 
 // Injection: CR/LF/NUL must never reach the wire as a line break.
-run('CRLF injection in reason', { args: ['bye\r\nJOIN', '#evil'] }, 'bye  JOIN #evil');
-run('NUL in reason', { args: ['a\0b'] }, 'a b');
-run('CR-only reason collapses to null', { args: ['\r\n'] }, null);
+await run('CRLF injection in reason', { args: ['bye\r\nJOIN', '#evil'] }, 'bye  JOIN #evil');
+await run('NUL in reason', { args: ['a\0b'] }, 'a b');
+await run('CR-only reason collapses to null', { args: ['\r\n'] }, null);
 
 // Formatting/encoding must pass through untouched.
-run('reason containing a colon', { args: ['brb:', 'dinner'] }, 'brb: dinner');
-run('unicode reason', { args: ['さようなら', '👋'] }, 'さようなら 👋');
-run('mIRC colour codes preserved', { args: ['\x0304red\x03', 'bye'] }, '\x0304red\x03 bye');
-run('interior spaces preserved', { args: ['a', '', 'b'] }, 'a  b');
+await run('reason containing a colon', { args: ['brb:', 'dinner'] }, 'brb: dinner');
+await run('unicode reason', { args: ['さようなら', '👋'] }, 'さようなら 👋');
+await run('mIRC colour codes preserved', { args: ['\x0304red\x03', 'bye'] }, '\x0304red\x03 bye');
+await run('interior spaces preserved', { args: ['a', '', 'b'] }, 'a  b');
 
 // Routing must follow the active connection, not a hardcoded value.
-run('non-default conn_id', { args: ['bye'], conn_id: 'other-net' }, 'bye');
+await run('non-default conn_id', { args: ['bye'], conn_id: 'other-net' }, 'bye');
+
+// DSE-7-1: in a shared-key channel the typed reason goes out only once the user confirms.
+await run('encrypted channel, confirmed', { args: ['bye'], clear: true }, 'bye');
+await run('encrypted channel, declined: quit without it', { args: ['bye'], clear: null }, null);
 
 console.log(`\n${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
+})();

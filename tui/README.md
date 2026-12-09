@@ -38,7 +38,7 @@ Any of these; later ones win.
 `~/.config/cryptirc-tui/config.toml`
 
 ```toml
-server   = "https://frozen.gh0st.boo/cryptirc"
+server   = "https://cryptirc.example.com/cryptirc"
 username = "you"
 password = "…"          # optional — prompted if omitted
 ```

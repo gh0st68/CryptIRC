@@ -123,11 +123,17 @@ pub struct IrcConnection {
     pub(crate) e2e_bridge: crate::e2e_bridge::Bridge,
     pub(crate) reactions: crate::reactions::Reactions,
     pub(crate) recent_encrypted_targets: VecDeque<(String, Instant)>,
-    pub(crate) recent_plain_targets: VecDeque<(String, Instant)>,
+    /// Plain private lines handed to the server in the last 30 s: (folded target, when, the
+    /// text). A refusal numeric for the target (401, or BUG5-B P15 a blocked-PM numeric)
+    /// takes the oldest one, so the row it belongs to can be marked not delivered.
+    pub(crate) recent_plain_targets: VecDeque<(String, Instant, String)>,
     pub(crate) signal_deliveries: VecDeque<SignalDelivery>,
     pub(crate) signal_reply_batches: HashMap<String, String>,
     pub(crate) signal_expiry_running: bool,
     pub(crate) keepnick_retry: crate::keepnick::Retry,
+    /// R4: f1 fragments of long encrypted messages (joining received ones, pacing sent
+    /// ones) and the user@host our lines are relayed with (see e2e_frag::ConnFrag).
+    pub(crate) frag: crate::e2e_frag::ConnFrag,
     pub self_userhost: String,
     /// Web-side idempotency guard for a replayed/duplicate 001 (mirrors the old
     /// run_loop-local `registered` bool, now persisted on the connection so it
@@ -243,6 +249,17 @@ pub(crate) fn with_delivery_label(line: &str, label: &str) -> Option<String> {
     Some(format!("@label={label};{tags} {command}"))
 }
 
+/// BUG5-B (P15): what a blocked-PM numeric means for the person who wrote to `nick`.
+pub(crate) fn blocked_pm_text(command: &str, nick: &str) -> String {
+    match command {
+        "716" => format!("{nick} only accepts private messages from people they have allowed (caller ID, user mode +g). \
+            The IRC network discarded it; {nick} can allow you with /quote ACCEPT <your nick>."),
+        "477" | "486" => format!("{nick} only accepts private messages from users logged in to a registered nick (user mode +R). \
+            The IRC network discarded it; log in with the network's services (NickServ) to message them."),
+        _ => format!("The IRC network refused private messages to {nick}."),
+    }
+}
+
 const SIGNAL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const SIGNAL_DELIVERY_UNKNOWN: &str = "IRC did not confirm delivery of a recent encrypted message. Check with the recipient before resending.";
 
@@ -313,8 +330,12 @@ impl IrcConnection {
             } else if let Some(id) = id.strip_prefix('+') {
                 if line.params.get(1).is_some_and(|kind| kind == "labeled-response") &&
                     !line.tags.contains_key("batch") && self.signal_reply_batches.len() < 64 {
+                    // BUG5-A: our reaction labels too. Solanum (Libera) answers a labeled
+                    // PRIVMSG to a person with its echo inside a labeled-response batch, even
+                    // when the echo is the only reply.
                     if let Some(label) = line.tags.get("label").filter(|label|
-                        label.strip_prefix("crs-").is_some_and(crate::e2e_bridge::valid_id))
+                        label.strip_prefix("crs-").is_some_and(crate::e2e_bridge::valid_id)
+                            || crate::reactions::is_reaction_label(label))
                     {
                         self.signal_reply_batches.insert(id.to_owned(), label.clone());
                     }
@@ -329,6 +350,16 @@ impl IrcConnection {
         }
     }
 
+    /// The label of one of our reaction PRIVMSGs this line answers: its own `label` tag, or the
+    /// label of the labeled-response batch it arrives in (`signal_reply_label` records those
+    /// batches as they open). None for anything else, including every history batch.
+    pub(crate) fn reaction_reply_label(&self, tags: &HashMap<String, String>) -> Option<String> {
+        match tags.get("batch") {
+            Some(batch) => self.signal_reply_batches.get(batch).filter(|label| crate::reactions::is_reaction_label(label)).cloned(),
+            None => tags.get("label").cloned(),
+        }
+    }
+
     fn take_signal_delivery(&mut self, label: &str, target: &str) -> Option<SignalDelivery> {
         let index = self.signal_deliveries.iter().position(|item|
             item.label == label && self.casemapping.fold(target) == self.casemapping.fold(&item.target))?;
@@ -339,8 +370,21 @@ impl IrcConnection {
         Self::note_recent_send(&mut self.recent_encrypted_targets, self.casemapping.fold(target));
     }
 
-    pub(crate) fn note_plain_send(&mut self, target: &str) {
-        Self::note_recent_send(&mut self.recent_plain_targets, self.casemapping.fold(target));
+    pub(crate) fn note_plain_send(&mut self, target: &str, text: &str) {
+        let target = self.casemapping.fold(target);
+        self.recent_plain_targets.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(30));
+        if self.recent_plain_targets.len() == 64 { self.recent_plain_targets.pop_front(); }
+        self.recent_plain_targets.push_back((target, Instant::now(), text.to_owned()));
+    }
+
+    /// The newest plain line sent to `target` in the last 30 s (taken: one numeric, one line).
+    /// Newest first: a block usually starts between lines, so the lines it refused are the
+    /// latest ones (the earlier ones were delivered).
+    pub(crate) fn take_recent_plain(&mut self, target: &str) -> Option<String> {
+        let target = self.casemapping.fold(target);
+        self.recent_plain_targets.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(30));
+        let index = self.recent_plain_targets.iter().rposition(|(other, _, _)| other == &target)?;
+        self.recent_plain_targets.remove(index).map(|(_, _, text)| text)
     }
 
     fn take_recent_encrypted_send(&mut self, target: &str) -> bool {
@@ -369,6 +413,15 @@ impl IrcConnection {
         self.recent_plain_targets.clear();
         self.clear_signal_deliveries();
         self.keepnick_retry = Default::default();
+        // R4: a new IRC session: fragments being joined belong to the old one, and our
+        // user@host must be learned again (the lane ends itself: its lines carry the epoch).
+        crate::ipc_client::release_held(&self.frag.assembler.clear());
+        self.frag.relay_userhost.clear();
+        self.frag.asked_who = false;
+        self.frag.who_self_pending = false;
+        self.frag.told = None;
+        self.frag.version_pending = None;
+        self.frag.version_tail = false;
         self.who_pending.clear();
         self.whois_seen.clear();
         self.seen_userhosts.clear();
@@ -403,7 +456,7 @@ impl IrcConnection {
     pub(crate) fn for_test(conn_id: &str, nick: &str, server: &str, port: u16) -> IrcConnection {
         IrcConnection {
             conn_id: conn_id.into(), nick: nick.into(), connected: true, lag_ms: None,
-            channels: HashMap::new(), ipc_out: Arc::new(tokio::sync::Mutex::new(None)), message_tags: false, e2e_bridge: Default::default(), reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(), signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(),
+            channels: HashMap::new(), ipc_out: Arc::new(tokio::sync::Mutex::new(None)), message_tags: false, e2e_bridge: Default::default(), reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(), signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(), frag: Default::default(),
             self_userhost: String::new(), registered: true, list_request: None, echo_message_enabled: false,
             names_buf: HashMap::new(), who_pending: HashSet::new(), who_away: HashMap::new(),
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
@@ -465,6 +518,10 @@ impl IrcConnection {
     }
 
     /// Our own user@host from a live self-JOIN (see adopt_self_nick).
+    /// R4: the user@host the IRC server relays our lines with (sizing only, see ConnFrag).
+    pub(crate) fn learn_relay_userhost(&mut self, userhost: &str) {
+        if let Some(uh) = cryptirc::irc_daemon::clean_userhost(userhost) { self.frag.relay_userhost = uh; }
+    }
     pub(crate) fn adopt_self_join_userhost(&mut self, nick: &str, userhost: &str, replayed: bool) {
         if !replayed && same_nick(nick, &self.nick) && !userhost.is_empty() { self.self_userhost = userhost.to_string(); }
     }
@@ -538,7 +595,11 @@ impl IrcConnection {
         }
         if verb.eq_ignore_ascii_case("NICK") { self.keepnick_retry.clear_pending(); }
         self.note_user_join(line);
-        self.send_to_daemon(line).await
+        self.send_to_daemon(line).await?;
+        // R4 / R4FX-S: every line handed to IRC counts toward the connection's flood
+        // allowance (e2e_bridge::Pacer), paced or not (REVIEW-R4-C L3).
+        self.e2e_bridge.pacer.count(Instant::now(), line.trim_end_matches(['\r', '\n']).len() + 2);
+        Ok(())
     }
 
     pub(crate) async fn send_list(&mut self, line: &str, request_id: Option<String>) -> Result<()> {
@@ -678,8 +739,13 @@ static HELD_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 struct HeldLine {
     conn_id: String, target: String, ts: i64, from: String, text: String, kind: String,
     irc_recipient: Option<String>, irc_network: Option<String>, pm_prefix: Option<String>, ack: Option<(u64, u64)>,
+    /// R4-10: the daemon lines of the other fragments of a long message this line stands
+    /// for: held, and released, with it.
+    extra: Vec<(u64, u64)>,
 }
 impl HeldLine {
+    /// Every daemon line this held line keeps undelivered.
+    fn acks(&self) -> impl Iterator<Item = (u64, u64)> + '_ { self.ack.into_iter().chain(self.extra.iter().copied()) }
     fn weight(&self) -> usize {
         144 + self.conn_id.len() + self.target.len() + self.from.len() + self.text.len() + self.kind.len() +
             self.irc_recipient.as_ref().map_or(0, String::len) + self.irc_network.as_ref().map_or(0, String::len) + self.pm_prefix.as_ref().map_or(0, String::len)
@@ -910,6 +976,11 @@ pub(crate) async fn log_own_line(state: &AppState, username: &str, conn_id: &str
 
 #[allow(clippy::too_many_arguments)]
 async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &str, ts: i64, from: &str, text: &str, kind: &str, own: bool, wire_target: Option<&str>, pm_prefix: Option<&str>) -> u64 {
+    // A message the user wrote in private: PM protection answers that person's key requests
+    // (e2e_bridge::talked_to). Not a notice: PM protection's own automatic reply is one.
+    if own && matches!(kind, "privmsg" | "action") && !target.starts_with(['#', '&', '+', '!']) {
+        crate::e2e_bridge::note_talked(username, conn_id, target);
+    }
     let (target, text) = if own {
         route_own_log_target(state, username, conn_id, target, text).await
     } else {
@@ -974,6 +1045,7 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
             if h.epoch == epoch {
                 if let Some(l) = h.lines.iter_mut().find(|l| l.same(conn_id, target, ts, from, text, kind, irc_recipient)) {
                     l.ack = ack;
+                    l.extra = take_frag_acks();
                     mark_held();
                     return 0;
                 }
@@ -981,7 +1053,7 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
         }
     }
     let line = HeldLine { conn_id: conn_id.into(), target: target.into(), ts, from: from.into(), text: text.into(), kind: kind.into(),
-        irc_recipient: irc_recipient.map(str::to_string), irc_network, pm_prefix: pm_prefix.map(str::to_string), ack };
+        irc_recipient: irc_recipient.map(str::to_string), irc_network, pm_prefix: pm_prefix.map(str::to_string), ack, extra: take_frag_acks() };
     let w = line.weight();
     if HELD_BYTES.fetch_add(w, std::sync::atomic::Ordering::AcqRel) + w > HELD_BYTES_TOTAL {
         HELD_BYTES.fetch_sub(w, std::sync::atomic::Ordering::AcqRel);
@@ -1001,7 +1073,7 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
         // r5: left over from an earlier account of this name — drop it, never carry it over
         // (and let the daemon forget those lines: they are discarded on purpose).
         HELD_BYTES.fetch_sub(h.bytes, std::sync::atomic::Ordering::AcqRel);
-        stale_acks.extend(h.lines.iter().filter_map(|l| l.ack));
+        stale_acks.extend(h.lines.iter().flat_map(HeldLine::acks));
         h.lines.clear(); h.bytes = 0; h.dropped = 0; h.epoch = epoch;
     }
     h.lines.push_back(line);
@@ -1015,7 +1087,7 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
         h.dropped += 1;
         // r7: dropped by the per-account bound — the daemon must not keep it parked (unless a
         // sibling record of the same IRC line is still held, see unshared_acks).
-        stale_acks.extend(old.ack);
+        stale_acks.extend(old.acks());
     }
     let stale_acks = unshared_acks(&h, stale_acks);
     drop(h);
@@ -1029,7 +1101,7 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
 /// written or discarded releases it.
 fn unshared_acks(h: &HeldLogs, acks: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     if acks.is_empty() || h.lines.is_empty() { return acks; }
-    let still: HashSet<(u64, u64)> = h.lines.iter().filter_map(|l| l.ack).collect();
+    let still: HashSet<(u64, u64)> = h.lines.iter().flat_map(HeldLine::acks).collect();
     let mut acks = acks;
     acks.retain(|a| !still.contains(a));
     acks.sort_unstable();
@@ -1078,7 +1150,7 @@ fn requeue_front(username: &str, epoch: u64, current: u64, lines: Vec<HeldLine>)
         let empty = h.lines.is_empty();
         drop(h);
         if empty { held_logs().remove_if(username, |_, h| h.lines.is_empty() && h.dropped == 0); }
-        return lines.iter().filter_map(|l| l.ack).collect();
+        return lines.iter().flat_map(HeldLine::acks).collect();
     }
     for l in lines.into_iter().rev() {
         let w = l.weight();
@@ -1110,7 +1182,7 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
         if !held.lines.is_empty() {
             info!("discarded {} line(s) held for an earlier account named {}", held.lines.len(), username);
         }
-        let released: Vec<(u64, u64)> = held.lines.iter().filter_map(|l| l.ack).collect();
+        let released: Vec<(u64, u64)> = held.lines.iter().flat_map(HeldLine::acks).collect();
         crate::ipc_client::release_held(&released);   // discarded on purpose
         return;
     }
@@ -1147,20 +1219,20 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
             }
         };
         if !owned {
-            if let Some(a) = line.ack { released.push(a); }   // deliberately not written
+            released.extend(line.acks());   // deliberately not written
             continue;
         }
         if let Some(d) = test_slow_flush() { tokio::time::sleep(d).await; }
         // r6 security follow-up: the account may have been deleted (and its name taken again)
         // while this flush awaited — checked before EVERY write, never only at the start.
         if state.auth.account_epoch(username) != epoch || state.auth.is_being_deleted(username) {
-            released.extend(line.ack);
-            released.extend(back.drain(..).filter_map(|l| l.ack));
+            released.extend(line.acks());
+            released.extend(back.drain(..).flat_map(|l| l.acks().collect::<Vec<_>>()));
             // r7 (agy P1 irc.rs:662): atomically, only the old generation's queue — never a
             // queue a re-registered same-name account has created meanwhile.
             if let Some((_, h)) = held_logs().remove_if(username, |_, h| h.epoch == epoch) {
                 HELD_BYTES.fetch_sub(h.bytes, std::sync::atomic::Ordering::AcqRel);
-                released.extend(h.lines.iter().filter_map(|l| l.ack));
+                released.extend(h.lines.iter().flat_map(HeldLine::acks));
             }
             aborted = true;
             break;
@@ -1168,7 +1240,7 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
         if state.logger.append_irc_line(username, &line.conn_id, &line.target, line.ts, &line.from, &line.text, &line.kind,
             line.irc_recipient.as_deref(), line.irc_network.as_deref(), line.pm_prefix.as_deref()).await > 0 {
             written += 1;
-            if let Some(a) = line.ack { released.push(a); }
+            released.extend(line.acks());
         } else if !state.crypto.is_unlocked(username).await {
             back.push(line);
             relocked = true;
@@ -1177,7 +1249,7 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
             // r6 (agy P2 irc.rs:537): a name the logger can never write — dropped on purpose,
             // and the daemon is told so it does not keep the line parked forever.
             warn!("a line held for {} can never be logged ({} / {}) — dropped", username, line.conn_id, line.target);
-            released.extend(line.ack);
+            released.extend(line.acks());
         } else {
             // r6 (agy P2 irc.rs:537): a write error (disk full, I/O): the line stays held — in
             // order, its daemon copy still unacknowledged — and the next flush retries it.
@@ -1211,6 +1283,7 @@ pub(crate) async fn settle_stale_held(state: &AppState) {
         if let Some(mut h) = held_logs().get_mut(&u) {
             for l in h.lines.iter_mut() {
                 if l.ack.map_or(false, |(link, _)| link != cur) { l.ack = None; }
+                l.extra.retain(|(link, _)| *link == cur);
             }
         }
         if state.crypto.is_unlocked(&u).await { flush_held_logs(state, &u).await; }
@@ -1231,7 +1304,7 @@ pub(crate) async fn discard_held_logs(username: &str, conn_id: Option<&str>, tar
         let before = h.bytes;
         h.lines.retain(|l| {
             let gone = conn_id.map_or(true, |c| c == l.conn_id) && target.map_or(true, |t| t.eq_ignore_ascii_case(&l.target));
-            if gone { if let Some(a) = l.ack { released.push(a); } }
+            if gone { released.extend(l.acks()); }
             !gone
         });
         h.bytes = h.lines.iter().map(HeldLine::weight).sum();
@@ -1253,7 +1326,7 @@ mod r5_held_tests {
     /// release it only when the last of them leaves the queue.
     #[test]
     fn a_shared_seq_is_released_by_its_last_record() {
-        let mk = |t: &str, seq: u64| HeldLine { conn_id: "c".into(), target: t.into(), ts: 1, from: "f".into(), text: "quit".into(), kind: "quit".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: Some((1, seq)) };
+        let mk = |t: &str, seq: u64| HeldLine { conn_id: "c".into(), target: t.into(), ts: 1, from: "f".into(), text: "quit".into(), kind: "quit".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: Some((1, seq)), extra: vec![] };
         let h = HeldLogs { lines: vec![mk("#b", 7), mk("#c", 9)].into(), bytes: 0, dropped: 0, epoch: 1 };
         assert_eq!(unshared_acks(&h, vec![(1, 7), (1, 8)]), vec![(1, 8)], "7 still has a sibling held");
         let empty = HeldLogs::default();
@@ -1265,7 +1338,7 @@ mod r5_held_tests {
     /// queue only — never into a re-registered same-name account's queue (acks are returned).
     #[test]
     fn requeue_never_crosses_an_account_generation() {
-        let mk = |seq: u64| HeldLine { conn_id: "c".into(), target: "#t".into(), ts: seq as i64, from: "f".into(), text: format!("l{seq}"), kind: "privmsg".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: Some((1, seq)) };
+        let mk = |seq: u64| HeldLine { conn_id: "c".into(), target: "#t".into(), ts: seq as i64, from: "f".into(), text: format!("l{seq}"), kind: "privmsg".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: Some((1, seq)), extra: vec![] };
         let fresh = || format!("rq-{}", uuid::Uuid::new_v4().simple());
         let u = fresh();
         let l3 = mk(3); let w = l3.weight();
@@ -1295,7 +1368,7 @@ mod r5_held_tests {
     #[tokio::test]
     async fn discarding_everything_removes_the_entry() {
         let u = format!("heldtest-{}", uuid::Uuid::new_v4().simple());
-        let line = HeldLine { conn_id: "c".into(), target: "#t".into(), ts: 1, from: "f".into(), text: "x".repeat(100), kind: "privmsg".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: None };
+        let line = HeldLine { conn_id: "c".into(), target: "#t".into(), ts: 1, from: "f".into(), text: "x".repeat(100), kind: "privmsg".into(), irc_recipient: None, irc_network: None, pm_prefix: None, ack: None, extra: vec![] };
         let w = line.weight();
         HELD_BYTES.fetch_add(w, std::sync::atomic::Ordering::AcqRel);
         held_logs().insert(u.clone(), HeldLogs { lines: vec![line].into(), bytes: w, dropped: 0, epoch: 7 });
@@ -1374,6 +1447,18 @@ pub(crate) fn fit_outgoing_line(line: &str, nick: &str, self_userhost: &str) -> 
     let uh = if self_userhost.is_empty() { UNKNOWN_USERHOST_LEN } else { self_userhost.len() + RELAY_MARGIN };
     let relay_over = 1 + nick.len() + 1 + uh + 1 + verb.len() + 1 + target.len() + 2;
     let room = max.saturating_sub(relay_over).min(max.saturating_sub(head_msg_len));
+    // R4: an f1 message (a group of fragments, sized by the browser for this connection):
+    // every fragment is its own line, and each must reach the recipients whole — else
+    // nothing is sent (never a cut or a partial message).
+    if crate::e2e_frag::is_frag_text(text) {
+        let Some(lines) = crate::e2e_frag::group_lines(head, text) else {
+            return Err("Encrypted message is malformed (an incomplete set of parts). Nothing was sent.".into());
+        };
+        if let Some(longest) = text.split(' ').map(str::len).max().filter(|&l| l > room) {
+            return Err(format!("Encrypted message too long for this target (a part has {} bytes; at most {} fit once the server adds your nick and host). Nothing was sent.", longest, room));
+        }
+        return Ok(lines);
+    }
     if room > 0 && text.len() <= room { return Ok(vec![line.to_string()]); }
     // r7 (codex P2 irc.rs:863): the recipients alone leave (almost) no room for the text. A
     // floor of MIN_PIECE_BUDGET here let a short text through that irc-core then cut off.
@@ -1612,11 +1697,465 @@ pub async fn dispatch_line(
     backlog: bool,
     recv_ts: i64,
 ) -> anyhow::Result<()> {
-    let p = parse_irc(line);
-    if p.command == crate::e2e_bridge::NO_TAGS_NUMERIC && p.params.last().is_some_and(|s| s == "CRYPTIRC-NO-TAGS") {
-        if !replayed {
-            crate::e2e_bridge::accept_no_tags(state, username, &mut *conn.lock().await, &p);
+    // R4: what this line says about our own user@host and the server software; a WHO of
+    // ourselves (asked here) is consumed.
+    if r4_observe_line(conn, line, replayed).await { return Ok(()); }
+    // R4-5: a nick change re-keys the messages being joined before the NICK is handled.
+    frag_note_nick(conn, line).await;
+    // R4: a fragment of a long encrypted message is held until its message is complete (or
+    // its wait is over); the message then goes on as ONE line (see e2e_frag).
+    let step = frag_intercept(conn, line, replayed, backlog, recv_ts).await;
+    let result = match step {
+        None => dispatch_line_inner(state, username, conn_id, conn, line, replayed, backlog, recv_ts).await,
+        Some(step) => {
+            arm_frag_sweeper(state, username, conn_id, conn).await;
+            let mut result = Ok(());
+            for g in step.ready {
+                let r = dispatch_group(state, username, conn_id, conn, g).await;
+                if result.is_ok() { result = r; }
+            }
+            result
         }
+    };
+    note_relay_userhost(state, username, conn_id, conn).await;
+    result
+}
+
+tokio::task_local! {
+    /// R4-10: the daemon lines of the fragments of the message being handed on (see
+    /// dispatch_group). A log line held while the vault is locked takes them with it
+    /// (HeldLine::extra), so irc-core keeps every fragment until that line is written.
+    static FRAG_ACKS: std::cell::RefCell<Vec<(u64, u64)>>;
+}
+
+/// R4: hand on one joined (or timed-out) message as one line.
+async fn dispatch_group(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>,
+                        mut g: crate::e2e_frag::Group) -> anyhow::Result<()> {
+    // R4-5: our own message stays ours, whatever our nick is now.
+    if g.own {
+        let nick = conn.lock().await.nick.clone();
+        if !same_nick(g.from_nick(), &nick) { g.set_from_nick(&nick); }
+    }
+    let line = g.line();
+    let acks = std::mem::take(&mut g.acks);
+    let (result, left) = FRAG_ACKS.scope(std::cell::RefCell::new(acks), async {
+        let r = dispatch_line_inner(state, username, conn_id, conn, &line, !g.live, g.backlog, g.carrier.recv_ts).await;
+        (r, FRAG_ACKS.with(|a| std::mem::take(&mut *a.borrow_mut())))
+    }).await;
+    // Handled (or written) now: irc-core may count those fragments delivered.
+    crate::ipc_client::release_held(&left);
+    result
+}
+
+/// R4-10: the fragment daemon lines of the message being handed on, for a log line that is
+/// held (vault locked) instead of written.
+fn take_frag_acks() -> Vec<(u64, u64)> {
+    FRAG_ACKS.try_with(|a| std::mem::take(&mut *a.borrow_mut())).unwrap_or_default()
+}
+
+/// R4-5: `:old!u@h NICK new` — open messages from `old` (or private ones to it: our own nick)
+/// keep collecting under `new`.
+async fn frag_note_nick(conn: &Arc<Mutex<IrcConnection>>, line: &str) {
+    if !line.contains(" NICK ") { return; }
+    let p = parse_irc(line);
+    if p.command != "NICK" { return; }
+    let (Some(new), old) = (p.params.first(), nick_from_prefix(&p.prefix)) else { return };
+    if old.is_empty() || old.contains('.') || new.is_empty() { return; }
+    let mut c = conn.lock().await;
+    let (o, n) = (c.casemapping.fold(&old), c.casemapping.fold(new));
+    c.frag.assembler.rename(&o, &n, new);
+}
+
+/// R4: hold a PRIVMSG / NOTICE that carries one f1 fragment from a user.
+async fn frag_intercept(conn: &Arc<Mutex<IrcConnection>>, line: &str, replayed: bool, backlog: bool, recv_ts: i64)
+    -> Option<crate::e2e_frag::Step> {
+    if !line.contains("~f1.") { return None; }
+    let p = parse_irc(line);
+    if !matches!(p.command.as_str(), "PRIVMSG" | "NOTICE") || p.params.len() != 2 { return None; }
+    let (target, text) = (&p.params[0], &p.params[1]);
+    let frag = crate::e2e_frag::parse_fragment(text)?;
+    let from = nick_from_prefix(&p.prefix);
+    if from == "*" || from.is_empty() || from.contains('.') || !line.ends_with(text.as_str()) { return None; }
+    let ack = ACK_CTX.try_with(|c| c.get()).ok().filter(|c| c.seq > 0).map(|c| (c.link, c.seq));
+    let mut c = conn.lock().await;
+    let (sender, conversation) = (c.casemapping.fold(&from), c.casemapping.fold(target));
+    let own = same_nick(&from, &c.nick);
+    debug!("[{}] f1 part {}/{} received", c.conn_id, frag.index, frag.count);
+    let arrival = crate::e2e_frag::Arrival { sender: &sender, conversation: &conversation, text, line, replayed, backlog, recv_ts, own, ack };
+    let step = c.frag.assembler.add(&frag, arrival, Instant::now());
+    // R4-10: only held here, not handled yet: irc-core keeps the line until its message is.
+    if step.held { if let Some((link, seq)) = ack { crate::ipc_client::announce_held(link, seq); } }
+    Some(step)
+}
+
+/// R4 / REVIEW-R4-B R4-3: one sweeper per connection hands on, as they are, the open messages
+/// whose wait is over (the browser shows them as incomplete). It wakes at the earliest
+/// deadline of any open message, so no message can be left without one.
+async fn arm_frag_sweeper(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>) {
+    {
+        let mut c = conn.lock().await;
+        if c.frag.sweeper || c.frag.assembler.next_deadline().is_none() { return; }
+        c.frag.sweeper = true;
+    }
+    let (state, username, conn_id, conn) = (state.clone(), username.to_owned(), conn_id.to_owned(), conn.clone());
+    tokio::spawn(async move {
+        loop {
+            let wake = {
+                let mut c = conn.lock().await;
+                match c.frag.assembler.next_deadline() {
+                    Some(at) => at,
+                    None => { c.frag.sweeper = false; return; }
+                }
+            };
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            let gone = conn.lock().await.frag.assembler.take_expired(Instant::now());
+            for g in gone {
+                if let Err(error) = dispatch_group(&state, &username, &conn_id, &conn, g).await {
+                    warn!("[{}] incomplete encrypted message not handed on: {}", conn_id, error);
+                }
+            }
+        }
+    });
+}
+
+/// R4: learn the user@host IRC relays our lines with (for sizing encrypted lines) and the
+/// server software (for pacing) from live lines. Returns true for a reply to our own
+/// automatic WHO of ourselves, or to the VERSION asked after a web restart (consumed, not shown).
+async fn r4_observe_line(conn: &Arc<Mutex<IrcConnection>>, line: &str, replayed: bool) -> bool {
+    let p = parse_irc(line);
+    let interesting = matches!(p.command.as_str(), "PRIVMSG" | "NOTICE" | "JOIN" | "NICK" | "CHGHOST" | "004" | "396" | "352" | "311" | "315" | "351" | "005");
+    let mut c = conn.lock().await;
+    // R4-7: the ISUPPORT lines that follow the reply to our VERSION end with the first other line.
+    if c.frag.version_tail {
+        if p.command == "005" && !replayed { return true; }
+        c.frag.version_tail = false;
+    }
+    if !interesting { return false; }
+    let param = |i: usize| p.params.get(i).map(String::as_str).unwrap_or("");
+    // R4-7: the server software cannot change within an IRC session, so a REPLAYED 004 (a web
+    // restart re-attaching to a running session) teaches the pacing profile too.
+    if p.command == "004" && same_nick(param(0), &c.nick) && !param(2).is_empty() { c.e2e_bridge.pacer.learn(param(2)); }
+    if replayed { return false; }
+    let from = nick_from_prefix(&p.prefix);
+    let ours = same_nick(&from, &c.nick);
+    let prefix_uh = userhost_from_prefix(&p.prefix);
+    match p.command.as_str() {
+        // Our own line as the server relays it: an echo (echo-message), our JOIN, our NICK.
+        "PRIVMSG" | "NOTICE" if ours && c.echo_message_enabled && !p.tags.contains_key("batch") && !prefix_uh.is_empty() =>
+            c.learn_relay_userhost(&prefix_uh),
+        "JOIN" | "NICK" if ours && !prefix_uh.is_empty() => c.learn_relay_userhost(&prefix_uh),
+        "CHGHOST" if ours && !param(0).is_empty() && !param(1).is_empty() => {
+            let uh = format!("{}@{}", param(0), param(1));
+            c.learn_relay_userhost(&uh);
+        }
+        "004" if same_nick(param(0), &c.nick) => {
+            // Not known yet (no channel joined, no echo-message): ask the server once.
+            if c.frag.relay_userhost.is_empty() && !c.frag.asked_who && crate::e2e_bridge::valid_nick(&c.nick) {
+                c.frag.asked_who = true;
+                c.frag.who_self_pending = true;
+                let who = format!("WHO {}\r\n", strip_crlf(&c.nick));
+                let _ = c.send_raw(&who).await;
+            }
+        }
+        // R4-7: the reply to the VERSION asked after a web restart (ipc_client): the server
+        // software for pacing; it and the ISUPPORT lines right after it are not shown.
+        "351" if same_nick(param(0), &c.nick) && c.frag.version_pending.is_some_and(|at| at.elapsed() < VERSION_REPLY_WAIT) => {
+            c.frag.version_pending = None;
+            c.frag.version_tail = true;
+            if !param(1).is_empty() { c.e2e_bridge.pacer.learn(param(1)); }
+            return true;
+        }
+        // RPL_HOSTHIDDEN: `<me> <host> :is now your displayed host` (some servers: user@host).
+        "396" if same_nick(param(0), &c.nick) && !param(1).is_empty() => {
+            let host = param(1);
+            if host.contains('@') { c.learn_relay_userhost(host); }
+            else {
+                let user = [c.frag.relay_userhost.as_str(), c.self_userhost.as_str()].iter()
+                    .find_map(|uh| uh.split_once('@').map(|(u, _)| u.to_string()));
+                match user {
+                    Some(user) => { let uh = format!("{user}@{host}"); c.learn_relay_userhost(&uh); }
+                    None => c.frag.relay_userhost.clear(),
+                }
+            }
+        }
+        // WHO / WHOIS of ourselves: the host the server shows others.
+        "352" if same_nick(param(5), &c.nick) && same_nick(param(0), &c.nick) => {
+            let uh = format!("{}@{}", param(2), param(3));
+            c.learn_relay_userhost(&uh);
+            if c.frag.who_self_pending && !c.who_pending.contains(&c.casemapping.fold(param(1))) { return true; }
+        }
+        "311" if same_nick(param(1), &c.nick) && same_nick(param(0), &c.nick) => {
+            let uh = format!("{}@{}", param(2), param(3));
+            c.learn_relay_userhost(&uh);
+        }
+        "315" if c.frag.who_self_pending && same_nick(param(1), &c.nick) => {
+            c.frag.who_self_pending = false;
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+/// R4-7: how long the reply to the VERSION asked after a web restart is waited for.
+const VERSION_REPLY_WAIT: Duration = Duration::from_secs(30);
+
+/// R4-7: after a web restart re-attached to a running IRC session whose server software this
+/// process has not seen (no 004 in the replay), ask for it (its reply is consumed), and assume
+/// the IRC server may still hold lag from the previous process.
+pub(crate) async fn relearn_after_attach(c: &mut IrcConnection) {
+    if !(c.connected && c.registered) { return; }
+    c.e2e_bridge.pacer.assume_busy(Instant::now());
+    if c.e2e_bridge.pacer.known || c.frag.version_pending.is_some_and(|at| at.elapsed() < VERSION_REPLY_WAIT) { return; }
+    c.frag.version_pending = Some(Instant::now());
+    let _ = c.send_raw("VERSION\r\n").await;
+}
+
+/// R4: tell this account's browsers when the user@host our lines are relayed with changed.
+pub(crate) async fn note_relay_userhost(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>) {
+    let len = {
+        let mut c = conn.lock().await;
+        let len = if c.connected && c.registered { c.frag.relay_userhost.len() } else { 0 };
+        if c.frag.told == Some(len) { return; }
+        c.frag.told = Some(len);
+        len
+    };
+    state.send_to_user(username, ServerEvent::SelfUserhost { conn_id: conn_id.to_owned(), len });
+}
+
+// ── R4 / R4FX-S: the per-connection send lane and pacing ─────────────────────────────────
+
+/// How often a waiting sender looks again (a lane ending, a shutdown).
+pub(crate) const PACE_POLL: Duration = Duration::from_millis(250);
+/// The longest a typed line waits for its turn: behind a full lane (LANE_MAX_LINES lines of
+/// ~7 s each) at most, never past the lane.
+const PACE_WAIT_MAX: Duration = Duration::from_secs(40 * 60);
+/// A message put on the lane waits at most this long for the send handler to log it.
+const LANE_READY_WAIT: Duration = Duration::from_secs(120);
+
+impl IrcConnection {
+    /// How long a line of `class` (see e2e_bridge's pacing notes) waits now. `Duration::MAX`:
+    /// behind the lane (or, for an automatic line, behind a typed line): look again later.
+    pub(crate) fn pace_wait_for(&self, class: crate::e2e_bridge::PaceClass, now: Instant, len: usize) -> Duration {
+        use crate::e2e_bridge::PaceClass;
+        let lane_busy = self.frag.lane.running || !self.frag.lane.queue.is_empty();
+        match class {
+            PaceClass::Lane => self.e2e_bridge.pacer.wait(now),
+            PaceClass::User if lane_busy => Duration::MAX,
+            PaceClass::User => self.e2e_bridge.pacer.wait_user(now, len),
+            PaceClass::Bulk if lane_busy || self.frag.user_waiting.load(std::sync::atomic::Ordering::Acquire) > 0 => Duration::MAX,
+            PaceClass::Bulk => self.e2e_bridge.pacer.wait_bulk(now),
+        }
+    }
+}
+
+/// A typed line's turn (see pace_wait): automatic lines wait while it is held.
+pub(crate) struct UserTurn(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for UserTurn {
+    fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
+
+/// R4 / R4FX-S (REVIEW-R4-C M2, M3): wait until a typed line of `len` bytes may go to IRC:
+/// after every long message queued before it (never past one: no cap that could break the
+/// order), and while the IRC server's lag leaves room for it. Called from the connection's
+/// own send task (main.rs, ConnSender), never from the WebSocket read loop. CTCP key answers
+/// and bot replies wait for the returned turn (keep it until the line is handed over). None:
+/// CryptIRC is shutting down and the line was not sent.
+pub(crate) async fn pace_wait(state: &AppState, conn: &Arc<Mutex<IrcConnection>>, len: usize) -> Option<UserTurn> {
+    use crate::e2e_bridge::PaceClass;
+    let counter = conn.lock().await.frag.user_waiting.clone();
+    counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let turn = UserTurn(counter);
+    let _waiting = crate::outbox::Waiting::new(&state.outbox);
+    let stop = Instant::now() + PACE_WAIT_MAX;
+    loop {
+        if state.outbox.aborted() { return None; }
+        let wait = {
+            let c = conn.lock().await;
+            if !(c.connected && c.registered) { return Some(turn); }
+            c.pace_wait_for(PaceClass::User, Instant::now(), len)
+        };
+        let now = Instant::now();
+        if wait.is_zero() || now >= stop { return Some(turn); }
+        tokio::time::sleep(wait.min(stop - now).min(PACE_POLL)).await;
+    }
+}
+
+/// R4: after a typed line went out, tell the browsers when the next one may go (they hold
+/// their send queue for this connection until then): only when it has to wait.
+pub(crate) fn report_pace(state: &AppState, username: &str, conn_id: &str, c: &IrcConnection, len: usize) {
+    if c.frag.lane.running { return; } // the lane reports itself
+    let wait = c.e2e_bridge.pacer.wait_user(Instant::now(), len);
+    if wait.is_zero() { return; }
+    let eta_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    state.send_to_user(username, ServerEvent::IrcSendLane { conn_id: conn_id.to_owned(), pending: 1, eta_ms });
+}
+
+/// R4: tell the browsers how much of the lane is left (ServerEvent::IrcSendLane); `pending: 0`
+/// at its end (the R4FX-B contract: the server's send task orders and paces any later line).
+fn lane_report(state: &AppState, username: &str, conn_id: &str, c: &IrcConnection) {
+    let now = Instant::now();
+    let pacer = &c.e2e_bridge.pacer;
+    let (pending, eta) = match c.frag.lane.pending() {
+        0 => (0, Duration::ZERO),
+        n => (n, c.frag.lane.eta(pacer.lag(now), crate::e2e_bridge::PACE_BURST, crate::e2e_bridge::PACE_MIN_GAP)),
+    };
+    let eta_ms = u64::try_from(eta.as_millis()).unwrap_or(u64::MAX);
+    state.send_to_user(username, ServerEvent::IrcSendLane { conn_id: conn_id.to_owned(), pending, eta_ms });
+}
+
+/// R4FX-S: the lane state for NetworkState (`send_lane`), None when nothing is waiting.
+pub(crate) fn lane_state(c: &IrcConnection) -> Option<crate::SendLaneState> {
+    let pending = c.frag.lane.pending();
+    if pending == 0 { return None; }
+    let eta = c.frag.lane.eta(c.e2e_bridge.pacer.lag(Instant::now()), crate::e2e_bridge::PACE_BURST, crate::e2e_bridge::PACE_MIN_GAP);
+    Some(crate::SendLaneState { pending, eta_ms: u64::try_from(eta.as_millis()).unwrap_or(u64::MAX) })
+}
+
+/// R4: put a long message's lines (`lines`, all to `target`) on the connection's lane: sent at
+/// once while the IRC server's flood allowance lasts, then paced (e2e_bridge::Pacer), in order
+/// behind any earlier long message. `wire` is what the browser sent (the f1 group, or the plain
+/// text). Err = the lane is full (REVIEW-R4-B R4-4): nothing is queued, the caller refuses the
+/// send visibly. The lines go out only after `lane_ready` (the message is logged and echoed).
+pub(crate) fn lane_send(c: &mut IrcConnection, target: &str, lines: &[String], wire: &str, kind: crate::e2e_frag::LaneKind,
+                        client_id: Option<String>) -> Result<u64, String> {
+    let epoch = c.registration_epoch;
+    let profile = c.e2e_bridge.pacer.clone();
+    c.frag.lane.push(lines, target, epoch, wire, kind, client_id, |len| profile.cost(len))
+}
+
+/// R4FX-S: the message `serial` put on the lane is on record (`msg_id`: its log id, 0 if the
+/// log line is held while the vault is locked): it may go out now.
+pub(crate) fn lane_ready(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>,
+                         c: &mut IrcConnection, serial: u64, msg_id: u64) {
+    if let Some(m) = c.frag.lane.queue.iter_mut().find(|m| m.serial == serial) {
+        m.ready = true;
+        if msg_id > 0 { m.msg_ids.push(msg_id); }
+    }
+    lane_report(state, username, conn_id, c);
+    if c.frag.lane.running { return; }
+    c.frag.lane.running = true;
+    let lanes = crate::outbox::LaneRunning::new(&state.outbox);
+    let (state, username, conn_id, conn) = (state.clone(), username.to_owned(), conn_id.to_owned(), conn.clone());
+    tokio::spawn(async move {
+        let _lanes = lanes;
+        lane_run(&state, &username, &conn_id, &conn).await;
+    });
+}
+
+/// Why a message on the lane was not sent completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneFailure { Dropped, LinkDown, NoLongerFits, Restart }
+
+async fn lane_run(state: &AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>) {
+    use crate::e2e_frag::LaneKind;
+    loop {
+        let mut c = conn.lock().await;
+        let live = c.connected && c.registered;
+        let aborted = state.outbox.aborted();
+        // Messages of an IRC session that ended (or all of them at a shutdown that could not
+        // wait for them): reported as not sent, never dropped silently.
+        while let Some(front) = c.frag.lane.queue.front() {
+            let reason = if aborted { LaneFailure::Restart }
+                else if !live || front.epoch != c.registration_epoch { LaneFailure::Dropped }
+                else { break };
+            let Some(m) = c.frag.lane.pop_msg() else { break };
+            lane_fail(state, username, conn_id, &c, m, reason);
+        }
+        let Some(front) = c.frag.lane.queue.front_mut() else {
+            c.frag.lane.running = false;
+            lane_report(state, username, conn_id, &c);
+            return;
+        };
+        if !front.ready {
+            // The send handler is still logging it (or never finished: then it goes anyway).
+            if front.queued.elapsed() < LANE_READY_WAIT { drop(c); tokio::time::sleep(Duration::from_millis(50)).await; continue; }
+            front.ready = true;
+        }
+        let now = Instant::now();
+        let wait = c.pace_wait_for(crate::e2e_bridge::PaceClass::Lane, now, 0);
+        if !wait.is_zero() { drop(c); tokio::time::sleep(wait.min(PACE_POLL)).await; continue; }
+        let Some(line) = c.frag.lane.queue.front().and_then(|m| m.lines.front().cloned()) else { continue };
+        // REVIEW-R4-B R4-9: sized when queued; the nick or the host may have changed since.
+        let uh = if c.frag.relay_userhost.is_empty() { c.self_userhost.clone() } else { c.frag.relay_userhost.clone() };
+        if !relay_fits(&line, &c.nick, &uh) {
+            if let Some(m) = c.frag.lane.pop_msg() { lane_fail(state, username, conn_id, &c, m, LaneFailure::NoLongerFits); }
+            continue;
+        }
+        let cost = c.e2e_bridge.pacer.cost(line.len() + 2);
+        if c.send_raw(&format!("{line}\r\n")).await.is_err() {
+            // REVIEW-R4-B R4-1: the rest of this message never reaches IRC: say so.
+            if let Some(m) = c.frag.lane.pop_msg() { lane_fail(state, username, conn_id, &c, m, LaneFailure::LinkDown); }
+            continue;
+        }
+        c.e2e_bridge.pacer.mark_paced(now);
+        let _ = c.frag.lane.pop_line(cost);
+        let (target, encrypted, done) = match c.frag.lane.queue.front() {
+            Some(m) => (m.target.clone(), m.kind == LaneKind::Encrypted, m.lines.is_empty()),
+            None => continue,
+        };
+        // REVIEW-R4-B R4-8: a refusal (401 …) for this line is matched to the message.
+        if encrypted { c.note_encrypted_send(&target); }
+        if done { let _ = c.frag.lane.pop_msg(); }
+        debug!("[{}] lane: sent a {}-byte line, {} left", conn_id, line.len(), c.frag.lane.pending());
+        if !c.frag.lane.queue.is_empty() { lane_report(state, username, conn_id, &c); }
+    }
+}
+
+/// REVIEW-R4-B R4-9: does `line` (`VERB target :text`) still reach the recipients whole, as
+/// relayed with `nick` and `userhost` (the same arithmetic as fit_outgoing_line)?
+pub(crate) fn relay_fits(line: &str, nick: &str, userhost: &str) -> bool {
+    let out = crate::OutgoingLine::parse(line);
+    let (Some(target), Some(text)) = (out.params.first(), out.params.get(1)) else { return true };
+    let uh = if userhost.is_empty() { UNKNOWN_USERHOST_LEN } else { userhost.len() + RELAY_MARGIN };
+    let relay = 1 + nick.len() + 1 + uh + 1 + out.verb.len() + 1 + target.len() + 2 + text.len();
+    relay <= cryptirc::irc_daemon::OUT_MSG_MAX
+}
+
+/// REVIEW-R4-B R4-1 / R4FX-S: a message on the lane that will not be sent completely. Its
+/// remaining lines are dropped (never a later part without the earlier ones), the browsers are
+/// told (`send_failed`: the row shows "not sent" with Restore draft, by its log id or its wire),
+/// and a record without any content is kept so a browser that connects later learns it too.
+fn lane_fail(state: &AppState, username: &str, conn_id: &str, c: &IrcConnection, m: crate::e2e_frag::LaneMsg, reason: LaneFailure) {
+    use crate::e2e_frag::LaneKind;
+    let (sent, total) = (m.sent(), m.total);
+    let what = match m.kind { LaneKind::Encrypted => "long encrypted message", LaneKind::Plain => "long message" };
+    let effect = match (m.kind, sent) {
+        (_, 0) => "None of it reached IRC.".to_string(),
+        (LaneKind::Encrypted, _) => format!("{sent} of {total} parts went out, so it arrives incomplete and cannot be read."),
+        (LaneKind::Plain, _) => format!("{sent} of {total} lines went out, so it arrives cut off."),
+    };
+    let cause = match reason {
+        LaneFailure::Dropped => "the IRC connection dropped while it was being sent",
+        LaneFailure::LinkDown => "CryptIRC could not hand the rest of it to IRC",
+        LaneFailure::NoLongerFits => "your nick or host changed while it was being sent, and its remaining lines no longer fit an IRC line",
+        LaneFailure::Restart => "CryptIRC restarted while it was being sent",
+    };
+    let text = format!("Your {what} to {} was not sent completely: {cause}. {effect} Send it again.", m.target);
+    warn!("[{}] a {} on the lane was not sent completely ({:?}, {}/{} lines)", conn_id, what, reason, sent, total);
+    let msg_id = m.msg_ids.first().copied().unwrap_or(0);
+    let _ = c;
+    crate::outbox::report_failed(state, username, crate::outbox::Failed {
+        conn_id: conn_id.to_owned(), target: m.target.clone(), client_id: m.client_id, msg_id, sent, total,
+        kind: match m.kind { LaneKind::Encrypted => "encrypted", LaneKind::Plain => "plain" }, reason: cause.to_string(),
+        text, unsent_wire: Some(m.wire),
+    });
+}
+
+async fn dispatch_line_inner(
+    state: &AppState,
+    username: &str,
+    conn_id: &str,
+    conn: &Arc<Mutex<IrcConnection>>,
+    line: &str,
+    replayed: bool,
+    backlog: bool,
+    recv_ts: i64,
+) -> anyhow::Result<()> {
+    let p = parse_irc(line);
+    // The cryptirc-e2e module's "can't receive tags" answer: nothing this server sends asks
+    // for one any more (round 2: key requests travel as CTCP). Not shown.
+    if p.command == crate::e2e_bridge::NO_TAGS_NUMERIC && p.params.last().is_some_and(|s| s == "CRYPTIRC-NO-TAGS") {
         return Ok(());
     }
     // Correlate live nick failures with this connection's automatic attempt.
@@ -1650,9 +2189,11 @@ pub async fn dispatch_line(
     let mut isupport_bouncer = false;
     let mut delivery_warning = None;
     let send_refusal = matches!(p.command.as_str(), "401" | "403" | "404" | "439" | "531");
-    if send_refusal && (!replayed || backlog) && !p.tags.contains_key("batch") && !p.prefix.as_deref().is_some_and(|src| src.contains('!')) {
-        if let Some(label) = p.tags.get("label") {
-            if let Err(error) = crate::reactions::refuse_labeled(state, username, conn_id, label).await {
+    if send_refusal && (!replayed || backlog) && !p.prefix.as_deref().is_some_and(|src| src.contains('!')) {
+        // Labeled, or inside the labeled-response batch of our reaction PRIVMSG (BUG5-A).
+        let label = conn.lock().await.reaction_reply_label(&p.tags);
+        if let Some(label) = label {
+            if let Err(error) = crate::reactions::refuse_labeled(state, username, conn_id, &label).await {
                 tracing::warn!(%error, "could not clear refused IRC reaction");
             }
         }
@@ -1667,35 +2208,56 @@ pub async fn dispatch_line(
         let signal_label = (server_source && (!replayed || batch_end || (backlog && p.command == "BATCH")))
             .then(|| c.signal_reply_label(&p)).flatten();
         let signal_refusal = matches!(p.command.as_str(), "477" | "486" | "716");
+        // BUG5-B (P15): the target only accepts private messages from people they allowed
+        // (caller ID, 716), from registered users (+R: 477 / 486), or refuses ours (531).
+        let blocked_pm = crate::e2e_bridge::blocked_pm_reason(&p.command)
+            .filter(|_| p.params.get(1).is_some_and(|nick| crate::e2e_bridge::valid_nick(nick)));
         if !replayed && (send_refusal || signal_refusal) {
             if p.command == "401" && !p.tags.contains_key("label") {
                 crate::e2e_bridge::refuse_offline_lookup(state, username, &mut c, &p);
             }
+            // Our key request to them was discarded too: say why at once (not "hasn't
+            // delivered a key reply" after the timeout).
+            // (That numeric answers the key request then, not one of the plain lines.)
+            let lookup_refused = blocked_pm.is_some_and(|reason| crate::e2e_bridge::refuse_lookup(state, username, &mut c, &p, reason));
             if let Some(target) = p.params.get(1) {
                 let delivery = signal_label.as_deref().filter(|_| p.params.first().is_some_and(|nick|
                     c.casemapping.fold(nick) == c.casemapping.fold(&c.nick)))
                     .and_then(|label| c.take_signal_delivery(label, target));
                 let unlabelled = !p.tags.contains_key("label") && !p.tags.contains_key("batch");
                 if server_reply && unlabelled { crate::reactions::refuse_echo(&mut c, target); }
-                let plain_offline = p.command == "401" && server_reply && unlabelled
-                    && p.params.first().is_some_and(|nick| c.casemapping.fold(nick) == c.casemapping.fold(&c.nick))
+                let to_us = p.params.first().is_some_and(|nick| c.casemapping.fold(nick) == c.casemapping.fold(&c.nick));
+                // BUG5-B (P15): a plain line the server refused this way was never delivered
+                // (Ergo drops a message to a +R user with only this numeric): its row is
+                // marked not delivered, and the chat says why (once a minute).
+                let plain_blocked = blocked_pm.is_some() && !lookup_refused && server_reply && unlabelled && to_us;
+                let plain_offline = p.command == "401" && server_reply && unlabelled && to_us
                     && {
-                        let folded = c.casemapping.fold(target);
-                        IrcConnection::take_recent_send(&mut c.recent_plain_targets, folded)
+                        // (Every plain line sent to them in the window: one warning.)
+                        let mut any = false;
+                        while c.take_recent_plain(target).is_some() { any = true; }
+                        any
                     };
-                if delivery.is_some() || (server_reply && unlabelled && c.take_recent_encrypted_send(target)) {
+                if delivery.is_some() || (server_reply && unlabelled && !lookup_refused && c.take_recent_encrypted_send(target)) {
                     // An unlabelled numeric identifies the target, not an individual row.
+                    let blocked = blocked_pm.map(|_| blocked_pm_text(&p.command, target));
                     let reason = match p.command.as_str() {
                         "401" => "The recipient is not online or their nickname has changed.",
                         "403" => "IRC could not find this channel.",
                         "404" => "IRC does not allow you to send to this channel.",
                         "439" => "IRC is rate-limiting messages to this conversation.",
-                        _ => "IRC refused messages to this recipient.",
+                        _ => blocked.as_deref().unwrap_or("IRC refused messages to this recipient."),
                     };
                     delivery_warning = Some(match delivery {
                         Some(item) => (item.target, format!("Encrypted message not sent. {reason}"), Some(item.wire)),
                         None => (target.clone(), format!("{reason} Delivery of your recent encrypted message is unconfirmed. Check before resending."), None),
                     });
+                } else if let Some(text) = plain_blocked.then(|| c.take_recent_plain(target)).flatten() {
+                    // (Its other lines: their rows are marked too, the chat line is said once.)
+                    let line = if crate::e2e_bridge::note_refusal_shown(&mut c, target) {
+                        format!("Message not delivered. {}", blocked_pm_text(&p.command, target))
+                    } else { String::new() };
+                    delivery_warning = Some((target.clone(), line, Some(text)));
                 } else if plain_offline {
                     delivery_warning = Some((target.clone(), format!("{target} is offline or has changed nick."), None));
                 }
@@ -1809,14 +2371,6 @@ pub async fn dispatch_line(
             } else {
                 p.params.last().cloned().unwrap_or_default()
             };
-            if !replayed && caps.split_ascii_whitespace().any(|cap| cap == crate::e2e_bridge::CAP) {
-                let mut c = conn.lock().await;
-                if matches!(sub, "LS" | "NEW") { c.e2e_bridge.advertised = true; }
-                if sub == "DEL" {
-                    crate::e2e_bridge::cancel_pending(state, username, &mut c);
-                    c.e2e_bridge = Default::default();
-                }
-            }
             let prior_reactions = {
                 let mut c = conn.lock().await;
                 let prior = crate::reactions::support(&c);
@@ -1851,9 +2405,7 @@ pub async fn dispatch_line(
                     if caps.split_ascii_whitespace().any(|cap| cap == "message-tags") {
                         conn.lock().await.message_tags = true;
                     } else if !replayed && caps.split_ascii_whitespace().any(|cap| cap == "-message-tags") {
-                        let mut c = conn.lock().await;
-                        c.message_tags = false;
-                        crate::e2e_bridge::cancel_pending(state, username, &mut c);
+                        conn.lock().await.message_tags = false;
                     }
                     let meta_ack = { let mut c = conn.lock().await; crate::avatar::remote::note_meta2_cap(&mut c, sub, &caps, replayed) };
                     if meta_ack {
@@ -1871,7 +2423,6 @@ pub async fn dispatch_line(
                     let mut c = conn.lock().await;
                     if !replayed && caps.split_ascii_whitespace().any(|cap| cap == "message-tags") {
                         c.message_tags = false;
-                        crate::e2e_bridge::cancel_pending(state, username, &mut c);
                     }
                     crate::avatar::remote::note_meta2_cap(&mut c, sub, &caps, replayed);
                     if !replayed && crate::avatar::remote::cap_list_has(&caps, crate::avatar::remote::META_CAP) {
@@ -1880,9 +2431,9 @@ pub async fn dispatch_line(
                 }
                 _ => {}
             }
-            let (enabled, dislike, middle, any) = crate::reactions::support(&*conn.lock().await);
-            if !replayed && (enabled, dislike, middle, any) != prior_reactions {
-                send(ServerEvent::ReactionSupport { conn_id: conn_id.to_string(), enabled, dislike, middle, any });
+            let enabled = crate::reactions::support(&*conn.lock().await);
+            if !replayed && enabled != prior_reactions {
+                send(ServerEvent::ReactionSupport { conn_id: conn_id.to_string(), enabled });
             }
         }
 
@@ -1959,6 +2510,13 @@ pub async fn dispatch_line(
             let from   = nick_from_prefix(&p.prefix);
             let target = p.params.get(0).cloned().unwrap_or_default();
             let text   = p.params.get(1).cloned().unwrap_or_default();
+            // CryptIRC's key exchange over CTCP (e2e_bridge): handled there, never shown,
+            // logged or counted, and never answered with an "unknown CTCP" error.
+            if crate::e2e_bridge::is_ctcp_line(&text) {
+                let live = !replayed && !p.tags.contains_key("batch") && ts >= received - 60;
+                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, false, live).await;
+                return Ok(());
+            }
             // On replay, the nick we had when the line arrived (IrcConnection::echo_nick).
             let (user_nick, label) = { let c = conn.lock().await; (c.echo_nick(replayed), c.cfg.label.clone()) };
             // Remote avatars: an announce tag from the line's sender (never a server source,
@@ -1967,10 +2525,19 @@ pub async fn dispatch_line(
                 let learned = { let mut c = conn.lock().await; crate::avatar::remote::learn_from_prefix(&mut c, &state.avatar_remote, p.prefix.as_deref(), v, crate::avatar::remote::Source::Tag, &user_nick) };
                 if let Some(n) = learned { send(ServerEvent::AvatarHint { conn_id: conn_id.to_string(), nicks: vec![n] }); }
             }
-            // A reaction's readable fallback line ("* gh0st liked \"…\"", see
-            // reactions::fallback_line) is for clients without reactions; CryptIRC shows the
-            // reaction itself (its TAGMSG), so the line is neither shown nor logged here.
+            // An older CryptIRC's readable fallback line ("* gh0st liked \"…\"") right behind its
+            // tag reaction: CryptIRC shows that reaction itself (its TAGMSG), so the line is
+            // neither shown nor logged here.
             if crate::reactions::is_fallback_text(&*conn.lock().await, &from, &p.tags, &text) { return Ok(()); }
+            // An encrypted chat's reaction (`e2r1:` / `e2r1p:` wire): never a chat line, so it
+            // is not shown, logged, counted or pushed; the browser opens it as a reaction chip.
+            // Only in a chat this account encrypts that way: anywhere else it is an ordinary line.
+            if let Some(wire) = crate::reactions::sealed_wire(&text) {
+                if let Some(event) = crate::reactions::receive_sealed_line(state, username, conn, &p, &from, wire, replayed, backlog, recv_ts).await {
+                    if let Some(event) = event { send(event); }
+                    return Ok(());
+                }
+            }
             // Someone we had marked as keeping encryption off sent an encrypted private
             // message: they accept encryption again, so ours resumes automatically.
             if !replayed && !p.tags.contains_key("batch") && (text.starts_with("[e2edm2]") || text.starts_with("[e2ex3dh]"))
@@ -2023,7 +2590,7 @@ pub async fn dispatch_line(
                     if let Some(reference) = p.tags.get("msgid") {
                         let mut c = conn.lock().await;
                         if crate::reactions::available(&c) {
-                            crate::reactions::remember(&mut c, &destination, reference, true);
+                            crate::reactions::remember(&mut c, &destination, reference, true, None);
                             if let Some(event) = crate::reactions::anchor_event(conn_id, &destination, msg_id, reference) {
                                 send(event);
                                 crate::reactions::persist_anchor(state, username, conn_id, &destination, msg_id, reference, true);
@@ -2033,17 +2600,32 @@ pub async fn dispatch_line(
                     return Ok(());
                 }
             }
-            if echo_message_enabled && same_nick(&from, &user_nick) && !in_batch {
+            // BUG5-A: the echo of our own reaction line inside its labeled-response batch
+            // (Solanum) is our live echo, not a history batch.
+            let own_reaction_reply = in_batch && same_nick(&from, &user_nick) &&
+                conn.lock().await.reaction_reply_label(&p.tags).is_some();
+            if echo_message_enabled && same_nick(&from, &user_nick) && (!in_batch || own_reaction_reply) {
+                let restricted = incoming_channel_target(&*conn.lock().await, &target).is_some_and(|(_, restricted)| restricted);
+                let action = text.strip_prefix("\x01ACTION ").and_then(|s| s.strip_suffix('\x01'));
+                // Our own reaction line (from this web server or another client of ours):
+                // a chip on every device, never a message.
+                if let (false, Some(body)) = (restricted, action) {
+                    if let Some(event) = crate::reactions::receive_line(state, username, conn, &p, &from, &target, body, true, ts, first_seen, recv_ts).await {
+                        if let Some(event) = event { send(event); }
+                        return Ok(());
+                    }
+                }
+                let clean = action.unwrap_or(&text);
+                let said = crate::reactions::Said { from: &from, text: clean, ts, id: 0 };
                 if let Some(reference) = p.tags.get("msgid") {
                     let mut c = conn.lock().await;
-                    if !incoming_channel_target(&c, &target).is_some_and(|(_, restricted)| restricted) {
-                        let clean = text.strip_prefix("\x01ACTION ").and_then(|s| s.strip_suffix('\x01')).unwrap_or(&text);
+                    if !restricted {
                         if replayed {
                             if crate::reactions::anchorable_wire(clean) {
-                                crate::reactions::remember(&mut c, &target, reference, crate::reactions::encrypted_wire(clean));
+                                crate::reactions::remember(&mut c, &target, reference, crate::reactions::encrypted_wire(clean), Some(said));
                             }
                         } else {
-                            if let Some(id) = crate::reactions::own_wire(&mut c, &target, clean, reference) {
+                            if let Some(id) = crate::reactions::own_wire(&mut c, &target, clean, reference, said) {
                                 if let Some(event) = crate::reactions::anchor_event(conn_id, &target, id, reference) {
                                     send(event);
                                     crate::reactions::persist_anchor(state, username, conn_id, &target, id, reference,
@@ -2052,6 +2634,12 @@ pub async fn dispatch_line(
                             }
                         }
                     }
+                } else if !restricted && crate::reactions::anchorable_wire(clean) && !crate::reactions::encrypted_wire(clean) {
+                    // No msgid: browsers react to it by its text reference.
+                    let mut c = conn.lock().await;
+                    let kind = if action.is_some() { "action" } else { "privmsg" };
+                    let reference = crate::reactions::text_reference(&c.casemapping.fold(&from), kind, clean);
+                    crate::reactions::remember(&mut c, &target, &reference, false, Some(said));
                 }
                 return Ok(());
             }
@@ -2090,41 +2678,57 @@ pub async fn dispatch_line(
                 return Ok(());
             }
             let display_target = chan_target.map_or_else(|| if own_pm { target.clone() } else { from.clone() }, |(ch, _)| ch);
+            // A reaction line ("* bob hearted alice's \"pizza\"") about a message here: a chip,
+            // not a message (no unread, highlight, push or bot). One that matches no message
+            // stays an ordinary /me.
+            if matches!(kind, MessageKind::Action) && !is_statusmsg && !from.contains('.') && from != "*" && !from.is_empty() {
+                let own = same_nick(&from, &user_nick);
+                if let Some(event) = crate::reactions::receive_line(state, username, conn, &p, &from, &display_target, &clean, own, ts, first_seen, recv_ts).await {
+                    if let Some(event) = event { send(event); }
+                    return Ok(());
+                }
+            }
             // I1: never re-append replayed ring history to the on-disk log — it already
             // exists, and re-appending mints a fresh msg_id per unlocked re-Attach →
             // duplicate chat on the next page load + unbounded log growth. On replay,
             // msg_id 0 (the frontend routes replayed events through its silent/dedup path).
-            let msg_id = if first_seen { log_line_as(state, username, conn_id, &display_target, ts, &from, &clean, kind_str(&kind), false, Some(&target), pm_prefix).await } else { 0 };
+            let kind_name = kind_str(&kind);
+            let msg_id = if first_seen { log_line_as(state, username, conn_id, &display_target, ts, &from, &clean, kind_name, false, Some(&target), pm_prefix).await } else { 0 };
             send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: from.clone(), target: display_target.clone(), text: clean.clone(), ts, kind, msg_id, prefix: p.prefix.clone() });
             if (first_seen || replayed) && !in_batch && !is_statusmsg && !from.contains('.') && from != "*" && crate::reactions::anchorable_wire(&clean) {
+                let mut c = conn.lock().await;
+                let said = crate::reactions::Said { from: &from, text: &clean, ts, id: msg_id };
                 if let Some(reference) = p.tags.get("msgid") {
-                    let mut c = conn.lock().await;
-                    if crate::reactions::available(&c) {
-                        crate::reactions::remember(&mut c, &display_target, reference, crate::reactions::encrypted_wire(&clean));
-                        if let Some(event) = crate::reactions::anchor_event(conn_id, &display_target, msg_id, reference) {
-                            send(event);
-                            crate::reactions::persist_anchor(state, username, conn_id, &display_target, msg_id, reference,
-                                crate::reactions::encrypted_wire(&clean));
-                        }
+                    crate::reactions::remember(&mut c, &display_target, reference, crate::reactions::encrypted_wire(&clean), Some(said));
+                    if let Some(event) = crate::reactions::anchor_event(conn_id, &display_target, msg_id, reference) {
+                        send(event);
+                        crate::reactions::persist_anchor(state, username, conn_id, &display_target, msg_id, reference,
+                            crate::reactions::encrypted_wire(&clean));
                     }
+                } else if !crate::reactions::encrypted_wire(&clean) {
+                    // No msgid: browsers react to it by its text reference.
+                    let reference = crate::reactions::text_reference(&c.casemapping.fold(&from), kind_name, &clean);
+                    crate::reactions::remember(&mut c, &display_target, &reference, false, Some(said));
                 }
             }
             // Push notification for DMs and mentions — only if no active (non-idle) sessions
             // Fires when: no WS connected at all, OR all connected sessions are idle (20m timeout)
-            if push_ok && !same_nick(&from, &user_nick) && (state.user_events.get(username).map_or(true, |tx| tx.receiver_count() == 0) || state.user_is_idle(username)) {
-                // #11: spawn the push fan-out DETACHED so it can never block the IRC
-                // read loop (which must keep answering PINGs). maybe_notify is now
-                // internally concurrent + deadline-bounded + rate-limited.
-                let notifier = state.notifier.clone();
-                let (u, un, cid, lbl, tgt, frm, txt) = (
-                    username.to_string(), user_nick.clone(), conn_id.to_string(),
-                    label, display_target.clone(), from.clone(), clean.clone(),
-                );
+            // R3-S: every line from someone else is noted first, in arrival order and whether
+            // or not it may push (PM Protection counts the lines the browser shows; a split
+            // encrypted message pushes once).
+            if !same_nick(&from, &user_nick) {
+                let away = state.user_events.get(username).map_or(true, |tx| tx.receiver_count() == 0) || state.user_is_idle(username);
                 // Full nick!user@host so host-based /ignore masks also gate push.
-                let pfx = p.prefix.clone();
-                tokio::spawn(async move {
-                    notifier.maybe_notify_with_prefix(&u, &un, &cid, &lbl, &tgt, &frm, pfx.as_deref(), &txt, ts).await;
-                });
+                let chat = crate::notifications::IncomingChat {
+                    username, user_nick: &user_nick, conn_id, net_label: &label, conversation: &display_target,
+                    from: &from, prefix: p.prefix.as_deref(), text: &clean, ts, notice: false, push_ok, away,
+                };
+                if let Some(push) = state.notifier.incoming(chat) {
+                    // #11: the push decision and fan-out run DETACHED so they can never block
+                    // the IRC read loop (which must keep answering PINGs). R4FX-S: in the
+                    // account's push queue, in arrival order (see PendingPush).
+                    push.submit();
+                }
             }
             // Server-side bot triggers (!w, !ud, …). Only for LIVE channel messages
             // from someone else — never on history replay, never our own lines
@@ -2155,6 +2759,12 @@ pub async fn dispatch_line(
             // journal of an app sold on encrypted logs. Metadata only, at debug.
             debug!("[{}] NOTICE: from={} target={} ({} chars)", conn_id, from, target, text.chars().count());
             let in_batch = p.tags.contains_key("batch");
+            // Answers in CryptIRC's key exchange over CTCP (and "unknown CTCP" replies to it).
+            if crate::e2e_bridge::is_ctcp_line(&text) {
+                let live = !replayed && !in_batch && ts >= received - 60;
+                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, true, live).await;
+                return Ok(());
+            }
             // Remote avatars: a CTCP AVATAR answer counts only from the nick we just asked
             // (live); an announce tag counts like on PRIVMSG. CTCP AVATAR lines are never shown.
             let own = { conn.lock().await.echo_nick(replayed) };
@@ -2204,6 +2814,16 @@ pub async fn dispatch_line(
             }
             let routed = { let c = conn.lock().await; notice_display_target(&c, &from, &target, p.prefix.is_some(), replayed, in_batch) };
             let Some(display_target) = routed else { return Ok(()) };   // our own echo
+            // R3-S: app.js counts a private NOTICE for PM Protection like a private message
+            // (services excepted); the push engine must count it too, or the next PRIVMSG from
+            // the same stranger, which the browser drops, would still push.
+            if !same_nick(&from, &own) {
+                let chat = crate::notifications::IncomingChat {
+                    username, user_nick: &own, conn_id, net_label: "", conversation: &display_target, from: &from,
+                    prefix: p.prefix.as_deref(), text: &text, ts, notice: true, push_ok: false, away: false,
+                };
+                let _ = state.notifier.incoming(chat);
+            }
             let msg_id = if first_seen { log_line_as(state, username, conn_id, &display_target, ts, &from, &text, "notice", false, Some(&target), None).await } else { 0 };
             send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from, target: display_target, text, ts, kind: MessageKind::Notice, msg_id, prefix: None });
         }
@@ -2455,7 +3075,7 @@ pub async fn dispatch_line(
                     if first_seen { let _ = log_line(state, &username, &conn_id, ch, ts, &new, &nick_text, "nick").await; }
                 }
             }
-            send(ServerEvent::IrcNick { conn_id: conn_id.to_string(), old, new, ts });
+            send(ServerEvent::IrcNick { conn_id: conn_id.to_string(), old, new, ts, userhost: src_userhost });
             if ours { crate::avatar::remote::reannounce(state, username, conn, conn_id).await; }
         }
         "CHGHOST" => {
@@ -2571,9 +3191,6 @@ pub async fn dispatch_line(
         }
         // ── IRCv3: TAGMSG (typing indicators, reactions) ─
         "TAGMSG" => {
-            if p.tags.contains_key(crate::e2e_bridge::TAG) {
-                if !replayed && ts >= received - 60 { crate::e2e_bridge::receive(state, username, conn, &p).await; }
-            }
             let from = nick_from_prefix(&p.prefix);
             let target = p.params.get(0).cloned().unwrap_or_default();
             if let Some(event) = crate::reactions::receive(state, username, conn, &p, &from, replayed, backlog, recv_ts).await {
@@ -3288,6 +3905,23 @@ pub async fn dispatch_line(
                 });
             }
         }
+        // BUG5-B (P15): caller ID (+g) in words. 717 answers our message to someone in +g
+        // (after 716); 718 tells us someone tried to message us while we are in +g.
+        "717" | "718" if p.params.get(1).is_some_and(|nick| crate::e2e_bridge::valid_nick(nick)) => {
+            let nick = &p.params[1];
+            let text = if p.command == "717" {
+                format!("IRC told {nick} that you tried to send them a private message (they only accept messages from people they have allowed, user mode +g).")
+            } else {
+                let host = p.params.get(2).filter(|h| h.contains('@') && p.params.len() > 3).map(|h| format!(" ({h})")).unwrap_or_default();
+                format!("{nick}{host} tried to send you a private message, but you only accept messages from people you have allowed (user mode +g); \
+                    the IRC network discarded it. To allow {nick}: /quote ACCEPT {nick}")
+            };
+            let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
+            send(ServerEvent::IrcMessage { replayed: false,
+                conn_id: conn_id.to_string(), from: "*".to_string(), target: "status".to_string(),
+                text, ts, kind: MessageKind::Notice, msg_id, prefix: None,
+            });
+        }
         // Forward unhandled numerics (whois, lusers, motd, etc.) as status messages
         cmd if cmd.chars().all(|c| c.is_ascii_digit()) => {
             let text = if p.params.len() > 1 {
@@ -3580,7 +4214,7 @@ mod tests {
     fn test_conn() -> IrcConnection {
         IrcConnection {
             conn_id: "c0".into(), nick: "me".into(), connected: true, lag_ms: None,
-            channels: HashMap::new(), ipc_out: Arc::new(Mutex::new(None)), message_tags: false, e2e_bridge: Default::default(), reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(), signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(),
+            channels: HashMap::new(), ipc_out: Arc::new(Mutex::new(None)), message_tags: false, e2e_bridge: Default::default(), reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(), signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(), frag: Default::default(),
             self_userhost: String::new(), registered: true, list_request: None, echo_message_enabled: false,
             names_buf: HashMap::new(), who_pending: HashSet::new(), who_away: HashMap::new(),
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
@@ -3786,6 +4420,7 @@ mod tests {
             news_cache: Arc::new(tokio::sync::Mutex::new(None)),
             avatars: Arc::new(crate::avatar::AvatarStore::load(dir, false).await),
             avatar_remote: Arc::new(crate::avatar::remote::RemoteAvatars::new(dir, sem, user_events, &base)),
+            outbox: Default::default(),
         }
     }
 
@@ -3797,6 +4432,8 @@ mod tests {
                     out.push(format!("IrcMessage from={from} target={target} msg_id={msg_id} text={text}")),
                 crate::ServerEvent::IrcEcho { from, target, text, msg_id, .. } =>
                     out.push(format!("IrcEcho from={from} target={target} msg_id={msg_id} text={text}")),
+                // R4: learning our own user@host from a live echo is not a chat event.
+                crate::ServerEvent::SelfUserhost { .. } => {}
                 _ => out.push("other-event".into()),
             }
         }
@@ -3849,5 +4486,1198 @@ mod tests {
         assert!(bob_log.iter().any(|l| l.text == "hi me" && l.from == "bob"));
         assert!(!bob_log.iter().any(|l| l.text.starts_with("[e2edm")));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── BUG5-B: blocked private messages (P15) and known requesters (P16) ──
+
+    fn bug5b_events(rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                crate::ServerEvent::E2EBundleMissing { req, reason, .. } => out.push(format!("missing {req} {reason}")),
+                crate::ServerEvent::IrcDeliveryWarning { target, text, unsent_wire, .. } =>
+                    out.push(format!("warning {target} [{}] {text}", unsent_wire.unwrap_or_default())),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// P15: the numeric with which the server discards a private message to someone who
+    /// blocks it (caller ID +g 716, registered-only +R 477/486, 531) ends our key request to
+    /// them at once, with that reason (no 30 s "hasn't delivered a key reply"); a plain line it
+    /// discarded is reported not delivered (its row is marked), the chat told once.
+    #[tokio::test]
+    async fn bug5b_blocked_private_messages_end_key_requests_and_mark_plain_lines() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-bug5b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let user = "bug5b";
+        let conn_id = "c-bug5b";
+        let (tx, _ipc) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.ipc_out = Arc::new(Mutex::new(Some(tx)));
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        let mut rx = state.user_subscribe(user);
+        let now = chrono::Utc::now().timestamp();
+        for (i, (nick, line, reason)) in [
+            ("gbob", ":ratbox2.efnet.test 716 me gbob :is in +g mode (server-side ignore.)", "peer-callerid"),
+            ("rbob", ":ergo.test 477 me rbob :You must be registered to send a direct message to this user", "peer-regonly"),
+            ("sbob", ":solanum2.libera.test 486 me sbob :You must log into your NickServ account to message this user", "peer-regonly"),
+        ].into_iter().enumerate() {
+            let id = format!("{:032x}", i + 1);
+            assert_eq!(crate::e2e_bridge::request(&state, user, conn.clone(), nick, &id, true).await, Ok(true));
+            let _ = bug5b_events(&mut rx);
+            dispatch_line(&state, user, conn_id, &conn, line, false, false, now).await.unwrap();
+            let got = bug5b_events(&mut rx);
+            assert!(got.contains(&format!("missing {id} {reason}")), "{nick}: {got:?}");
+        }
+        // A plain line sent before the key request was delivered: the numeric that answers the
+        // request does not mark it.
+        conn.lock().await.note_plain_send("tbob", "delivered before");
+        assert_eq!(crate::e2e_bridge::request(&state, user, conn.clone(), "tbob", &format!("{:032x}", 9), true).await, Ok(true));
+        let _ = bug5b_events(&mut rx);
+        dispatch_line(&state, user, conn_id, &conn, ":ergo.test 477 me tbob :You must be registered", false, false, now).await.unwrap();
+        let got = bug5b_events(&mut rx);
+        assert!(got.iter().all(|e| !e.starts_with("warning")) && got.iter().any(|e| e.ends_with("peer-regonly")), "{got:?}");
+        // A user's numeric for a channel (InspIRCd 477 for a +M channel) is not about a person.
+        let _ = bug5b_events(&mut rx);
+        dispatch_line(&state, user, conn_id, &conn, ":irc.test 477 me #chan :You need a registered nick", false, false, now).await.unwrap();
+        assert!(bug5b_events(&mut rx).iter().all(|e| !e.starts_with("missing")));
+        // Two plain lines to a +R user, both discarded: both rows marked, one chat line.
+        conn.lock().await.note_plain_send("rbob", "plain line one");
+        conn.lock().await.note_plain_send("rbob", "\x01ACTION waves\x01");
+        dispatch_line(&state, user, conn_id, &conn, ":ergo.test 477 me rbob :You must be registered", false, false, now).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":ergo.test 477 me rbob :You must be registered", false, false, now).await.unwrap();
+        let got = bug5b_events(&mut rx);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("warning rbob [\x01ACTION waves\x01] Message not delivered. rbob only accepts private messages from users logged in to a registered nick (user mode +R)"), "{got:?}");
+        assert_eq!(got[1], "warning rbob [plain line one] ", "the second line only marks its row");
+        // Caller ID: the same, and 717 / 718 in words.
+        conn.lock().await.note_plain_send("gbob", "hello");
+        dispatch_line(&state, user, conn_id, &conn, ":ratbox2.efnet.test 716 me gbob :is in +g mode (server-side ignore.)", false, false, now).await.unwrap();
+        let got = bug5b_events(&mut rx);
+        assert!(got.iter().any(|e| e.starts_with("warning gbob [hello] Message not delivered. gbob only accepts private messages from people they have allowed (caller ID, user mode +g)")), "{got:?}");
+        // Replayed history changes nothing.
+        conn.lock().await.note_plain_send("gbob", "again");
+        dispatch_line(&state, user, conn_id, &conn, ":ratbox2.efnet.test 716 me gbob :is in +g mode", true, false, now).await.unwrap();
+        assert!(bug5b_events(&mut rx).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 0.5.49 (owner's decision): with PM protection on, a CTCP key request from someone it
+    /// treats as a stranger gets no answer at all (no keys, no status, no prompt); allow-listed
+    /// people, people the user wrote to and people the user asked for keys are answered as
+    /// before, and so is everyone with protection off. The request is never counted as the
+    /// stranger's first private message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pm_protection_leaves_strangers_key_requests_unanswered() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-pmkey-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let user = "pmkey";
+        let conn_id = "c-pmkey";
+        let (tx, mut ipc) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.ipc_out = Arc::new(Mutex::new(Some(tx)));
+        c.e2e_bridge.pacer.learn("ergo-v2.14.0");
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        let mut rx = state.user_subscribe(user);
+        let mut n = 0u32;
+        // A key request from `nick`; returns the lines sent to them within `wait`.
+        let mut ask = |nick: &'static str| {
+            n += 1;
+            let line = format!(":{nick}!u@{nick}.example PRIVMSG me :\x01CRYPTIRC 1 Q {:032x} PQ\x01", n);
+            (nick, line)
+        };
+        async fn answers(state: &crate::AppState, user: &str, conn: &Arc<Mutex<IrcConnection>>, ipc: &mut tokio::sync::mpsc::UnboundedReceiver<cryptirc::ipc::IpcMessage>,
+                         (nick, line): (&str, String), wait: u64) -> Vec<String> {
+            dispatch_line(state, user, "c-pmkey", conn, &line, false, false, chrono::Utc::now().timestamp()).await.unwrap();
+            let mut got = Vec::new();
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+            while std::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                while let Ok(m) = ipc.try_recv() { if let cryptirc::ipc::IpcMessage::RawSend { line, .. } = m { got.push(line.trim_end().to_string()); } }
+                if !got.is_empty() { break; }
+            }
+            got.into_iter().filter(|l| l.starts_with(&format!("NOTICE {nick} "))).collect()
+        }
+        // Protection on (in the synced preferences; push is off): a stranger gets nothing at all.
+        let path = crate::user_secret_path(&state, user, crate::UserSecretSlot::Preferences).with_extension("json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"pmBlock":true,"pmDeliverFirst":true,"pmAllow":["Friend"]}"#).unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(answers(&state, user, &conn, &mut ipc, ask("stranger2"), 2500).await.is_empty(), "no keys, no status");
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!serde_json::to_string(&ev).unwrap().contains("stranger2"), "no prompt, nothing about it: {ev:?}");
+        }
+        assert!(!crate::e2e_bridge::observed_encrypting(&*conn.lock().await, "stranger2"), "not noted as a CryptIRC user either");
+        // Deliver-first: the request was not the stranger's first private message, so their first
+        // real one is still let through (and pushed).
+        let prefs = crate::notifications::pm_prefs_from_synced(&serde_json::from_str(r#"{"pmBlock":true}"#).unwrap());
+        assert!(crate::notifications::pm_protect_stranger(&prefs, conn_id, "stranger2"));
+        assert!(!crate::notifications::private_line_noted_for_test(user, conn_id, "stranger2"), "their first message still counts as the first");
+        // Allow-listed: answered.
+        assert_eq!(answers(&state, user, &conn, &mut ipc, ask("friend"), 6000).await.len(), 1);
+        // Someone the user wrote to: answered.
+        crate::irc::log_own_line(&state, user, conn_id, "pal", chrono::Utc::now().timestamp(), "me", "hi pal", "privmsg").await;
+        assert_eq!(answers(&state, user, &conn, &mut ipc, ask("pal"), 6000).await.len(), 1);
+        // An automatic notice (PM protection's "messages turned off" reply) is not talking to them.
+        crate::irc::log_own_line(&state, user, conn_id, "noticed", chrono::Utc::now().timestamp(), "me", "turned off", "notice").await;
+        assert!(answers(&state, user, &conn, &mut ipc, ask("noticed"), 2500).await.is_empty());
+        // Someone the user asked for keys (/encrypt on): their CryptIRC's request is answered.
+        assert_eq!(crate::e2e_bridge::request(&state, user, conn.clone(), "target3", &format!("{:032x}", 999), true).await, Ok(true));
+        while ipc.try_recv().is_ok() {}
+        assert_eq!(answers(&state, user, &conn, &mut ipc, ask("target3"), 6000).await.len(), 1);
+        // While the preferences can't be read (vault locked), what they last showed counts …
+        std::fs::write(&path, "not json").unwrap();
+        assert!(answers(&state, user, &conn, &mut ipc, ask("stranger5"), 2500).await.is_empty());
+        assert_eq!(answers(&state, user, &conn, &mut ipc, ask("friend"), 6000).await.len(), 1, "their allow list too");
+        // … and after a restart, which networks protection is on for (kept on disk, no nicks).
+        let guard = std::fs::read_to_string(tmp.join("notif_prefs").join("pmkey.pmguard.json")).unwrap();
+        assert!(guard.contains("\"enabled\": true") && !guard.to_lowercase().contains("friend"), "{guard}");
+        let vapid = crate::notifications::load_or_generate_vapid(tmp.to_str().unwrap()).unwrap();
+        let restarted = crate::notifications::NotificationManager::new(tmp.to_str().unwrap(), vapid);
+        let after = restarted.synced_pm_fallback(user).await.unwrap();
+        assert!(crate::notifications::pm_protect_stranger(&after, conn_id, "friend"));
+        // Protection off: a stranger is answered as before (this account keeps encryption off:
+        // "setup"); the refused requests used none of the budgets (a new conversation with a
+        // stranger only every 30 s).
+        std::fs::write(&path, r#"{"pmBlock":false,"pmAllow":["Friend"]}"#).unwrap();
+        let got = answers(&state, user, &conn, &mut ipc, ask("stranger1"), 6000).await;
+        assert!(got.len() == 1 && got[0].contains(" S ") && got[0].ends_with("setup\x01"), "{got:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P16: a key request from someone this account has a saved Signal session with, or has on
+    /// PM protection's allow list, or allowed with caller-ID ACCEPT, is a known contact's: after
+    /// /encrypt off and on again within five minutes they are not answered "busy".
+    #[tokio::test]
+    async fn bug5b_saved_sessions_allow_lists_and_accept_make_a_requester_known() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-bug5b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let user = "bug5b-known";
+        assert!(!crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "Alice").await);
+        state.e2e_store.store_session(user, "@c-k:alice", "sealed-session").await.unwrap();
+        assert!(crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "Alice").await, "a saved session");
+        assert!(!crate::e2e_bridge::requester_is_contact(&state, user, "c-other", "alice").await, "only on that network");
+        assert!(!crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "carol").await);
+        let allow = crate::notifications::NotifPrefsPatch {
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["Carol".into()] }), ..Default::default() };
+        state.notifier.update_prefs(user, allow, || true).await.unwrap();
+        assert!(crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "carol").await, "PM protection's allow list (push copy)");
+        // The synced preferences (push off): the global list, or a network's own list when it overrides.
+        let user2 = "bug5b-prefs";
+        let path = crate::user_secret_path(&state, user2, crate::UserSecretSlot::Preferences).with_extension("json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"pmAllow":["Frank"],"pmNet":{"c-own":{"override":true,"allowList":["gina"]}}}"#).unwrap();
+        assert!(crate::e2e_bridge::requester_is_contact(&state, user2, "c-k", "frank").await);
+        assert!(!crate::e2e_bridge::requester_is_contact(&state, user2, "c-k", "gina").await);
+        assert!(crate::e2e_bridge::requester_is_contact(&state, user2, "c-own", "gina").await);
+        assert!(!crate::e2e_bridge::requester_is_contact(&state, user2, "c-own", "frank").await, "the network's own list overrides");
+        let mut c = test_conn();
+        crate::e2e_bridge::note_accept_command(&mut c, "Dave,erin");
+        assert!(crate::e2e_bridge::accepted_for_test(&c, "dave") && crate::e2e_bridge::accepted_for_test(&c, "erin"));
+        crate::e2e_bridge::note_accept_command(&mut c, "-dave");
+        assert!(!crate::e2e_bridge::accepted_for_test(&c, "dave") && crate::e2e_bridge::accepted_for_test(&c, "erin"));
+        // decide() counts all of them as known.
+        let src = include_str!("e2e_bridge.rs");
+        assert!(src.contains("let contact = explicit || has_saved_session(state, username, &own_conn, from).await || pm_allow_listed_any(&pm, &own_conn, from);"));
+        assert!(src.contains("let mut known = contact || c.e2e_bridge.known_contact(&folded) || c.e2e_bridge.accepted.contains(&folded);"));
+        let main = include_str!("main.rs");
+        assert!(main.contains("e2e_bridge::note_accept_command(&mut c, &out.params[0]);"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ── R3-S: push notifications (one per message; PM Protection agrees with the browser) ──
+
+    /// A connection of `user` (nick `me`) with push on (captured, not sent) and `prefs` applied.
+    async fn r3s_setup(user: &str, prefs: crate::notifications::NotifPrefsPatch)
+        -> (crate::AppState, Arc<Mutex<IrcConnection>>, std::path::PathBuf)
+    {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-r3s-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        state.notifier.capture_pushes();
+        state.notifier.update_prefs(user, prefs, || true).await.unwrap();
+        let conn = r3s_conn(&state, user, "c-r3s-1");
+        (state, conn, tmp)
+    }
+    fn r3s_conn(state: &crate::AppState, user: &str, conn_id: &str) -> Arc<Mutex<IrcConnection>> {
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.nick = "me".into();
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        conn
+    }
+    fn r3s_on() -> crate::notifications::NotifPrefsPatch {
+        crate::notifications::NotifPrefsPatch { enabled: Some(true), trigger: Some("mentions_and_dms".into()), ..Default::default() }
+    }
+    fn r3s_protect(cooldown_hours: u32) -> crate::notifications::NotifPrefsPatch {
+        crate::notifications::NotifPrefsPatch {
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours, deliver_first: true, allow: vec![] }),
+            ..r3s_on()
+        }
+    }
+    /// Feed IRC lines as the daemon delivers them live.
+    async fn r3s_feed(state: &crate::AppState, user: &str, conn: &Arc<Mutex<IrcConnection>>, lines: &[String]) {
+        let conn_id = conn.lock().await.conn_id.clone();
+        for l in lines {
+            dispatch_line(state, user, &conn_id, conn, l, false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        }
+    }
+    /// The pushes decided so far ("<title> | <body>"), once the push queues decided everything
+    /// submitted (R4FX-S, REVIEW-R4-B T-1: no fixed sleep).
+    async fn r3s_pushes(state: &crate::AppState) -> Vec<String> {
+        state.notifier.settled().await;
+        state.notifier.captured_pushes().iter()
+            .map(|p| format!("{} | {}", p["title"].as_str().unwrap_or(""), p["body"].as_str().unwrap_or(""))).collect()
+    }
+    /// The user is at the keyboard (a connected, non-idle session) or away.
+    fn r3s_active(state: &crate::AppState, user: &str, active: bool) {
+        state.active_sessions.entry(user.to_string()).or_insert_with(|| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+            .store(usize::from(active), std::sync::atomic::Ordering::Release);
+    }
+    fn r3s_b64(b: &[u8]) -> String { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(b) }
+    /// A Signal message line; `s` = the v3 piece descriptor of one piece of a split message.
+    fn r3s_signal(n: u64, s: Option<(&str, u64, u64)>) -> String {
+        let mut env = serde_json::json!({ "h": { "d": "B".repeat(44), "p": 0, "n": n }, "c": r3s_b64(&[n as u8; 60]) });
+        if let Some((id, i, count)) = s { env["s"] = serde_json::json!([id, i, count]); }
+        format!("[e2edm2]{}", r3s_b64(env.to_string().as_bytes()))
+    }
+    /// A shared-key line; `s` as above (v3), else a v2 line.
+    fn r3s_psk(t: u64, s: Option<(&str, u64, u64)>) -> String {
+        let mut env = serde_json::json!({ "v": 2, "t": t, "n": r3s_b64(&[7u8; 12]), "c": r3s_b64(&[t as u8; 48]) });
+        if let Some((id, i, count)) = s { env["v"] = 3.into(); env["s"] = serde_json::json!([id, i, count]); }
+        format!("sd8~{}", r3s_b64(env.to_string().as_bytes()))
+    }
+
+    /// R3-S #1: a long encrypted message travels as several lines (v3 pieces, after the X3DH
+    /// setup of a first message). It used to push once per line ("I got a lot of notifications
+    /// and then one message"); now once per message. The same for a shared-key channel.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_a_split_encrypted_message_pushes_once() {
+        let user = "r3s-pieces";
+        let (state, conn, tmp) = r3s_setup(user, crate::notifications::NotifPrefsPatch { trigger: Some("all_messages".into()), ..r3s_on() }).await;
+        for w in [r3s_signal(1, Some(("AAAAAAAAAAAA", 0, 3))), r3s_psk(1_700_000_000, Some(("AAAAAAAAAAAA", 1, 3)))] {
+            assert!(crate::e2e_wire_structure_ok(&w), "test wire must pass the server's own check: {w}");
+        }
+        let mut lines: Vec<String> = (1..=3).map(|i| format!(":bob!u@h PRIVMSG me :[e2ex3dh]~abcd~{i}~3~{}", "QUJD".repeat(20))).collect();
+        lines.extend((0..4).map(|i| format!(":bob!u@h PRIVMSG me :{}", r3s_signal(i, Some(("Zm9vYmFyYmF6", i, 4))))));
+        r3s_feed(&state, user, &conn, &lines).await;
+        assert_eq!(r3s_pushes(&state).await, vec!["CryptIRC — DM from bob | <bob> 🔒 Encrypted message"]);
+
+        // A shared-key channel: three pieces of one message from carol.
+        {
+            let mut c = conn.lock().await;
+            c.channels.insert("#sec".into(), ChannelState { name: "#sec".into(), topic: String::new(), names: vec!["me".into(), "carol".into()], key: None });
+        }
+        let lines: Vec<String> = (0..3).map(|i| format!(":carol!u@h PRIVMSG #sec :{}", r3s_psk(1_700_000_000 + i, Some(("cXV1eHF1dXhx", i, 3))))).collect();
+        r3s_feed(&state, user, &conn, &lines).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 2, "{pushes:?}");
+        assert!(pushes[1].ends_with("<carol> 🔒 Encrypted message"), "{pushes:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R3-S #1: older (v2) pieces and several short encrypted messages carry no piece marker
+    /// the server can see: a burst from one sender in one conversation pushes once. So do the
+    /// lines of one long ordinary message that a client split (at most 4, ~0.5 s apart).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_a_burst_from_one_sender_pushes_once() {
+        let user = "r3s-burst";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let lines: Vec<String> = (1..=3).map(|i| format!(":bob!u@h PRIVMSG me :{}", r3s_signal(i, None))).collect();
+        r3s_feed(&state, user, &conn, &lines).await;
+        assert_eq!(r3s_pushes(&state).await, vec!["CryptIRC — DM from bob | <bob> 🔒 Encrypted message"]);
+        // Another sender is not held back by bob's burst.
+        r3s_feed(&state, user, &conn, &[format!(":dave!u@h PRIVMSG me :{}", r3s_signal(9, None))]).await;
+        assert_eq!(r3s_pushes(&state).await.len(), 2);
+        // Plain text split into 4 lines by the sender's client: one push, with the first line.
+        let lines: Vec<String> = (1..=4).map(|i| format!(":erin!u@h PRIVMSG me :part {i} of a long message")).collect();
+        r3s_feed(&state, user, &conn, &lines).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 3, "{pushes:?}");
+        assert_eq!(pushes[2], "CryptIRC — DM from erin | <erin> part 1 of a long message");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// BUG5-A (matrix P11 on Solanum): Solanum answers a labeled PRIVMSG to a person with its
+    /// echo inside a `labeled-response` batch, even when the echo is the only reply. Our own
+    /// reaction line arriving that way is our live echo (it confirms the click: a receipt for
+    /// every device), not a bouncer's or chathistory's playback. A history batch still is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bug5a_own_reaction_echo_in_its_labeled_response_batch_is_confirmed() {
+        use sha2::{Digest, Sha256};
+        let user = "bug5a-label";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        state.auth.register(user, "", "TestOnly-Password-91!", None, false).await.unwrap();
+        let reference = "AbCdEf0123456789";
+        {
+            let mut c = conn.lock().await;
+            c.echo_message_enabled = true;
+            c.reactions.labeled_response = true;
+            crate::reactions::remember(&mut c, "bob", reference, false,
+                Some(crate::reactions::Said { from: "bob", text: "pizza tonight?", ts: chrono::Utc::now().timestamp() - 5, id: 3 }));
+        }
+        let mut rx = state.user_subscribe(user);
+        let pending = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("reaction-pending.json");
+        // What reactions::send records for a click it hands to IRC with that label.
+        let outstanding = |request: &str, wire: &str, label: &str| {
+            let digest = format!("{:x}", Sha256::new().chain_update(b"bob").chain_update([0]).chain_update(wire.as_bytes()).finalize());
+            serde_json::json!([{ "conn_id": "c-r3s-1", "request_id": request, "sent_at": chrono::Utc::now().timestamp_millis(),
+                "digest": digest, "label": label }])
+        };
+        let receipt_of = |rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>| {
+            let mut found = None;
+            while let Ok(event) = rx.try_recv() {
+                if let crate::ServerEvent::IrcReaction { own: true, receipt, .. } = event { found = Some(receipt.is_some()); }
+            }
+            found
+        };
+        let body = "hearted bob's \"pizza tonight?\"";
+        let wire = format!("\x01ACTION {body}\x01");
+        let label = format!("cr-{}", "a1".repeat(16));
+        let request = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(&pending, outstanding(&request, &wire, &label).to_string()).unwrap();
+        r3s_feed(&state, user, &conn, &[
+            format!("@label={label} :solanum1.test BATCH +XTw labeled-response"),
+            format!("@batch=XTw;msgid=m1 :me!u@h PRIVMSG bob :{wire}"),
+            ":solanum1.test BATCH -XTw".into(),
+        ]).await;
+        assert_eq!(receipt_of(&mut rx), Some(true), "the echo in our labeled batch is a chip with its confirmation");
+        assert!(!pending.exists() || !std::fs::read_to_string(&pending).unwrap().contains(&request), "the click is settled");
+        let receipts = std::fs::read_to_string(pending.with_file_name("reaction-receipts.json")).unwrap_or_default();
+        assert!(receipts.contains(&request), "the confirmation is stored for the account's other devices");
+        // The same line in a history batch (chathistory / a bouncer's playback) confirms nothing.
+        let take_back = "took back ❤️ from bob's \"pizza tonight?\"";
+        let wire2 = format!("\x01ACTION {take_back}\x01");
+        let request2 = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&pending, outstanding(&request2, &wire2, &label).to_string()).unwrap();
+        r3s_feed(&state, user, &conn, &[
+            ":solanum1.test BATCH +hist chathistory bob".into(),
+            format!("@batch=hist;msgid=m2 :me!u@h PRIVMSG bob :{wire2}"),
+            ":solanum1.test BATCH -hist".into(),
+        ]).await;
+        assert_eq!(receipt_of(&mut rx), Some(false), "a history batch is never a confirmation");
+        assert!(std::fs::read_to_string(&pending).unwrap().contains(&request2));
+        // Someone else's label batch (not a reaction label) is not ours either.
+        let mut c = conn.lock().await;
+        let mut tags = std::collections::HashMap::new();
+        tags.insert("batch".to_string(), "other".to_string());
+        c.signal_reply_batches.insert("other".into(), "unrelated".into());
+        assert_eq!(c.reaction_reply_label(&tags), None);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R3-S #1: a sealed reaction (`e2r1:` / `e2r1p:`) is never pushed — also where the server
+    /// does not recognise the chat as encrypted and shows the line as text (it used to push the
+    /// raw wire as the notification text). X3DH setup alone is not a message either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_sealed_reactions_and_setup_never_push() {
+        let user = "r3s-sealed";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let signal = format!("e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40));
+        let psk = format!("e2r1p:{}.{}.1700000000.0", "A".repeat(16), "B".repeat(40));
+        assert!(crate::reactions::sealed_wire(&signal).is_some() && crate::reactions::sealed_wire(&psk).is_some());
+        r3s_feed(&state, user, &conn, &[
+            format!(":bob!u@h PRIVMSG me :{signal}"),
+            format!(":carol!u@h PRIVMSG me :{psk}"),
+            ":dave!u@h PRIVMSG me :[e2ex3dh]eyJzZW5kZXJfaWsiOiJBIiwiZXBoZW1lcmFsX3B1YiI6IkIifQ==".to_string(),
+        ]).await;
+        assert_eq!(r3s_pushes(&state).await, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R3-S #2: PM Protection (deliver first, then drop for the cooldown) is decided per
+    /// browser for every private line it shows. The server noted a stranger's "first" DM only
+    /// when it was about to push it, so a DM the browser had already delivered while the user
+    /// was at the keyboard (or during Do Not Disturb) left the window open and the stranger's
+    /// next DM — which the browser drops — was pushed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_pm_protection_counts_dms_delivered_while_active_or_quiet() {
+        let user = "r3s-pm-active";
+        let (state, conn, tmp) = r3s_setup(user, r3s_protect(24)).await;
+        let _rx = state.user_subscribe(user);
+        // At the keyboard: the browser delivers bob's first DM (no push: the user is here).
+        r3s_active(&state, user, true);
+        r3s_feed(&state, user, &conn, &[":bob!u@h PRIVMSG me :hi, got a minute?".into()]).await;
+        // Away: the browser drops bob's next DMs (plain and encrypted) — no push either.
+        r3s_active(&state, user, false);
+        r3s_feed(&state, user, &conn, &[":bob!u@h PRIVMSG me :hello??".into(), format!(":bob!u@h PRIVMSG me :{}", r3s_signal(3, None))]).await;
+        assert_eq!(r3s_pushes(&state).await, Vec::<String>::new(), "a DM the browser drops was pushed");
+        // A new stranger while away: the first DM is delivered and pushed, the next is not.
+        r3s_feed(&state, user, &conn, &[":carol!u@h PRIVMSG me :first".into()]).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;   // past the burst window
+        r3s_feed(&state, user, &conn, &[":carol!u@h PRIVMSG me :second".into()]).await;
+        assert_eq!(r3s_pushes(&state).await, vec!["CryptIRC — DM from carol | <carol> first"]);
+
+        // Do Not Disturb: dave's first DM is delivered (and not pushed); after DND, dave's next
+        // DM is dropped by the browser and must not push.
+        state.notifier.update_prefs(user, crate::notifications::NotifPrefsPatch { dnd: Some(true), ..Default::default() }, || true).await.unwrap();
+        r3s_feed(&state, user, &conn, &[":dave!u@h PRIVMSG me :during quiet hours".into()]).await;
+        // R4FX-S: decided (under DND) before the prefs change again — it raced a detached task.
+        state.notifier.settled().await;
+        state.notifier.update_prefs(user, crate::notifications::NotifPrefsPatch { dnd: Some(false), ..Default::default() }, || true).await.unwrap();
+        r3s_feed(&state, user, &conn, &[":dave!u@h PRIVMSG me :after quiet hours".into()]).await;
+        assert_eq!(r3s_pushes(&state).await.len(), 1, "a DM dropped after Do Not Disturb was pushed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R3-S #2: app.js counts a private NOTICE for PM Protection like a DM (services and
+    /// `*status` excepted). The server did not, so a stranger who first sent a NOTICE got the
+    /// following PRIVMSG pushed although the browser drops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_pm_protection_counts_private_notices() {
+        let user = "r3s-pm-notice";
+        let (state, conn, tmp) = r3s_setup(user, r3s_protect(24)).await;
+        r3s_feed(&state, user, &conn, &[
+            ":bob!u@h NOTICE me :psst".into(),
+            ":bob!u@h PRIVMSG me :now a real message".into(),
+            ":NickServ!s@services. NOTICE me :This nickname is registered.".into(),
+            ":NickServ!s@services. PRIVMSG me :You have 1 new memo.".into(),
+        ]).await;
+        assert_eq!(r3s_pushes(&state).await, vec!["CryptIRC — DM from NickServ | <NickServ> You have 1 new memo."]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R3-S #2 (verified, unchanged): PM Protection is per nick and per network on both sides —
+    /// a blocked sender who comes back as `bob_1` gets a new first message (the browser
+    /// delivers it), the same nick on another network too; the allow list changed by another
+    /// device (its push-settings PUT) applies to the next DM.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3s_pm_protection_nick_change_networks_and_allow_list() {
+        let user = "r3s-pm-nick";
+        let (state, conn, tmp) = r3s_setup(user, r3s_protect(24)).await;
+        let conn2 = r3s_conn(&state, user, "c-r3s-2");
+        r3s_feed(&state, user, &conn, &[":bob!u@h PRIVMSG me :one".into()]).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        r3s_feed(&state, user, &conn, &[":bob!u@h PRIVMSG me :two (dropped)".into(), ":bob!u@h NICK bob_1".into()]).await;
+        r3s_feed(&state, user, &conn, &[":bob_1!u@h PRIVMSG me :three, new nick".into()]).await;
+        r3s_feed(&state, user, &conn2, &[":bob!u@h PRIVMSG me :other network".into()]).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        r3s_feed(&state, user, &conn, &[":bob_1!u@h PRIVMSG me :four (dropped)".into()]).await;
+        assert_eq!(r3s_pushes(&state).await, vec!["CryptIRC — DM from bob | <bob> one", "CryptIRC — DM from bob_1 | <bob_1> three, new nick",
+                                                   "CryptIRC — DM from bob | <bob> other network"]);
+        // Another device allows bob_1: pushed. It removes bob_1 again: bob_1 wrote within the
+        // cooldown, so the browser drops the next one — no push.
+        let allow = |list: Vec<String>| crate::notifications::NotifPrefsPatch {
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: list }), ..Default::default() };
+        state.notifier.update_prefs(user, allow(vec!["BOB_1".into()]), || true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        r3s_feed(&state, user, &conn, &[":bob_1!u@h PRIVMSG me :five (allowed)".into()]).await;
+        // REVIEW-R4-B T-1b: the push decision for "five" is made (from the prefs that allow
+        // bob_1) before the prefs change again — it used to race a detached task.
+        state.notifier.settled().await;
+        state.notifier.update_prefs(user, allow(vec![]), || true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        r3s_feed(&state, user, &conn, &[":bob_1!u@h PRIVMSG me :six (dropped)".into()]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 4, "{pushes:?}");
+        assert_eq!(pushes[3], "CryptIRC — DM from bob_1 | <bob_1> five (allowed)");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn r2b_events(rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                crate::ServerEvent::IrcMessage { from, target, text, .. } => out.push(format!("message {from} {target} {text}")),
+                crate::ServerEvent::SealedReaction { from, target, .. } => out.push(format!("sealed {from} {target}")),
+                crate::ServerEvent::IrcReaction { from, target, emoji, remove, .. } => out.push(format!("reaction {from} {target} {emoji} {remove}")),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// R2-B L3: an `e2r1:` / `e2r1p:` line is hidden as a sealed reaction only in a chat this
+    /// account encrypts that way; in an unencrypted chat it is an ordinary, logged message.
+    /// R2-B L4: a bouncer's or chathistory's playback of reaction lines is hidden but neither
+    /// logged nor recorded again, so a reaction taken back stays taken back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sealed_lines_hide_only_in_encrypted_chats_and_reaction_playback_is_not_recorded_again() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-r2b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir = tmp.to_str().unwrap().to_string();
+        let state = ds52_state(&dir).await;
+        let user = "alice";
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.nick = "me".into();
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        let mut rx = state.user_subscribe(user);
+        let now = chrono::Utc::now();
+        let at = |minutes: i64| (now - chrono::Duration::minutes(minutes)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let recv = now.timestamp();
+        let feed = |line: String| { let (state, conn) = (&state, &conn); async move {
+            dispatch_line(state, user, conn_id, conn, &line, false, false, recv).await.unwrap();
+        } };
+
+        // L3. The JSON form and the compact form, from someone in an unencrypted channel.
+        let json = format!("e2r1p:{}", { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(br#"{"v":2,"n":"AAAA","c":"BBBB","t":1}"#) });
+        let compact = format!("e2r1p:{}.{}.1700000000.0", "A".repeat(16), "B".repeat(40));
+        let signal = format!("e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40));
+        for wire in [&json, &compact] {
+            feed(format!(":mallory!u@h PRIVMSG #plain :{wire}")).await;
+            assert_eq!(r2b_events(&mut rx), vec![format!("message mallory #plain {wire}")], "shown as an ordinary line");
+        }
+        feed(format!(":mallory!u@h PRIVMSG me :{signal}")).await;
+        assert_eq!(r2b_events(&mut rx), vec![format!("message mallory mallory {signal}")], "no Signal chat with mallory");
+        let plain_log = state.logger.read_logs(user, conn_id, "#plain", 50).await.unwrap();
+        assert!(plain_log.iter().any(|l| l.text == compact) && plain_log.iter().any(|l| l.text == json), "and logged");
+        // In a shared-key channel of this account: a sealed reaction, never a message.
+        state.e2e_store.store_channel_key(user, "#secret", "e2e3.channel").await.unwrap();
+        feed(format!(":bob!u@h PRIVMSG #secret :{compact}")).await;
+        assert_eq!(r2b_events(&mut rx), vec!["sealed bob #secret".to_string()]);
+        assert!(state.logger.read_logs(user, conn_id, "#secret", 50).await.unwrap_or_default().is_empty());
+
+        // L4. bob's message, carol hearts it and takes it back, live.
+        let (t0, t1, t2) = (at(30), at(29), at(28));
+        feed(format!("@msgid=m1;time={t0} :bob!u@h PRIVMSG #plain :pizza tonight?")).await;
+        let add = |extra: &str, t: &str| format!("@{extra}time={t} :carol!u@h PRIVMSG #plain :\x01ACTION hearted bob's \"pizza tonight?\"\x01");
+        let back = |extra: &str, t: &str| format!("@{extra}time={t} :carol!u@h PRIVMSG #plain :\x01ACTION took back ❤ from bob's \"pizza tonight?\"\x01");
+        feed(add("", &t1)).await;
+        feed(back("", &t2)).await;
+        let recorded = || async { state.logger.recorded_reaction_ops(user, conn_id, "#plain").await };
+        for _ in 0..100 { if recorded().await.len() >= 2 { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+        let events = r2b_events(&mut rx);
+        assert_eq!(&events[1..], ["reaction carol #plain ❤️ false", "reaction carol #plain ❤️ true"], "{events:?}");
+        // The bouncer plays the conversation back: twice the add, once the take-back.
+        feed(format!("@batch=pb;msgid=m1;time={t0} :bob!u@h PRIVMSG #plain :pizza tonight?")).await;
+        feed(add("batch=pb;", &t1)).await;
+        feed(back("batch=pb;", &t2)).await;
+        feed(add("batch=pb2;", &t1)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let events = r2b_events(&mut rx);
+        assert!(!events.iter().any(|e| e.starts_with("reaction") || e.contains("hearted") || e.contains("took back")), "{events:?}");
+        let ops = recorded().await;
+        assert_eq!(ops.len(), 2, "recorded once each: {ops:?}");
+        let now_ops = state.logger.reaction_ops(user, conn_id, "#plain").await;
+        assert_eq!(now_ops.len(), 1);
+        assert!(now_ops[0].remove && now_ops[0].emoji == "❤️", "still taken back: {now_ops:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    // ── R4: f1 fragments of long encrypted messages ─────────────────────────────────────
+
+    fn r4_events(rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<crate::ServerEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() { out.push(ev); }
+        out
+    }
+    fn r4_messages(events: &[crate::ServerEvent]) -> Vec<(String, String)> {
+        events.iter().filter_map(|e| match e {
+            crate::ServerEvent::IrcMessage { from, text, .. } => Some((from.clone(), text.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    /// R4: the fragments of one message (any order, other lines between them) become ONE
+    /// line: one browser event, one log line, one push. A repeated fragment changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_fragments_become_one_line_logged_and_pushed_once() {
+        let user = "r4-join";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "AbCdEf01", 4, 900);
+        assert!(crate::e2e_wire_structure_ok(&group), "a complete group passes the server's own check");
+        let parts: Vec<&str> = group.split(' ').collect();
+        let lines: Vec<String> = [3, 0, 2, 0, 1].iter().map(|&i| format!(":bob!u@h PRIVMSG me :{}", parts[i])).collect();
+        r3s_feed(&state, user, &conn, &lines[..2]).await;
+        r3s_feed(&state, user, &conn, &[":carol!u@h PRIVMSG me :between".to_string()]).await;
+        r3s_feed(&state, user, &conn, &lines[2..]).await;
+        let events = r4_events(&mut rx);
+        assert_eq!(r4_messages(&events), vec![("carol".to_string(), "between".to_string()), ("bob".to_string(), group.clone())]);
+        let log = state.logger.read_logs(user, "c-r3s-1", "bob", 50).await.unwrap();
+        assert_eq!(log.iter().filter(|l| l.text.starts_with("[e2edm2]")).map(|l| l.text.clone()).collect::<Vec<_>>(), vec![group.clone()]);
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.iter().filter(|p| p.contains("<bob>")).count(), 1, "{pushes:?}");
+        assert!(pushes.iter().all(|p| !p.contains("~f1.")), "no ciphertext in a push: {pushes:?}");
+        // A shared-key channel message likewise.
+        {
+            let mut c = conn.lock().await;
+            c.channels.insert("#sec".into(), ChannelState { name: "#sec".into(), topic: String::new(), names: vec!["me".into(), "dave".into()], key: None });
+        }
+        let psk = crate::e2e_frag::test_group("sd8~", "ZZZZzzzz", 3, 600);
+        let lines: Vec<String> = psk.split(' ').map(|f| format!(":dave!u@h PRIVMSG #sec :{f}")).collect();
+        r3s_feed(&state, user, &conn, &lines).await;
+        assert_eq!(r4_messages(&r4_events(&mut rx)), vec![("dave".to_string(), psk)]);
+        assert_eq!(conn.lock().await.frag.assembler.held(), (0, 0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4: two people sending long messages at the same time (their fragments interleave on
+    /// IRC, each person's possibly two messages in a row): every message comes out whole, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_interleaved_long_messages_from_both_sides_join_correctly() {
+        let user = "r4-both";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        {
+            let mut c = conn.lock().await;
+            c.channels.insert("#sec".into(), ChannelState { name: "#sec".into(), topic: String::new(), names: vec!["me".into(), "dave".into(), "erin".into()], key: None });
+        }
+        let mut rx = state.user_subscribe(user);
+        let d1 = crate::e2e_frag::test_group("sd8~", "Dave0001", 4, 1000);
+        let d2 = crate::e2e_frag::test_group("sd8~", "Dave0002", 3, 700);
+        let e1 = crate::e2e_frag::test_group("sd8~", "Erin0001", 5, 1300);
+        let mut queue: Vec<(String, std::collections::VecDeque<String>)> = vec![
+            ("dave".into(), d1.split(' ').chain(d2.split(' ')).map(str::to_string).collect()),
+            ("erin".into(), e1.split(' ').map(str::to_string).collect()),
+        ];
+        let mut lines = Vec::new();
+        while queue.iter().any(|(_, q)| !q.is_empty()) {
+            for (from, q) in queue.iter_mut() {
+                if let Some(f) = q.pop_front() { lines.push(format!(":{from}!u@h PRIVMSG #sec :{f}")); }
+            }
+        }
+        r3s_feed(&state, user, &conn, &lines).await;
+        let mut got = r4_messages(&r4_events(&mut rx));
+        got.sort();
+        let mut want = vec![("dave".to_string(), d1), ("dave".to_string(), d2), ("erin".to_string(), e1)];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(conn.lock().await.frag.assembler.held(), (0, 0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4: a message whose fragments do not all arrive is handed on with the ones that did
+    /// (the browser shows "incomplete"), when the per-sender bound pushes it out — never held
+    /// for ever, never more than a few per sender.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_incomplete_messages_are_handed_on_and_bounded() {
+        let user = "r4-incomplete";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut rx = state.user_subscribe(user);
+        let mut first = None;
+        for k in 0..5 {
+            let group = crate::e2e_frag::test_group("[e2edm2]", &format!("Flood{k:03}"), 3, 700);
+            let frag = group.split(' ').next().unwrap().to_string();
+            if k == 0 { first = Some(frag.clone()); }
+            r3s_feed(&state, user, &conn, &[format!(":eve!u@h PRIVMSG me :{frag}")]).await;
+        }
+        let msgs = r4_messages(&r4_events(&mut rx));
+        assert_eq!(msgs, vec![("eve".to_string(), first.unwrap())], "the oldest is handed on, incomplete");
+        assert_eq!(conn.lock().await.frag.assembler.held().0, 4);
+        // A new IRC session drops what was being joined.
+        conn.lock().await.reset_irc_session();
+        assert_eq!(conn.lock().await.frag.assembler.held(), (0, 0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4: our own echoed fragments (echo-message) are joined too, then handled as our own
+    /// echo (the send handler logged the message); the echo teaches our relayed user@host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_own_echo_is_joined_and_teaches_our_userhost() {
+        let user = "r4-echo";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        conn.lock().await.echo_message_enabled = true;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Echo0001", 2, 400);
+        let lines: Vec<String> = group.split(' ').map(|f| format!("@msgid=m1 :me!~me@cloak-1234.example PRIVMSG bob :{f}")).collect();
+        r3s_feed(&state, user, &conn, &lines).await;
+        let events = r4_events(&mut rx);
+        assert!(r4_messages(&events).is_empty(), "our own echo is not shown as a message: {:?}", r4_messages(&events));
+        assert!(events.iter().any(|e| matches!(e, crate::ServerEvent::SelfUserhost { len, .. } if *len == "~me@cloak-1234.example".len())));
+        assert_eq!(conn.lock().await.frag.relay_userhost, "~me@cloak-1234.example");
+        // 396 (a cloak set later): the new host with our user.
+        r3s_feed(&state, user, &conn, &[":irc.example 396 me some.much.longer.virtual.host.example :is now your displayed host".to_string()]).await;
+        assert_eq!(conn.lock().await.frag.relay_userhost, "~me@some.much.longer.virtual.host.example");
+        // A new IRC session: unknown again (sized for the worst case) until learned.
+        conn.lock().await.reset_irc_session();
+        assert_eq!(conn.lock().await.frag.relay_userhost, "");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4: without echo-message (ircd-ratbox, Bahamut), our user@host comes from a WHO of
+    /// ourselves, asked once after registration (its reply is not shown), or our own JOIN.
+    /// The server software picks the pacing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_who_of_ourselves_and_the_pacing_profile() {
+        let user = "r4-who";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut rx = state.user_subscribe(user);
+        r3s_feed(&state, user, &conn, &[":irc.efnet.example 004 me irc.efnet.example ircd-ratbox-3.0.10 oiwszcrkfydnxbauglZCD biklmnopstveI bkloveI".to_string()]).await;
+        {
+            let c = conn.lock().await;
+            assert!(c.frag.asked_who && c.frag.who_self_pending);
+            assert_eq!(c.e2e_bridge.pacer.profile, crate::e2e_bridge::PaceProfile::Lines);
+        }
+        let _ = r4_events(&mut rx);
+        r3s_feed(&state, user, &conn, &[
+            ":irc.efnet.example 352 me * ~me host-1-2-3-4.example.net irc.efnet.example me H :0 Me".to_string(),
+            ":irc.efnet.example 315 me me :End of /WHO list.".to_string(),
+        ]).await;
+        let events = r4_events(&mut rx);
+        assert!(r4_messages(&events).is_empty(), "the automatic WHO is not shown");
+        assert_eq!(conn.lock().await.frag.relay_userhost, "~me@host-1-2-3-4.example.net");
+        // A user-typed /who afterwards is shown as before.
+        r3s_feed(&state, user, &conn, &[":irc.efnet.example 352 me * ~me host-1-2-3-4.example.net irc.efnet.example me H :0 Me".to_string()]).await;
+        assert_eq!(r4_messages(&r4_events(&mut rx)).len(), 1);
+        // Bahamut and UnrealIRCd: byte-based pacing.
+        for (v, profile) in [("bahamut-2.2.4", crate::e2e_bridge::PaceProfile::Bahamut), ("UnrealIRCd-6.2.7.1", crate::e2e_bridge::PaceProfile::Unreal)] {
+            conn.lock().await.reset_irc_session();
+            r3s_feed(&state, user, &conn, &[format!(":srv 004 me srv {v} iow biklmnopstv")]).await;
+            assert_eq!(conn.lock().await.e2e_bridge.pacer.profile, profile, "{v}");
+        }
+        // Our own JOIN also teaches it.
+        r3s_feed(&state, user, &conn, &[":me!u2@other.host JOIN #chan".to_string()]).await;
+        assert_eq!(conn.lock().await.frag.relay_userhost, "u2@other.host");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4: an f1 message goes out as one IRC line per fragment, each checked against what the
+    /// recipients receive; a fragment that would not fit, or an incomplete set, is refused
+    /// (nothing sent) — the ciphertext is never cut.
+    #[test]
+    fn r4_fit_outgoing_line_sends_every_fragment_or_nothing() {
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Fit00001", 3, 600);
+        let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "alice", "~alice@host.example").unwrap();
+        assert_eq!(lines, group.split(' ').map(|f| format!("PRIVMSG bob :{f}")).collect::<Vec<_>>());
+        let longest = group.split(' ').map(str::len).max().unwrap();
+        let long_uh = format!("u@{}", "h".repeat(510 - longest - 30));
+        assert!(fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "alice", &long_uh).unwrap_err().contains("Nothing was sent"));
+        let partial: Vec<&str> = group.split(' ').collect();
+        assert!(fit_outgoing_line(&format!("PRIVMSG bob :{} {}", partial[0], partial[2]), "alice", "").is_err());
+        assert!(!crate::e2e_wire_structure_ok(&format!("{} {}", partial[0], partial[1])), "an incomplete set is not E2E wire");
+    }
+
+    // ── R4FX-S: the review findings (REVIEW-R4-B-tests.patch, adapted, and new ones) ────────
+
+    /// REVIEW (flaky r3s_a_burst_from_one_sender_pushes_once): which line of a burst is pushed
+    /// used to depend on the order in which the DETACHED push tasks reached claim_burst, not
+    /// on arrival order. Adapted: the decisions are now submitted to the account's push queue,
+    /// here in reverse — they are still decided in arrival order (tickets taken in `incoming`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_burst_push_text_depends_on_task_order() {
+        let user = "rv-order";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut pending = Vec::new();
+        for i in 1..=4 {
+            let text = format!("part {i} of a long message");
+            let chat = crate::notifications::IncomingChat { username: user, user_nick: "me", conn_id: "c-r3s-1", net_label: "",
+                conversation: "erin", from: "erin", prefix: Some("erin!u@h"), text: &text, ts: 0, notice: false, push_ok: true, away: true };
+            pending.push(state.notifier.incoming(chat).expect("may push"));
+        }
+        for p in pending.into_iter().rev() { p.submit(); }
+        let pushes = r3s_pushes(&state).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(pushes, vec!["CryptIRC — DM from erin | <erin> part 1 of a long message"]);
+    }
+
+    /// R4FX-S: a decision that is never submitted (dropped) does not hold up later ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_push_decision_does_not_block_the_queue() {
+        let user = "rv-drop";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let chat = |from: &'static str, text: &'static str| crate::notifications::IncomingChat { username: user, user_nick: "me", conn_id: "c-r3s-1", net_label: "",
+            conversation: from, from, prefix: None, text, ts: 0, notice: false, push_ok: true, away: true };
+        let first = state.notifier.incoming(chat("ann", "dropped")).expect("may push");
+        let second = state.notifier.incoming(chat("ben", "kept")).expect("may push");
+        second.submit();
+        drop(first);
+        let pushes = r3s_pushes(&state).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(pushes, vec!["CryptIRC — DM from ben | <ben> kept"]);
+    }
+
+    /// REVIEW R4-5: our own nick changes while our long message is on the lane: its echoed
+    /// fragments come from two nicks. They used to become two incomplete groups, and the one
+    /// from the old nick was handed on as a message FROM someone else (logged in a query named
+    /// after our old nick, shown, maybe pushed). Now the open message follows the nick change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_r4_nick_change_mid_message() {
+        let user = "rv-nick";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        conn.lock().await.echo_message_enabled = true;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Nick0001", 4, 900);
+        let parts: Vec<&str> = group.split(' ').collect();
+        r3s_feed(&state, user, &conn, &[
+            format!(":me!u@h PRIVMSG bob :{}", parts[0]), format!(":me!u@h PRIVMSG bob :{}", parts[1]),
+            ":me!u@h NICK me2".to_string(),
+            format!(":me2!u@h PRIVMSG bob :{}", parts[2]), format!(":me2!u@h PRIVMSG bob :{}", parts[3]),
+        ]).await;
+        assert_eq!(conn.lock().await.nick, "me2");
+        let events = r4_events(&mut rx);
+        let gone = conn.lock().await.frag.assembler.take_expired(Instant::now() + crate::e2e_frag::FRAG_IDLE);
+        let split = gone.len();
+        for g in gone { dispatch_group(&state, user, "c-r3s-1", &conn, g).await.unwrap(); }
+        let shown: Vec<_> = r4_messages(&events.into_iter().chain(r4_events(&mut rx)).collect::<Vec<_>>())
+            .into_iter().filter(|(_, text)| text.contains("~f1.")).collect();
+        let log = state.logger.read_logs(user, "c-r3s-1", "me", 50).await.unwrap_or_default();
+        let pushes = r3s_pushes(&state).await;
+        eprintln!("REVIEW nick: groups={split} shown={shown:?} log_rows_in_query_me={} pushes={pushes:?}", log.len());
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(split, 0, "the message completed across the nick change");
+        assert!(shown.is_empty() && log.is_empty() && pushes.is_empty(),
+            "our own long message, echoed across our nick change, is shown/logged/pushed as someone else's: shown={shown:?} log={} pushes={pushes:?}", log.len());
+    }
+
+    /// REVIEW R4-5, the other side: the SENDER changes nick mid-message: the recipient gets it
+    /// whole, from the new nick, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_senders_nick_change_mid_message_keeps_it_whole() {
+        let user = "rv-nick2";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Nick0002", 3, 700);
+        let parts: Vec<&str> = group.split(' ').collect();
+        r3s_feed(&state, user, &conn, &[
+            format!(":bob!u@h PRIVMSG me :{}", parts[0]), ":bob!u@h NICK Bobby".to_string(),
+            format!(":Bobby!u@h PRIVMSG me :{}", parts[1]), format!(":Bobby!u@h PRIVMSG me :{}", parts[2]),
+        ]).await;
+        assert_eq!(r4_messages(&r4_events(&mut rx)), vec![("Bobby".to_string(), group)]);
+        assert_eq!(conn.lock().await.frag.assembler.held(), (0, 0));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn rv_lane_wait(conn: &Arc<Mutex<IrcConnection>>) {
+        for _ in 0..400 { if !conn.lock().await.frag.lane.running { break; } tokio::time::sleep(Duration::from_millis(50)).await; }
+        assert!(!conn.lock().await.frag.lane.running, "the lane ended");
+    }
+    fn rv_failed(events: &[crate::ServerEvent]) -> Vec<(u64, usize, usize, Option<String>, String)> {
+        events.iter().filter_map(|e| match e {
+            crate::ServerEvent::SendFailed { msg_id, sent, total, unsent_wire, text, .. } => Some((*msg_id, *sent, *total, unsent_wire.clone(), text.clone())),
+            _ => None,
+        }).collect()
+    }
+    /// A connection whose lines reach a fake irc-core (the receiver).
+    async fn rv_linked(conn: &Arc<Mutex<IrcConnection>>) -> tokio::sync::mpsc::UnboundedReceiver<cryptirc::ipc::IpcMessage> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let c = conn.lock().await;
+        *c.ipc_out.lock().await = Some(tx);
+        rx
+    }
+    fn rv_sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<cryptirc::ipc::IpcMessage>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() { if let cryptirc::ipc::IpcMessage::RawSend { line, .. } = m { out.push(line.trim_end().to_string()); } }
+        out
+    }
+
+    /// REVIEW R4-1 (High): the lane used to pop a line even when it could not be handed to
+    /// irc-core (link down) and only log a warning: the message had already been logged and
+    /// echoed as sent, and nobody was told. Now the rest of that message is dropped and the
+    /// browsers get `send_failed` (its log id, the wire for Restore draft), and a record
+    /// without content is kept for browsers that connect later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_r4_lane_send_failure_is_silent() {
+        let user = "rv-lane";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        conn.lock().await.e2e_bridge.pacer.profile = crate::e2e_bridge::PaceProfile::Lines;
+        assert!(conn.lock().await.ipc_out.lock().await.is_none(), "no irc-core link");
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Lane0001", 3, 600);
+        let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "me", "~me@h").unwrap();
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            let serial = lane_send(&mut c, "bob", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 77);
+        }
+        rv_lane_wait(&conn).await;
+        let events = r4_events(&mut rx);
+        let failed = rv_failed(&events);
+        let records = crate::outbox::records_for_test(user);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(events.iter().any(|e| matches!(e, crate::ServerEvent::SendFailed { client_id: Some(id), kind, .. } if id == "cTest" && kind == "encrypted")),
+            "the browser's row id is echoed (R4FX-B contract)");
+        assert!(!events.iter().any(|e| matches!(e, crate::ServerEvent::IrcDeliveryWarning { .. })), "one notice, not two");
+        assert_eq!(failed.len(), 1, "no part reached irc-core, yet no warning: {failed:?}");
+        assert_eq!((failed[0].0, failed[0].1, failed[0].2, failed[0].3.as_deref()), (77, 0, 3, Some(group.as_str())));
+        assert!(failed[0].4.contains("not sent completely") && failed[0].4.contains("could not hand"), "{}", failed[0].4);
+        assert_eq!(records.iter().map(|r| (r.msg_id, r.sent, r.total, r.target.as_str())).collect::<Vec<_>>(), vec![(77, 0, 3, "bob")]);
+        assert!(crate::outbox::events_for_connect(user).is_empty(), "a connected browser was told: not reported again");
+        // Nobody connected (a restart, a closed page): the next browser to connect is told, once.
+        drop(rx);
+        crate::outbox::report_failed(&state, user, crate::outbox::Failed { conn_id: "c-r3s-1".into(), target: "bob".into(),
+            client_id: Some("cLater".into()), msg_id: 78, sent: 1, total: 3, kind: "encrypted", reason: "x".into(), text: "t".into(), unsent_wire: Some(group.clone()) });
+        let later = crate::outbox::events_for_connect(user);
+        assert!(matches!(later.as_slice(), [crate::ServerEvent::SendFailed { msg_id: 78, unsent_wire: None, client_id: Some(_), .. }]), "{later:?}");
+        assert!(crate::outbox::events_for_connect(user).is_empty());
+        assert!(serde_json::to_string(&crate::outbox::records_for_test(user)).unwrap().find("~f1.").is_none(), "no content is kept");
+    }
+
+    /// R4-1 / REVIEW-R4-C M4: the IRC session ends mid-message: the rest is dropped, and the
+    /// warning carries the wire (Restore draft), says how much went out, and names a plain
+    /// long message as such.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_that_ends_mid_lane_reports_the_message() {
+        let user = "rv-lane-drop";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut irc = rv_linked(&conn).await;
+        let mut rx = state.user_subscribe(user);
+        let plain = "word ".repeat(300);
+        let lines = fit_outgoing_line(&format!("PRIVMSG bob :{plain}"), "me", "~me@h").unwrap();
+        assert!(lines.len() > 2);
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            c.e2e_bridge.pacer.assume_busy(Instant::now()); // the first line goes at once, the next after ~2 s
+            let serial = lane_send(&mut c, "bob", &lines, &plain, crate::e2e_frag::LaneKind::Plain, None).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 5);
+        }
+        for _ in 0..100 { if !rv_sent(&mut irc).is_empty() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+        conn.lock().await.registration_epoch += 1; // a new IRC session
+        rv_lane_wait(&conn).await;
+        let failed = rv_failed(&r4_events(&mut rx));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!((failed[0].0, failed[0].1, failed[0].2), (5, 1, lines.len()));
+        assert_eq!(failed[0].3.as_deref(), Some(plain.as_str()), "the wire to restore");
+        assert!(failed[0].4.contains("long message") && !failed[0].4.contains("encrypted") && failed[0].4.contains("cut off"), "{}", failed[0].4);
+    }
+
+    /// REVIEW R4-9: a lane line is checked again right before it goes: our nick (or host)
+    /// grew meanwhile and the rest no longer fits: dropped and reported, never cut by IRC.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_line_that_no_longer_fits_is_not_sent() {
+        let user = "rv-lane-fit";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut irc = rv_linked(&conn).await;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Fits0001", 2, 600);
+        let longest = group.split(' ').map(str::len).max().unwrap();
+        // Sized for nick "me" and a user@host that leaves 5 bytes to spare.
+        let uh = format!("u@{}", "h".repeat(510 - (1 + 2 + 1 + 10 + 1 + 7 + 1 + 3 + 2) - longest - 5 - 2));
+        let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "me", &uh).unwrap();
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = uh.clone();
+            c.nick = "me_with_a_longer_nick".into();
+            let serial = lane_send(&mut c, "bob", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 9);
+        }
+        rv_lane_wait(&conn).await;
+        let sent = rv_sent(&mut irc);
+        let failed = rv_failed(&r4_events(&mut rx));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(sent.iter().all(|l| !l.contains("~f1.")), "nothing of it went out: {sent:?}");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].4.contains("nick or host changed"), "{}", failed[0].4);
+    }
+
+    /// REVIEW R4-8: the refusal window of an f1 DM starts when its lines go out (the lane),
+    /// not when it was queued: a 401 after the lane still warns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_lane_notes_each_encrypted_line_it_sends() {
+        let user = "rv-lane-401";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut irc = rv_linked(&conn).await;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Note0001", 2, 300);
+        let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "me", "~me@h").unwrap();
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            let serial = lane_send(&mut c, "bob", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 3);
+        }
+        rv_lane_wait(&conn).await;
+        assert_eq!(rv_sent(&mut irc).len(), 2);
+        let _ = r4_events(&mut rx);
+        r3s_feed(&state, user, &conn, &[":irc.example 401 me bob :No such nick/channel".to_string()]).await;
+        let warned = r4_events(&mut rx).iter().any(|e| matches!(e, crate::ServerEvent::IrcDeliveryWarning { target, .. } if target == "bob"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(warned, "the refusal of a line the lane sent is reported");
+    }
+
+    /// REVIEW-R4-C M2: a typed line waits for the long message ahead of it (never past it,
+    /// whatever the wait), and CTCP key answers / bot lines wait for the typed line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_typed_line_waits_for_the_lane_and_automatic_lines_for_it() {
+        let user = "rv-order-lane";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let _irc = rv_linked(&conn).await;
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            c.e2e_bridge.pacer.profile = crate::e2e_bridge::PaceProfile::Lines;
+            let group = crate::e2e_frag::test_group("[e2edm2]", "Wait0001", 8, 2000);
+            let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "me", "~me@h").unwrap();
+            let serial = lane_send(&mut c, "bob", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 1);
+        }
+        let t0 = Instant::now();
+        let conn2 = conn.clone();
+        let state2 = state.clone();
+        let typed = tokio::spawn(async move { let turn = pace_wait(&state2, &conn2, 40).await; (turn.is_some(), Instant::now(), conn2.lock().await.frag.lane.pending()) });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let c = conn.lock().await;
+            assert_eq!(c.pace_wait_for(crate::e2e_bridge::PaceClass::Bulk, Instant::now(), 100), Duration::MAX, "an automatic line waits");
+        }
+        let (go, at, left) = typed.await.unwrap();
+        assert!(go && left == 0, "the typed line went after the whole long message");
+        assert!(at.duration_since(t0) >= Duration::from_secs(3), "8 lines at 1 s after a burst of 4");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// R4FX-S: a shutdown that cannot wait for the lane: the rest is reported as not sent
+    /// (CryptIRC restarted), and so is a typed line still waiting its turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shutdown_reports_what_could_not_be_sent() {
+        let user = "rv-shutdown";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut irc = rv_linked(&conn).await;
+        let mut rx = state.user_subscribe(user);
+        let group = crate::e2e_frag::test_group("sd8~", "Stop0001", 6, 2000);
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            c.e2e_bridge.pacer.profile = crate::e2e_bridge::PaceProfile::Bahamut;
+            let lines = fit_outgoing_line(&format!("PRIVMSG #sec :{group}"), "me", "~me@h").unwrap();
+            let serial = lane_send(&mut c, "#sec", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 42);
+        }
+        let (s2, c2) = (state.clone(), conn.clone());
+        let typed = tokio::spawn(async move { pace_wait(&s2, &c2, 40).await.is_some() });
+        crate::outbox::shutdown(&state.outbox, Duration::from_millis(500)).await;
+        assert!(!typed.await.unwrap(), "the waiting typed line is given up (and reported by the send handler)");
+        assert!(!conn.lock().await.frag.lane.running);
+        let sent = rv_sent(&mut irc).len();
+        let failed = rv_failed(&r4_events(&mut rx));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(sent >= 1 && sent < 6, "{sent}");
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].0, failed[0].1, failed[0].2), (42, sent, 6));
+        assert!(failed[0].4.contains("CryptIRC restarted"), "{}", failed[0].4);
+    }
+
+    /// REVIEW R4-7: after a web restart the pacing profile comes back: from a replayed 004, else
+    /// from the reply to a VERSION asked once (consumed with the ISUPPORT lines after it); the
+    /// pacer starts as if the IRC server still held lag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pacing_profile_survives_a_web_restart() {
+        let user = "rv-profile";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut irc = rv_linked(&conn).await;
+        let mut rx = state.user_subscribe(user);
+        let conn_id = "c-r3s-1";
+        // A replayed 004 (the Attach replay).
+        dispatch_line(&state, user, conn_id, &conn, ":srv 004 me srv bahamut-2.2.4 iow biklmnopstv", true, false, 0).await.unwrap();
+        assert_eq!(conn.lock().await.e2e_bridge.pacer.profile, crate::e2e_bridge::PaceProfile::Bahamut);
+        relearn_after_attach(&mut *conn.lock().await).await;
+        assert!(rv_sent(&mut irc).iter().all(|l| l != "VERSION"), "known: not asked");
+        assert!(conn.lock().await.e2e_bridge.pacer.lag(Instant::now()) > Duration::from_secs(2), "starts busy");
+        // No 004 in the ring: asked, and its reply consumed.
+        conn.lock().await.e2e_bridge = Default::default();
+        relearn_after_attach(&mut *conn.lock().await).await;
+        assert_eq!(rv_sent(&mut irc), vec!["VERSION".to_string()]);
+        let _ = r4_events(&mut rx);
+        r3s_feed(&state, user, &conn, &[
+            ":srv 351 me bahamut-2.2.4(07).1 srv :FhiIRSTs".to_string(),
+            ":srv 005 me NETWORK=Test CASEMAPPING=rfc1459 :are supported".to_string(),
+            ":srv 005 me WATCH=128 :are supported".to_string(),
+            ":carol!u@h PRIVMSG me :after".to_string(),
+        ]).await;
+        let msgs = r4_messages(&r4_events(&mut rx));
+        assert_eq!(conn.lock().await.e2e_bridge.pacer.profile, crate::e2e_bridge::PaceProfile::Bahamut);
+        assert_eq!(msgs, vec![("carol".to_string(), "after".to_string())], "the VERSION reply is not shown");
+        // A VERSION the user types later is shown as before.
+        r3s_feed(&state, user, &conn, &[":srv 351 me bahamut-2.2.4(07).1 srv :FhiIRSTs".to_string()]).await;
+        assert_eq!(r4_messages(&r4_events(&mut rx)).len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// REVIEW R4-10: a fragment only held in the assembler is held in irc-core too (its daemon
+    /// line kept), until its message is handed on — and with a locked vault, until that
+    /// message's log line is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_fragments_keep_their_daemon_lines() {
+        let user = "rv-acks";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        state.crypto.lock(user).await;
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Acks0001", 3, 600);
+        let parts: Vec<&str> = group.split(' ').collect();
+        for (seq, p) in parts.iter().enumerate() {
+            let ctx = AckCtx { link: 9, seq: 100 + seq as u64, replay: false };
+            let line = format!(":bob!u@h PRIVMSG me :{p}");
+            ACK_CTX.scope(std::cell::Cell::new(ctx), async {
+                if seq < 2 {
+                    let step = frag_intercept(&conn, &line, false, false, 0).await.unwrap();
+                    assert!(step.held && step.ready.is_empty());
+                } else {
+                    dispatch_line(&state, user, "c-r3s-1", &conn, &line, false, false, 0).await.unwrap();
+                }
+            }).await;
+        }
+        let held: Vec<Vec<(u64, u64)>> = held_logs().get(user).map(|h| h.lines.iter().map(|l| l.acks().collect()).collect()).unwrap_or_default();
+        discard_held_logs(user, None, None).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(held, vec![vec![(9, 102), (9, 100), (9, 101)]], "the message's log line holds every fragment's daemon line");
+    }
+
+    /// REVIEW-R4-C M2: a chat line that has to wait (here: behind a long message on the lane)
+    /// waits in its network's send task: submitting it returns at once (the WebSocket read loop
+    /// goes on), another network's line goes meanwhile, and the line itself still goes after
+    /// the long message, in order. A typing notice behind waiting lines is dropped; a full
+    /// queue refuses visibly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_line_never_blocks_the_socket_or_other_networks() {
+        let user = "rv-sender";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let conn2 = r3s_conn(&state, user, "c-r3s-2");
+        let mut irc = rv_linked(&conn).await;
+        let mut irc2 = rv_linked(&conn2).await;
+        let group = crate::e2e_frag::test_group("[e2edm2]", "Sock0001", 6, 1500);
+        {
+            let mut c = conn.lock().await;
+            c.frag.relay_userhost = "~me@h".into();
+            c.e2e_bridge.pacer.profile = crate::e2e_bridge::PaceProfile::Lines;
+            let lines = fit_outgoing_line(&format!("PRIVMSG bob :{group}"), "me", "~me@h").unwrap();
+            let serial = lane_send(&mut c, "bob", &lines, &group, crate::e2e_frag::LaneKind::Encrypted, Some("cTest".into())).unwrap();
+            lane_ready(&state, user, "c-r3s-1", &conn, &mut c, serial, 1);
+        }
+        let (socket_tx, mut socket_rx) = tokio::sync::mpsc::channel::<crate::ServerEvent>(512);
+        let mut senders = std::collections::HashMap::new();
+        let send = |conn_id: &str, raw: &str| crate::ClientMessage::Send { conn_id: conn_id.into(), raw: raw.into(),
+            e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None, e2e_clear_ok: false, client_id: None };
+        let t0 = Instant::now();
+        for (conn_id, raw) in [("c-r3s-1", "PRIVMSG bob :after the long one"), ("c-r3s-1", "@+typing=active TAGMSG bob"), ("c-r3s-2", "PRIVMSG carol :other network")] {
+            let cmd = send(conn_id, raw);
+            crate::conn_sender_for(&mut senders, &cmd, &state, user, &socket_tx, false, true).expect("a send task").submit(cmd, &state, user, &socket_tx);
+        }
+        assert!(t0.elapsed() < Duration::from_millis(200), "submitting never waits: {:?}", t0.elapsed());
+        for _ in 0..100 { if !rv_sent(&mut irc2).is_empty() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+        let early = rv_sent(&mut irc);
+        assert!(early.iter().all(|l| !l.contains("after the long one")), "not before the long message");
+        // Fill the waiting network's queue: past CONN_SENDER_QUEUE a line is refused, visibly.
+        for i in 0..(crate::CONN_SENDER_QUEUE + 5) {
+            let cmd = send("c-r3s-1", &format!("PRIVMSG bob :queued {i}"));
+            crate::conn_sender_for(&mut senders, &cmd, &state, user, &socket_tx, false, true).unwrap().submit(cmd, &state, user, &socket_tx);
+        }
+        let mut refused = 0;
+        while let Ok(ev) = socket_rx.try_recv() {
+            if let crate::ServerEvent::SendFailed { unsent_wire: Some(w), .. } = ev { assert!(w.starts_with("queued ")); refused += 1; }
+        }
+        assert!(refused >= 4, "{refused}");
+        rv_lane_wait(&conn).await;
+        let mut all = early;
+        for _ in 0..200 {
+            all.extend(rv_sent(&mut irc));
+            if all.iter().any(|l| l.contains("after the long one")) { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pos = |needle: &str| all.iter().position(|l| l.contains(needle));
+        assert_eq!(all.iter().filter(|l| l.contains("~f1.")).count(), 6);
+        assert!(pos("after the long one").unwrap() > all.iter().rposition(|l| l.contains("~f1.")).unwrap(), "{all:?}");
+        assert!(pos("TAGMSG").is_none(), "the typing notice behind a waiting line is dropped");
     }
 }

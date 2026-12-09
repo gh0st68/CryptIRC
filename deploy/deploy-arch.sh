@@ -1112,14 +1112,14 @@ if [[ "$FLOOR_ON" == true && "${CRYPTIRC_NO_BACKUP:-}" != 1 && -d "$DATA_DIR" ]]
         rm -f "$_bk"
         # (Names from the data dir are in $_bk_why: printed as they are, never through die's echo -e.)
         [[ -n "$_bk_why" ]] && printf '%s\n' "$_bk_why" >&2
-        die "Backing up $DATA_DIR before the 0.5.8 upgrade failed (exit $_bk_rc${_bk_why:+; see above}) — nothing was changed.
+        die "Backing up $DATA_DIR before the ${DATA_FLOOR} upgrade failed (exit $_bk_rc${_bk_why:+; see above}) — nothing was changed.
   Check free space (df -h $BACKUP_DIR), or skip the backup this once: CRYPTIRC_NO_BACKUP=1"
     fi
     # Made from PREV_VER's data, below the floor: recorded, so update.sh's and this rotation (last 5
     # kept) never prune it, however many retries follow (data-floor.sh).
     _note_backup_floor "$_bk" "$PREV_VER"
     _rotate_backups "$BACKUP_DIR" 5
-    ok "Upgrading ${PREV_NAME} to v${VERSION} (past 0.5.8): users' data backed up to $_bk"
+    ok "Upgrading ${PREV_NAME} to v${VERSION} (past ${DATA_FLOOR}): users' data backed up to $_bk"
     [[ -n "$_bk_why" ]] && printf '%s\n' "$_bk_why"
 fi
 

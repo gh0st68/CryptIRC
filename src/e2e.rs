@@ -60,6 +60,14 @@ const OTPK_CONSUME_MAX_PER_TARGET_WINDOW: u32 = 30;
 // rare, so legitimate use stays within the budget.
 const OTPK_BRIDGE_WINDOW: Duration = Duration::from_secs(24 * 3600);
 const OTPK_BRIDGE_MAX_PER_TARGET_WINDOW: u32 = 10;
+// DSE-5-6 / DSE-7-5: the same daily limits for requesters that need no conversation with
+// the target: one IRC host over the bridge (an unauthenticated key request) or one account
+// over GET /e2e/bundle/:username (`@http:<caller>`; the app itself asks over the WebSocket).
+// One such requester may take at most this many of a target's one-time prekeys a day, and
+// HTTP requesters together at most OTPK_BRIDGE_MAX_PER_TARGET_WINDOW. A real first contact
+// takes one; past the limit the bundle comes without one (the 3-DH fallback), never an error.
+const OTPK_DAILY_MAX_PER_REQUESTER: u32 = 3;
+pub(crate) const OTPK_HTTP_PREFIX: &str = "@http:";
 
 // HIGH: cap the number of one-time-prekey files written per call. A single
 // publish/add carrying an unbounded `Vec<OneTimePrekey>` would create one inode
@@ -165,6 +173,28 @@ pub struct DmPolicy {
     /// unless the chat is in `explicit`; cleared when they send an encrypted message again.
     #[serde(default)]
     pub plain: Vec<String>,
+    /// When each `plain` entry was learned by the server (Unix seconds), or 0 when the
+    /// account's user confirmed it in the browser. A learned entry expires after
+    /// `PLAIN_LEARNED_TTL_SECS` (one without a record, from before this field, or dated in
+    /// the future counts as expired): whoever held the nick then may not hold it now, and the
+    /// claim can't be verified, so the next message checks again instead of going out in
+    /// clear for good (C-NEW-1, remote path).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plain_learned: std::collections::BTreeMap<String, u64>,
+    /// BUG5-B (P16): private chats the account's user turned off (/encrypt off) while
+    /// encrypting automatically. A key request from that person is answered like one to an
+    /// account with encryption off (no keys; their CryptIRC asks the user: Turn on / Not
+    /// now), until the chat is encrypted on purpose again (`explicit`). Without this, their
+    /// re-enable got keys, and their messages arrived where this chat reads "Signal is off".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
+}
+
+/// How long a learned "keeps encryption off" mark lasts (see `DmPolicy::plain_learned`).
+pub const PLAIN_LEARNED_TTL_SECS: u64 = 6 * 3600;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +205,11 @@ pub struct DmPolicyChange {
     pub explicit_remove: Vec<String>,
     pub plain_add: Vec<String>,
     pub plain_remove: Vec<String>,
+    /// The `plain_add` entries were learned by the server (they expire), not confirmed by
+    /// the account's user.
+    pub plain_learned: bool,
+    /// BUG5-B (P16): chats turned off by the user (see `DmPolicy::off`).
+    pub off_add: Vec<String>,
 }
 
 impl DmPolicy {
@@ -184,7 +219,7 @@ impl DmPolicy {
 
     /// Whether this account accepts encryption from `peer` (a chat key, slot name or nick).
     pub fn allows_peer(&self, peer: &str) -> bool {
-        self.opted_in() || Self::listed(&self.explicit, peer)
+        (self.opted_in() && !Self::listed(&self.off, peer)) || Self::listed(&self.explicit, peer)
     }
 
     /// The chat with `peer` was encrypted on purpose (/encrypt on).
@@ -230,7 +265,22 @@ impl DmPolicy {
         };
         self.explicit = clean(&self.explicit);
         self.plain = clean(&self.plain);
+        self.off = clean(&self.off);
+        self.expire_learned(unix_now_secs());
         self
+    }
+
+    /// Drops `plain` entries past their lifetime, without a time, or dated in the future.
+    fn expire_learned(&mut self, now: u64) {
+        let learned = &self.plain_learned;
+        self.plain.retain(|name| learned.get(name).is_some_and(|at| *at == 0 || (*at <= now.saturating_add(60) && at.saturating_add(PLAIN_LEARNED_TTL_SECS) > now)));
+        let plain = &self.plain;
+        self.plain_learned.retain(|name, _| plain.contains(name));
+    }
+
+    /// When each learned mark expires (Unix seconds), for the browser.
+    pub fn plain_expires(&self) -> std::collections::BTreeMap<String, u64> {
+        self.plain_learned.iter().filter(|(_, at)| **at > 0).map(|(name, at)| (name.clone(), at.saturating_add(PLAIN_LEARNED_TTL_SECS))).collect()
     }
 }
 
@@ -256,8 +306,12 @@ pub struct E2EStore {
     /// r5 (codex P1 e2e.rs:523): the same counter per (target, requester) — the
     /// OTPK_CONSUME_MAX_PER_WINDOW budget.
     otpk_pair_rate: Arc<DashMap<(String, String), (Instant, u32)>>,
-    /// DS-3-3: per-target counter shared by every bridge requester (OTPK_BRIDGE_*).
+    /// DS-3-3: per-target counter shared by every bridge requester (OTPK_BRIDGE_*), keyed
+    /// `irc\n<target>`; DSE-7-5: `http\n<target>` for the HTTP route's requesters.
     otpk_bridge_rate: Arc<DashMap<String, (Instant, u32)>>,
+    /// DSE-5-6 / DSE-7-5: per (target, requester) daily counter for bridge and HTTP
+    /// requesters (OTPK_DAILY_MAX_PER_REQUESTER).
+    otpk_daily_pair_rate: Arc<DashMap<(String, String), (Instant, u32)>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -309,6 +363,7 @@ impl E2EStore {
             otpk_consume_rate: Arc::new(DashMap::new()),
             otpk_pair_rate:    Arc::new(DashMap::new()),
             otpk_bridge_rate:  Arc::new(DashMap::new()),
+            otpk_daily_pair_rate: Arc::new(DashMap::new()),
         }
     }
 
@@ -352,6 +407,9 @@ impl E2EStore {
         if self.otpk_bridge_rate.len() > 4096 {
             self.otpk_bridge_rate.retain(|_, (ws, _)| now.duration_since(*ws) < OTPK_BRIDGE_WINDOW);
         }
+        if self.otpk_daily_pair_rate.len() > 4096 {
+            self.otpk_daily_pair_rate.retain(|_, (ws, _)| now.duration_since(*ws) < OTPK_BRIDGE_WINDOW);
+        }
         // Current counts (an expired window counts as 0).
         let live = |v: Option<(Instant, u32)>| match v {
             Some((ws, n)) if now.duration_since(ws) < OTPK_CONSUME_WINDOW => (ws, n),
@@ -360,17 +418,25 @@ impl E2EStore {
         let pair_key = (username.to_string(), requester.to_string());
         let (pws, pn) = live(self.otpk_pair_rate.get(&pair_key).map(|e| *e));
         let (tws, tn) = live(self.otpk_consume_rate.get(username).map(|e| *e));
-        let bridge = requester.starts_with("@irc:");
-        let (bws, bn) = match self.otpk_bridge_rate.get(username).map(|e| *e) {
+        // Requesters without a conversation (an IRC host over the bridge, an account over
+        // the HTTP route) have daily budgets: per class and target, and per requester.
+        let class = if requester.starts_with("@irc:") { Some("irc") }
+            else if requester.starts_with(OTPK_HTTP_PREFIX) { Some("http") } else { None };
+        let bridge = class.is_some();
+        let class_key = format!("{}\n{}", class.unwrap_or(""), username);
+        let daily = |v: Option<(Instant, u32)>| match v {
             Some((ws, n)) if bridge && now.duration_since(ws) < OTPK_BRIDGE_WINDOW => (ws, n),
             _ => (now, 0),
         };
-        let bridge_ok = !bridge || bn < OTPK_BRIDGE_MAX_PER_TARGET_WINDOW;
+        let (bws, bn) = daily(self.otpk_bridge_rate.get(&class_key).map(|e| *e));
+        let (dws, dn) = daily(self.otpk_daily_pair_rate.get(&pair_key).map(|e| *e));
+        let bridge_ok = !bridge || (bn < OTPK_BRIDGE_MAX_PER_TARGET_WINDOW && dn < OTPK_DAILY_MAX_PER_REQUESTER);
         if pn < OTPK_CONSUME_MAX_PER_WINDOW && tn < OTPK_CONSUME_MAX_PER_TARGET_WINDOW && bridge_ok {
-            self.otpk_pair_rate.insert(pair_key, (pws, pn + 1));
+            self.otpk_pair_rate.insert(pair_key.clone(), (pws, pn + 1));
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn + 1));
             if bridge {
-                self.otpk_bridge_rate.insert(username.to_string(), (bws, bn + 1));
+                self.otpk_bridge_rate.insert(class_key, (bws, bn + 1));
+                self.otpk_daily_pair_rate.insert(pair_key, (dws, dn + 1));
             }
             return OtpkBudget::Allowed;
         }
@@ -382,9 +448,12 @@ impl E2EStore {
         } else if tn >= OTPK_CONSUME_MAX_PER_TARGET_WINDOW {
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn.saturating_add(1)));
             OtpkBudget::Blocked { first: tn == OTPK_CONSUME_MAX_PER_TARGET_WINDOW }
-        } else {
-            self.otpk_bridge_rate.insert(username.to_string(), (bws, bn.saturating_add(1)));
+        } else if bn >= OTPK_BRIDGE_MAX_PER_TARGET_WINDOW {
+            self.otpk_bridge_rate.insert(class_key, (bws, bn.saturating_add(1)));
             OtpkBudget::Blocked { first: bn == OTPK_BRIDGE_MAX_PER_TARGET_WINDOW }
+        } else {
+            self.otpk_daily_pair_rate.insert(pair_key, (dws, dn.saturating_add(1)));
+            OtpkBudget::Blocked { first: dn == OTPK_DAILY_MAX_PER_REQUESTER }
         }
     }
 
@@ -503,7 +572,7 @@ impl E2EStore {
         if !policy.opted_in() || policy.explicit_for(key) || policy.peer_plain(key) { return Ok(None); }
         let sessions = self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?;
         if sessions.iter().any(|p| !p.starts_with("__") && DmPolicy::listed(std::slice::from_ref(p), key)) { return Ok(None); }
-        let change = DmPolicyChange { plain_add: vec![key.to_string()], ..Default::default() };
+        let change = DmPolicyChange { plain_add: vec![key.to_string()], plain_learned: true, ..Default::default() };
         self.write_dm_policy_change(username, policy, change).await.map(Some)
     }
 
@@ -519,7 +588,15 @@ impl E2EStore {
             if name.starts_with('@') { policy.explicit.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name)); }
             else { policy.explicit.retain(|e| e != &name); }
         }
+        for name in change.off_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            if !policy.off.contains(&name) {
+                if policy.off.len() >= DmPolicy::MAX_EXPLICIT { policy.off.remove(0); }
+                policy.off.push(name);
+            }
+        }
         for name in change.explicit_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            // Encrypted on purpose again: no longer turned off (BUG5-B).
+            policy.off.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name));
             if !policy.explicit.contains(&name) {
                 if policy.explicit.len() >= DmPolicy::MAX_EXPLICIT { policy.explicit.remove(0); }
                 policy.explicit.push(name);
@@ -530,12 +607,19 @@ impl E2EStore {
             // every spelling of it.
             policy.plain.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name));
         }
+        let now = unix_now_secs();
         for name in change.plain_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
             if !policy.plain.contains(&name) {
                 if policy.plain.len() >= DmPolicy::MAX_EXPLICIT { policy.plain.remove(0); }
+                policy.plain_learned.insert(name.clone(), if change.plain_learned { now } else { 0 });
                 policy.plain.push(name);
+            } else if !change.plain_learned {
+                // The user confirmed a mark the server had learned: it no longer expires.
+                policy.plain_learned.insert(name.clone(), 0);
             }
         }
+        let listed = policy.plain.clone();
+        policy.plain_learned.retain(|name, _| listed.contains(name));
         if policy != before || tokio::fs::metadata(self.dm_policy_path(username)).await.is_err() {
             let dir = self.user_dir(username);
             create_dir_secure(&dir).await?;
@@ -1380,6 +1464,19 @@ impl E2EStore {
     pub async fn store_channel_key(&self, username: &str, channel: &str, blob: &str) -> Result<()> {
         // MEDIUM: same per-user file cap as sessions (only a NEW channel grows the set).
         self.store_slot(username, "channels", channel, channel_is_safe, blob, MAX_CHANNEL_KEY_FILES, "channel key").await
+    }
+
+    /// DSE-4-3: store a channel key only if the slot still holds the blob the browser
+    /// based its new generation on (`expected`: SHA-256 hex of it, "" = no key). Two
+    /// devices rotating at once then get successive generations instead of one write
+    /// silently replacing the other. Some(current blob, "" if none) on a conflict.
+    /// Call with the account's write permit held.
+    pub(crate) async fn store_channel_key_cas(&self, username: &str, channel: &str, blob: &str, expected: &str) -> Result<Option<String>> {
+        anyhow::ensure!(valid_session_revision(expected), "invalid channel key revision");
+        let current = self.load_channel_key(username, channel).await.unwrap_or_default();
+        if current != blob && !session_revision_matches(&current, expected) { return Ok(Some(current)); }
+        self.store_channel_key(username, channel, blob).await?;
+        Ok(None)
     }
 
     /// Save the network opt-out marker of a scoped shared key (`channel` without the
@@ -2246,6 +2343,62 @@ mod keyring_tests {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
 
+    // BUG5-B (P16): a chat the user turned off while encrypting automatically is answered like
+    // an account with encryption off (their re-enable asks the user instead of getting keys for
+    // a chat that reads "Signal is off"), until it is encrypted on purpose again.
+    #[tokio::test]
+    async fn a_chat_turned_off_is_not_offered_keys_until_turned_on_again() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let net = "@0f7e3c1a-1111-4222-8333-944455556666:";
+        let alice = format!("{net}alice");
+        store.update_dm_policy("bob", DmPolicyChange { enabled: Some(true), explicit_add: vec![alice.clone()], ..Default::default() }).await.unwrap();
+        assert!(store.accepts_encryption_from("bob", &alice).await);
+        // /encrypt off alice: explicit_remove + off_add.
+        let p = store.update_dm_policy("bob", DmPolicyChange { explicit_remove: vec![alice.clone()], off_add: vec![alice.to_uppercase()], ..Default::default() }).await.unwrap();
+        assert!(!p.allows_peer(&alice) && !store.accepts_encryption_from("bob", &alice).await, "not offered keys");
+        assert!(p.allows_peer(&format!("{net}carol")) && p.opted_in(), "everyone else still is");
+        assert!(store.dm_policy("bob").await.off.contains(&alice), "kept (lowercase)");
+        // Turn on (the prompt, or /encrypt on alice): encrypted on purpose, no longer off.
+        let p = store.update_dm_policy("bob", DmPolicyChange { explicit_add: vec![alice.clone()], ..Default::default() }).await.unwrap();
+        assert!(p.off.is_empty() && p.allows_peer(&alice));
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    // C-NEW-1 (remote path): a "keeps encryption off" mark expires, so a nick squatter can't
+    // leave a lasting "send in clear" mark behind for the real person.
+    #[tokio::test]
+    async fn plain_marks_expire() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let net = "@0f7e3c1a-1111-4222-8333-944455556666:";
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), ..Default::default() }).await.unwrap();
+        let p = store.add_peer_plain_checked("alice", &format!("{net}dave")).await.unwrap().expect("marked");
+        assert!(p.peer_plain(&format!("{net}dave")));
+        let at = *p.plain_learned.get(&format!("{net}dave")).expect("recorded time");
+        assert_eq!(p.plain_expires().get(&format!("{net}dave")), Some(&(at + PLAIN_LEARNED_TTL_SECS)));
+        // Confirmed by the user in the browser: kept, and not sent as expiring.
+        let p = store.update_dm_policy("alice", DmPolicyChange { plain_add: vec![format!("{net}erin")], ..Default::default() }).await.unwrap();
+        assert_eq!(p.plain_learned.get(&format!("{net}erin")), Some(&0));
+        assert!(!p.plain_expires().contains_key(&format!("{net}erin")));
+        let path = std::path::Path::new(&dir).join("e2e/alice/dm_policy.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // Past its lifetime, from before this update (no time), or dated in the future: gone.
+        raw["plain"] = serde_json::json!([format!("{net}dave"), format!("{net}erin"), format!("{net}frank"), format!("{net}gus")]);
+        raw["plain_learned"] = serde_json::json!({
+            format!("{net}dave"): unix_now_secs() - PLAIN_LEARNED_TTL_SECS - 1,
+            format!("{net}erin"): 0,
+            format!("{net}gus"): unix_now_secs() + 86_400,
+            format!("{net}hal"): unix_now_secs() - 10,
+        });
+        raw["plain"].as_array_mut().unwrap().push(serde_json::json!(format!("{net}hal")));
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let p = store.dm_policy("alice").await;
+        assert_eq!(p.plain, vec![format!("{net}erin"), format!("{net}hal")]);
+        assert_eq!(p.plain_learned.len(), 2);
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
     #[tokio::test]
     async fn account_state_read_distinguishes_absence_and_keeps_the_stored_revision() {
         let dir = tmpdir();
@@ -2324,6 +2477,37 @@ mod keyring_tests {
         assert!(b.one_time_prekey.is_none(), "over the bridge budget: the 3-DH bundle, never an error");
         assert!(st.fetch_bundle("victim", "alice").await.unwrap().one_time_prekey.is_some(),
                 "an account requester still gets a one-time prekey");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// DSE-5-6 / DSE-7-5: one bridge host or one HTTP caller (no conversation with the
+    /// target needed) takes at most OTPK_DAILY_MAX_PER_REQUESTER one-time prekeys a day,
+    /// however slowly it asks; HTTP callers together at most the daily per-target budget.
+    /// Account requesters over the WebSocket are unaffected. Over budget is still a bundle.
+    #[tokio::test]
+    async fn bridge_hosts_and_http_callers_have_daily_per_requester_budgets() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        plant_bundle(&d, "victim", 60);
+        // A new minute: only the per-minute windows reset, never the daily ones.
+        let next_minute = |st: &E2EStore| { st.otpk_pair_rate.clear(); st.otpk_consume_rate.clear(); };
+        for requester in ["@irc:prober.example", &format!("{OTPK_HTTP_PREFIX}mallory")] {
+            let mut got = 0;
+            for _ in 0..10 {
+                if st.fetch_bundle("victim", requester).await.unwrap().one_time_prekey.is_some() { got += 1; }
+                next_minute(&st);
+            }
+            assert_eq!(got, OTPK_DAILY_MAX_PER_REQUESTER as usize, "{requester}: its daily budget only");
+            assert!(st.fetch_bundle("victim", requester).await.is_some(), "over budget: still a (3-DH) bundle");
+        }
+        let mut http = OTPK_DAILY_MAX_PER_REQUESTER as usize;
+        for i in 0..20 {
+            if st.fetch_bundle("victim", &format!("{OTPK_HTTP_PREFIX}u{i}")).await.unwrap().one_time_prekey.is_some() { http += 1; }
+            next_minute(&st);
+        }
+        assert_eq!(http, OTPK_BRIDGE_MAX_PER_TARGET_WINDOW as usize, "HTTP callers together: the daily per-target budget");
+        assert!(st.fetch_bundle("victim", "alice").await.unwrap().one_time_prekey.is_some(),
+                "a WebSocket account requester still gets a one-time prekey");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -2661,6 +2845,28 @@ mod keyring_tests {
         let file = store.user_dir("alice").join("sessions").join("bob.enc");
         tokio::fs::create_dir(&file).await.unwrap();
         assert!(store.commit_session("alice", "bob", "e2e3.new", "", true, None, None, None).await.is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// DSE-4-3: two devices rotating from the same stored key: only the first write
+    /// lands; the second gets the current blob back and writes nothing.
+    #[tokio::test]
+    async fn channel_key_store_compares_and_swaps() {
+        use sha2::{Digest, Sha256};
+        let rev = |b: &str| format!("{:x}", Sha256::digest(b.as_bytes()));
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.g1", "").await.unwrap(), None);
+        // A second "first" key is refused: the slot is no longer empty.
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.other", "").await.unwrap(), Some("e2e3.g1".into()));
+        let base = rev("e2e3.g1");
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.laptop-g2", &base).await.unwrap(), None);
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.phone-g2", &base).await.unwrap(), Some("e2e3.laptop-g2".into()));
+        assert_eq!(store.load_channel_key("alice", "#ops").await.as_deref(), Some("e2e3.laptop-g2"));
+        // The loser retries on top of the winner; repeating an applied write is not a conflict.
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.phone-g3", &rev("e2e3.laptop-g2")).await.unwrap(), None);
+        assert_eq!(store.store_channel_key_cas("alice", "#ops", "e2e3.phone-g3", &rev("e2e3.laptop-g2")).await.unwrap(), None);
+        assert!(store.store_channel_key_cas("alice", "#ops", "e2e3.x", "not-a-revision").await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3114,7 +3320,7 @@ mod srv_b_r8_otpk_tests {
 
     /// PQXDH: the post-quantum prekey is published only with its private half stored, has to
     /// be exactly an ML-KEM-768 key, can be added to an existing bundle, and is handed out by
-    /// bundle fetches (the IRC bridge strips it, see e2e_bridge::receive).
+    /// bundle fetches (a key answer over IRC drops it when too large, see e2e_bridge::fit_bundle).
     #[tokio::test]
     async fn post_quantum_prekey_publication() {
         use base64::Engine;

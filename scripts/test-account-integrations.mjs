@@ -43,7 +43,10 @@ const reactionMidpoint=process.env.CRYPTIRC_TEST_REACTION_MIDPOINT==='1';
 let translator;
 let reactionWindowEnds=0;
 
-async function waitFor(checkFn, name, timeout=20000) {
+// r4: the server paces lines by the IRC server's flood rules, so on byte-charging servers (Unreal
+// fakelag, Bahamut) a new session's offer alone takes ~35 s. Passing checks return as soon as they hold.
+const DEFAULT_WAIT_MS=Number(process.env.CRYPTIRC_TEST_WAIT_MS||90000);
+async function waitFor(checkFn, name, timeout=DEFAULT_WAIT_MS) {
   const stop=Date.now()+timeout;
   while(Date.now()<stop){
     const result=await checkFn();
@@ -1556,18 +1559,30 @@ async function runIntegration() {
     // turning it on again resumes the saved session. (The full suite only: a focused Signal
     // scenario returns from checkE2eChat before any private chat is set up.)
     if(process.env.CRYPTIRC_TEST_SIGNAL_FOCUSED!=='1'){
-      const policy=on=>ownerWs.send({type:'e2e_set_dm_policy',enabled:on});
       const otherMode=`e2eTargetState(${JSON.stringify(other)},{conn_id:${JSON.stringify(networkA)}}).mode`;
       check('the account turned encryption on in this suite',await browser.evaluate('E2E.dmPolicy?.enabled===true')&&
         await browser.evaluate(otherMode)==='dm');
-      // The suite started this chat with /encrypt on, which marks it as encrypted on purpose:
-      // clear that first so it follows the account setting.
+      // The suite started this chat with /encrypt on, which marks it as encrypted on purpose,
+      // on the server and in the account's own encrypted settings.
+      const otherKey=`_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)})`;
       check('starting encryption with /encrypt on marked the chat as encrypted on purpose',
-        await browser.evaluate('E2E.dmPolicy.explicit.length>0'));
-      await browser.evaluate('e2eSetDmPolicy({explicit_remove:[...E2E.dmPolicy.explicit]})');
-      policy(false);
+        await browser.evaluate(`E2E.dmPolicy.explicit.length>0&&E2E.state.dm[${otherKey}]?.x===1`));
+      // C-NEW-1: the server's copy of the setting (or anyone holding a session token) turning
+      // encryption off and dropping the mark must NOT make the established chat plain.
+      ownerWs.send({type:'e2e_set_dm_policy',enabled:false,explicit_remove:await browser.evaluate('[...E2E.dmPolicy.explicit]')});
+      await waitFor(()=>browser.evaluate('E2E.dmPolicy?.enabled===false&&E2E.dmPolicy.explicit.length===0'),'browser hears the forged setting');
+      check('a setting changed only on the server does not make an encrypted chat plain',await browser.evaluate(otherMode)==='dm');
+      // Its own encrypted settings: without the "on purpose" mark it still stays encrypted (session).
+      await browser.evaluate(`_e2eStateOp('dm',${otherKey},c=>{const {x,...rest}=c;return {...rest,n:((c.n)|0)+1};})`);
+      check('an established chat stays encrypted against a server-only "off" (no on-purpose mark)',await browser.evaluate(otherMode)==='dm');
+      // The warning follows the settings save round trip (_e2eApplyMergedState); wait for it.
+      check('the disagreement is shown in the chat',await waitFor(()=>browser.evaluate(`_e2ePolicyMismatchWarned.has(${otherKey})`),
+        'the policy disagreement line',10000).catch(async()=>{console.log('MISMATCH-STATE',JSON.stringify(await browser.evaluate(
+        `({dm:E2E.state?.dm?.[${otherKey}],policy:E2E.dmPolicy,hints:_e2eHints(),saving:!!E2E._stateSaving})`)));return false;}));
+      // The owner turning encryption off on a device with encryption unlocked: chats go back to normal.
+      await browser.evaluate('e2eSetDmEncryption(false)');
       await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_dm_policy'&&e.enabled===false&&e.explicit.length===0),'server saved encryption off');
-      await waitFor(()=>browser.evaluate('E2E.dmPolicy?.enabled===false&&E2E.dmPolicy.explicit.length===0'),'other devices learn encryption was turned off');
+      await waitFor(()=>browser.evaluate(`E2E.dmPolicy?.enabled===false&&E2E.state.dm['*acct']?.off===1`),'the owner\'s choice is in the encrypted settings');
       const offState=await browser.evaluate(`({mode:${otherMode},conv:_isE2eConversation(${JSON.stringify(other)},${JSON.stringify(networkA)}),
         key:_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)}),policy:E2E.dmPolicy,
         signal:E2E.state?.dm?.[_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)})]})`);
@@ -1591,8 +1606,9 @@ async function runIntegration() {
       const refusal=await rpc(token,'tools/call',{name:'irc_send',arguments:{network:networkA,target:other,text:'must not go '+stamp}});
       check('the server protects the chat encrypted on purpose',refusal.data?.result?.isError===true&&
         /protected/i.test(refusal.data.result.content?.[0]?.text||''));
+      check('/encrypt on recorded the mark in the encrypted settings',await browser.evaluate(`E2E.state.dm[${otherKey}]?.x===1`));
       await browser.evaluate(`e2eSetDmPolicy({explicit_remove:[...E2E.dmPolicy.explicit]})`);
-      policy(true);
+      await browser.evaluate('e2eSetDmEncryption(true)');
       await waitFor(()=>browser.evaluate(`E2E.dmPolicy?.enabled===true&&E2E.dmPolicy.explicit.length===0&&${otherMode}==='dm'`),'encryption turned on again');
       check('turning encryption on again resumes the saved Signal session',await browser.evaluate(otherMode)==='dm');
     }

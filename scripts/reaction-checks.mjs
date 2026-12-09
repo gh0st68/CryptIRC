@@ -63,7 +63,9 @@ export async function checkReactionSync({browser,check,waitFor,ownerWs,otherWs,n
   }
   await waitFor(()=>otherWs.events.slice(otherAnchor).some(e=>e.type==='reaction_anchor'&&e.reference===reference),'the other account has the message');
   const otherReact=crypto.randomUUID(), sent=otherWs.events.length;
-  otherWs.send({type:'react',conn_id:networkB,target:channel,request_id:otherReact,reaction:{kind:'plain',reference,emoji:'😂',remove:false}});
+  // A plaintext reaction is sent as its readable line: it quotes the message and its author.
+  const author=await browser.evaluate(`getNick(${q(networkA)})`);
+  otherWs.send({type:'react',conn_id:networkB,target:channel,request_id:otherReact,reaction:{kind:'plain',reference,emoji:'😂',remove:false,text,author}});
   const result=await otherWs.wait(e=>e.type==='reaction_result'&&e.request_id===otherReact,'the other account\'s reaction result');
   check('the other account reacts too',!result.error);
   await waitFor(async()=>(await browser.evaluate(chips))==='❤️ 1 😂 1 🦄 1','the other account\'s reaction arrives live');
@@ -317,14 +319,17 @@ export async function checkReactionMidpoint({browser,reopen,gate,witness,ownerWs
   await waitFor(async()=>ownChoices(await disk())==='❤️,👍','IndexedDB confirms both choices before the restart');
 
   const parse=line=>{
-    const [fields,prefix,command,target]=line.trim().split(' ');
-    return {prefix,command,target,tags:new Map(fields.slice(1).split(';').map(tag=>tag.split('=',2)))};
+    const words=line.trim().split(' '), fields=words[0].startsWith('@')?words.shift():'@';
+    const [prefix,command,target]=words, text=line.slice(line.indexOf(' :',line.indexOf(command))+2).replace(/\r?\n$/,'');
+    return {prefix,command,target,text,tags:new Map(fields.slice(1).split(';').filter(Boolean).map(tag=>tag.split('=',2)))};
   };
-  const matches=line=>{
-    const {prefix,command,target,tags}=parse(line);
-    return command==='TAGMSG'&&prefix?.startsWith(`:${owner}!`)&&target===channel&&
-      (tags.get('+reply')??tags.get('+draft/reply'))===reference&&tags.get('+draft/unreact')==='❤️';
+  // A reaction is its readable line (no tags): "* owner took back ❤️ from <author>'s "<text>"".
+  const reactionLine=(line,body)=>{
+    const {prefix,command,target,text}=parse(line);
+    return command==='PRIVMSG'&&prefix?.startsWith(`:${owner}!`)&&target===channel&&text===`\x01ACTION ${body}\x01`;
   };
+  const author=await browser.evaluate(`(${reactionRow(text)})._msgRef.from`);
+  const matches=line=>reactionLine(line,`took back ❤️ from ${author}'s "${text}"`);
   gate.match=event=>event.conn_id===networkA&&matches(event.line);
   const at=witness.lines.length, ownerAt=ownerWs.events.length, frameAt=browser.frames.length;
   check('a real browser click queues the Heart removal before web stops',await browser.evaluate(reactionButton(text,'❤️')));
@@ -344,7 +349,7 @@ export async function checkReactionMidpoint({browser,reopen,gate,witness,ownerWs
   ({browser,ownerWs,otherWs}=await reopen(browser,true));
   const replay=await waitFor(()=>gate.replay,'the surviving core replays the matching reaction over IPC');
   const ircBatch=parse(replay.line).tags.has('batch');
-  check('the existing core replays the same raw TAGMSG as IPC backlog outside IRCv3 CHATHISTORY',
+  check('the existing core replays the same raw reaction line as IPC backlog outside IRCv3 CHATHISTORY',
     replay.line===gate.held.line&&replay.replayed===true&&replay.backlog===true&&!ircBatch);
   await browser.evaluate(`_sidebarActivate(${q(networkA)},${q(channel)})`);
   const rendered=()=>browser.evaluate(`(()=>{
@@ -371,11 +376,7 @@ export async function checkReactionMidpoint({browser,reopen,gate,witness,ownerWs
     const row=${reactionRow(joinedText)}, reaction=row&&messageReactionFor(row);
     return reaction&&row._msgRef?.id ? {id:row._msgRef.id,reference:reaction.reference} : null;
   })()`),'a new channel message has a real IRC anchor after the web restart');
-  const newHeart=line=>{
-    const {prefix,command,target,tags}=parse(line);
-    return command==='TAGMSG'&&prefix?.startsWith(`:${owner}!`)&&target===channel&&
-      (tags.get('+reply')??tags.get('+draft/reply'))===joinedAnchor&&tags.get('+draft/react')==='❤️';
-  };
+  const newHeart=line=>reactionLine(line,`hearted ${author}'s "${joinedText}"`);
   let newEcho;
   gate.match=event=>{
     if(event.conn_id===networkA&&newHeart(event.line))newEcho=event.line;
@@ -458,38 +459,27 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
   legacySender.send(`PRIVMSG ${legacyNick} :${text}`);
   const anchor=await waitFor(()=>ev(`(()=>{const row=${reactionRow(text)};return row&&messageReactionFor(row)?.reference;})()`),
     'old module still supplies real message anchors');
-  // Module 1.0 has neither 👎 nor 🖕; 1.1.0 (TwistedNET before 1.2.0) has 👎 but not 🖕.
-  const dislike=await ev(`reactionAllows(${q(legacyNetwork)},'👎')`);
-  // The double-tap setting shows only on touch screens (a mouse double-click opens the menu).
+  // Reactions no longer depend on the server's reactions module (1.0 had neither 👎 nor 🖕,
+  // 1.1.0 no 🖕): they are readable lines, so a server with an old module offers them all.
   const dtLine=await ev('touchCanDoubleTap()')?',Double-tap gives 👍. Change it':'';
-  const menu=(dislike?'Like,Heart,Haha,Dislike,Celebrate':'Like,Heart,Haha,Celebrate,Fire')+',More emoji'+dtLine+',Reply,Copy message,Copy Nick';
-  check(`the legacy module (${dislike?'1.1.0':'1.0'}) offers ${menu} (no middle finger)`,await ev(reactionMenuNames(text))===menu);
-  check('there the emoji button lists only the reactions that server accepts',await ev(`(async()=>{
+  const menu='Like,Heart,Haha,Dislike,Middle finger,More emoji'+dtLine+',Reply,Copy message,Copy Nick';
+  check(`a server with the old reactions module offers ${menu}`,await ev(reactionMenuNames(text))===menu);
+  check('there the emoji button lists every emoji',await ev(`(async()=>{
     document.querySelector('.message-actions .reaction-more').click();
     for(let i=0;i<50&&!document.querySelector('#reaction-picker .rp-emoji');i++)await new Promise(r=>setTimeout(r,100));
-    const p=document.getElementById('reaction-picker'),list=[...p.querySelectorAll('.rp-emoji')].map(b=>b.dataset.e).join('');
+    const p=document.getElementById('reaction-picker'),groups=p.querySelectorAll('section[data-group]').length;
     closeReactionPicker();
-    return p.querySelector('h3')?.textContent==='Reactions this IRC server accepts'&&list===(${dislike}?'❤️👍😂🎉🔥👀✅🙏👎':'❤️👍😂🎉🔥👀✅🙏');
+    return p.querySelector('h3')?.textContent==='Frequently Used'&&groups>2;
   })()`));
-  if(!dislike){
+  for(const emoji of ['👎','🖕','🦄']){
     const request_id=crypto.randomUUID();
     ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id,
-      reaction:{kind:'plain',reference:anchor,emoji:'👎',remove:false}});
-    check('the web server rejects a thumbs-down on the old module',!!(await ownerWs.wait(
-      e=>e.type==='reaction_result'&&e.request_id===request_id&&e.error,'unsupported thumbs-down refusal')));
+      reaction:{kind:'plain',reference:anchor,emoji,remove:false,text,author:legacyPlain}});
+    const result=await ownerWs.wait(e=>e.type==='reaction_result'&&e.request_id===request_id,emoji+' result on the old module');
+    check(`the web server sends ${emoji} on the old module too`,!result.error);
   }
-  const middle_id=crypto.randomUUID();
-  ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id:middle_id,
-    reaction:{kind:'plain',reference:anchor,emoji:'🖕',remove:false}});
-  check('the web server rejects a middle finger on the old module',!!(await ownerWs.wait(
-    e=>e.type==='reaction_result'&&e.request_id===middle_id&&e.error,'unsupported middle finger refusal')));
-  const any_id=crypto.randomUUID();
-  ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id:any_id,
-    reaction:{kind:'plain',reference:anchor,emoji:'🦄',remove:false}});
-  check('the web server rejects other emoji on the old module',!!(await ownerWs.wait(
-    e=>e.type==='reaction_result'&&e.request_id===any_id&&e.error,'unsupported emoji refusal')));
   check('Like still works with the old module',await ev(reactionButton(text,'👍'))&&await waitFor(
-    ()=>ev(`(${reactionRow(text)})?.querySelector('.reaction-count')?.textContent==='👍 1'`),'old module reaction echo'));
+    ()=>ev(`Array.from((${reactionRow(text)})?.querySelectorAll('.reaction-count')||[]).some(chip=>chip.textContent==='👍 1')`),'old module reaction echo'));
   check('the old module carries Haha using the existing emoji',await ev(reactionButton(text,'😂'))&&await waitFor(
     ()=>ev(`Array.from((${reactionRow(text)})?.querySelectorAll('.reaction-count')||[]).some(chip=>chip.textContent==='😂 1')`),
     'old module Haha echo'));
@@ -530,13 +520,17 @@ export async function checkOrdinaryClientReactions({ev,peer,check,waitFor,plain,
   plain.send('PING :reaction-fixture-finished');
   await waitFor(()=>plain.lines.slice(before).some(line=>line.includes(' PONG ')&&line.endsWith('reaction-fixture-finished')),
     'plain client received the final test marker');
-  check('reaction adds no IRC lines visible to the ordinary client',!plain.lines.slice(before).some(line=>
-    /\bTAGMSG\b|cryptirc\.com\/react|\+draft\/react|👍|👎|❤️|😂/.test(line)));
-  // 🖕 has no word of its own: the readable line people without CryptIRC see uses the generic wording.
-  check('the ordinary client reads the middle finger as "reacted 🖕 to"',plain.lines.some(line=>
-    line.includes(`PRIVMSG ${channel} :\x01ACTION reacted 🖕 to "${channelText}"\x01`)));
-  check('the ordinary client reads a picker emoji as "reacted 🦄 to"',plain.lines.some(line=>
-    line.includes(`PRIVMSG ${channel} :\x01ACTION reacted 🦄 to "${channelText}"\x01`)));
+  // A reaction IS its readable line, on every network: the ordinary client sees exactly these,
+  // and no reaction tag or TAGMSG at all.
+  const said=plain.lines.slice(before).filter(line=>line.includes(` PRIVMSG `)&&line.replace(/^@\S+ /,'').startsWith(`:${owner}!`))
+    .map(line=>line.replace(/^@\S+ /,'').replace(/^:\S+ /,'').replace(/\r?\n$/,''));
+  const expected=[...['liked','disliked','hearted','laughed at','reacted 🖕 to','reacted 🦄 to']
+    .map(verb=>`PRIVMSG ${channel} :\x01ACTION ${verb} ${plainNick}'s "${channelText}"\x01`),
+    `PRIVMSG ${plainNick} :\x01ACTION disliked ${plainNick}'s "${directText}"\x01`];
+  if(JSON.stringify(said)!==JSON.stringify(expected)) console.log('ORDINARY-LINES',JSON.stringify({said,expected}));
+  check('the ordinary client reads every reaction as exactly one readable line, in order',JSON.stringify(said)===JSON.stringify(expected));
+  check('no reaction tag or TAGMSG reaches the ordinary client',!plain.lines.slice(before).some(line=>
+    /\bTAGMSG\b|cryptirc\.com\/(sealed-)?react|\+draft\/(un)?react/.test(line)));
   await peer(`setActive(${q(networkB)},${q(plainNick)})`);
   check('another CryptIRC account cannot see the private message or its reaction',await peer(
     `!(${reactionRow(directText)})&&!document.querySelector('#chat-area .reaction-count')`));
@@ -633,21 +627,18 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     await cdp('Emulation.setTouchEmulationEnabled',{enabled:false});
     await cdp('Emulation.setDeviceMetricsOverride',{width:desktopWidth,height:desktopHeight,deviceScaleFactor:1,mobile:false});
   }
-  check('losing thumbs-down support clears its counts and pending sends while preserving Heart',await ev(`(()=>{
-    const conn_id=${q(networkA)}, target=${q(channel)}, request='dislike-capability-fixture';
+  check('a reaction_support update (no server capabilities any more) keeps every emoji, its counts and pending sends',await ev(`(()=>{
+    const conn_id=${q(networkA)}, target=${q(channel)}, request='support-update-fixture';
     const row=${reactionRow(mobileParent)}, reference=messageReactionFor(row).reference;
     const apply=(emoji,remove)=>applyChatReaction(conn_id,target,reference,emoji,remove,'fixture',true,false);
     apply('👎',false); apply('❤️',false);
     pendingChatReactions.set(request,{connId:conn_id,emoji:'👎'});
     try {
-      handleEvent({type:'reaction_support',conn_id,enabled:true,dislike:false});
-      apply('👎',false);
+      handleEvent({type:'reaction_support',conn_id,enabled:true});
       const values=messageReactionFor(row).counts;
-      return !values.has('👎')&&values.has('❤️')&&!pendingChatReactions.has(request)&&
-        !document.querySelector('.message-actions .reaction-choice[data-emoji="👎"]');
+      return values.has('👎')&&values.has('❤️')&&pendingChatReactions.has(request)&&reactionAllows(conn_id,'🖕')&&reactionAllows(conn_id,'🦄');
     } finally {
-      handleEvent({type:'reaction_support',conn_id,enabled:true,dislike:true,middle:true,any:true});
-      apply('❤️',true);
+      apply('👎',true); apply('❤️',true);
       pendingChatReactions.delete(request);
     }
   })()`));
@@ -730,15 +721,21 @@ export async function checkPlainReactions({ev,cdp,check,waitFor,ownerWs,otherWs,
     row.querySelector('.msg-body').click();
     const buttons=document.querySelectorAll('.message-actions .ma-item');
     const names=[...buttons].map(b=>b.getAttribute('aria-label')||b.textContent).join(',');
-    const replyOnly=names==='Reply,Copy message,Copy Nick'&&!document.querySelector('.message-actions .reaction-choice, .message-actions .reaction-more, .message-actions .double-tap-setting');
-    const dbg={...before,n:buttons.length,b:names};
+    // No reactions module and maybe no msgid: reactions still work (readable lines, text references).
+    // The quick row lists recently used reactions first (quickReactionsFor), so the exact
+    // emoji depend on what this suite used before: five quick choices plus More.
+    const quickList=[...document.querySelectorAll('.message-actions .reaction-choice')].map(b=>b.dataset.emoji);
+    const quick=quickList.join('');
+    const replyOnly=names==='Reply,Copy message,Copy Nick'&&quickList.length===5&&quickList.every(e=>isReactionEmoji(e))&&
+      !!document.querySelector('.message-actions .reaction-more');
+    const dbg={...before,n:buttons.length,b:names,quick};
     buttons[0]?.click();
     const targeted=_replyTo?.text===${q(noReaction)}&&_replyTo?.conn_id===${q(unsupportedNetwork)};
     cancelReply();
     return {ok:replyOnly&&targeted,dbg,targeted};
   })()`);
   if(!unsupported.ok) console.log('UNSUPPORTED-DEBUG',JSON.stringify(unsupported));
-  check('a message on an unsupported IRCd offers Reply and Copy only',unsupported.ok);
+  check('a message on an IRCd without the reactions module offers the reactions too, then Reply and Copy',unsupported.ok);
 
   await ev(`setActive(${q(networkA)},${q(channel)});lastChatEffect=-Infinity`);
   await cdp('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});
@@ -920,7 +917,8 @@ export async function checkReactionDuringSignalSetup({browser,peer,networkA,netw
   try {
     await compose('/encrypt '+command+' '+owner);
     await waitFor(()=>peer.evaluate(`!!manualReaction.release && reactionMode(${q(networkB)},${q(owner)})==='blocked' && !!(${mine})`),
-      'the real manual command checks an already approved Signal chat while sends are held');
+      // r2-F: across CryptIRC servers the restart's key bundle arrives as paced CTCP (up to 135 s).
+      'the real manual command checks an already approved Signal chat while sends are held',140000);
     const first=browser.frames.length, mark=otherWs.events.length;
     check('an author can Like existing text while its recipient checks the Signal session',await browser.evaluate(reactionButton(dm,'👍')));
     const arrival=await waitFor(()=>otherWs.events.slice(mark).find(e=>e.type==='sealed_reaction'&&!e.own&&e.conn_id===networkB&&e.from===owner),
@@ -1045,7 +1043,7 @@ export async function checkRestartedSignalReaction({browser,peer,networkA,networ
     'the second manual restart is eligible under the normal retry interval');
   await compose(peer,networkB,owner,'/encrypt restart '+owner);
   await waitFor(()=>peer.evaluate(`!!${session}?.x3dhPending && ${session}.startEph!==${q(oldStart)} && ${session}.Ns===0`),
-    'the recipient starts a new initiator session before reacting to an earlier incoming message');
+    'the recipient starts a new initiator session before reacting to an earlier incoming message',140000);
   const start=await peer.evaluate(`${session}.startEph`);
   const message='first ordinary message on restarted reaction session '+stamp;
   const at=peer.frames.length, mark=ownerWs.events.length;

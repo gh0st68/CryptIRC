@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# CryptIRC's 0.5.8 data floor — shared by deploy/update.sh and both installers (sourced from the
+# CryptIRC's data floor (DATA_FLOOR below) — shared by deploy/update.sh and both installers (sourced from the
 # same checkout; never run on its own) — and the pre-upgrade backup they make (_backup_data).
 #
 # DATA_FLOOR is the first release whose on-disk user data older releases can't read back. From
@@ -11,7 +11,10 @@
 # the moment it starts, so during a health check someone may well unlock. So an AUTOMATIC
 # rollback across the floor is allowed only if no user's data changed while the new version ran.
 # Raise DATA_FLOOR when a later release adds such a migration.
-DATA_FLOOR=0.5.8
+# 0.5.31: from 0.5.47 on, an unlock re-seals the user's vault records (users/<user>/*.enc,
+# certs/<id>/key.enc) in the slot-bound v1 format, which 0.5.31 and later read and older
+# releases treat as damaged.
+DATA_FLOOR=0.5.31
 
 # _ver_ge <a> <b>: version a >= version b (numeric major.minor.patch; a -suffix is ignored).
 # rc 0 = yes, 1 = no, 2 = <a> is not a version (e.g. "unknown").
@@ -38,19 +41,26 @@ _floor_crossed() {
 }
 # _user_data_snapshot <data dir>: a fingerprint of the per-user files a new version migrates when
 # a user unlocks (or otherwise uses it): e2e/<user>/… (not the server-wide files directly in e2e/,
-# e.g. network_names.json, which the server keeps up to date on its own), networks/… and
-# vaults/… — every entry's type, size, mtime, inode and name, so a change, a new file and a
-# deletion all show. Symlinks are followed (find -L), as the server follows them: a user directory
+# e.g. network_names.json, which the server keeps up to date on its own), networks/…, vaults/…
+# and the vault records users/…/*.enc and certs/…/*.enc — every entry's type, size, mtime, inode
+# and name, so a change, a new file and a deletion all show. In users/ only the vault records count:
+# the login records (users/<name>.json) and the plain .json files beside the vault records change
+# with normal use and are never converted. The vault records include preferences.enc and stats.enc,
+# which an open browser saves (stats.enc every 30 s), so such a save counts as a change too; that
+# only ever withholds an automatic rollback (the safe side). Symlinks are followed (find -L), as the
+# server follows them: a user directory
 # moved to another disk behind a symlink (e2e/<user> → …) is fingerprinted by what it holds; a loop or
-# an unreadable entry makes the snapshot unreadable. Prints "e2e=<hash> networks=<hash> vaults=<hash>"
+# an unreadable entry makes the snapshot unreadable. Prints "e2e=<hash> networks=<hash> vaults=<hash> users=<hash> certs=<hash>"
 # (a missing directory reads as an empty one); rc 1 = something could not be read. Take it while no
 # cryptirc runs.
 _user_data_snapshot() {
     local dd="$1" d h out="" rc=0
-    for d in e2e networks vaults; do
+    for d in e2e networks vaults users certs; do
         if [[ -e "$dd/$d" || -L "$dd/$d" ]]; then
             h=$(set -o pipefail; cd -- "$dd/$d" 2>/dev/null || exit 1
-                if [[ "$d" == e2e ]]; then
+                if [[ "$d" == users || "$d" == certs ]]; then
+                    find -L . -mindepth 1 -type f -name '*.enc' -printf '%Y %s %T@ %i %P\0' 2>/dev/null
+                elif [[ "$d" == e2e ]]; then
                     find -L . -mindepth 1 \( -type d -o -path './*/*' \) -printf '%Y %s %T@ %i %P\0' 2>/dev/null
                 else
                     find -L . -mindepth 1 -printf '%Y %s %T@ %i %P\0' 2>/dev/null
@@ -63,13 +73,13 @@ _user_data_snapshot() {
     printf '%s' "${out% }"
     return "$rc"
 }
-# _user_data_changed <snapshot taken before> <data dir>: the directories (e2e networks vaults)
+# _user_data_changed <snapshot taken before> <data dir>: the directories (e2e networks vaults users certs)
 # whose fingerprint differs now, space-separated; empty = nothing changed. A snapshot that could
 # not be taken (before or now) counts as changed: the safe side is not to roll back.
 _user_data_changed() {
     local now w d moved=""
     if [[ "$1" == "unknown" ]] || ! now=$(_user_data_snapshot "$2"); then
-        printf '%s' "e2e networks vaults"; return 0
+        printf '%s' "e2e networks vaults users certs"; return 0
     fi
     for w in $now; do
         d="${w%%=*}"

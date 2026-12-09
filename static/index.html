@@ -1524,6 +1524,34 @@ html[data-theme='irssi'] ::-webkit-scrollbar-thumb{background:#333333}
   position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%);
 }
 #composer-encryption-status-text { flex:1; min-width:0; }
+/* 0.5.49: encryption setup progress (app.js encSetupRender): a line of text, a bar under it. */
+#e2e-setup-progress {
+  flex:0 0 100%; min-width:0; box-sizing:border-box;
+  display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; padding:4px 8px;
+  color:var(--panel-text,var(--text)); font-size:13px; overflow-wrap:anywhere;
+}
+#e2e-setup-progress:not(.show) {
+  position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%);
+}
+#e2e-setup-progress-text { flex:1 1 auto; min-width:0; }
+#e2e-setup-bar {
+  flex:0 0 100%; height:4px; border-radius:2px; overflow:hidden;
+  background:var(--bg3,var(--border));
+}
+#e2e-setup-bar-fill {
+  display:block; height:100%; width:0; border-radius:2px;
+  background:linear-gradient(90deg,var(--accent,#00d4aa),var(--accent2,#0099ff));
+  transition:width .4s ease-out;
+}
+#e2e-setup-progress.done #e2e-setup-bar-fill { background:var(--accent,#00d4aa); }
+#e2e-setup-progress-live {
+  position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap;
+}
+@media (prefers-reduced-motion: reduce) { #e2e-setup-bar-fill { transition:none; } }
+/* While it shows, the setup line replaces the composer's own "Sending…" / "Checking…" line. */
+#input-wrap.e2e-setup-shown #composer-encryption-status:is([data-phase="sending"],[data-phase="peer-check"]) {
+  position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%);
+}
 #composer-encryption-action {
   flex-shrink:0; min-height:44px; padding:0 12px; border:1px solid var(--border);
   border-radius:8px; background:var(--bg2); color:var(--panel-text,var(--text));
@@ -2867,7 +2895,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="xc-statusbar" class="xc-chrome"><span id="xc-sb-chan"></span><span id="xc-sb-users"></span><span class="xc-grow"></span><span id="xc-sb-nick"></span></div>
 <div id="is-statusbar" class="is-chrome"><span id="is-sb-body"></span><span class="is-grow"></span></div>
 <div id="is-windowbar" class="is-chrome"><span id="is-wb-body">[Act: ]</span><span class="is-grow"></span></div>
-<div id="mirc-titlebar" class="mirc-chrome"><span class="mt-ico">▦</span><span class="mt-title">mIRC - [CryptIRC @ frozen.gh0st.boo]</span><span class="mt-btns"><b>_</b><b>□</b><b class="mt-x">✕</b></span></div>
+<div id="mirc-titlebar" class="mirc-chrome"><span class="mt-ico">▦</span><span class="mt-title">mIRC - [CryptIRC]</span><span class="mt-btns"><b>_</b><b>□</b><b class="mt-x">✕</b></span></div>
 <div id="mirc-menubar" class="mirc-chrome"><span><u>F</u>ile</span><span><u>V</u>iew</span><span><u>F</u>avorites</span><span><u>T</u>ools</span><span><u>C</u>ommands</span><span><u>W</u>indow</span><span><u>H</u>elp</span></div>
 <div id="mirc-toolbar" class="mirc-chrome"><i>⊞</i><i>⇄</i><i>⚙</i><i>✉</i><i>⌕</i><i>★</i><span class="mt-tb-sep"></span><i>◧</i><i>▦</i></div>
 <div id="mirc-statusbar" class="mirc-chrome"><span>Connected</span><span>TwistedNet</span><span>Lag: 42ms</span><span class="mt-grow"></span><span>[gh0st]</span></div>
@@ -4243,6 +4271,11 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div id="composer-encryption-status">
         <span id="composer-encryption-status-text" role="status"></span>
         <button type="button" id="composer-encryption-action" hidden></button>
+      </div>
+      <div id="e2e-setup-progress">
+        <span id="e2e-setup-progress-text"></span>
+        <div id="e2e-setup-bar" role="progressbar" aria-label="Encryption setup" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="e2e-setup-bar-fill"></span></div>
+        <span id="e2e-setup-progress-live" role="status"></span>
       </div>
     </div>
     <div id="emoji-picker" style="display:none">

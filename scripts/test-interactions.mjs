@@ -510,11 +510,21 @@ const splitCheck=await ev(`(()=>{
  return {ok,cases,short:_e2eSplit('short',100).length===1&&_e2eSplit('short',100)[0]==='short'};
 })()`);
 ok('long encrypted messages split into fitting, marked pieces that join back exactly',splitCheck.ok&&splitCheck.short);
+// DSE-4-1: rows join only as pieces of one authenticated v3 message (e2ePieceOf parses the
+// real wire; its own tests are scripts/test-e2e-dse-A.mjs). Here fixture rows carry a test
+// wire "__v3:<id>:<i>:<n>" that a wrapper around e2ePieceOf understands.
+const V3_STUB=`(()=>{
+ if(!window.__v3Stub){const real=e2ePieceOf;window.e2ePieceOf=function(w){const m=/^__v3:([^:]+):(\\d+):(\\d+)$/.exec(String(w));
+  return m?{id:m[1],i:+m[2],n:+m[3]}:real(w);};window.__v3Stub=true;}
+ window.__v3m=(m,id,i,n)=>Object.assign(m,{_pskHistoryWire:'__v3:'+id+':'+i+':'+n,_pskHistoryState:'ready'});
+})()`;
+await ev(V3_STUB);
 const contCheck=await ev(`(async()=>{
  const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Date.now()/1000|0,M='\\u2063';
  const L='https://example.com/'+'abc/'.repeat(40)+'end';
  const mk=(text,o={})=>({id:0,ts:base+1,from:'Signaler',text,kind:'privmsg',encrypted:true,...o});
  const parts=[mk('look '+L.slice(0,60)+M,{id:880001}),mk(L.slice(60,120)+M,{id:880002}),mk(L.slice(120)+' done',{id:880003})];
+ parts.forEach((m,i)=>__v3m(m,'cc1',i,3));
  setActive(cid,t);
  const rowsWith=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s));
  for(const m of parts){buf.push(m);appendMsgRow(m,cid,t);}
@@ -526,26 +536,33 @@ const contCheck=await ev(`(async()=>{
  // not joined: plaintext pieces, another sender, a gap of minutes, no marker
  const other=[mk('plain one'+M,{encrypted:false,id:880011}),mk('plain two',{encrypted:false,id:880012}),
   mk('alice one'+M,{id:880013}),mk('bob two',{id:880014,from:'Bob'}),
-  mk('late one'+M,{id:880015}),mk('late two',{id:880016,ts:base+400}),mk('nomark one',{id:880017}),mk('nomark two',{id:880018})];
+  mk('late one'+M,{id:880015}),mk('late two',{id:880016,ts:base+400}),mk('nomark one',{id:880017}),mk('nomark two',{id:880018}),
+  // an older sender's (v2) pieces: only the invisible marker links them, which a server can forge
+  mk('legacy one'+M,{id:880019}),mk('legacy two',{id:880020}),
+  // one piece of a v3 message whose other piece never arrives
+  __v3m(mk('lonely piece'+M,{id:880021}),'lone',0,2)];
  for(const m of other){buf.push(m);appendMsgRow(m,cid,t);}
- const sep=['plain one','plain two','alice one','bob two','late one','late two','nomark one','nomark two'].every(s=>rowsWith(s).length===1&&
-  !rowsWith(s)[0].textContent.includes(s==='plain one'?'plain two':s==='alice one'?'bob two':s==='late one'?'late two':s==='nomark one'?'nomark two':'@@'));
+ const sep=['plain one','plain two','alice one','bob two','late one','late two','nomark one','nomark two','legacy one','legacy two'].every(s=>rowsWith(s).length===1&&
+  !rowsWith(s)[0].textContent.includes(s==='plain one'?'plain two':s==='alice one'?'bob two':s==='late one'?'late two':s==='nomark one'?'nomark two':s==='legacy one'?'legacy two':'@@'));
+ const lone=rowsWith('lonely piece')[0]?.textContent.includes('part 1 of 2')===true;
  buf.splice(buf.indexOf(parts[0]),parts.length+other.length);
  renderChat();
- return {liveOk,renderOk,sep};
+ return {liveOk,renderOk,sep,lone};
 })()`);
 ok('a long encrypted message arriving in pieces shows as one row with one working link',contCheck.liveOk);
 ok('a full re-render keeps the pieces as one row (reactions attach to the first piece)',contCheck.renderOk);
-ok('plaintext, other senders, late pieces and unmarked lines are never joined',contCheck.sep);
+ok('plaintext, other senders, late pieces, unmarked lines and older senders\' marker-only pieces are never joined',contCheck.sep);
+ok('a piece of a longer encrypted message shown on its own says which part it is (DSE-4-1: a withheld piece is visible)',contCheck.lone);
 // A status line (a high-latency notice, a join…) arriving between the pieces of one long
 // encrypted message must not split it: one row, with the status line below it.
-const contGap=await ev(`(()=>{
+const contGap=await ev(`(async()=>{
  const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Math.floor(Date.now()/1000),M='\\u2063';
  setActive(cid,t);
  const mk=(text,extra={})=>({id:0,ts:base,from:'Alice',kind:'privmsg',encrypted:true,text,...extra});
  const L='https://example.org/'+'gap'.repeat(30);
  const items=[mk('gapcheck '+L.slice(0,50)+M,{id:881001}),{id:881002,ts:base,from:'*',kind:'system',text:'High latency on Peer (832 ms).'},
    mk(L.slice(50)+M,{id:881003,ts:base+1}),{id:881004,ts:base+1,from:'bob',kind:'join',text:'bob joined'},mk(' gap done',{id:881005,ts:base+1})];
+ [items[0],items[2],items[4]].forEach((m,i)=>__v3m(m,'gap1',i,3));
  for(const m of items){buf.push(m);appendMsgRow(m,cid,t);}
  const rowsWith=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s));
  const live=rowsWith('gapcheck');
@@ -554,25 +571,55 @@ const contGap=await ev(`(()=>{
  const again=rowsWith('gapcheck');
  const order=[...document.querySelectorAll('#chat-area .msg-row')].map(r=>r.textContent.includes('gapcheck')?'msg':r.textContent.includes('High latency on Peer (832')?'lag':'');
  const renderOk=again.length===1&&again[0].textContent.includes(' gap done')&&order.indexOf('msg')<order.indexOf('lag')&&order.includes('lag');
- // a real message in between still splits it
- const items2=[mk('splitcheck one'+M,{id:881011}),{id:881012,ts:base,from:'carol',kind:'privmsg',text:'carol talks'},mk('splitcheck two',{id:881013})];
+ // R3-C: the other person's line between two pieces (a reply typed while the pieces were
+ // still arriving, their CryptIRC's automatic notice) no longer splits it: one row, their line
+ // right below it — live and after a reload (history re-render). Before R3-C: separate pieces.
+ const items2=[mk('replycheck one '+M,{id:881011}),{id:881012,ts:base,from:'carol',kind:'privmsg',text:'carol talks'},
+   {id:881014,ts:base,from:'carol',kind:'notice',text:'carol auto notice'},mk('replycheck two',{id:881013})];
+ __v3m(items2[0],'gap2',0,2); __v3m(items2[3],'gap2',1,2);
  for(const m of items2){buf.push(m);appendMsgRow(m,cid,t);}
- const split=rowsWith('splitcheck').length===2;
- for(const m of [...items,...items2]){const i=buf.indexOf(m);if(i>=0)buf.splice(i,1);}
+ const seq=()=>[...document.querySelectorAll('#chat-area .msg-row')].map(r=>r.textContent.includes('replycheck')?'msg':
+   r.textContent.includes('carol talks')?'reply':r.textContent.includes('carol auto notice')?'notice':'').filter(Boolean);
+ const replyLive=rowsWith('replycheck').length===1&&rowsWith('replycheck')[0].textContent.includes('replycheck two')&&seq().join()==='msg,reply,notice';
  renderChat();
- return {liveOk,renderOk,split,order:order.filter(Boolean)};
+ const replyRender=rowsWith('replycheck').length===1&&rowsWith('replycheck')[0].textContent.includes('replycheck two')&&seq().join()==='msg,reply,notice';
+ // Still separate pieces: a line from the SAME sender between them, another person's piece of
+ // their own split message, more lines between two pieces than the limit.
+ const items3=[mk('samecheck one'+M,{id:881021}),mk('alice says more',{id:881022,encrypted:false}),mk('samecheck two',{id:881023})];
+ __v3m(items3[0],'gap3',0,2); __v3m(items3[2],'gap3',1,2);
+ const items4=[mk('piececheck one'+M,{id:881031}),mk('carol piece'+M,{id:881032,from:'carol'}),mk('piececheck two',{id:881033})];
+ __v3m(items4[0],'gap4',0,2); __v3m(items4[1],'gap4c',0,2); __v3m(items4[2],'gap4',1,2);
+ const items5=[mk('manycheck one'+M,{id:881041}),...[1,2,3,4,5].map(n=>({id:881041+n,ts:base,from:'carol',kind:'privmsg',text:'carol line '+n})),mk('manycheck two',{id:881049})];
+ __v3m(items5[0],'gap5',0,2); __v3m(items5.at(-1),'gap5',1,2);
+ for(const m of [...items3,...items4,...items5]){buf.push(m);appendMsgRow(m,cid,t);}
+ const apart=()=>['samecheck','piececheck','manycheck'].every(s=>rowsWith(s).length===2);
+ const apartLive=apart();
+ renderChat();
+ const apartRender=apart();
+ // The printout follows the screen: the joined message, then the reply.
+ const origPrint=window.print; window.print=()=>{};
+ _printTranscript(cid,t,buf);
+ const printed=document.getElementById('print-transcript')?.textContent||'';
+ const printOk=printed.includes('replycheck one replycheck two')&&printed.indexOf('replycheck')<printed.indexOf('carol talks');
+ await new Promise(r=>setTimeout(r,150)); window.print=origPrint;
+ window.dispatchEvent(new Event('afterprint'));
+ for(const m of [...items,...items2,...items3,...items4,...items5]){const i=buf.indexOf(m);if(i>=0)buf.splice(i,1);}
+ renderChat();
+ return {liveOk,renderOk,replyLive,replyRender,apartLive,apartRender,printOk,order:order.filter(Boolean)};
 })()`);
-if(!contGap.liveOk||!contGap.renderOk) console.log('CONT-GAP', JSON.stringify(contGap));
+if(!contGap.liveOk||!contGap.renderOk||!contGap.replyLive||!contGap.replyRender||!contGap.printOk) console.log('CONT-GAP', JSON.stringify(contGap));
 ok('a status line between the pieces of a long encrypted message does not split it (live and re-rendered)',contGap.liveOk&&contGap.renderOk);
-ok('another person\'s message between two pieces still keeps them apart',contGap.split);
+ok('R3-C: the other person\'s reply or notice between two pieces does not split the message (one row, their lines below it), live',contGap.replyLive);
+ok('R3-C: … and after a reload (history re-render), and in the printout',contGap.replyRender&&contGap.printOk);
+ok('a line from the same sender, another person\'s piece, or too many lines between two pieces still keep them apart',contGap.apartLive&&contGap.apartRender);
 // Copy button in the message menu, and Print conversation in the ⋮ menu.
 const copyPrint=await ev(`(async()=>{
  const cid='preview',t='#lounge',buf=getBuf(cid,t),base=Date.now()/1000|0,M='\\u2063';
  setActive(cid,t);
  const add=m=>{buf.push(m);appendMsgRow(m,cid,t);return m;};
  const a=add({id:770001,ts:base,from:'Copier',kind:'privmsg',text:'\\x02bold\\x02 and \\x0304,12red\\x03 text'});
- const p1=add({id:770002,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'long https://example.com/'+'x'.repeat(40)+M});
- const p2=add({id:770003,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'y'.repeat(30)+' tail'});
+ const p1=add(__v3m({id:770002,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'long https://example.com/'+'x'.repeat(40)+M},'cp1',0,2));
+ const p2=add(__v3m({id:770003,ts:base+1,from:'Copier',kind:'privmsg',encrypted:true,text:'y'.repeat(30)+' tail'},'cp1',1,2));
  const act=add({id:770004,ts:base+2,from:'Copier',kind:'action',text:'waves'});
  const evil=add({id:770005,ts:base+3,from:'Mallory',kind:'privmsg',text:'<img src=x onerror="window.pwned=1"> hi'});
  const rowOf=s=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes(s)).at(-1);
@@ -581,7 +628,7 @@ const copyPrint=await ev(`(async()=>{
  const open=async s=>{closeChatMessageActions();toggleChatMessageActions(rowOf(s),false);await new Promise(r=>setTimeout(r,50));
    return [...document.querySelectorAll('.message-actions button')].map(b=>b.getAttribute('aria-label')||b.textContent.trim());};
  const labels=await open('and red text');
- const copyLast=labels.join('|')==='Like|Heart|Haha|Celebrate|Fire|More emoji|Reply|Mention|Private Message|Copy message|Copy Nick';
+ const copyLast=labels.join('|')==='Like|Heart|Haha|Dislike|Middle finger|More emoji|Reply|Mention|Private Message|Copy message|Copy Nick';
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
  await open('long https://example.com/');
  document.querySelector('.message-actions .message-copy').click(); await new Promise(r=>setTimeout(r,100));
@@ -645,28 +692,23 @@ ok('the menu has a Reactions item with a summary; it opens a sheet with a tab pe
 ok('choosing another emoji tab shows its people',reactors.second.tabs.join(',')==='👍 3,❤️ 1*'&&reactors.second.people.join('|')==='alice');
 ok('the reactions sheet updates live and closes when no reactions are left',reactors.live.tabs.join(',')==='👍 3*'&&reactors.closed);
 ok('nicks in the reactions sheet are text, never markup',reactors.imgs===0&&!reactors.pwned);
-// 🖕 only where the IRC server's reactions module accepts it (capability), like 👎.
+// Every emoji everywhere: reactions are readable IRC lines, no server module or capability decides.
 const middle=await ev(`(()=>{
- const id='mf-test', net={config:{id},reactions:true,reaction_dislike:true,reaction_middle:false};
+ const id='mf-test', net={config:{id},reactions:true};
  networks.push(net);
- const before={dislike:reactionAllows(id,'👎'),middle:reactionAllows(id,'🖕'),like:reactionAllows(id,'👍')};
- reactionSupport(id,true,true,true);
- const on=reactionAllows(id,'🖕')&&net.reaction_middle===true;
+ const allowed=['👎','🖕','👍','🦄','👨‍👩‍👧‍👦'].every(e=>reactionAllows(id,e))&&!reactionAllows(id,'👍👍')&&!reactionAllows(id,'ok');
  const key=reactionKey(id,'#x','Ref1',false);
  chatReactions.set(key,{connId:id,encrypted:false,entries:new Map([['🖕',new Map([['bob','bob']])],['👍',new Map([['carol','carol']])]]),ownOrder:{}});
- const empty=reactionKey(id,'#x','Ref2',false);
- chatReactions.set(empty,{connId:id,encrypted:false,entries:new Map(),ownOrder:{'👍':1}});
- reactionSupport(id,true,true,false);
- const st=chatReactions.get(key);
- const withdrawn=!reactionAllows(id,'🖕')&&reactionAllows(id,'👎')&&st&&!st.entries.has('🖕')&&st.entries.has('👍')&&chatReactions.has(empty);
- chatReactions.delete(key); chatReactions.delete(empty);
+ reactionSupport(id,true);
+ const kept=!!chatReactions.get(key)?.entries.has('🖕')&&!!chatReactions.get(key)?.entries.has('👍');
+ reactionSupport(id,false);
+ const cleared=!chatReactions.has(key)&&net.reactions===false;
  networks.splice(networks.indexOf(net),1);
- return {before,on,withdrawn,label:CHAT_MESSAGE_REACTIONS.get('🖕'),last:CHAT_REACTION_EMOJI.at(-1),idx:CHAT_REACTION_EMOJI.indexOf('👎')};
+ return {allowed,kept,cleared,label:CHAT_MESSAGE_REACTIONS.get('🖕'),last:CHAT_REACTION_EMOJI.at(-1),idx:CHAT_REACTION_EMOJI.indexOf('👎')};
 })()`);
-if(!middle.on||!middle.withdrawn) console.log('MIDDLE', JSON.stringify(middle));
-ok('🖕 is offered only when the IRC server advertises it (👎 and 👍 unaffected)',
- middle.before.dislike&&!middle.before.middle&&middle.before.like&&middle.on);
-ok('the server withdrawing 🖕 drops it from counts but keeps other reactions and pending own toggles',middle.withdrawn);
+if(!middle.allowed||!middle.kept||!middle.cleared) console.log('MIDDLE', JSON.stringify(middle));
+ok('every emoji the picker offers is allowed on every network, still exactly one emoji',middle.allowed);
+ok('reaction chips stay while the network is connected and are cleared when it disconnects',middle.kept&&middle.cleared);
 ok('🖕 is a message-menu choice appended after the existing encrypted reaction indices',
  middle.label==='Middle finger'&&middle.last==='🖕'&&middle.idx===8);
 // Text references (older messages without an IRC msgid): every CryptIRC client must derive
@@ -827,24 +869,8 @@ await ev(`(()=>{localStorage.removeItem('cryptirc_reaction_recent');localStorage
  closeChatMessageActions();return 1;})()`);
 const openOn=async n=>{await ev(`(()=>{closeChatMessageActions();const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row ${n}'));
  r.querySelector('.msg-body').click();return 1;})()`);await sleep(80);};
-await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
-await openOn(1);
-await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
-for(let i=0;i<50&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
-const fixedPick=await ev(`(()=>{const p=document.getElementById('reaction-picker');return {h:p.querySelector('h3')?.textContent,tabs:p.querySelector('.rp-tabs').hidden,
- tone:p.querySelector('.rp-tone').hidden,emoji:[...p.querySelectorAll('.rp-emoji')].map(b=>b.dataset.e).join(''),
- on:p.querySelector('.rp-mode [aria-checked=true]')?.dataset.mode};})()`);
-await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='heart';s.dispatchEvent(new Event('input'));return 1;})()`);
-const fixedSearch=await ev(`[...document.querySelectorAll('#reaction-picker .rp-emoji')].map(b=>b.dataset.e).join('')`);
-await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.value='';s.dispatchEvent(new Event('input'));
- document.querySelector('#reaction-picker .rp-mode [data-mode=doubletap]').click();return 1;})()`);
-const fixedDt=await ev(`document.querySelectorAll('#reaction-picker .rp-emoji').length`);
-await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
-if(fixedPick.emoji!=='❤️👍😂🎉🔥👀✅🙏') console.log('FIXED-PICK', JSON.stringify({fixedPick,fixedSearch,fixedDt}));
-ok('where the IRC server accepts only its fixed reactions, the emoji button lists just those (searchable)',
- fixedPick.h==='Reactions this IRC server accepts'&&fixedPick.tabs&&fixedPick.tone&&fixedPick.on==='react'&&fixedPick.emoji==='❤️👍😂🎉🔥👀✅🙏'&&fixedSearch==='❤️');
-ok('there, Set double-tap still lists every emoji (double-tap is for all chats)',fixedDt>1800);
-await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
+// No IRC server decides which emoji a chat carries any more (reactions are readable lines):
+// the emoji button always opens the full list.
 await openOn(1);
 const hasMore=await ev(`document.querySelector('.message-actions .ma-quick .reaction-more')?.getAttribute('aria-label')==='More emoji'&&!!document.querySelector('.message-actions .reaction-more svg')`);
 ok('the emoji button (last in the quick row) opens the full emoji list',hasMore);
@@ -886,13 +912,13 @@ const chips=await ev(`(()=>{const key=reactionKey('preview','#lounge','TapRef000
  const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row 4'));
  const labels=[...r.querySelectorAll('.reaction-count')].map(c=>c.getAttribute('aria-label'));
  const many=new Map();for(const e of ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😗','☺️','😚','😙','🥲']) updateReactionActors(many,e,'x','x',false);
- networks.find(n=>n.config.id==='preview').reaction_any=false;refreshReactionRows('preview');
- const hidden=r.querySelectorAll('.reaction-count').length;
- networks.find(n=>n.config.id==='preview').reaction_any=true;chatReactions.delete(key);refreshReactionRows('preview');
- return {labels,kinds:many.size,hidden};})()`);
+ refreshReactionRows('preview');
+ const shown=r.querySelectorAll('.reaction-count').length;
+ chatReactions.delete(key);refreshReactionRows('preview');
+ return {labels,kinds:many.size,shown};})()`);
 ok('any emoji shows as a chip with its name',chips.labels.join('|')==='unicorn, 1: Bob|pizza, 1: Bob|rocket, 1: Bob');
 ok('at most 20 different emoji on one message',chips.kinds===20);
-ok('emoji a server cannot carry are not shown on its plain messages',chips.hidden===0);
+ok('any emoji stays shown on plain messages (no server capability hides it)',chips.shown===3);
 // "Double-tap 👍 · Edit" (touch screens): choose the double-tap reaction; double-tap then gives it.
 await ev(`window._realTouchCanDoubleTap=touchCanDoubleTap;touchCanDoubleTap=()=>true;1`);
 const dtGive=n=>ev(`(()=>{const r=[...document.querySelectorAll('#chat-area .msg-row')].find(r=>r.textContent.includes('tap row ${n}'));const b=r.getBoundingClientRect();likeChatMessage(r,{x:b.left+40,y:b.top+b.height/2});return 1;})()`);
@@ -915,16 +941,14 @@ ok('the menu says what double-tap gives; Edit opens the picker on React once, sw
  dtLine==='Double-tap a message to 👍Edit|Double-tap gives 👍. Change it'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
 ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
 ok('double-tap then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap a message to 🍕Edit|Double-tap gives 🍕. Change it');
-await ev(`networks.find(n=>n.config.id==='preview').reaction_any=false;1`);
 await dtGive(3);await sleep(100);
-ok('where the chat cannot carry the chosen emoji, double-tap gives 👍',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:👍');
+ok('double-tap gives the chosen emoji on every network (no server capability)',await ev(`window._likes.map(l=>l.join(':')).join(',')`)==='1:🦄,3:🍕,3:🍕');
 // "React once | Set double-tap" in the picker: one emoji list for both.
 await openOn(4);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
-ok('Edit opens on React once even where only fixed reactions are allowed',await ev(`document.querySelector('#reaction-picker .rp-mode [aria-checked=true]')?.dataset.mode==='react'&&document.querySelector('#reaction-picker .rp-title').textContent==='Add a reaction'`));
+ok('Edit opens on React once',await ev(`document.querySelector('#reaction-picker .rp-mode [aria-checked=true]')?.dataset.mode==='react'&&document.querySelector('#reaction-picker .rp-title').textContent==='Add a reaction'`));
 await ev(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));1`);
-await ev(`networks.find(n=>n.config.id==='preview').reaction_any=true;1`);
 await openOn(4);
 await ev(`document.querySelector('.message-actions .double-tap-setting').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
@@ -936,7 +960,7 @@ await ev(`(()=>{const s=document.querySelector('#reaction-picker .rp-search');s.
  document.querySelector('#reaction-picker .rp-emoji[data-e="🌮"]').click();return 1;})()`);
 const sw1r=await ev(`({likes:window._likes.map(l=>l.join(':')).join(','),dt:doubleTapEmoji(),open:!!document.getElementById('reaction-picker')})`);
 ok('Edit opens the picker on React once (the default), with the switch',sw1.before==='React once:true,Set double-tap:false'&&sw1.after==='true,false'&&sw1.title==='Add a reaction'&&sw1.label==='Choose a reaction');
-ok('React once reacts with the emoji and keeps the double-tap reaction',sw1r.likes==='1:🦄,3:🍕,3:👍,4:🌮'&&sw1r.dt==='🍕'&&!sw1r.open);
+ok('React once reacts with the emoji and keeps the double-tap reaction',sw1r.likes==='1:🦄,3:🍕,3:🍕,4:🌮'&&sw1r.dt==='🍕'&&!sw1r.open);
 await openOn(4);
 await ev(`document.querySelector('.message-actions .reaction-more').click();1`);
 for(let i=0;i<30&&!(await ev(`!!document.querySelector('#reaction-picker .rp-emoji')`));i++) await sleep(100);
@@ -1010,9 +1034,9 @@ const heldDraft=await ev(`(async()=>{
  }
  input.value=edited;
  const originalHold=_heldSignalDraft;
- _heldSignalDraft={...originalHold,target:'dan|Work'};
- const aliasMatch=!!_signalHeldDraftFor(cid,'Dan|work');
- _releaseHeldSignalDraft(cid,'DAN|WORK');
+ _heldSignalDraft={...originalHold,target:'erin|Work'};
+ const aliasMatch=!!_signalHeldDraftFor(cid,'Erin|work');
+ _releaseHeldSignalDraft(cid,'ERIN|WORK');
  const aliasRelease=!_heldSignalDraft;
  _heldSignalDraft=originalHold;
  setActive(cid,'#dev');
@@ -1300,27 +1324,43 @@ ok('a successful encrypted slash command releases its live hold and an ordinary 
  encryptedAndReleased&&freshAfterSlash);
 ok('history navigation sends the unrelated channel line while the recalled Signal action stays private in its original chat',
  ordinaryRecalled&&recalledHoldStillPrivate&&unrelatedHistorySent);
-const heldStorage=await ev(`(()=>{
+// DSE-6-3: local-only (E2E) history is stored only sealed under the account's E2E key, so
+// this fixture gives the page a fixed key before saving and again after the reload.
+const fixtureSealKey=`E2E.e2eEncKey=await crypto.subtle.importKey('raw',new Uint8Array(32).fill(7),'AES-GCM',false,['encrypt','decrypt']);E2E.keyReady=true;`;
+const heldStorage=await ev(`(async()=>{
  const text='/me locally held history storage fixture', user=currentUser;
+ const was={key:E2E.e2eEncKey,ready:E2E.keyReady};
+ try{
+ ${fixtureSealKey}
  inputHistory.push(text);
  _composerChatApproval(active,text,null).holdSignal('preview','StoredFixtureOne');
  currentUser='other-history-fixture';
  _composerChatApproval(active,text,null).holdSignal('preview','StoredFixtureTwo');
  currentUser=user;
  saveInputHistory();
- const key='cryptirc_input_history_local', snapshot=JSON.parse(localStorage.getItem(key)||'[]');
+ await _sealSave('hist');
+ const sealed=await _sealRead('hist'), snapshot=sealed?.l||[];
  const metadata=snapshot.at(-1)?.signalHeld, index=snapshot.indexOf(text);
  const compact=index>=0&&snapshot.filter(x=>x===text).length===1&&Array.isArray(metadata)&&
    metadata.filter(row=>row[0]===index).length===2&&!JSON.stringify(metadata).includes(text)&&
-   localStorage.getItem('cryptirc_input_history_signal_held')===null;
+   localStorage.getItem('cryptirc_input_history_signal_held')===null&&
+   localStorage.getItem('cryptirc_input_history_local')===null&&
+   !(localStorage.getItem('cryptirc_input_history')||'').includes(text)&&
+   !(localStorage.getItem('cryptirc_sealed_hist')||'').includes('locally held');
  if(metadata){
   const bad={user:'untrusted-history-fixture',connId:'preview',target:'OutOfBounds'};
   metadata.push([-1,bad],[0.25,bad],[snapshot.length-1,bad],[snapshot.length,bad]);
-  localStorage.setItem(key,JSON.stringify(snapshot));
+  const blob=await _e2eGcmEnc(E2E.e2eEncKey,new TextEncoder().encode(JSON.stringify(sealed)),_sealAAD('hist',currentUser));
+  localStorage.setItem('cryptirc_sealed_hist',bytesToBase64(blob));
  }
  return compact;
+ }finally{ E2E.e2eEncKey=was.key; E2E.keyReady=was.ready; }
 })()`);
 await load(390,844,true);
+await ev(`(async()=>{
+ const was={key:E2E.e2eEncKey,ready:E2E.keyReady};
+ try{ ${fixtureSealKey} await _sealRestoreAll(); }finally{ E2E.e2eEncKey=was.key; E2E.keyReady=was.ready; }
+})()`);
 const recallStoredFor=async user=>{
  await ev(`currentUser=${JSON.stringify(user)};historyIdx=-1;_heldSignalDraft=null;document.getElementById('msg-input').focus()`);
  await pressDraftKey('ArrowUp',38);
@@ -1408,8 +1448,9 @@ ok('a pinned Signal timeout withholds the retry command after the view or accoun
  [pinnedLookup.switchedView,pinnedLookup.switchedAccount].every(result=>!result.reason?.includes('retry /encrypt on ')));
 ok('a late offline reply cannot display a private contact nickname in the new chat',
  pinnedLookup.noOfflineNotice&&!pinnedLookup.elsewhere.reason?.includes('FixturePinned'));
-// R1-01 (owner's decision): a contact known to use encryption whose key reply is late is held
-// and the user is asked (retry, or /encrypt off to send unencrypted); never sent in plaintext.
+// R1-01, round 2 (owner's decision): an unanswered key lookup never releases plaintext. A
+// contact not known to use CryptIRC (no pin, no session) is held with the "doesn't seem to use
+// CryptIRC" line naming /encrypt off; a pinned contact keeps the retry line (pinnedLookup above).
 const knownLookup=await ev(`(async()=>{
  const cid='preview', target='FixtureKnownPeer', draft='draft for a contact who uses encryption';
  const key=_e2eDmKey(target,cid), input=document.getElementById('msg-input');
@@ -1483,9 +1524,12 @@ const knownLookup=await ev(`(async()=>{
   input.value=original.input;
  }
 })()`);
-ok('R1-01: a late key reply from a contact known to use encryption holds the draft and asks (retry or /encrypt off)',
+// R2FX-A (L-3): "unconfirmed-known" means the server saw their CryptIRC answer: held up, not
+// "doesn't seem to use CryptIRC".
+ok('R1-01: an unanswered key lookup holds the draft with a clear line (/encrypt off), never plaintext',
  knownLookup.held.asked&&knownLookup.held.firstLookup&&knownLookup.held.draft&&!knownLookup.held.sentChat&&knownLookup.prompts===0&&
- knownLookup.held.reason?.includes('retry /encrypt on FixtureKnownPeer')&&knownLookup.held.reason?.includes('/encrypt off FixtureKnownPeer'),knownLookup);
+ knownLookup.held.reason?.includes("FixtureKnownPeer's encryption keys didn't arrive in time")&&knownLookup.held.reason?.includes('/encrypt off FixtureKnownPeer'),knownLookup);
+if(!knownLookup.held.reason?.includes("didn't arrive in time"))console.error('KNOWN-LOOKUP',JSON.stringify(knownLookup));
 ok('R1-01: keys that arrive after a plaintext release warn once, and only then',
  knownLookup.silentLate&&knownLookup.warned===1&&knownLookup.warnedOnce&&knownLookup.cleared,knownLookup);
 ok('R1-01: a delayed result does not cancel a newer key lookup for the same contact',knownLookup.keptNewer,knownLookup);
@@ -2362,14 +2406,15 @@ ok('split pane rows use their own network for self styling, prefixes and nick hi
  split.count===3&&split.ownSelf&&split.ownPfx==='+'&&split.opPfx==='@'&&!split.mainNickSelf&&!split.mainNickPfx&&
  JSON.stringify(split.mentions)==='["phantom"]');
 if(checks.at(-1).pass===false)console.error(JSON.stringify(split));
+await ev(V3_STUB);   // the page was reloaded since
 const splitPrivacy=await ev(`(()=>{
  const savedTarget=_splitTarget,savedLock=_deviceLocked;
  const target='#split-fixture', cid='preview', key=bk(cid,target);
  const area=document.getElementById('split-chat-area');
  const ts=Math.floor(Date.now()/1000);
  const chunks=[
-  {id:9001,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'an encrypted '+String.fromCharCode(0x2063)},
-  {id:9002,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'channel message'},
+  __v3m({id:9001,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'an encrypted '+String.fromCharCode(0x2063)},'sv1',0,2),
+  __v3m({id:9002,ts,from:'Alex',kind:'privmsg',encrypted:true,text:'channel message'},'sv1',1,2),
  ];
  try{
   buffers[key]=chunks;
@@ -2406,6 +2451,10 @@ const optIn=await ev(`(async()=>{
   _e2eLsSet(_e2eHintKey(),{dm:[k],ch:[]});
   const before=e2eTargetState(peer,{conn_id:cid}).mode;                  // no policy (older server): unchanged
   e2eOnDmPolicy({enabled:null,asked:true,explicit:[]});
+  // C-NEW-1: the server's word alone does not make a chat with encrypted history plain…
+  const forged=e2eTargetState(peer,{conn_id:cid}).mode;
+  // …the owner's own "off", in the authenticated settings, does.
+  E2E.state.dm['*acct']={off:1,t:Date.now(),n:1};
   const off=e2eTargetState(peer,{conn_id:cid});
   const conv=_isE2eConversation(peer,cid), auto=e2eMayAutoEncrypt(peer,cid);
   e2eOnDmPolicy({enabled:null,asked:true,explicit:[k]});
@@ -2437,7 +2486,7 @@ const optIn=await ev(`(async()=>{
   E2E.keyReady=true;   // marked once encryption is unlocked (a cancelled setup leaves the chat as it was)
   await handleEncryptCommand(['on',peer],cid,peer);
   const marked=sent.some(f=>f.type==='e2e_set_dm_policy'&&f.explicit_add?.[0]===k);
-  return {before,off:off.mode,gated:off.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
+  return {before,forged,off:off.mode,gated:off.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
  }finally{
   wsend=saved.wsend;e2ePromptDeviceUnlock=saved.unlock;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E._krReceived=saved.kr;E2E.keyReady=saved.ready;
   if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
@@ -2446,6 +2495,7 @@ const optIn=await ev(`(async()=>{
  }
 })()`);
 ok('without a server policy (older server) private-message encryption is unchanged',optIn.before==='blocked');
+ok('a server-only "encryption off" does not make a previously encrypted private chat plain (C-NEW-1)',optIn.forged!=='none');
 ok('with encryption off, a previously encrypted private chat is ordinary IRC: no unlock, no auto-encryption',
  optIn.off==='none'&&optIn.gated===true&&optIn.conv===false&&optIn.auto===false);
 ok('a chat encrypted on purpose, or an account with encryption on, keeps encryption',optIn.explicit==='blocked'&&optIn.on==='blocked');
@@ -2582,7 +2632,11 @@ const pair=await ev(`(async()=>{
   pol({});
   const bothOn=e2eTargetState('pairpeer',{conn_id:cid}).mode;
   pol({plain:['@'+cid.toLowerCase()+':pairpeer']});
+  // C-NEW-1: a chat with encrypted history stays encrypted on the server's word alone…
   const theyOff=e2eTargetState('pairpeer',{conn_id:cid}).mode;
+  // …a first contact (no encrypted history) is ordinary IRC.
+  pol({plain:['@'+cid.toLowerCase()+':pairnew']});
+  const theyOffNew=e2eTargetState('pairnew',{conn_id:cid}).mode;
   pol({plain:['pairpeer'],explicit:[k]});
   const onPurpose=e2eTargetState('pairpeer',{conn_id:cid}).mode;
   // An encrypted message the server did not deliver because they keep encryption off.
@@ -2591,8 +2645,18 @@ const pair=await ev(`(async()=>{
   getBuf(cid,dm).push(row);(window._sentMsgs||=[]).push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE1',row});
   e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE1',explicit:false});
   await new Promise(r=>setTimeout(r,20));
-  const resent={gone:!getBuf(cid,dm).includes(row),calls:JSON.stringify(resends),
-   info:getBuf(cid,dm).some(m=>m.text==='pairpeer keeps encryption off, so your messages to pairpeer are sent normally.')};
+  // With encrypted history: held and asked ("send normally" is the user's choice), not resent.
+  const resent={gone:!getBuf(cid,dm).includes(row),calls:JSON.stringify(resends),state:row.sendState,
+   asked:getBuf(cid,dm).some(m=>m.e2eFixCode==='peer-off')};
+  document.getElementById('e2e-fix-dialog')?.remove();
+  // First contact: resent normally, once, with a short note.
+  pol({plain:['pairnew']});resends.length=0;
+  const dmNew=_dmTarget('pairnew'),rowNew={ts:Date.now()/1000|0,from:getNick(cid),text:'hello new',kind:'privmsg',encrypted:true};
+  getBuf(cid,dmNew).push(rowNew);window._sentMsgs.push({t:Date.now(),conn:cid,target:dmNew,text:'[e2edm2]WIRE0',row:rowNew});
+  e2eOnPeerPlain({conn_id:cid,nick:'pairnew',unsent_wire:'[e2edm2]WIRE0',explicit:false});
+  await new Promise(r=>setTimeout(r,20));
+  const resentNew={gone:!getBuf(cid,dmNew).includes(rowNew),calls:JSON.stringify(resends),
+   info:getBuf(cid,dmNew).some(m=>m.text==='pairnew keeps encryption off, so your messages to pairnew are sent normally.')};
   // Encrypted on purpose: marked not sent and explained, never resent in the clear.
   const row2={ts:Date.now()/1000|0,from:getNick(cid),text:'secret',kind:'privmsg',encrypted:true};
   getBuf(cid,dm).push(row2);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE2',row:row2});
@@ -2610,7 +2674,9 @@ const pair=await ev(`(async()=>{
   resends.length=0;frames.length=0;
   e2eOnPeerPlain({conn_id:cid,nick:'pairpeer',unsent_wire:'[e2edm2]WIRE3',explicit:false,session:true,identity:['DHKEY','SIGNKEY']});
   await new Promise(r=>setTimeout(r,30));
-  const proven={plainAdd:frames.some(f=>f.type==='e2e_set_dm_policy'&&(f.plain_add||[]).includes(k)),resent:resends.length};
+  const proven={plainAdd:frames.some(f=>f.type==='e2e_set_dm_policy'&&(f.plain_add||[]).includes(k)),resent:resends.length,
+   asked:getBuf(cid,dm).filter(m=>m.e2eFixCode==='peer-off').length,state:row3.sendState};
+  document.getElementById('e2e-fix-dialog')?.remove();
   if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}   // the server never answers here
   const row4={ts:Date.now()/1000|0,from:getNick(cid),text:'other holder',kind:'privmsg',encrypted:true};
   getBuf(cid,dm).push(row4);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE4',row:row4});
@@ -2639,7 +2705,7 @@ const pair=await ev(`(async()=>{
   e2eOnDmPolicy({enabled:true,asked:true,explicit:[],plain:[]});
   const confirmed=E2E._dmPolicyPending===null&&E2E.dmPolicy.enabled===true;
   const dbg=confirmed?null:{beforeConfirm,pending:!!E2E._dmPolicyPending,enabled:E2E.dmPolicy.enabled,user:E2E._dmPolicyPending?.user,me:_e2eUser()};
-  return {bothOn,theyOff,onPurpose,resent,purposeful,proven,impostor,unproven,firstSend,noDuplicate,resentAfterReconnect,confirmed,dbg};
+  return {bothOn,theyOff,theyOffNew,onPurpose,resent,resentNew,purposeful,proven,impostor,unproven,firstSend,noDuplicate,resentAfterReconnect,confirmed,dbg};
  }finally{
   _e2eSendToTargets=saved.send;wsend=saved.wsend;if(saved.ws!==undefined)ws=saved.ws;
   E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E._krReceived=saved.kr;E2E.state=saved.state;
@@ -2647,15 +2713,18 @@ const pair=await ev(`(async()=>{
   if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
  }
 })()`);
-ok('a private chat encrypts only when both accept it: "they keep it off" makes it ordinary IRC, encrypting on purpose overrides',
- pair.bothOn==='blocked'&&pair.theyOff==='none'&&pair.onPurpose==='blocked');
-ok('an encrypted message the server could not deliver (they keep encryption off) is resent normally, once, with a short note',
- pair.resent.gone&&pair.resent.calls==='[["PRIVMSG","pairpeer","hello there"]]'&&pair.resent.info);
+ok('a private chat encrypts only when both accept it: "they keep it off" makes a first contact ordinary IRC, encrypting on purpose overrides',
+ pair.bothOn==='blocked'&&pair.theyOffNew==='none'&&pair.onPurpose==='blocked');
+ok('"they keep it off" from the server alone does not make a chat with encrypted history plain (C-NEW-1)',pair.theyOff==='blocked');
+ok('an encrypted message the server could not deliver (they keep encryption off) is resent normally, once, with a short note (first contact)',
+ pair.resentNew.gone&&pair.resentNew.calls==='[["PRIVMSG","pairnew","hello new"]]'&&pair.resentNew.info);
+ok('in a chat with encrypted history it is held and the user is asked, never resent in the clear by itself',
+ !pair.resent.gone&&pair.resent.calls==='[]'&&pair.resent.state==='failed'&&pair.resent.asked);
 ok('in a chat encrypted on purpose it is marked not sent and explained, never resent in the clear',
  pair.purposeful.resends===0&&pair.purposeful.state==='failed'&&pair.purposeful.line);
-ok('a chat with a saved session drops to plain only with proof it is the same identity; another identity is held and warned; no proof asks you',
- pair.proven.plainAdd&&pair.proven.resent===1&&pair.impostor.resent===0&&pair.impostor.state==='failed'&&pair.impostor.line&&
- pair.unproven.line&&pair.unproven.plain===0);
+ok('a chat with a saved session never drops to plain by itself: the same identity asks you, another identity is held and warned, no proof asks you',
+ !pair.proven.plainAdd&&pair.proven.resent===0&&pair.proven.asked>0&&pair.proven.state==='failed'&&
+ pair.impostor.resent===0&&pair.impostor.state==='failed'&&pair.impostor.line&&pair.unproven.line&&pair.unproven.plain===0);
 ok('your encryption setting is resent after a reconnect until the server confirms it',
  pair.firstSend===1&&pair.noDuplicate&&pair.resentAfterReconnect&&pair.confirmed);
 if(checks.slice(-5).some(c=>!c.pass))console.error('PAIR',JSON.stringify(pair));

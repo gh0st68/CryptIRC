@@ -634,10 +634,6 @@ pub(crate) fn apply_session_registration(c: &mut irc::IrcConnection, facts: Opti
     let replaced = facts.map_or(false, |f| crate::avatar::apply_registration_facts(c, f));
     if let Some(facts) = facts { c.keepnick_retry.learn_limit(&facts.isupport); }
     if let Some(facts) = facts.filter(|f| !f.truncated && f.cap_ls_done) {
-        c.reactions.advertised = facts.caps.iter().any(|cap| cap == crate::reactions::CAP);
-        c.reactions.dislike_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::DISLIKE_CAP);
-        c.reactions.middle_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::MIDDLE_CAP);
-        c.reactions.any_advertised = facts.caps.iter().any(|cap| cap == crate::reactions::ANY_CAP);
         if let Some(enabled) = enabled_reaction_label(facts) {
             let cap = if enabled { "labeled-response" } else { "-labeled-response" };
             crate::reactions::note_capabilities(c, "ACK", cap);
@@ -709,6 +705,8 @@ async fn handle_message(
                 // never re-fires ServerEvent::Connected — anything gated
                 // on "just (re)connected" goes stale until a manual reload.
                 c.registered = false;
+                // ML-1: key requests waiting on this session can't be answered any more.
+                crate::e2e_bridge::abandon_lookups(state, &username, &mut c);
                 c.e2e_bridge = Default::default();
                 c.reactions = Default::default();
                 c.recent_encrypted_targets.clear();
@@ -751,6 +749,7 @@ async fn handle_message(
                     ConnLifecycle::Connecting => {
                         let mut c = conn.lock().await;
                         c.warn_pending_signal_deliveries(state, &username);
+                        crate::e2e_bridge::abandon_lookups(state, &username, &mut c);
                         c.reset_irc_session();
                         state.avatar_remote.forget_conn(&conn_id);
                         let server = c.dial_endpoint.as_ref().map_or_else(|| c.cfg.server.clone(), |(s, _)| s.clone());
@@ -761,6 +760,7 @@ async fn handle_message(
                     ConnLifecycle::Reconnecting { attempt, delay_secs, reason } => {
                         let mut c = conn.lock().await;
                         c.warn_pending_signal_deliveries(state, &username);
+                        crate::e2e_bridge::abandon_lookups(state, &username, &mut c);
                         c.reset_irc_session();
                         state.avatar_remote.forget_conn(&conn_id);
                         ServerEvent::Reconnecting { conn_id: conn_id.clone(), attempt, delay_secs, reason }
@@ -814,7 +814,10 @@ async fn handle_message(
                     if c.registered && !registered { c.avx.reset(); }
                     // Detect replacement before adopting any fields from this snapshot.
                     // Saved restrictions and subscription hints belong to the old epoch too.
+                    let lookups = crate::e2e_bridge::pending_requests(&c);
                     if apply_session_registration(&mut c, registration.as_ref(), &casemapping) {
+                        // A replaced session dropped our key requests with the rest (ML-1).
+                        crate::e2e_bridge::report_abandoned(state, &username, &conn_id, lookups);
                         state.avatars.forget_session(&conn_id);
                         state.avatar_remote.forget_conn(&conn_id);
                     }
@@ -984,7 +987,7 @@ async fn handle_message(
                     resync_gen = c.resync_gen;
                     let support = crate::reactions::support(&c);
                     reaction_change = (reaction_previous != support).then_some(support);
-                    if first_in_cycle && support.0
+                    if first_in_cycle && support
                         && registration.as_ref().map_or(true, |f| f.truncated || f.enabled_caps.is_empty())
                     {
                         // Ask once per attachment when the retained facts cannot
@@ -1015,8 +1018,8 @@ async fn handle_message(
                     });
                     crate::forget_plain_marks_on_register(state, &username);
                 }
-                if let Some((enabled, dislike, middle, any)) = reaction_change {
-                    state.send_to_user(&username, ServerEvent::ReactionSupport { conn_id: conn_id.clone(), enabled, dislike, middle, any });
+                if let Some(enabled) = reaction_change {
+                    state.send_to_user(&username, ServerEvent::ReactionSupport { conn_id: conn_id.clone(), enabled });
                 }
                 if let Some(ms) = lag_ms {
                     state.send_to_user(&username, ServerEvent::LagUpdate { conn_id: conn_id.clone(), ms });
@@ -1062,6 +1065,13 @@ async fn handle_message(
             // replay proves it is the same session (avatar::restore_after_attach).
             crate::avatar::restore_after_attach(state, seen).await;
             ATTACHED_LINK.store(current_link(), std::sync::atomic::Ordering::Release);
+            // R4-7 (REVIEW-R4-B): the sessions irc-core kept: the IRC server may still hold
+            // lag from before, and the server software (pacing profile) is asked for when the
+            // replay did not show it (no 004 in the ring).
+            for conn_id in seen.iter() {
+                let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { continue };
+                crate::irc::relearn_after_attach(&mut *conn.lock().await).await;
+            }
             // r4 R1: this cycle handles them (re-dial below, or the daemon kept them).
             for id in expected { daemon_stopped().remove(id); }
             // Reconciliation: anything we expected before this Attach cycle
@@ -1460,7 +1470,7 @@ async fn ensure_connection_entry(state: &AppState, conn_id: &str) -> Option<(Str
         e2e_bridge: Default::default(),
         reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(),
         signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false,
-        keepnick_retry: Default::default(),
+        keepnick_retry: Default::default(), frag: Default::default(),
         self_userhost: String::new(),
         registered: false,
         list_request: None,
@@ -1713,7 +1723,7 @@ mod tests {
     fn reattached_reaction_labels_follow_enabled_capabilities() {
         use cryptirc::ipc::RegistrationFacts;
         let mut facts = RegistrationFacts {
-            cap_ls_done: true, caps: vec![crate::reactions::CAP.into(), "labeled-response".into()],
+            cap_ls_done: true, caps: vec!["message-tags".into(), "labeled-response".into()],
             enabled_caps: vec!["message-tags".into()], ..Default::default()
         };
         assert_eq!(enabled_reaction_label(&facts), Some(false));

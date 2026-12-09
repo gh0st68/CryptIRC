@@ -552,7 +552,7 @@ async fn send(state: &AppState, user: &str, args: &Value) -> ToolResult {
         "action" => format!("PRIVMSG {target} :\u{1}ACTION {text}\u{1}"),
         _ => return Err("Invalid message kind.".into()),
     };
-    dispatch(state, user, ClientMessage::Send { conn_id: id, raw, e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None }).await
+    dispatch(state, user, ClientMessage::Send { conn_id: id, raw, e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None, e2e_clear_ok: false, client_id: None }).await
 }
 
 async fn check_message_target(state: &AppState, user: &str, conn_id: &str, target: &str) -> Result<(), String> {
@@ -605,6 +605,8 @@ async fn irc_command(state: &AppState, user: &str, args: &Value) -> ToolResult {
             e2e_identity_revision: None,
             e2e_plain_revision: None,
             e2e_lookup_timeout: None,
+            e2e_clear_ok: false,
+            client_id: None,
             conn_id: id,
             raw: line.into(),
         },
@@ -798,6 +800,7 @@ async fn manage_network(state: &AppState, user: &str, args: &Value) -> ToolResul
             id,
             reason: None,
             from_lock: false,
+            reason_clear_ok: false,
         },
         "remove" => ClientMessage::RemoveNetwork { id },
         _ => return Err("Unknown network action.".into()),

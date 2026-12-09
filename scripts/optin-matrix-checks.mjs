@@ -84,14 +84,20 @@ export async function checkOptInMatrix(h) {
   };
   const encrypted = wires => wires.length > 0 && wires.every(w => w.startsWith('[e2edm2]') || w.startsWith('[e2ex3dh]'));
   const plainly = (wires, text) => wires.length === 1 && wires[0] === text;
+  // CryptIRC's fixed-text help notices ("CryptIRC: I want to send you encrypted private
+  // messages…") are steps for the person, not message content; they are counted separately.
+  const helpNotice = w => /^CryptIRC: (I want to send you encrypted private messages|I have encryption turned off)/.test(w);
+  const helpSeen = [];
   const say = async (from, to, text, want) => {
-    const wires = await deliver(from, to, text);
+    const all = await deliver(from, to, text);
+    const wires = all.filter(w => !helpNotice(w));
+    helpSeen.push(...all.filter(helpNotice).map(w => ({from: from.name, to: to.name, w})));
     const ok = want === 'encrypted' ? encrypted(wires) : plainly(wires, text);
     if (!ok) console.log('MATRIX-WIRE', JSON.stringify({from: from.name, to: to.name, text, want, wires: wires.map(w => w.slice(0, 40))}));
     check(`${from.name} → ${to.name}: ${want}${from.endpoint !== to.endpoint ? ' (across CryptIRC servers)' : ''}`, ok);
   };
   // Nothing about encryption for someone who keeps it off (in this chat).
-  const quiet = async (user, peer) => {
+  const quiet = async (user, peer, allow = null) => {
     await user.page.evaluate(`setActive(${q(user.cid)},_dmTarget(${q(peer.nick)}));try{updateE2EIndicator(active.target)}catch(_){}`);
     await pause(300);
     const seen = await user.page.evaluate(`(()=>{
@@ -99,7 +105,8 @@ export async function checkOptInMatrix(h) {
       if(document.getElementById('custom-prompt-overlay')?.classList.contains('open'))open.push('prompt');
       const banner=!document.getElementById('e2e-unlock-banner').hidden||!document.getElementById('e2e-setup-offer').hidden;
       const status=document.getElementById('composer-encryption-status')?.classList.contains('show');
-      const lines=getBuf(${q(user.cid)},_dmTarget(${q(peer.nick)})).filter(m=>(m.from==='*'||m.kind==='system'||m.kind==='error')&&/encrypt|signal|unlock|recovery|🔐|🔧/i.test(m.text)).map(m=>m.text);
+      const allow=${allow ? `new RegExp(${q(allow.source)})` : 'null'};
+      const lines=getBuf(${q(user.cid)},_dmTarget(${q(peer.nick)})).filter(m=>(m.from==='*'||m.kind==='system'||m.kind==='error')&&/encrypt|signal|unlock|recovery|🔐|🔧/i.test(m.text)&&!(allow&&allow.test(m.text))).map(m=>m.text);
       const flags=getBuf(${q(user.cid)},_dmTarget(${q(peer.nick)})).filter(m=>/NOT ENCRYPTED/.test(m.text)).length;
       return {open,banner,status,lines,flags};})()`);
     const ok = !seen.open.length && !seen.banner && !seen.status && !seen.lines.length && !seen.flags;
@@ -138,24 +145,37 @@ export async function checkOptInMatrix(h) {
   await say(bob, alice, 'hi alice ' + stamp, 'encrypted');
   check('first contact between two people with encryption on needs no dialog on either side',
     !await alice.page.evaluate("!!document.getElementById('e2e-id-dialog')") && !await bob.page.evaluate("!!document.getElementById('e2e-id-dialog')"));
-  check('they are told once, in plain words, that the chat is encrypted',
-    await bob.page.evaluate(`getBuf(${q(bob.cid)},_dmTarget(${q(alice.nick)})).some(m=>m.text===${q(`🔐 Messages with ${alice.nick} are now end-to-end encrypted.`)})`));
+  // DSE-1-2: the line also carries the safety phrase (the same words on both sides).
+  const firstContactPhrase = (user, peer) => user.page.evaluate(`(getBuf(${q(user.cid)},_dmTarget(${q(peer.nick)})).map(m=>String(m.text)).find(t=>t.startsWith(${q(`🔐 Messages with ${peer.nick} are now end-to-end encrypted. Safety phrase: `)})&&t.includes(${q(`/encrypt verify ${peer.nick}`)}))||'').replace(/^.*Safety phrase: (.*?) —.*$/,'$1')`);
+  const bobSees = await firstContactPhrase(bob, alice);
+  check('they are told once, in plain words, that the chat is encrypted, with the safety phrase to compare',
+    !!bobSees && bobSees.split(' ').length === 12 && bobSees === await firstContactPhrase(alice, bob));
   // PQXDH: on one CryptIRC server both bundles carry the post-quantum prekey, so the session
   // is set up with ML-KEM-768 mixed in; its first-contact header says so and verifies.
   const pqOf = (user, peer) => user.page.evaluate(`E2E.dmSessions[_e2eDmKey(${q(peer.nick)},${q(user.cid)})]?.pqxdh===1`);
   check('same CryptIRC server: the session was set up with post-quantum protection (PQXDH) on both sides',
     await pqOf(alice, bob) && await pqOf(bob, alice));
-  await say(alice, erin, 'hello erin ' + stamp, 'encrypted');
+  // Across CryptIRC servers nothing is automatic (r2-F, owner's decision): CryptIRC never looks
+  // for CryptIRC users on another server by itself. The first message is an ordinary IRC
+  // message, no key request goes out, and the sender gets one quiet hint line.
+  const erinKey = `_e2eDmKey(${q(erin.nick)},${q(alice.cid)})`;
+  const framesBeforeErin = alice.page.frames.length;
+  await say(alice, erin, 'hello erin ' + stamp, 'plain');
+  check('across CryptIRC servers the first message goes out normally: no key request, one hint line (no automatic discovery)',
+    !alice.page.frames.slice(framesBeforeErin).map(JSON.parse).some(f => f.type === 'e2e_fetch_bundle' && f.wait_for_peer) &&
+    await alice.page.evaluate(`!E2E.dmSessions[${erinKey}]&&getBuf(${q(alice.cid)},_dmTarget(${q(erin.nick)})).filter(m=>String(m.text).includes("CryptIRC doesn't look for other CryptIRC users by itself")).length===1`));
+  // alice turns encryption on for the chat: the key exchange runs over CTCP, and erin (on)
+  // answers with her keys. Then it is encrypted both ways, with no dialog.
+  await compose(alice.page, alice.cid, erin.nick, '/encrypt on ' + erin.nick);
+  await waitFor(() => alice.page.evaluate(`!!E2E.dmSessions[${erinKey}]&&!E2E._pendingOn?.[${erinKey}]`), 'alice gets erin\'s keys over CTCP', 140000);
+  await say(alice, erin, 'hello erin, encrypted ' + stamp, 'encrypted');
   await say(erin, alice, 'hi from server two ' + stamp, 'encrypted');
-  // Across CryptIRC servers the post-quantum prekey travels through the IRC bridge when both
-  // CryptIRC servers and the IRC servers' cryptirc-e2e module (1.2.0+) support it; with an
-  // older peer server (CRYPTIRC_PEER_BIN, e.g. the previous release) it stays classic X3DH.
-  if (process.env.CRYPTIRC_PEER_BIN)
-    check('across CryptIRC servers with an older peer server the session uses classic X3DH (still encrypted)',
-      !await pqOf(alice, erin) && !await pqOf(erin, alice));
-  else
-    check('across CryptIRC servers the session is set up with post-quantum protection too (PQXDH over the IRC bridge)',
-      await pqOf(alice, erin) && await pqOf(erin, alice));
+  check('turning encryption on for a chat across CryptIRC servers needs no dialog on either side',
+    !await alice.page.evaluate("!!document.getElementById('e2e-id-dialog')") && !await erin.page.evaluate("!!document.getElementById('e2e-id-dialog')"));
+  // The post-quantum prekey travels in the CTCP key answer; with an older peer server
+  // (CRYPTIRC_PEER_BIN, e.g. the previous release) there is no CTCP answer at all.
+  check('across CryptIRC servers the session is set up with post-quantum protection too (PQXDH over CTCP)',
+    await pqOf(alice, erin) && await pqOf(erin, alice));
 
   // 3. One side off: ordinary IRC both ways, and the person who keeps it off sees nothing.
   await say(alice, carol, 'hello carol ' + stamp, 'plain');
@@ -172,15 +192,25 @@ export async function checkOptInMatrix(h) {
   check('two people with encryption off chat like any IRC client', await quiet(carol, frank) && await quiet(frank, carol));
 
   // 4. An encrypted chat, then one person turns encryption off (same CryptIRC server): the
-  // other's next encrypted message is stopped by the server and resent normally by itself.
+  // other's next encrypted message is stopped by the server. C-NEW-1: that "keeps encryption
+  // off" comes from the server's copy of bob's setting, which proves nothing about his choice,
+  // so alice is asked before her chat goes unencrypted (the pop-up's "send normally").
   await toggle(bob, false);
   const resentText = 'after bob turned it off ' + stamp;
-  await say(alice, bob, resentText, 'plain');
-  check('the stopped encrypted message was resent normally once, not left failed or duplicated',
-    await alice.page.evaluate(`getBuf(${q(alice.cid)},_dmTarget(${q(bob.nick)})).filter(m=>m.text===${q(resentText)}).length===1&&
-      !getBuf(${q(alice.cid)},_dmTarget(${q(bob.nick)})).some(m=>m.text===${q(resentText)}&&m.sendState==='failed')`));
+  await waitFor(() => alice.page.evaluate('!_sendLock'), 'composer free');
+  await compose(alice.page, alice.cid, bob.nick, resentText);
+  await waitFor(() => alice.page.evaluate(`(document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||'').includes('may have turned encryption off')`),
+    'alice is asked whether bob turned encryption off');
+  check('alice is asked before her encrypted chat with bob goes unencrypted', true);
+  check('nothing reached bob in clear before she chose',
+    !bob.ws.events.some(e => e.type === 'irc_message' && e.from === alice.nick && e.text === resentText));
+  await alice.page.evaluate(`document.getElementById('e2e-fix-dialog')?.remove();try{_overlayClose?.('e2eFix')}catch(_){};
+    void handleEncryptCommand(['peer-off',${q(bob.nick)}],${q(alice.cid)},_dmTarget(${q(bob.nick)}))`);
+  await waitFor(() => alice.page.evaluate(`_e2eDmGated(_e2eDmKey(${q(bob.nick)},${q(alice.cid)}))&&E2E.state.dm[_e2eDmKey(${q(bob.nick)},${q(alice.cid)})]?.po===1`),
+    'alice chose to send to bob normally');
+  await say(alice, bob, resentText + ' (sent normally)', 'plain');
   check('alice is told once why: bob keeps encryption off',
-    await alice.page.evaluate(`getBuf(${q(alice.cid)},_dmTarget(${q(bob.nick)})).filter(m=>m.text===${q(`${bob.nick} keeps encryption off, so your messages to ${bob.nick} are sent normally.`)}).length===1`));
+    await alice.page.evaluate(`getBuf(${q(alice.cid)},_dmTarget(${q(bob.nick)})).filter(m=>m.text===${q(`🔓 ${bob.nick} keeps encryption off, so your messages to ${bob.nick} are sent normally until they turn it back on.`)}).length===1`));
   await say(bob, alice, 'bob replies plainly ' + stamp, 'plain');
   check('bob, who turned it off, sees nothing about encryption in new messages', await bob.page.evaluate(`!document.querySelector('.modal-overlay.open,#e2e-fix-dialog,#e2e-id-dialog')`));
   check('alice sees no "not encrypted" warning for bob now', await noFlags(alice, bob));
@@ -217,51 +247,86 @@ export async function checkOptInMatrix(h) {
   // 6. Across CryptIRC servers: erin turns encryption off. Her CryptIRC asks alice's to send
   // normally, but a notice can't prove it came from erin, so alice's verified chat stays
   // encrypted until alice chooses: one pop-up, Run "/encrypt off erin" (confirmed). Erin
-  // still reads alice's message and is never asked anything.
+  // still reads alice's message; she gets no dialog and no text notice, only (R2FX-D) one
+  // "alice wants to encrypt this chat" prompt, since alice encrypts it on purpose.
   await toggle(erin, false);
   await alice.page.evaluate("document.getElementById('e2e-fix-dialog')?.remove()");
+  const helpBefore = helpSeen.length, erinEvents = erin.ws.events.length;
   await say(alice, erin, 'erin turned it off ' + stamp, 'encrypted');
+  // R2FX-D (was r2-F: "erin gets at most one fixed-text setup note"): alice encrypted this chat
+  // on purpose, so erin's CryptIRC is asked with the CTCP key request, exactly as /encrypt on
+  // asks: erin gets one "alice wants to encrypt this chat" prompt (Turn on / Not now) and no
+  // visible notice is sent by itself.
+  const erinPrompt = `🔐 ${alice.nick} wants to encrypt this chat.`;
+  await waitFor(() => erin.page.evaluate(`getBuf(${q(erin.cid)},_dmTarget(${q(alice.nick)})).some(m=>m.text===${q(erinPrompt)})`),
+    'erin gets the prompt', 60000).catch(() => false);
+  check('erin gets one "wants to encrypt this chat" prompt and no fixed-text setup notice for the chat alice encrypts on purpose',
+    await erin.page.evaluate(`getBuf(${q(erin.cid)},_dmTarget(${q(alice.nick)})).filter(m=>m.text===${q(erinPrompt)}).length===1`) &&
+    !helpSeen.slice(helpBefore).some(h => h.to === erin.name && /^CryptIRC: I want to send you/.test(h.w)) &&
+    !erin.ws.events.slice(erinEvents).some(e => e.type === 'irc_message' && e.from === alice.nick && /^CryptIRC: /.test(String(e.text))));
+  check('alice is told erin was asked', await alice.page.evaluate(
+    `getBuf(${q(alice.cid)},_dmTarget(${q(erin.nick)})).some(m=>m.text===${q(`🔐 Asked ${erin.nick} to turn on encryption for this chat.`)})`));
   await waitFor(() => alice.page.evaluate("document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||''"), 'alice is asked', 30000)
     .catch(async error => { console.log('MATRIX-SIGNAL', JSON.stringify({erinSent: erin.page.frames.filter(f => f.includes('e2e_peer_plain_signal')).length,
       aliceEvents: alice.ws.events.filter(e => e.type === 'e2e_peer_plain').slice(-2)})); throw error; });
-  check('a "send normally" request from another CryptIRC server can\'t downgrade a verified chat by itself: alice is asked',
-    await alice.page.evaluate(`document.querySelector('#e2e-fix-dialog .modal-title').textContent===${q(`🔧 ${erin.nick} may have turned encryption off`)}`));
+  // r2-F: alice turned encryption on for this chat on purpose (across CryptIRC servers that is
+  // the only way to start it), so the pop-up is the on-purpose one: erin can't receive
+  // encrypted messages yet; alice may send this chat normally (/encrypt off erin, confirmed).
+  // As before, erin's "send normally" can't downgrade the chat by itself.
+  const erinPopup = await alice.page.evaluate(`({title:document.querySelector('#e2e-fix-dialog .modal-title').textContent,
+    cmds:[...document.querySelectorAll('#e2e-fix-dialog .e2e-fix-cmd code')].map(e=>e.textContent)})`);
+  console.log('MATRIX-ERIN-POPUP', JSON.stringify(erinPopup));
+  check('a "send normally" request from another CryptIRC server can\'t downgrade a chat encrypted on purpose by itself: alice is asked',
+    erinPopup.title === `🔧 ${erin.nick} can't receive encrypted messages yet` && erinPopup.cmds.includes('/encrypt off ' + erin.nick));
+  check('nothing reached erin in clear before alice chose',
+    !erin.ws.events.some(e => e.type === 'irc_message' && e.from === alice.nick && e.text === 'erin turned it off ' + stamp));
   await alice.page.evaluate("document.querySelector('#e2e-fix-dialog .e2e-fix-run').click()");
   await waitFor(() => alice.page.evaluate("[...document.querySelectorAll('button')].some(b=>b.textContent==='Continue'&&b.offsetWidth)"), 'confirm sending normally');
   await alice.page.evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent==='Continue'&&b.offsetWidth).click()");
   await waitFor(() => alice.page.evaluate(`(()=>{
     const key=_e2eDmKey(${q(erin.nick)},${q(alice.cid)});
-    return E2E.state?.dm?.[key]?.on===0&&!E2E._pendingOn?.[key]&&!_sendLock&&
-      getBuf(${q(alice.cid)},${q(erin.nick)}).some(row=>row.text===${q('🔓 Encryption disabled for '+erin.nick)});
-  })()`), 'encryption with erin turned off and the close was confirmed');
+    return E2E.state?.dm?.[key]?.on===0&&e2eTargetState(${q(erin.nick)},{conn_id:${q(alice.cid)}}).mode==='none'&&!_sendLock&&!E2E._dmPolicyPending&&
+      !E2E.dmPolicy.explicit.some(k=>k.endsWith(':'+${q(erin.nick.toLowerCase())}));
+  })()`), 'alice chose to send to erin normally (recorded in her encrypted settings)');
   await say(alice, erin, 'now plain to erin ' + stamp, 'plain');
   await say(erin, alice, 'erin replies plainly ' + stamp, 'plain');
-  check('erin is never asked about encryption', await erin.page.evaluate(`!document.querySelector('.modal-overlay.open,#e2e-fix-dialog,#e2e-id-dialog')`));
+  check('erin gets no encryption dialog (only the one in-chat prompt)', await erin.page.evaluate(`!document.querySelector('.modal-overlay.open,#e2e-fix-dialog,#e2e-id-dialog')`));
   check('alice sees no warnings for erin', await noFlags(alice, erin));
 
-  // 7. Encrypting a chat on purpose with someone who keeps it off: the message is held,
-  // the pop-up explains both sides with the commands, frank gets his steps automatically,
-  // and Run "/encrypt off frank" (after confirming) lets it go out normally.
+  // 7. Encrypting a chat on purpose with someone (on another CryptIRC server) who keeps it off
+  // (r2-F): alice's CryptIRC asks over CTCP, frank gets one prompt in that chat (Turn on /
+  // Not now), alice is told he was asked and her message is held with that line, never sent
+  // in clear. Frank chooses Not now; alice runs /encrypt off frank and chats normally.
   const frankNotices = frank.ws.events.length;
+  const frankPrompt = `🔐 ${alice.nick} wants to encrypt this chat.`;
   await compose(alice.page, alice.cid, frank.nick, '/encrypt on ' + frank.nick);
   await waitFor(() => alice.page.evaluate(`E2E.dmPolicy.explicit.some(k=>k.endsWith(':'+${q(frank.nick.toLowerCase())})||k===${q(frank.nick.toLowerCase())})`), 'chat with frank encrypted on purpose');
-  await pause(1500);
+  const asked = `${frank.nick} uses CryptIRC but hasn't turned on encryption. They've been asked.`;
+  await waitFor(() => alice.page.evaluate(`getBuf(${q(alice.cid)},_dmTarget(${q(frank.nick)})).some(m=>String(m.text).includes(${q(asked)}))`),
+    'alice is told frank was asked', 140000);
+  check('alice is told frank uses CryptIRC with encryption off and was asked', true);
   await alice.page.evaluate("document.getElementById('e2e-fix-dialog')?.remove()");
   const held = 'on purpose to frank ' + stamp;
   await compose(alice.page, alice.cid, frank.nick, held);
-  await waitFor(() => alice.page.evaluate("!!document.getElementById('e2e-fix-dialog')"), 'the fix pop-up', 30000);
-  const popup = await alice.page.evaluate(`({title:document.querySelector('#e2e-fix-dialog .modal-title').textContent,
-    cmds:[...document.querySelectorAll('#e2e-fix-dialog .e2e-fix-cmd code')].map(e=>e.textContent)})`);
-  console.log('MATRIX-POPUP', JSON.stringify(popup));
-  check('the pop-up says frank can\'t receive encrypted messages yet and shows both people\'s commands',
-    popup.title === `🔧 ${frank.nick} can't receive encrypted messages yet` && popup.cmds.includes('/encrypt off ' + frank.nick) && popup.cmds.includes('/encrypt enable'));
-  check('the held message did not go out', !frank.ws.events.slice(frankNotices).some(e => e.type === 'irc_message' && e.text === held));
-  await waitFor(() => frank.ws.events.slice(frankNotices).some(e => e.type === 'irc_message' && e.from === alice.nick &&
-    /^CryptIRC: I want to send you encrypted private messages/.test(e.text)), 'frank gets his steps automatically');
-  check('frank got his steps automatically', true);
-  await alice.page.evaluate("document.querySelector('#e2e-fix-dialog .e2e-fix-run').click()");
-  await waitFor(() => alice.page.evaluate("document.getElementById('custom-prompt-overlay')?.classList.contains('open')||!!document.querySelector('[data-confirm-ok],.confirm-ok')||[...document.querySelectorAll('button')].some(b=>b.textContent==='Continue'&&b.offsetWidth)"), 'confirm turning it off');
-  await alice.page.evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent==='Continue'&&b.offsetWidth).click()");
+  await waitFor(() => alice.page.evaluate(`!_sendLock&&document.getElementById('msg-input').value===${q(held)}&&(E2E.lastBlockReason||'').includes(${q(asked)})`),
+    'the message is held with that line', 90000).catch(async error => { // under full-matrix load the send step can take >30 s
+    console.log('MATRIX-FRANK', JSON.stringify(await alice.page.evaluate(`({block:E2E.lastBlockReason,input:document.getElementById('msg-input').value,
+      fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,rows:getBuf(${q(alice.cid)},_dmTarget(${q(frank.nick)})).slice(-4).map(m=>String(m.text).slice(0,140))})`)));
+    throw error;
+  });
+  check('the held message did not go out, and stays in alice\'s composer', !frank.ws.events.slice(frankNotices).some(e => e.type === 'irc_message' && e.text === held));
+  await waitFor(() => frank.page.evaluate(`getBuf(${q(frank.cid)},_dmTarget(${q(alice.nick)})).some(m=>m.e2eSetupAction==='encrypt-request')`), 'frank gets the prompt', 30000);
+  check('frank gets exactly one prompt in that chat, and nothing else about encryption',
+    await frank.page.evaluate(`getBuf(${q(frank.cid)},_dmTarget(${q(alice.nick)})).filter(m=>m.text===${q(frankPrompt)}).length===1`) &&
+    await quiet(frank, alice, new RegExp('^' + frankPrompt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$')));
+  check('frank gets no setup steps behind alice\'s back (no automatic notice)',
+    !frank.ws.events.slice(frankNotices).some(e => e.type === 'irc_message' && e.from === alice.nick && /^CryptIRC: /.test(e.text)));
+  await frank.page.evaluate(`setActive(${q(frank.cid)},_dmTarget(${q(alice.nick)}))`);
+  await waitFor(() => frank.page.evaluate("[...document.querySelectorAll('#chat-area [data-e2e-encrypt-request]')].some(b=>b.textContent==='Not now'&&!b.disabled)"), 'Not now button');
+  await frank.page.evaluate("[...document.querySelectorAll('#chat-area [data-e2e-encrypt-request]')].find(b=>b.textContent==='Not now').click()");
+  await waitFor(() => frank.page.evaluate("![...document.querySelectorAll('#chat-area [data-e2e-encrypt-request]')].some(b=>!b.disabled)"), 'the prompt closes');
+  check('Not now keeps frank\'s encryption off', await frank.page.evaluate(`E2E.dmPolicy.enabled===false&&!E2E.dmPolicy.explicit.length`));
+  await alice.page.evaluate(`document.getElementById('msg-input').value='';void handleEncryptCommand(['off',${q(frank.nick)}],${q(alice.cid)},_dmTarget(${q(frank.nick)}))`);
   await waitFor(() => alice.page.evaluate(`!E2E.dmPolicy.explicit.some(k=>k.endsWith(':'+${q(frank.nick.toLowerCase())})||k===${q(frank.nick.toLowerCase())})&&
     !E2E._pendingOn?.[_e2eDmKey(${q(frank.nick)},${q(alice.cid)})]&&!E2E._dmPolicyPending&&!_sendLock`), 'encrypting frank on purpose undone and settled');
   await say(alice, frank, 'normal to frank again ' + stamp, 'plain');
@@ -345,8 +410,9 @@ export async function checkOptInMatrix(h) {
   }
 
   // 9. Nothing above left a dialog or pop-up on anyone who keeps encryption off.
-  for (const [u, p] of [[carol, alice], [frank, alice], [gina, alice], [dave, alice]])
-    check(`${u.name} (encryption off) stayed free of encryption prompts`, await quiet(u, p));
+  // Frank's one prompt came from alice turning encryption on for their chat on purpose (7).
+  for (const [u, p, allow] of [[carol, alice], [frank, alice, new RegExp('^' + frankPrompt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$')], [gina, alice], [dave, alice]])
+    check(`${u.name} (encryption off) stayed free of encryption prompts${allow ? ' (apart from the one requested prompt)' : ''}`, await quiet(u, p, allow));
   for (const u of [alice, bob, carol, erin, frank, gina, dave])
     check(`${u.name}'s page had no errors`, !(u.page.errors || []).length || (console.log('MATRIX-ERRORS', u.name, u.page.errors), false));
 }

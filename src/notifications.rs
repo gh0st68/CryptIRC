@@ -9,6 +9,9 @@
 ///   - A DM (private query) arrives
 ///   - The user's pref allows it (all_messages / mentions_only / dms_only)
 ///   - The network/channel is not muted by the user
+///   - At most once per message: a long encrypted message split into pieces pushes for
+///     its first piece only, and a burst of lines from one sender in one conversation
+///     pushes once (R3-S, see `note_line` / `claim_burst`)
 
 use anyhow::{bail, Result};
 use dashmap::DashMap;
@@ -213,7 +216,8 @@ pub struct NotifPrefs {
 /// PM Protection settings as the push engine needs them. Mirrors app.js
 /// getPmSettings / isPmAllowedFor: when enabled, a DM from a sender that is not on
 /// the allow list is dropped — except (deliver_first) the first one per
-/// `cooldown_hours` window, which the client also lets through.
+/// `cooldown_hours` window, which the client also lets through. The push engine pushes
+/// such a "first" DM only when no browser can have dropped it (`pm_seen_state`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PmProtect {
     #[serde(default)]
@@ -433,53 +437,376 @@ pub fn is_ignored(masks: &[String], nick: &str, prefix: Option<&str>) -> bool {
     false
 }
 
-/// Last time a protected DM from (user, conn, sender) was let through as the
-/// cooldown window's "first message". In-memory only: after a restart at most one
-/// extra push per sender gets through, which matches the client's own behaviour
-/// on a fresh device.
-fn pm_first_state() -> &'static DashMap<String, Instant> {
+/// The last private line (a PRIVMSG to us, or a private NOTICE that app.js counts) from
+/// (user, network, sender nick), noted in arrival order by the IRC read loop for EVERY such
+/// line — live or replayed, whether or not a push is wanted for it, whatever the push
+/// settings say right now.
+///
+/// R3-S: app.js decides PM Protection per device (`bp:<conn>:<nick>` in localStorage): the
+/// first DM of a cooldown window is delivered, every later one is dropped. The server used to
+/// note a "first" DM only inside `maybe_notify`, i.e. only while the account was away and only
+/// for a DM that passed the mute / trigger / DND checks. A stranger whose first DM arrived
+/// while the user was at the keyboard (delivered by the browser, never noted here) therefore
+/// got a push for the next DM, which the browser dropped. The server cannot know each device's
+/// own window, so it pushes only when it is certain that NO browser drops the line: when this
+/// sender wrote nothing private at all for a whole cooldown (+ a grace for the browser's own
+/// processing delay). A browser's window always starts at one of the lines noted here, so a
+/// line the server pushes is a "first message" in every browser. The cost is the other
+/// direction: a stranger who keeps writing more often than the cooldown is delivered once per
+/// cooldown by the browser but not pushed again.
+///
+/// In-memory: after a restart of the web process the daemon's replay ring refills it (replayed
+/// lines are noted too); a stranger whose earlier lines are older than the ring gets at most
+/// one push.
+fn pm_seen_state() -> &'static DashMap<String, Instant> {
     static STATE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
     STATE.get_or_init(DashMap::new)
 }
-const MAX_PM_FIRST_KEYS: usize = 16384;
+const MAX_PM_SEEN_KEYS: usize = 32768;
+/// How long after a browser received a line it may still be stamping its PM Protection
+/// window with its own clock (decrypt queue, a slow device). Only ever blocks more.
+const PM_PROTECT_GRACE: Duration = Duration::from_secs(120);
 
-/// True when PM Protection says this DM must NOT be pushed. Same decision as the
-/// irc_message handler in app.js: settings = per-network override, else global;
-/// disabled or allow-listed → push; otherwise only the first DM per cooldown
-/// window passes (deliver_first), or none at all.
-fn pm_protect_blocks(prefs: &NotifPrefs, username: &str, conn_id: &str, from: &str, now: Instant) -> bool {
-    let s = prefs.pm_protect_net.get(conn_id).unwrap_or(&prefs.pm_protect);
-    if !s.enabled { return false; }
-    let lf = from.to_lowercase();
-    if s.allow.iter().any(|a| a.to_lowercase() == lf) { return false; }
-    if !s.deliver_first { return true; }
-    let cooldown = Duration::from_secs(u64::from(s.cooldown_hours.max(1)) * 3600);
-    let state = pm_first_state();
-    if state.len() > MAX_PM_FIRST_KEYS {
-        // Bound the map: drop entries older than the longest window the client UI
-        // offers (7 days); if a flood still overfills it, start over (worst case:
-        // one extra push per sender).
-        state.retain(|_, t| now.duration_since(*t) < Duration::from_secs(7 * 24 * 3600));
-        if state.len() > MAX_PM_FIRST_KEYS { state.clear(); }
+fn pm_seen_key(username: &str, conn_id: &str, from: &str) -> String {
+    format!("{}\u{0}{}\u{0}{}", username, conn_id, from.to_lowercase())
+}
+
+/// Note one private line from `from` (see `pm_seen_state`); returns the previous one's time.
+fn note_private_line(username: &str, conn_id: &str, from: &str, now: Instant) -> Option<Instant> {
+    let state = pm_seen_state();
+    if state.len() > MAX_PM_SEEN_KEYS {
+        // Bound the map: entries older than the longest window the client UI offers
+        // (7 days) can no longer block anything shorter. If a flood of new nicks still
+        // overfills it, drop the oldest quarter (those senders may get one extra push).
+        let keep = Duration::from_secs(7 * 24 * 3600) + PM_PROTECT_GRACE;
+        state.retain(|_, t| now.saturating_duration_since(*t) < keep);
+        if state.len() > MAX_PM_SEEN_KEYS {
+            let mut ages: Vec<Instant> = state.iter().map(|e| *e.value()).collect();
+            ages.sort_unstable();
+            let cut = ages[ages.len() / 4];
+            state.retain(|_, t| *t > cut);
+        }
     }
-    let key = format!("{}\u{0}{}\u{0}{}", username, conn_id, lf);
+    let key = pm_seen_key(username, conn_id, from);
     match state.entry(key) {
         dashmap::mapref::entry::Entry::Occupied(mut e) => {
-            // app.js: first = now - last > cooldown; otherwise silently dropped.
-            if now.duration_since(*e.get()) <= cooldown { true } else { e.insert(now); false }
+            let prev = *e.get();
+            if now > prev { e.insert(now); }
+            Some(prev)
         }
-        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(now); false }
+        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(now); None }
     }
 }
 
-/// The new push filters, as one decision: `Some(reason)` = do not push.
+/// Tests: whether a private line from `from` was noted (see `note_private_line`).
+#[cfg(test)]
+pub(crate) fn private_line_noted_for_test(username: &str, conn_id: &str, from: &str) -> bool {
+    pm_seen_state().contains_key(&pm_seen_key(username, conn_id, from))
+}
+
+/// True when PM Protection says this DM must NOT be pushed. Settings: the per-network
+/// override, else the global ones (app.js getPmSettings / isPmAllowedFor); disabled or
+/// allow-listed → push; without deliver-first → never; otherwise only a line with no private
+/// line from the same sender within the cooldown before it (`prev`, see `pm_seen_state`).
+fn pm_protect_blocks(prefs: &NotifPrefs, conn_id: &str, from: &str, prev: Option<Instant>, now: Instant) -> bool {
+    if !pm_protect_stranger(prefs, conn_id, from) { return false; }
+    let s = pm_settings(prefs, conn_id);
+    if !s.deliver_first { return true; }
+    let cooldown = Duration::from_secs(u64::from(s.cooldown_hours.max(1)) * 3600) + PM_PROTECT_GRACE;
+    prev.is_some_and(|p| now.saturating_duration_since(p) <= cooldown)
+}
+
+/// BUG5-B (P16): `nick` is on the PM protection allow list that applies on `conn_id` (the
+/// network's own list when it overrides the global settings), whether or not protection is on.
+pub(crate) fn pm_allow_listed(prefs: &NotifPrefs, conn_id: &str, nick: &str) -> bool {
+    let lf = nick.to_lowercase();
+    pm_settings(prefs, conn_id).allow.iter().any(|a| a.to_lowercase() == lf)
+}
+
+/// The PM Protection settings that apply on `conn_id`: the network's override, else the
+/// global ones (app.js getPmSettings).
+fn pm_settings<'a>(prefs: &'a NotifPrefs, conn_id: &str) -> &'a PmProtect {
+    prefs.pm_protect_net.get(conn_id).unwrap_or(&prefs.pm_protect)
+}
+
+/// Whether PM Protection treats `nick` as a stranger on `conn_id`: protection is on there and
+/// `nick` is not on the allow list that applies (app.js `pm.enabled && !isPmAllowedFor`).
+/// Deliver-first is not part of it: it lets a stranger's first private message through, it
+/// does not make them less of a stranger. Used for private lines (`pm_protect_blocks`) and for
+/// CTCP key requests (e2e_bridge, which never lets a request count as that first message).
+pub(crate) fn pm_protect_stranger(prefs: &NotifPrefs, conn_id: &str, nick: &str) -> bool {
+    pm_settings(prefs, conn_id).enabled && !pm_allow_listed(prefs, conn_id, nick)
+}
+
+/// PM Protection as the browser stores it in the account's synced preferences (`pmBlock`,
+/// `pmCooldown`, `pmDeliverFirst`, `pmAllow`, `pmNet`; app.js buildPrefsPayload), in the push
+/// engine's shape (as app.js _gatherPushFilters builds it). The push copy (`PUT /push/settings`)
+/// exists only while push is on; the synced preferences always do. Only the PM Protection
+/// fields are filled.
+pub(crate) fn pm_prefs_from_synced(fields: &serde_json::Map<String, serde_json::Value>) -> NotifPrefs {
+    use serde_json::Value;
+    let nicks = |list: Option<&Value>| list.and_then(Value::as_array).map(|a| a.iter()
+        .filter_map(Value::as_str).map(str::to_lowercase).collect::<Vec<_>>());
+    let hours = |v: Option<&Value>| v.and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .filter(|h| *h > 0).map_or(24, |h| h.min(24 * 365) as u32);
+    let global_allow = nicks(fields.get("pmAllow")).unwrap_or_default();
+    let mut prefs = NotifPrefs::default();
+    prefs.pm_protect = PmProtect {
+        enabled: fields.get("pmBlock").and_then(Value::as_bool) == Some(true),
+        cooldown_hours: hours(fields.get("pmCooldown")),
+        deliver_first: fields.get("pmDeliverFirst").and_then(Value::as_bool) != Some(false),
+        allow: global_allow.clone(),
+    };
+    if let Some(net) = fields.get("pmNet").and_then(Value::as_object) {
+        for (conn_id, n) in net.iter().take(256) {
+            if n.get("override").and_then(Value::as_bool) != Some(true) { continue; }
+            prefs.pm_protect_net.insert(conn_id.clone(), PmProtect {
+                enabled: n.get("enabled").and_then(Value::as_bool) == Some(true),
+                cooldown_hours: hours(n.get("cooldown")),
+                deliver_first: n.get("deliverFirst").and_then(Value::as_bool) != Some(false),
+                // app.js isPmAllowedFor: an override without its own list uses the global one.
+                allow: nicks(n.get("allowList")).unwrap_or_else(|| global_allow.clone()),
+            });
+        }
+    }
+    prefs
+}
+
+/// The push filters, as one decision: `Some(reason)` = do not push. `pm_prev` is what
+/// `note_private_line` returned for this line (None for a channel line).
 fn push_filter_reason(
-    prefs: &NotifPrefs, username: &str, conn_id: &str, from: &str,
-    prefix: Option<&str>, is_dm: bool, now: Instant,
+    prefs: &NotifPrefs, conn_id: &str, from: &str,
+    prefix: Option<&str>, is_dm: bool, pm_prev: Option<Instant>, now: Instant,
 ) -> Option<&'static str> {
     if is_ignored(&prefs.ignore, from, prefix) { return Some("sender is on the ignore list"); }
-    if is_dm && pm_protect_blocks(prefs, username, conn_id, from, now) { return Some("PM Protection"); }
+    if is_dm && pm_protect_blocks(prefs, conn_id, from, pm_prev, now) { return Some("PM Protection"); }
     None
+}
+
+// ─── One push per message (R3-S) ──────────────────────────────────────────────
+
+/// What kind of chat line this is, as far as push is concerned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LineWire {
+    /// Ordinary text.
+    Plain,
+    /// E2E ciphertext (Signal DM, shared key). `piece` = the clear v3 piece descriptor of one
+    /// line of a split message (`id/count`), None for a whole message or an older (v2) piece.
+    Encrypted { piece: Option<String> },
+    /// X3DH session setup (`[e2ex3dh]…`, whole or a fragment): never a message, never shown,
+    /// and app.js does not count it for PM Protection either.
+    Setup,
+    /// The wire of a sealed reaction (`e2r1:` / `e2r1p:`). irc.rs hides those in an
+    /// encrypted chat; one that reaches the push path anyway (not recognised as this
+    /// account's encrypted chat, inventory unreadable) is shown as text, but never pushed.
+    SealedReaction,
+}
+
+fn line_wire(text: &str) -> LineWire {
+    if text.starts_with("[e2ex3dh]") { return LineWire::Setup; }
+    if crate::reactions::sealed_wire(text).is_some() { return LineWire::SealedReaction; }
+    if !e2e_wire_like(text) { return LineWire::Plain; }
+    LineWire::Encrypted { piece: wire_piece(text) }
+}
+
+/// DSE-4-1: a v3 line carries its piece descriptor `s = [id, index, count]` in the clear
+/// envelope (it is authenticated as AEAD data, not encrypted): in the Signal envelope
+/// `{h, s, c}` after `[e2edm2]`, and in the shared-key envelope `{v:3, …, s}` after `sd8~`.
+/// Only a line the server's own structure check accepts counts. Returns `id/count`.
+fn wire_piece(text: &str) -> Option<String> {
+    // R4: an f1 message (the server joins its fragments into one line; one that timed out
+    // incomplete, or late fragments of it, carry the same clear id and count).
+    if crate::e2e_frag::is_frag_text(text) {
+        return crate::e2e_frag::parse_group(text).map(|g| format!("f1:{}/{}", g.id, g.count));
+    }
+    let body = text.strip_prefix("[e2edm2]").or_else(|| text.strip_prefix("sd8~"))?;
+    if !crate::e2e_wire_structure_ok(text) { return None; }
+    let env = crate::e2e_wire_json(body)?;
+    if !crate::e2e_wire_piece_ok(env.get("s")) { return None; }
+    let s = env.get("s")?.as_array()?;
+    Some(format!("{}/{}", s.first()?.as_str()?, s.get(2)?.as_u64()?))
+}
+
+/// Pieces of split encrypted messages already seen, per (user, network, conversation,
+/// sender, piece id): only the first piece of a message may push.
+fn piece_state() -> &'static DashMap<String, Instant> {
+    static STATE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    STATE.get_or_init(DashMap::new)
+}
+const MAX_PIECE_KEYS: usize = 16384;
+/// A split message's pieces go out back to back (the client's send queue, ~0.5 s a line).
+const PIECE_MEMORY: Duration = Duration::from_secs(15 * 60);
+
+/// True for the first line of a split message seen (any index: piece 0 may have been lost).
+fn first_piece(username: &str, conn_id: &str, conversation: &str, from: &str, piece: &str, now: Instant) -> bool {
+    let state = piece_state();
+    if state.len() > MAX_PIECE_KEYS {
+        state.retain(|_, t| now.saturating_duration_since(*t) < PIECE_MEMORY);
+        if state.len() > MAX_PIECE_KEYS { state.clear(); }
+    }
+    let key = format!("{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}", username, conn_id, conversation.to_lowercase(), from.to_lowercase(), piece);
+    match state.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut e) => {
+            if now.saturating_duration_since(*e.get()) < PIECE_MEMORY { false } else { e.insert(now); true }
+        }
+        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(now); true }
+    }
+}
+
+/// After a push for a conversation, further lines from the same sender there push again only
+/// after this long (measured from the push, so a steady stream still pushes once per window
+/// and nothing that comes later is ever lost). Encrypted lines all read "🔒 Encrypted message"
+/// and an older (v2) sender's split message has no visible piece marker; ordinary text that the
+/// browser or another client split into several lines (up to 4, ~0.5 s apart) carries none
+/// either, so for text the window is shorter: it catches the pieces of one long line while a
+/// question typed a little later still gets its own preview.
+const COALESCE_ENCRYPTED: Duration = Duration::from_secs(10);
+const COALESCE_PLAIN: Duration = Duration::from_secs(5);
+
+fn burst_state() -> &'static DashMap<String, Instant> {
+    static STATE: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+    STATE.get_or_init(DashMap::new)
+}
+const MAX_BURST_KEYS: usize = 16384;
+
+/// Claim the push for this line, or None when a push for the same sender in the same
+/// conversation went out less than `window` before (by arrival time, so lines that the
+/// detached push tasks happen to handle out of order still coalesce).
+fn claim_burst(username: &str, conn_id: &str, conversation: &str, from: &str, arrival: Instant, window: Duration) -> bool {
+    let state = burst_state();
+    if state.len() > MAX_BURST_KEYS {
+        state.retain(|_, t| arrival.saturating_duration_since(*t) < COALESCE_ENCRYPTED);
+        if state.len() > MAX_BURST_KEYS { state.clear(); }
+    }
+    let key = format!("{}\u{0}{}\u{0}{}\u{0}{}", username, conn_id, conversation.to_lowercase(), from.to_lowercase());
+    match state.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut e) => {
+            let last = *e.get();
+            let gap = if arrival >= last { arrival - last } else { last - arrival };
+            if gap < window { false } else { e.insert(arrival.max(last)); true }
+        }
+        dashmap::mapref::entry::Entry::Vacant(e) => { e.insert(arrival); true }
+    }
+}
+
+/// Mirrors app.js `_isServiceNick`: services and bouncer (`*status`) notices are never
+/// private messages for PM Protection.
+fn is_service_nick(nick: &str) -> bool {
+    const SERVICES: [&str; 16] = ["nickserv", "chanserv", "memoserv", "operserv", "hostserv", "botserv", "saslserv",
+        "helpserv", "groupserv", "infoserv", "statserv", "authserv", "alis", "global", "q", "x"];
+    let n = nick.to_lowercase();
+    SERVICES.contains(&n.as_str()) || n.starts_with('*')
+}
+
+fn is_channel_name(target: &str) -> bool { target.starts_with(['#', '&', '+', '!']) }
+
+/// One chat line from someone else, as the IRC read loop hands it over (see
+/// `NotificationManager::incoming`).
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingChat<'a> {
+    pub username:     &'a str,
+    /// Our nick on this network (mentions).
+    pub user_nick:    &'a str,
+    pub conn_id:      &'a str,
+    pub net_label:    &'a str,
+    /// Where the line is shown: the channel, or the sender's nick for a private line.
+    pub conversation: &'a str,
+    pub from:         &'a str,
+    pub prefix:       Option<&'a str>,
+    /// The text (an ACTION's without its CTCP wrapper).
+    pub text:         &'a str,
+    pub ts:           i64,
+    /// A NOTICE: counted for PM Protection (as app.js does), never pushed.
+    pub notice:       bool,
+    /// First time this web process handles the line (not a replay): may push.
+    pub push_ok:      bool,
+    /// No CryptIRC session of the account is active (none connected, or all idle).
+    pub away:         bool,
+}
+
+/// What the read loop learned about a line, in arrival order, for the detached push task.
+#[derive(Debug, Clone, Copy)]
+pub struct LineNote {
+    arrival: Instant,
+    /// PM Protection: the previous private line from this sender (`note_private_line`).
+    pm_prev: Option<Instant>,
+    /// Never push this line, and why.
+    skip:    Option<&'static str>,
+}
+
+/// A push decision still to be made (prefs are on disk), detached from the read loop.
+///
+/// R4FX-S (REVIEW-R4-B T-1): one account's decisions are made one at a time, in the order the
+/// lines arrived — `incoming` (called in arrival order) gives each a ticket, and `submit` hands
+/// it to the account's push queue, which decides ticket after ticket whatever order the
+/// submissions come in. "One push per burst" then always pushes the burst's first line, and a
+/// decision reads the prefs only after every earlier line's decision was made. Delivery (the
+/// HTTP fan-out) runs detached, so a slow push service never holds up the next decision.
+pub struct PendingPush {
+    manager:      Arc<NotificationManager>,
+    username:     String,
+    ticket:       u64,
+    job:          Option<PushJob>,
+}
+
+struct PushJob {
+    user_nick:    String,
+    conn_id:      String,
+    net_label:    String,
+    conversation: String,
+    from:         String,
+    prefix:       Option<String>,
+    text:         String,
+    ts:           i64,
+    note:         LineNote,
+}
+
+/// One account's push decisions, by ticket (see PendingPush).
+#[derive(Default)]
+struct PushQueue {
+    next_ticket: u64,
+    next_run:    u64,
+    /// Submitted tickets; None = dropped without a decision (skipped).
+    ready:       std::collections::BTreeMap<u64, Option<PushJob>>,
+    running:     bool,
+}
+
+impl PendingPush {
+    /// Queue the decision (returns at once; see the type's notes).
+    pub fn submit(mut self) {
+        let job = self.job.take();
+        self.manager.enqueue_push(&self.username, self.ticket, job);
+    }
+}
+
+impl Drop for PendingPush {
+    /// Never decided (not submitted): its turn is skipped, so later lines are not held up.
+    fn drop(&mut self) {
+        if self.job.is_some() { self.manager.enqueue_push(&self.username, self.ticket, None); }
+    }
+}
+
+/// Note one line (no I/O, no await: called from the IRC read loop, so lines are noted in the
+/// order they arrived).
+fn note_line(chat: &IncomingChat<'_>, now: Instant) -> LineNote {
+    let wire = line_wire(chat.text);
+    let private = !is_channel_name(chat.conversation) && chat.conversation != "status"
+        && !chat.from.is_empty() && chat.from != "*"
+        && !(chat.notice && (is_service_nick(chat.from) || chat.from.contains('.')));
+    // app.js counts every private line it shows, except X3DH setup (never shown).
+    let pm_prev = if private && wire != LineWire::Setup { note_private_line(chat.username, chat.conn_id, chat.from, now) } else { None };
+    let skip = if chat.notice {
+        Some("a notice")
+    } else {
+        match &wire {
+            LineWire::Setup => Some("encryption setup, not a message"),
+            LineWire::SealedReaction => Some("a sealed reaction"),
+            LineWire::Encrypted { piece: Some(id) } if chat.push_ok
+                && !first_piece(chat.username, chat.conn_id, chat.conversation, chat.from, id, now) => Some("a later piece of a split message"),
+            _ => None,
+        }
+    };
+    LineNote { arrival: now, pm_prev, skip }
 }
 
 // ─── Notification manager ─────────────────────────────────────────────────────
@@ -492,6 +819,39 @@ pub struct NotificationManager {
     /// upload::user_record_lock so concurrent subscribe / dead-endpoint prune /
     /// pref writes cannot lose each other's updates (#21-style RMW race).
     user_locks:   DashMap<String, Arc<Mutex<()>>>,
+    /// Tests: when set, a push decided by `maybe_notify_noted` lands here instead of being sent.
+    #[cfg(test)]
+    test_outbox:  std::sync::Mutex<Option<Vec<serde_json::Value>>>,
+    /// R4FX-S: each account's push decisions, in arrival order (see PendingPush).
+    push_queues:  DashMap<String, Arc<std::sync::Mutex<PushQueue>>>,
+    /// PM Protection as the account's synced preferences last showed it (`note_synced_pm`),
+    /// for decisions made while the vault is locked (see `synced_pm_fallback`).
+    synced_pm:    DashMap<String, NotifPrefs>,
+}
+
+/// Which networks PM Protection is on for, as last seen in the account's synced preferences:
+/// written next to the push prefs (no allow list, no nicks), so a web restart with the vault
+/// still locked does not forget that protection is on (see `synced_pm_fallback`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PmGuardFlags {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    net: std::collections::BTreeMap<String, bool>,
+}
+
+impl PmGuardFlags {
+    fn of(p: &NotifPrefs) -> Self {
+        PmGuardFlags { enabled: p.pm_protect.enabled, net: p.pm_protect_net.iter().map(|(k, v)| (k.clone(), v.enabled)).collect() }
+    }
+    fn prefs(&self) -> NotifPrefs {
+        let mut p = NotifPrefs::default();
+        p.pm_protect.enabled = self.enabled;
+        for (conn_id, enabled) in &self.net {
+            p.pm_protect_net.insert(conn_id.clone(), PmProtect { enabled: *enabled, ..PmProtect::default() });
+        }
+        p
+    }
 }
 
 impl NotificationManager {
@@ -502,6 +862,63 @@ impl NotificationManager {
             data_dir: data_dir.to_string(),
             vapid_keys,
             user_locks: DashMap::new(),
+            #[cfg(test)]
+            test_outbox: std::sync::Mutex::new(None),
+            push_queues: DashMap::new(),
+            synced_pm: DashMap::new(),
+        }
+    }
+
+    fn push_queue(&self, username: &str) -> Arc<std::sync::Mutex<PushQueue>> {
+        self.push_queues.entry(username.to_string()).or_default().clone()
+    }
+
+    /// Hand ticket `ticket`'s decision (None: skipped) to `username`'s push queue and start its
+    /// worker when the next ticket in line is there.
+    fn enqueue_push(self: &Arc<Self>, username: &str, ticket: u64, job: Option<PushJob>) {
+        let queue = self.push_queue(username);
+        let start = {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.ready.insert(ticket, job);
+            let start = !q.running && q.ready.contains_key(&q.next_run);
+            if start { q.running = true; }
+            start
+        };
+        if !start { return; }
+        let (manager, username) = (Arc::clone(self), username.to_string());
+        tokio::spawn(async move {
+            loop {
+                let job = {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = q.next_run;
+                    match q.ready.remove(&next) {
+                        Some(job) => { q.next_run += 1; job }
+                        None => { q.running = false; return; }
+                    }
+                };
+                let Some(job) = job else { continue };
+                // A panic in one decision must not stop the account's queue for good.
+                let decided = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(manager.maybe_notify_noted(&username,
+                    &job.user_nick, &job.conn_id, &job.net_label, &job.conversation, &job.from, job.prefix.as_deref(), &job.text, job.ts, job.note))).await;
+                if let Ok(Some(payload)) = decided {
+                    let (manager, username) = (Arc::clone(&manager), username.clone());
+                    tokio::spawn(async move { manager.deliver(&username, payload).await });
+                }
+            }
+        });
+    }
+
+    /// Tests: wait (bounded) until every account's push queue has decided everything submitted.
+    #[cfg(test)]
+    pub(crate) async fn settled(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let busy = self.push_queues.iter().any(|q| {
+                let q = q.value().lock().unwrap_or_else(|e| e.into_inner());
+                q.running || !q.ready.is_empty() || q.next_run != q.next_ticket
+            });
+            if !busy || std::time::Instant::now() > deadline { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 
@@ -552,6 +969,15 @@ impl NotificationManager {
             write_secret_file_async(path, json.as_bytes()).await?;
         }
         Ok(())
+    }
+
+    /// Tests: collect decided pushes instead of sending them.
+    #[cfg(test)]
+    pub(crate) fn capture_pushes(&self) { *self.test_outbox.lock().unwrap() = Some(Vec::new()); }
+    /// Tests: the pushes decided so far (`capture_pushes`).
+    #[cfg(test)]
+    pub(crate) fn captured_pushes(&self) -> Vec<serde_json::Value> {
+        self.test_outbox.lock().unwrap().clone().unwrap_or_default()
     }
 
     pub fn vapid_public_key(&self) -> &str {
@@ -620,6 +1046,8 @@ impl NotificationManager {
         let _guard = lock.lock().await;
         let _ = tokio::fs::remove_file(self.subs_path(username)).await;
         let _ = tokio::fs::remove_file(self.prefs_path(username)).await;
+        let _ = tokio::fs::remove_file(self.pm_guard_path(username)).await;
+        self.synced_pm.remove(username);
     }
 
     pub async fn load_subscriptions(&self, username: &str) -> Vec<PushSubscription> {
@@ -685,12 +1113,42 @@ impl NotificationManager {
 
     // ── Send notification ─────────────────────────────────────────────────────
 
-    /// Called on every incoming PRIVMSG. Decides whether to push based on prefs.
-    /// Kept for callers that don't have the sender's prefix; host-based ignore
-    /// masks then match on the nick only (see `is_ignored`).
+    /// R3-S: called by the IRC read loop for every chat line (PRIVMSG, ACTION, or a NOTICE)
+    /// from someone else that reaches a conversation — live or replayed, whether the account
+    /// is away or not — synchronously, so lines are noted in the order they arrived. Notes what
+    /// PM Protection and "one push per message" need, and returns the push decision to run
+    /// detached when this line may push (first seen, the account away).
+    pub fn incoming(self: &Arc<Self>, chat: IncomingChat<'_>) -> Option<PendingPush> {
+        let note = note_line(&chat, Instant::now());
+        if !(chat.push_ok && chat.away) || chat.notice { return None; }
+        if let Some(reason) = note.skip {
+            debug!("Push skipped for {}: {}", chat.username, reason);
+            return None;
+        }
+        // The ticket is taken here, in arrival order (see PendingPush).
+        let ticket = {
+            let queue = self.push_queue(chat.username);
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.next_ticket += 1;
+            q.next_ticket - 1
+        };
+        Some(PendingPush {
+            manager: Arc::clone(self), username: chat.username.to_string(), ticket,
+            job: Some(PushJob {
+                user_nick: chat.user_nick.to_string(),
+                conn_id: chat.conn_id.to_string(), net_label: chat.net_label.to_string(),
+                conversation: chat.conversation.to_string(), from: chat.from.to_string(),
+                prefix: chat.prefix.map(str::to_string), text: chat.text.to_string(), ts: chat.ts, note,
+            }),
+        })
+    }
+
+    /// Decides whether to push one incoming line based on prefs. Kept for callers that
+    /// don't have the sender's prefix; host-based ignore masks then match on the nick only
+    /// (see `is_ignored`). The line is noted here (see `incoming`).
     #[allow(dead_code)]
     pub async fn maybe_notify(
-        &self,
+        self: &Arc<Self>,
         username:  &str,
         user_nick: &str,
         conn_id:   &str,
@@ -700,12 +1158,15 @@ impl NotificationManager {
         text:      &str,
         ts:        i64,
     ) {
-        self.maybe_notify_with_prefix(username, user_nick, conn_id, net_label, target, from, None, text, ts).await
+        let chat = IncomingChat { username, user_nick, conn_id, net_label, conversation: target, from, prefix: None,
+            text, ts, notice: false, push_ok: true, away: true };
+        if let Some(push) = self.incoming(chat) { push.submit(); }
     }
 
-    /// Same as `maybe_notify`, plus the sender's full `nick!user@host` prefix so
-    /// `nick!*@host`-style ignore masks apply to push exactly as they do in the app.
-    pub async fn maybe_notify_with_prefix(
+    /// The push decision for a line `incoming` noted, with the sender's full
+    /// `nick!user@host` prefix so `nick!*@host`-style ignore masks apply to push exactly as
+    /// they do in the app.
+    async fn maybe_notify_noted(
         &self,
         username:  &str,
         user_nick: &str,
@@ -716,7 +1177,9 @@ impl NotificationManager {
         prefix:    Option<&str>,
         text:      &str,
         ts:        i64,
-    ) {
+        note:      LineNote,
+    ) -> Option<String> {
+        if note.skip.is_some() { return None; }
         // #117/#11: `prefs.enabled` is the cheapest gate, but it lives on disk.
         // We still must read prefs to know it; what we MUST avoid is the SECOND
         // disk read (subscriptions) plus the whole payload build + fan-out when
@@ -724,16 +1187,16 @@ impl NotificationManager {
         // subscription read for every disabled/muted/non-matching message (the
         // overwhelmingly common case on a busy channel).
         let prefs = self.load_prefs(username).await;
-        if !prefs.enabled { return; }
+        if !prefs.enabled { return None; }
 
         // Check muted network
-        if prefs.muted_networks.contains(&conn_id.to_string()) { return; }
+        if prefs.muted_networks.contains(&conn_id.to_string()) { return None; }
         // Check muted channel. Case-INSENSITIVE: IRC channel names (and nicks for
         // DM keys) are case-insensitive, and the client may store a mute key in a
         // different case than the wire target (a ZNC bouncer can echo a channel in
         // a different case than the JOIN, and DM mute keys are lowercased client-side).
         let chan_key = format!("{}/{}", conn_id, target);
-        if prefs.muted_channels.iter().any(|c| c.eq_ignore_ascii_case(&chan_key)) { return; }
+        if prefs.muted_channels.iter().any(|c| c.eq_ignore_ascii_case(&chan_key)) { return None; }
 
         let is_dm      = !target.starts_with(['#', '&', '+', '!']);
         let is_mention = text_mentions_nick(text, user_nick);
@@ -746,7 +1209,7 @@ impl NotificationManager {
             _                   => is_mention || is_dm,
         };
 
-        if !should_notify { return; }
+        if !should_notify { return None; }
 
         // Honor Do Not Disturb / scheduled quiet hours (fix: DND was client-only, so
         // mobile push ignored it and fired during quiet hours — exactly when the app
@@ -754,47 +1217,45 @@ impl NotificationManager {
         // client syncs its DND state + TZ offset into notif_prefs. Scoped to
         // DM/mention pushes; test/monitor sends are intentionally exempt.
         if dnd_active_now(&prefs) {
-            return;
+            return None;
         }
 
         // /ignore + PM Protection (previously client-only, so an ignored user or a
         // PM-Protection-dropped stranger still reached the lock screen while the app
-        // was closed). Evaluated last before the rate limit because the PM
-        // Protection "first message" window is stateful and must only be consumed
-        // by a DM that would otherwise really be pushed.
-        if let Some(reason) = push_filter_reason(&prefs, username, conn_id, from, prefix, is_dm, Instant::now()) {
+        // was closed). The PM Protection state is noted for every private line by
+        // `incoming` (R3-S), not here: app.js counts the lines it shows whatever the
+        // push settings, so a "first message" must not depend on them either.
+        if let Some(reason) = push_filter_reason(&prefs, conn_id, from, prefix, is_dm, note.pm_prev, note.arrival) {
             debug!("Push suppressed for {}: {}", username, reason);
-            return;
+            return None;
+        }
+
+        // R3-S: one push per burst from one sender in one conversation (see COALESCE_*).
+        // After every filter, so only a push that really goes out starts a window.
+        let window = if e2e_wire_like(text) { COALESCE_ENCRYPTED } else { COALESCE_PLAIN };
+        if !claim_burst(username, conn_id, target, from, note.arrival, window) {
+            debug!("Push for {} coalesced with the previous one from the same sender", username);
+            return None;
         }
 
         // #11: per-user rate limit BEFORE any subscription read / fan-out, so a
         // flood of matching messages cannot drive unbounded outbound POSTs.
         if !rate_limit_allow(username) {
             warn!("Push rate limit hit for {} — dropping notification", username);
-            return;
+            return None;
         }
 
-        // Build notification payload
-        let title = if is_dm {
-            format!("CryptIRC — DM from {}", from)
-        } else {
-            format!("CryptIRC — {} ({})", target, net_label)
-        };
-        let body    = format!("<{}> {}", from, truncate(text, 120));
-        let payload = serde_json::json!({
-            "title":    title,
-            "body":     body,
-            "conn_id":  conn_id,
-            "target":   target,
-            "from":     from,
-            "ts":       ts,
-            "is_dm":    is_dm,
-            "tag":      format!("{}/{}", conn_id, target),
-        });
+        let payload = push_payload(conn_id, net_label, target, from, text, ts, is_dm);
 
+        #[cfg(test)]
+        if let Some(outbox) = self.test_outbox.lock().unwrap().as_mut() { outbox.push(payload); return None; }
+        Some(payload.to_string())
+    }
+
+    /// Deliver a decided push (detached from the account's push queue, see PendingPush).
+    async fn deliver(&self, username: &str, payload: String) {
         let subs = self.load_subscriptions(username).await;
         if subs.is_empty() { debug!("Push for {}: no subscriptions", username); return; }
-        let payload = payload.to_string();
 
         // #11: send to all (up to MAX_SUBSCRIPTIONS_PER_USER) endpoints
         // CONCURRENTLY under a single aggregate deadline, instead of sequential
@@ -1041,6 +1502,36 @@ impl NotificationManager {
         let safe: String = username.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
         PathBuf::from(&self.data_dir).join("notif_prefs").join(format!("{}.json", safe))
     }
+
+    fn pm_guard_path(&self, username: &str) -> PathBuf {
+        self.prefs_path(username).with_extension("pmguard.json")
+    }
+
+    /// PM Protection as the account's synced preferences hold it right now (read or written
+    /// while the vault is open, see `pm_prefs_from_synced`): kept in memory, and which networks
+    /// it is on for is written to disk when that changes.
+    pub(crate) async fn note_synced_pm(&self, username: &str, pm: NotifPrefs) {
+        let flags = PmGuardFlags::of(&pm);
+        let changed = self.synced_pm.get(username).is_none_or(|old| PmGuardFlags::of(&old) != flags);
+        self.synced_pm.insert(username.to_owned(), pm);
+        if !changed { return; }
+        let lock = self.user_lock(username);
+        let _guard = lock.lock().await;
+        if let Err(e) = Self::write_json_atomic(&self.pm_guard_path(username), &flags).await {
+            warn!("Could not save the PM protection state for {}: {}", username, e);
+        }
+    }
+
+    /// While the synced preferences can't be read (vault locked): PM Protection as they last
+    /// showed it, or after a restart which networks it was on for (no allow list then, so only
+    /// the push copy's list and the other contact evidence let anyone through).
+    pub(crate) async fn synced_pm_fallback(&self, username: &str) -> Option<NotifPrefs> {
+        if let Some(p) = self.synced_pm.get(username) { return Some(p.clone()); }
+        let json = tokio::fs::read_to_string(self.pm_guard_path(username)).await.ok()?;
+        let p = serde_json::from_str::<PmGuardFlags>(&json).ok()?.prefs();
+        self.synced_pm.entry(username.to_owned()).or_insert_with(|| p.clone());
+        Some(p)
+    }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1098,6 +1589,44 @@ fn dnd_active_now(prefs: &NotifPrefs) -> bool {
         // Wraparound window (e.g. 22:00–07:00): active if past start OR before end.
         local_min >= sv || local_min < ev
     }
+}
+
+/// Body shown for an end-to-end encrypted message. The server cannot read it.
+const ENCRYPTED_PUSH_BODY: &str = "🔒 Encrypted message";
+
+/// Text in the E2E wire namespace (Signal DMs, X3DH setup, shared-key channels),
+/// or any other `[e2e…]` frame. A broad match is the safe direction here: it only
+/// replaces a notification preview.
+fn e2e_wire_like(text: &str) -> bool {
+    crate::e2e_wire_text(text) || text.starts_with("[e2e")
+}
+
+/// Build the push payload. DSE-6-4/7-3: for E2E wire the body is a fixed
+/// placeholder, so no ciphertext (or its length) is handed to the push service
+/// and the lock screen shows no base64 gibberish. The routing fields stay: the
+/// service worker needs them to open the right chat, and they sit inside the
+/// RFC 8291 envelope the provider cannot open.
+fn push_payload(conn_id: &str, net_label: &str, target: &str, from: &str, text: &str, ts: i64, is_dm: bool) -> serde_json::Value {
+    let title = if is_dm {
+        format!("CryptIRC — DM from {}", from)
+    } else {
+        format!("CryptIRC — {} ({})", target, net_label)
+    };
+    let body = if e2e_wire_like(text) {
+        format!("<{}> {}", from, ENCRYPTED_PUSH_BODY)
+    } else {
+        format!("<{}> {}", from, truncate(text, 120))
+    };
+    serde_json::json!({
+        "title":    title,
+        "body":     body,
+        "conn_id":  conn_id,
+        "target":   target,
+        "from":     from,
+        "ts":       ts,
+        "is_dm":    is_dm,
+        "tag":      format!("{}/{}", conn_id, target),
+    })
 }
 
 fn truncate(s: &str, max: usize) -> &str {
@@ -1446,6 +1975,24 @@ mod push_filter_tests {
         assert_eq!(point, expected.as_bytes());
     }
 
+    #[test]
+    fn encrypted_wire_push_carries_no_ciphertext() {
+        // DSE-6-4/7-3: Signal DM, X3DH header (whole and fragmented), shared-key channel.
+        for wire in ["[e2edm2]eyJoIjp7ImQiOiJBQUFBIn0sImMiOiJCQkJCIn0=", "[e2ex3dh]AAAA~BBBB",
+                     "[e2ex3dh]~abcd~1~2~AAAA", "sd8~eyJ2IjoxLCJjIjoiQUFBQSJ9", "[e2edm3]future"] {
+            let p = push_payload("c1", "Libera", "alice", "alice", wire, 7, true);
+            assert_eq!(p["body"], "<alice> 🔒 Encrypted message", "{wire}");
+            assert!(!p.to_string().contains(&wire[4..]), "{wire}");
+        }
+        let p = push_payload("c1", "Libera", "#sec", "bob", "sd8~eyJ2IjoxfQ==", 7, false);
+        assert_eq!(p["body"], "<bob> 🔒 Encrypted message");
+        assert_eq!(p["tag"], "c1/#sec");
+        // Ordinary text keeps its preview.
+        let p = push_payload("c1", "Libera", "alice", "alice", "hello there", 7, true);
+        assert_eq!(p["body"], "<alice> hello there");
+        assert_eq!(p["title"], "CryptIRC — DM from alice");
+    }
+
     fn prefs() -> NotifPrefs {
         NotifPrefs { enabled: true, trigger: "mentions_and_dms".into(), ..Default::default() }
     }
@@ -1458,7 +2005,7 @@ mod push_filter_tests {
         assert!(p.ignore.is_empty());
         assert_eq!(p.pm_protect, PmProtect::default());
         assert!(p.pm_protect_net.is_empty());
-        assert_eq!(push_filter_reason(&p, "u-old", "c", "anyone", Some("anyone!x@y"), true, Instant::now()), None);
+        assert_eq!(push_filter_reason(&p, "c", "anyone", Some("anyone!x@y"), true, None, Instant::now()), None);
         // and the oldest form (pre-DND) still parses
         let older = r#"{"enabled":false,"trigger":"dms_only","muted_networks":[],"muted_channels":[]}"#;
         assert!(serde_json::from_str::<NotifPrefs>(older).is_ok());
@@ -1541,10 +2088,17 @@ mod push_filter_tests {
         let mut p = prefs();
         p.ignore = vec!["evil".into(), "*!*@spam.net".into()];
         let now = Instant::now();
-        assert_eq!(push_filter_reason(&p, "u-ign", "c1", "evil", Some("evil!a@b"), true, now), Some("sender is on the ignore list"));
-        assert_eq!(push_filter_reason(&p, "u-ign", "c1", "evil", Some("evil!a@b"), false, now), Some("sender is on the ignore list"));
-        assert_eq!(push_filter_reason(&p, "u-ign", "c1", "bob", Some("bob!a@spam.net"), true, now), Some("sender is on the ignore list"));
-        assert_eq!(push_filter_reason(&p, "u-ign", "c1", "bob", Some("bob!a@ok.net"), true, now), None);
+        assert_eq!(push_filter_reason(&p, "c1", "evil", Some("evil!a@b"), true, None, now), Some("sender is on the ignore list"));
+        assert_eq!(push_filter_reason(&p, "c1", "evil", Some("evil!a@b"), false, None, now), Some("sender is on the ignore list"));
+        assert_eq!(push_filter_reason(&p, "c1", "bob", Some("bob!a@spam.net"), true, None, now), Some("sender is on the ignore list"));
+        assert_eq!(push_filter_reason(&p, "c1", "bob", Some("bob!a@ok.net"), true, None, now), None);
+    }
+
+    /// One incoming line through the PM Protection state as irc.rs feeds it (every private
+    /// line is noted), then the push filter.
+    fn pm_line(p: &NotifPrefs, u: &str, c: &str, from: &str, is_dm: bool, now: Instant) -> Option<&'static str> {
+        let prev = if is_dm { note_private_line(u, c, from, now) } else { None };
+        push_filter_reason(p, c, from, None, is_dm, prev, now)
     }
 
     #[test]
@@ -1554,21 +2108,45 @@ mod push_filter_tests {
         let t0 = Instant::now();
         let u = "u-pm-first";
         // first DM from a stranger passes (client delivers it too) …
-        assert_eq!(push_filter_reason(&p, u, "c1", "Stranger", None, true, t0), None);
+        assert_eq!(pm_line(&p, u, "c1", "Stranger", true, t0), None);
         // … every further DM inside the cooldown is dropped
         for i in 1..30 {
-            assert_eq!(push_filter_reason(&p, u, "c1", "stranger", None, true, t0 + Duration::from_secs(i * 60)), Some("PM Protection"));
+            assert_eq!(pm_line(&p, u, "c1", "stranger", true, t0 + Duration::from_secs(i * 60)), Some("PM Protection"));
         }
-        // after the window, the next one is a new "first"
-        let later = t0 + Duration::from_secs(24 * 3600 + 5);
-        assert_eq!(push_filter_reason(&p, u, "c1", "stranger", None, true, later), None);
-        assert_eq!(push_filter_reason(&p, u, "c1", "stranger", None, true, later + Duration::from_secs(1)), Some("PM Protection"));
+        // R3-S: only after a whole cooldown without any private line from the stranger is the
+        // next one certainly a "first" in every browser (one that opened at minute 29 started
+        // its window then) — 24 h after the FIRST line is not enough any more.
+        let last = t0 + Duration::from_secs(29 * 60);
+        assert_eq!(pm_line(&p, u, "c1", "stranger", true, t0 + Duration::from_secs(24 * 3600 + 5)), Some("PM Protection"));
+        let later = t0 + Duration::from_secs(24 * 3600 + 5) + Duration::from_secs(24 * 3600) + PM_PROTECT_GRACE + Duration::from_secs(1);
+        assert!(later > last);
+        assert_eq!(pm_line(&p, u, "c1", "stranger", true, later), None);
+        assert_eq!(pm_line(&p, u, "c1", "stranger", true, later + Duration::from_secs(1)), Some("PM Protection"));
         // allow-listed sender always passes
-        for _ in 0..5 { assert_eq!(push_filter_reason(&p, u, "c1", "FRIEND", None, true, t0), None); }
+        for _ in 0..5 { assert_eq!(pm_line(&p, u, "c1", "FRIEND", true, t0), None); }
         // channel messages are not affected by PM Protection
-        assert_eq!(push_filter_reason(&p, u, "c1", "stranger", None, false, t0 + Duration::from_secs(5)), None);
+        assert_eq!(pm_line(&p, u, "c1", "stranger", false, t0 + Duration::from_secs(5)), None);
         // the window is per network
-        assert_eq!(push_filter_reason(&p, u, "c2", "stranger", None, true, t0 + Duration::from_secs(5)), None);
+        assert_eq!(pm_line(&p, u, "c2", "stranger", true, t0 + Duration::from_secs(5)), None);
+    }
+
+    /// R3-S: lines noted out of order (a replayed copy after a newer live line) never move the
+    /// state back, and a browser's late processing is covered by the grace period.
+    #[test]
+    fn pm_protection_state_only_moves_forward() {
+        let mut p = prefs();
+        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: true, allow: vec![] };
+        let u = "u-pm-forward";
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(3000);
+        assert_eq!(note_private_line(u, "c", "x", t1), None);
+        assert_eq!(note_private_line(u, "c", "x", t0), Some(t1));
+        assert_eq!(note_private_line(u, "c", "x", t1 + Duration::from_secs(1)), Some(t1));
+        // 1 h + 1 min after the last line: still inside the grace → not pushed …
+        assert_eq!(pm_line(&p, u, "c", "x", true, t1 + Duration::from_secs(1 + 3600 + 60)), Some("PM Protection"));
+        // … a quiet hour + grace after that: a first message again.
+        let quiet = t1 + Duration::from_secs(1 + 3600 + 60) + Duration::from_secs(3600) + PM_PROTECT_GRACE + Duration::from_secs(1);
+        assert_eq!(pm_line(&p, u, "c", "x", true, quiet), None);
     }
 
     #[test]
@@ -1577,20 +2155,96 @@ mod push_filter_tests {
         p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec![] };
         let t0 = Instant::now();
         let u = "u-pm-none";
-        assert_eq!(push_filter_reason(&p, u, "c1", "x", None, true, t0), Some("PM Protection"));
+        assert_eq!(pm_line(&p, u, "c1", "x", true, t0), Some("PM Protection"));
         // a network override turns protection off for that network only
         p.pm_protect_net.insert("c9".into(), PmProtect { enabled: false, ..PmProtect::default() });
-        assert_eq!(push_filter_reason(&p, u, "c9", "x", None, true, t0), None);
-        assert_eq!(push_filter_reason(&p, u, "c1", "x", None, true, t0), Some("PM Protection"));
+        assert_eq!(pm_line(&p, u, "c9", "x", true, t0), None);
+        assert_eq!(pm_line(&p, u, "c1", "x", true, t0), Some("PM Protection"));
         // override allow list replaces the global one (app.js isPmAllowedFor)
         p.pm_protect.allow = vec!["pal".into()];
         p.pm_protect_net.insert("c8".into(), PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec!["other".into()] });
-        assert_eq!(push_filter_reason(&p, u, "c8", "pal", None, true, t0), Some("PM Protection"));
-        assert_eq!(push_filter_reason(&p, u, "c8", "other", None, true, t0), None);
-        assert_eq!(push_filter_reason(&p, u, "c1", "pal", None, true, t0), None);
+        assert_eq!(pm_line(&p, u, "c8", "pal", true, t0), Some("PM Protection"));
+        assert_eq!(pm_line(&p, u, "c8", "other", true, t0), None);
+        assert_eq!(pm_line(&p, u, "c1", "pal", true, t0), None);
         // disabled globally → no filter
         p.pm_protect.enabled = false;
-        assert_eq!(push_filter_reason(&p, u, "c1", "x", None, true, t0), None);
+        assert_eq!(pm_line(&p, u, "c1", "x", true, t0), None);
+    }
+
+    /// R3-S: what of an encrypted line the server can read in the clear: the v3 piece
+    /// descriptor (Signal `{h,s,c}` and shared-key `{v:3,…,s}`), nothing for v2; X3DH setup
+    /// and sealed reactions are recognised as such.
+    #[test]
+    fn r3s_line_wire_reads_the_clear_piece_descriptor() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let signal = |s: Option<serde_json::Value>| {
+            let mut env = serde_json::json!({ "h": { "d": "B".repeat(44), "p": 0, "n": 3 }, "c": b64(&[1u8; 60]) });
+            if let Some(s) = s { env["s"] = s; }
+            format!("[e2edm2]{}", b64(env.to_string().as_bytes()))
+        };
+        let psk = |v: u64, s: Option<serde_json::Value>| {
+            let mut env = serde_json::json!({ "v": v, "t": 1_700_000_000u64, "n": b64(&[7u8; 12]), "c": b64(&[2u8; 48]) });
+            if let Some(s) = s { env["s"] = s; }
+            format!("sd8~{}", b64(env.to_string().as_bytes()))
+        };
+        let piece = |id: &str| LineWire::Encrypted { piece: Some(id.to_string()) };
+        assert_eq!(line_wire(&signal(Some(serde_json::json!(["Zm9vYmFyYmF6", 1, 4])))), piece("Zm9vYmFyYmF6/4"));
+        assert_eq!(line_wire(&psk(3, Some(serde_json::json!(["cXV1eHF1dXhx", 0, 2])))), piece("cXV1eHF1dXhx/2"));
+        assert_eq!(line_wire(&signal(None)), LineWire::Encrypted { piece: None });
+        assert_eq!(line_wire(&psk(2, None)), LineWire::Encrypted { piece: None });
+        // A malformed descriptor (bad id, index past the count) is not a piece; still encrypted.
+        assert_eq!(line_wire(&signal(Some(serde_json::json!(["short", 0, 2])))), LineWire::Encrypted { piece: None });
+        assert_eq!(line_wire(&signal(Some(serde_json::json!(["Zm9vYmFyYmF6", 2, 2])))), LineWire::Encrypted { piece: None });
+        assert_eq!(line_wire("[e2ex3dh]~abcd~1~2~AAAA"), LineWire::Setup);
+        assert_eq!(line_wire("[e2ex3dh]eyJ4IjoxfQ=="), LineWire::Setup);
+        assert_eq!(line_wire(&format!("e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40))), LineWire::SealedReaction);
+        assert_eq!(line_wire(&format!("e2r1p:{}.{}.1700000000.1", "A".repeat(16), "B".repeat(40))), LineWire::SealedReaction);
+        assert_eq!(line_wire("e2r1: just text"), LineWire::Plain);
+        // R4: an f1 message — joined, incomplete or a lone fragment — is one message (its id).
+        let group = crate::e2e_frag::test_group("[e2edm2]", "AbCdEf01", 3, 700);
+        let first = group.split(' ').next().unwrap();
+        assert_eq!(line_wire(&group), piece("f1:AbCdEf01/3"));
+        assert_eq!(line_wire(first), piece("f1:AbCdEf01/3"));
+        assert_eq!(line_wire(&crate::e2e_frag::test_group("sd8~", "ZZZZzzzz", 2, 300)), piece("f1:ZZZZzzzz/2"));
+        assert_eq!(line_wire("[e2ex3dh]~f1.AbCdEf01.0.3.QUJD"), LineWire::Setup, "an f1 offer never pushes");
+        assert_eq!(line_wire("hello"), LineWire::Plain);
+    }
+
+    /// R3-S: the first piece of a split message seen (whatever its index) may push, the
+    /// others not; per sender and conversation.
+    #[test]
+    fn r3s_one_piece_per_message() {
+        let (u, t) = ("u-r3s-piece", Instant::now());
+        assert!(first_piece(u, "c", "bob", "bob", "id1/3", t));
+        assert!(!first_piece(u, "c", "bob", "Bob", "id1/3", t + Duration::from_secs(2)));
+        assert!(!first_piece(u, "c", "BOB", "bob", "id1/3", t + Duration::from_secs(4)));
+        assert!(first_piece(u, "c", "bob", "bob", "id2/3", t + Duration::from_secs(4)));
+        assert!(first_piece(u, "c", "#x", "bob", "id1/3", t), "another conversation");
+        assert!(first_piece(u, "c", "bob", "eve", "id1/3", t), "another sender");
+    }
+
+    /// R3-S: one push per burst, measured from the push, so a later message is never lost:
+    /// the first line of a burst pushes at once; another from the same sender in the same
+    /// conversation inside the window does not; after the window it does, even in a steady
+    /// stream; tasks that run out of arrival order still coalesce.
+    #[test]
+    fn r3s_burst_window() {
+        let (u, t) = ("u-r3s-burst", Instant::now());
+        let w = COALESCE_ENCRYPTED;
+        assert!(claim_burst(u, "c", "bob", "bob", t, w));
+        assert!(!claim_burst(u, "c", "Bob", "BOB", t + Duration::from_secs(9), w));
+        assert!(claim_burst(u, "c", "bob", "dave", t + Duration::from_secs(1), w), "another sender");
+        assert!(claim_burst(u, "c", "#x", "bob", t + Duration::from_secs(1), w), "another conversation");
+        // A message every 3 s: one push per window, never more than a window late.
+        let mut pushed = vec![];
+        for i in 1..=10u64 { if claim_burst(u, "c", "bob", "bob", t + Duration::from_secs(i * 3), w) { pushed.push(i * 3); } }
+        assert_eq!(pushed, vec![12, 24]);
+        assert!(claim_burst(u, "c", "bob", "bob", t + Duration::from_secs(24) + w, w));
+        // Out of order: the later line was handled first; the earlier one is still in the burst.
+        let t2 = t + Duration::from_secs(1000);
+        assert!(claim_burst(u, "c", "eve", "eve", t2 + Duration::from_millis(400), COALESCE_PLAIN));
+        assert!(!claim_burst(u, "c", "eve", "eve", t2, COALESCE_PLAIN));
     }
 
     #[test]

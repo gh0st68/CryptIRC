@@ -185,11 +185,14 @@ function loadQueryBufs(){
   }catch(e){}
   try{ closedQueries=JSON.parse(localStorage.getItem('cryptirc_closed_queries')||'{}')||{}; }catch(e){ closedQueries={}; }
 }
+// Saved to the server at once (next tick, so a "Close all" burst is one save), not after
+// the 2 s debounce: removals reach other devices ONLY through this set, and a phone app is
+// often closed (its browser killed, unwritten localStorage lost) right after closing chats.
 function saveClosedQueries(){
   try{
     localStorage.setItem('cryptirc_closed_queries',JSON.stringify(closedQueries));
     stampPreference('cryptirc_closed_queries_ts');
-  }catch(e){} savePrefsToServer();
+  }catch(e){} savePrefsToServer('now');
 }
 // Mark a query closed (so replays can't reopen it); clears its open buffer entry.
 function markQueryClosed(conn_id,lc){ closedQueries[conn_id+'|'+lc]=Math.floor(Date.now()/1000); saveClosedQueries(); }
@@ -305,6 +308,81 @@ function _sidebarActivate(conn_id,target){
   closeSidebar();
 }
 function _canPopOut(){return !_detMode && !!_detachedChannel && !window.matchMedia('(max-width: 768px)').matches;}
+
+// ── DSE-6-3: E2E plaintext on this device is sealed at rest ───────────────────
+// Lines typed into encrypted chats, decrypted Notices, blocked-PM bodies and a monitored
+// nick's last encrypted message used to sit in localStorage in clear. Now the clear copies
+// carry the sync placeholder (or leave such lines out) and the plaintext is stored only
+// as an AES-GCM blob under this account's E2E key (the key of the DM-history cache).
+// Before that key is available on this device (a fresh load, E2E locked) new plaintext
+// is kept in memory only; the sealed copy is opened and merged back in when the key
+// arrives (restoreCachedDmHistory at E2E ready). Sign-out wipes the blobs with the rest.
+const _SEAL_PREFIX='cryptirc_sealed_';
+const _SEAL_STORES={
+  hist:{snapshot:()=>_histSealSnapshot(),restore:v=>_histSealRestore(v),written:()=>{
+    _persistClearHistory();
+    try{ localStorage.removeItem('cryptirc_input_history_local'); localStorage.removeItem('cryptirc_input_history_signal_held'); }catch(_){}
+  }},
+  notices:{snapshot:()=>_noticesSealSnapshot(),restore:v=>_noticesSealRestore(v),crossTab:true},
+  pmBlocked:{snapshot:()=>_pmBlockedSealSnapshot(),restore:v=>_pmBlockedSealRestore(v),crossTab:true},
+  monitor:{snapshot:()=>_monitorSealSnapshot(),restore:v=>_monitorSealRestore(v),crossTab:true},
+};
+const _sealOpened=new Set();
+let _sealChain=Promise.resolve();
+function _sealQueue(fn){ const p=_sealChain.then(fn); _sealChain=p.catch(()=>{}); return p; }
+function _sealKey(){
+  try{ const E=window.E2E; return E&&E.keyReady&&E.e2eEncKey&&currentUser&&typeof _e2eGcmEnc==='function'?E.e2eEncKey:null; }catch(_){ return null; }
+}
+function _sealAAD(name,user){ return new TextEncoder().encode('CryptIRC-local-seal-v1\n'+name+'\n'+user); }
+// The sealed copy of `name`, opened (null: none, or not openable with this key).
+async function _sealRead(name){
+  const key=_sealKey(), user=currentUser; if(!key) return null;
+  let raw=null; try{ raw=localStorage.getItem(_SEAL_PREFIX+name); }catch(_){}
+  if(!raw) return null;
+  try{
+    const pt=await _e2eGcmDec(key,base64ToBytes(raw),_sealAAD(name,user));
+    try{ return JSON.parse(new TextDecoder().decode(pt)); }finally{ pt.fill(0); }
+  }catch(_){ return null; }
+}
+async function _sealWrite(name){
+  const key=_sealKey(), user=currentUser; if(!key) return;
+  const value=_SEAL_STORES[name].snapshot();
+  if(value==null){ try{ localStorage.removeItem(_SEAL_PREFIX+name); }catch(_){} _SEAL_STORES[name].written?.(); return; }
+  const data=new TextEncoder().encode(JSON.stringify(value));
+  let blob; try{ blob=await _e2eGcmEnc(key,data,_sealAAD(name,user)); }finally{ data.fill(0); }
+  if(_sealKey()!==key||currentUser!==user) return;
+  try{ localStorage.setItem(_SEAL_PREFIX+name,bytesToBase64(blob)); _SEAL_STORES[name].written?.(); }catch(_){}
+}
+async function _sealOpen(name){
+  const v=await _sealRead(name);
+  _sealOpened.add(name);
+  if(v!=null){ try{ _SEAL_STORES[name].restore(v); }catch(_){} }
+}
+// Re-seal `name` from memory (after the stored copy was merged in). Ordered, async.
+function _sealSave(name){
+  return _sealQueue(async()=>{
+    if(!_sealKey()) return;
+    if(!_sealOpened.has(name)) await _sealOpen(name);
+    await _sealWrite(name);
+  });
+}
+// The E2E key became available: merge every sealed copy in, then re-seal (which also
+// moves an older build's clear copies under the seal).
+function _sealRestoreAll(){
+  return _sealQueue(async()=>{
+    if(!_sealKey()) return;
+    _sealOpened.clear();
+    for(const name of Object.keys(_SEAL_STORES)) await _sealOpen(name);
+    for(const name of Object.keys(_SEAL_STORES)) await _sealWrite(name);
+  });
+}
+// Another tab re-sealed a store: merge its plaintext in (no re-seal here, so two tabs
+// never keep answering each other).
+try{ window.addEventListener('storage',e=>{
+  const name=e.key&&e.key.startsWith(_SEAL_PREFIX)?e.key.slice(_SEAL_PREFIX.length):null;
+  if(!name||!_SEAL_STORES[name]?.crossTab||!e.newValue) return;
+  void _sealQueue(async()=>{ if(!_sealKey()) return; const v=await _sealRead(name); if(v!=null){ try{ _SEAL_STORES[name].restore(v); }catch(_){} } });
+}); }catch(_){}
 
 let inputHistory=[], historyIdx=-1;
 try{inputHistory=(JSON.parse(localStorage.getItem('cryptirc_input_history')||'[]')||[]).map(redactSensitive);}catch(e){}
@@ -444,21 +522,22 @@ function _rememberHistorySignalHold(line,draft){
   if(!_histSignalHeld.has(line)) _histSignalHeld.set(line,new Map());
   _histSignalHeld.get(line).set(draft.user,{user:draft.user,connId:draft.connId,target:draft.target});
 }
-try{
-  const snapshot=JSON.parse(localStorage.getItem('cryptirc_input_history_local')||'[]');
-  if(Array.isArray(snapshot)){
-    for(const line of snapshot.filter(x=>typeof x==='string').slice(-_HIST_LOCAL_LIMIT)) _histLocal.add(line);
-    const metadata=snapshot.at(-1)?.signalHeld;
-    if(snapshot.length<=_HIST_LOCAL_LIMIT+1&&Array.isArray(metadata)){
-      for(const row of metadata.slice(-_HIST_HELD_LIMIT)){
-        if(!Array.isArray(row)||row.length!==2) continue;
-        const [index,draft]=row;
-        if(Number.isInteger(index)&&index>=0&&index<snapshot.length-1&&typeof snapshot[index]==='string')
-          _rememberHistorySignalHold(snapshot[index],draft);
-      }
+// The local-only marks (+ held-draft destinations): sealed (DSE-6-3), or the clear key
+// an older build wrote (read here, replaced by the sealed copy once the E2E key is open).
+function _histLoadLocalSnapshot(snapshot){
+  if(!Array.isArray(snapshot)) return;
+  for(const line of snapshot.filter(x=>typeof x==='string').slice(-_HIST_LOCAL_LIMIT)) _histLocal.add(line);
+  const metadata=snapshot.at(-1)?.signalHeld;
+  if(snapshot.length<=_HIST_LOCAL_LIMIT+1&&Array.isArray(metadata)){
+    for(const row of metadata.slice(-_HIST_HELD_LIMIT)){
+      if(!Array.isArray(row)||row.length!==2) continue;
+      const [index,draft]=row;
+      if(Number.isInteger(index)&&index>=0&&index<snapshot.length-1&&typeof snapshot[index]==='string')
+        _rememberHistorySignalHold(snapshot[index],draft);
     }
   }
-}catch(_){}
+}
+try{ _histLoadLocalSnapshot(JSON.parse(localStorage.getItem('cryptirc_input_history_local')||'[]')); }catch(_){}
 try{
   // Migrate a snapshot from the earlier format only if the line is still local.
   const legacy=localStorage.getItem('cryptirc_input_history_signal_held');
@@ -573,30 +652,65 @@ function redactSensitive(line){
   return r;
 }
 // r3: the local-only marks, bounded to the lines still in history (like the sync list).
+// DSE-6-3: they are E2E plaintext, so they are stored sealed only (_SEAL_STORES.hist).
 function _saveHistLocal(){
   const keep=new Set(inputHistory);
   for(const l of _histLocal) if(!keep.has(l)) _histLocal.delete(l);
   for(const l of _histSignalHeld.keys()) if(!keep.has(l)) _histSignalHeld.delete(l);
-  try{
-    const snapshot=[..._histLocal].slice(-_HIST_LOCAL_LIMIT);
-    const recallable=new Set(inputHistory.slice(-_HIST_HELD_LIMIT)), holds=[];
-    for(const [index,line] of snapshot.entries()){
-      if(!recallable.has(line)) continue;
-      for(const draft of _histSignalHeld.get(line)?.values()||[]) holds.push([index,draft]);
-    }
-    // Keep the old array of strings and append only indices into that snapshot.
-    if(holds.length) snapshot.push({signalHeld:holds.slice(-_HIST_HELD_LIMIT)});
-    localStorage.setItem('cryptirc_input_history_local',JSON.stringify(snapshot));
-    localStorage.removeItem('cryptirc_input_history_signal_held');
-  }catch(_){}
+  _persistClearHistory();
+  void _sealSave('hist');
+}
+function _histLocalSnapshot(){
+  const snapshot=[..._histLocal].slice(-_HIST_LOCAL_LIMIT);
+  const recallable=new Set(inputHistory.slice(-_HIST_HELD_LIMIT)), holds=[];
+  for(const [index,line] of snapshot.entries()){
+    if(!recallable.has(line)) continue;
+    for(const draft of _histSignalHeld.get(line)?.values()||[]) holds.push([index,draft]);
+  }
+  // Keep the old array of strings and append only indices into that snapshot.
+  if(holds.length) snapshot.push({signalHeld:holds.slice(-_HIST_HELD_LIMIT)});
+  return snapshot;
+}
+// The clear copy: redacted, the most recent 100 lines, without the local-only (E2E) ones.
+function _persistClearHistory(){
+  const safe=inputHistory.filter(l=>!_histLocal.has(l)).map(redactSensitive).slice(-100);
+  try{localStorage.setItem('cryptirc_input_history',JSON.stringify(safe));}catch(e){}
+}
+// The sealed copy: the whole recent history in order, plus the local-only marks.
+function _histSealSnapshot(){
+  if(!_histLocal.size) return null;
+  return {h:inputHistory.map(redactSensitive).slice(-100),l:_histLocalSnapshot()};
+}
+// Merge the sealed history into what this tab has now (the clear lines loaded at start,
+// lines typed since, another device's synced lines): lines missing from the sealed copy
+// go right before the next line both have, or at the end.
+function _histMergeSealed(sealed,current){
+  const out=sealed.filter(x=>typeof x==='string');
+  let pos=0, pending=[];
+  for(const l of current){
+    if(typeof l!=='string') continue;
+    const i=out.indexOf(l,pos);
+    if(i<0){ pending.push(l); continue; }
+    if(pending.length){ out.splice(i,0,...pending); pos=i+pending.length+1; pending=[]; }
+    else pos=i+1;
+  }
+  out.push(...pending);
+  return out.slice(-500);
+}
+function _histSealRestore(v){
+  if(!v||typeof v!=='object') return;
+  _histLoadLocalSnapshot(v.l);
+  if(Array.isArray(v.h)){
+    const before=inputHistory.length;
+    inputHistory=_histMergeSealed(v.h.map(redactSensitive),inputHistory);
+    if(historyIdx>=0) historyIdx=Math.min(historyIdx+Math.max(0,inputHistory.length-before),inputHistory.length-1);
+  }
+  _persistClearHistory();
 }
 function saveInputHistory(){
-  // Redact credentials, then keep the most recent 100 lines.
-  const safe=inputHistory.map(redactSensitive).slice(-100);
-  try{localStorage.setItem('cryptirc_input_history',JSON.stringify(safe));}catch(e){}
   // Keep the sync allow-list to lines still in history (bounded like the history).
   try{ const keep=new Set(inputHistory); for(const l of [..._histSyncOk]) if(!keep.has(l)) _histSyncOk.delete(l); localStorage.setItem('cryptirc_input_history_sync',JSON.stringify([..._histSyncOk].slice(-500))); }catch(e){}
-  _saveHistLocal();
+  _saveHistLocal();   // also writes the clear copy (redacted, last 100, no E2E lines)
   savePrefsToServer();
 }
 let lagMap={};
@@ -1021,7 +1135,7 @@ async function doLogout() {
 // Device-level keys that hold no account data and survive a wipe. Kept tiny:
 //   cryptirc_pwa_dismissed — "don't offer Install App again" timestamp for this device.
 // Device settings, not account data: kept on sign-out and account switch.
-const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed','cryptirc_e2e_confirm_new','cryptirc_e2e_fix_popups']);
+const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed','cryptirc_e2e_confirm_new','cryptirc_e2e_fix_popups','cryptirc_http_ack']);
 // Keys that identify the session itself rather than hold user data.
 const _CRYPTIRC_SESSION_KEYS=new Set(['cryptirc_token','cryptirc_user','cryptirc_data_owner','cryptirc_wipe_pending']);
 function _cryptircStoreKeys(st){
@@ -1508,8 +1622,8 @@ function _rememberQueuedGated(payload){
 }
 function _rememberQueuedPlain(payload,approval){
   if(!approval?.plain) return;
-  const {key,conn_id,user,keyReady,unconfigured,generation,expires,connection,probe,reply,cold,checkedAt,checkedSocket,checkedRevision,checkedLocal}=approval.plain;
-  _queuedPlainApprovals.set(payload,{key,conn_id,user,keyReady,unconfigured,generation,expires,connection,probe,reply,cold,checkedAt,checkedSocket,checkedRevision,checkedLocal});
+  const {key,conn_id,user,keyReady,unconfigured,generation,expires,connection,probe}=approval.plain;
+  _queuedPlainApprovals.set(payload,{key,conn_id,user,keyReady,unconfigured,generation,expires,connection,probe});
 }
 const _sentChatRows=new WeakMap();      // IRC echo correlation on reaction-enabled connections
 // r9: a line to several recipients (/msg a,b text, unencrypted: ONE payload) has a row in
@@ -1530,16 +1644,30 @@ function _queueChatSend(payload,msg){
     }
   }
   if(msg._dmHistoryWire&&payload.raw.includes(' :[e2edm2]')) msg._signalParts=(msg._signalParts||0)+1;
-  if(firstDmWire||msg._dmHistoryWire||_queuedPlainApprovals.get(payload)?.reply||reactionEnabled(payload.conn_id)) _sentChatRows.set(payload,msg);
+  if(firstDmWire||msg._dmHistoryWire||reactionEnabled(payload.conn_id)) _sentChatRows.set(payload,msg);
   if(!msg.encrypted&&!_queuedPlainApprovals.has(payload)) _rememberQueuedGated(payload);
   _rateRows.set(payload,msg);
+  if(typeof _tagClientSend==='function') _tagClientSend(payload,msg);
   rateLimitedSend(payload);
   if(_rateQueue.includes(payload) && !_wsReady()) msg.sendState='pending';
+  // R4FX-B (H2): waiting behind its connection's long message / flood limit: ⏳ at once.
+  else if(_rateQueue.includes(payload) && typeof _sendLaneBusy==='function' && _sendLaneBusy(payload.conn_id)){ msg.waitLane=true; msg._laneConn=payload.conn_id; msg.sendState='pending'; }
+}
+// R4FX-B: every tracked chat line carries a random client id, so a later server report about
+// it (send_failed: "its remaining lines could not be sent") finds its row. The server ignores
+// the field unless it supports it.
+const _clientSendRows=new Map();   // client_id -> row (newest 256)
+function _tagClientSend(payload,msg){
+  if(!payload||payload.client_id) return;
+  const b=crypto.getRandomValues(new Uint8Array(9));
+  payload.client_id='c'+btoa(String.fromCharCode(...b)).replace(/\+/g,'-').replace(/\//g,'_');
+  _clientSendRows.set(payload.client_id,msg);
+  while(_clientSendRows.size>256) _clientSendRows.delete(_clientSendRows.keys().next().value);
 }
 function _rateSent(payload){
   const m=_rateRows.get(payload); if(!m) return;
   _rateRows.delete(payload);
-  delete m.waitE2e;
+  delete m.waitE2e; delete m.waitLane;
   if(m.sendState==='pending'){
     // Delivered late: show the real send time (it is also what the server logs and
     // echoes, so later history merges reconcile with this row).
@@ -1549,6 +1677,8 @@ function _rateSent(payload){
     }
   }
   if(m.sendState==='pending') _setMsgSendState(m,null);
+  // H2: sent while the page is in the background: the "not sent" record follows.
+  if(typeof document!=='undefined'&&document.hidden&&typeof _saveUnsentQueue==='function') _saveUnsentQueue();
 }
 function _markRateQueuePending(e2eWait){
   for(const p of _rateQueue){
@@ -1586,18 +1716,32 @@ function _kickRateQueue(){
   if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}
   drainRateQueue();
 }
+// R4FX-B: the "sending… k of n parts" flag of a long message the server is still sending.
+function _laneFlagText(lane){
+  const parts=lane&&lane.n>1?` ${Math.min(lane.sent||0,lane.n)} of ${lane.n} parts`:'';
+  const secs=lane&&lane.eta>0?Math.max(1,Math.ceil(lane.eta/1000)):0;
+  return ` ⏳ sending…${parts}${secs?`${parts?',':''} about ${secs} s left`:''}`;
+}
 function _applySendState(row,msg){
-  row.classList.toggle('msg-pending',msg.sendState==='pending');
-  row.classList.toggle('msg-send-failed',msg.sendState==='failed');
-  row.style.opacity=msg.sendState==='pending'?'.55':'';
-  row.title=msg.sendState==='pending'?(msg.waitE2e?'Waiting until it is known whether this conversation is end-to-end encrypted (if the vault is locked: unlock to send) — it is sent then':'Waiting for connection — will send when reconnected'):msg.sendState==='failed'?'This message was NOT delivered':'';
+  const st=msg.sendState;
+  row.classList.toggle('msg-pending',st==='pending');
+  row.classList.toggle('msg-send-failed',st==='failed');
+  row.classList.toggle('msg-sending',st==='sending');
+  row.classList.toggle('msg-send-unconfirmed',st==='unconfirmed');
+  row.style.opacity=st==='pending'?'.55':'';
+  const laneLeft=st==='pending'&&msg.waitLane&&typeof _sendLaneLeft==='function'?_sendLaneLeft(msg._laneConn):0;
+  row.title=st==='pending'?(msg.waitLane?`Queued: earlier lines on this network (a long message, or quick lines before it) are still going out at the pace the IRC server's flood limit allows${laneLeft?` — about ${laneLeft} s`:''}. It goes out right after them, in order. Keep this page open until it has gone.`:
+      msg.waitE2e?'Waiting until it is known whether this conversation is end-to-end encrypted (if the vault is locked: unlock to send) — it is sent then':'Waiting for connection — will send when reconnected'):
+    st==='sending'?'Your long message is being sent at the pace the IRC server allows; the recipient sees it once all its parts have arrived. Please do not send it again.':
+    st==='unconfirmed'?(msg._sendNote||'IRC did not confirm delivery of this message. Check with the recipient before resending.'):
+    st==='failed'?(msg._sendNote||'This message was NOT delivered'):'';
   const old=row.querySelector('.msg-send-flag'); if(old) old.remove();
-  if(msg.sendState){
+  if(st){
     const f=document.createElement('span'); f.className='msg-send-flag';
-    f.textContent=msg.sendState==='pending'?' ⏳':' ⚠ not sent';
-    f.style.cssText='margin-left:6px;font-size:11px;flex-shrink:0;'+(msg.sendState==='failed'?'color:var(--red,#e5534b);font-weight:600':'color:var(--text3)');
+    f.textContent=st==='pending'?(msg.waitLane?' ⏳ queued':' ⏳'):st==='sending'?_laneFlagText(msg._lane):st==='unconfirmed'?' ⚠ delivery unconfirmed':' ⚠ not sent';
+    f.style.cssText='margin-left:6px;font-size:11px;flex-shrink:0;'+(st==='failed'?'color:var(--red,#e5534b);font-weight:600':st==='unconfirmed'?'color:var(--yellow,#d29922);font-weight:600':'color:var(--text3)');
     const draft=_unsentPlainDrafts.get(msg);
-    if(draft&&msg.sendState==='failed'){
+    if(draft&&(st==='failed'||st==='unconfirmed')){
       const edit=document.createElement('button');
       edit.type='button';edit.className='e2e-setup-button';edit.dataset.restoreUnsent='';
       edit.textContent='Restore draft';
@@ -1606,7 +1750,7 @@ function _applySendState(row,msg){
         if(currentUser!==draft.user||!active||!_sameConvAt(draft.connId,draft.target,active.conn_id,active.target))return;
         const input=document.getElementById('msg-input');
         if(input.value){showToast('Finish or clear your current draft before restoring this line.');return;}
-        if(draft.signal&&(!E2E.keyReady||msg._dmHistoryState!=='ready')){
+        if((draft.signal&&(!E2E.keyReady||msg._dmHistoryState!=='ready'))||(msg._pskHistoryWire&&(!E2E.keyReady||msg._pskHistoryState!=='ready'))){
           showToast('Unlock encrypted chats to restore this draft.');return;
         }
         input.value=msg.kind==='action'?'/me '+msg.text:msg.kind==='notice'?'/notice '+_e2eRealTarget(draft.target)+' '+msg.text:
@@ -1623,7 +1767,10 @@ function _applySendState(row,msg){
 function _setMsgSendState(msg,state){
   if(state) msg.sendState=state; else delete msg.sendState;
   try{ document.querySelectorAll('#chat-area .msg-row').forEach(r=>{ if(r._msgRef===msg) _applySendState(r,msg); }); }catch(_){}
-  const tw=_rowTwins.get(msg); if(tw) for(const x of tw){ if(msg.waitE2e) x.waitE2e=true; else delete x.waitE2e; _setMsgSendState(x,state); }
+  const tw=_rowTwins.get(msg); if(tw) for(const x of tw){
+    for(const k of ['waitE2e','waitLane','_lane','_sendNote']){ if(msg[k]) x[k]=msg[k]; else delete x[k]; }
+    _setMsgSendState(x,state);
+  }
 }
 // Direct (non-queued) chat sends that wsend() refused while offline: the caller
 // still adds its optimistic row right after, synchronously — mark that row failed.
@@ -1899,6 +2046,8 @@ function _e2eBlockedWarn(w,view=active,account=currentUser,composer=null){
     return true;
   }
   if(w.readiness&&_composerSendCurrent(composer)){
+    // R3-C: today's "not sent" line, shown only if the Signal check does not confirm the session.
+    if(w.readiness==='signal-check') composer.heldReason=reason;
     _showComposerEncryptionStatus(composer,w.readiness);
     return true;
   }
@@ -2005,8 +2154,14 @@ function _installStatusNickE2eShims(){
   });
   wrap('e2eTargetState',o=>function(target,...rest){ return o.call(this,_e2eRealTarget(target),...rest); });
   for(const name of ['e2eSignalOptOutKey','e2eCheckOptOutSlot','e2eDiscardDisabledDraft',
-    'e2eWithQueuedSignal','e2eQueuedWireVerdict','e2eRetryQueuedDm'])
+    'e2eWithQueuedSignal','e2eQueuedWireVerdict','e2eRetryQueuedDm',
+    'e2eExplicitPending','_e2eTargetGated','e2ePlainOnceSettled','e2eSignalOnceSettled'])
     wrap(name,o=>function(target,...rest){return o.call(this,_e2eRealTarget(target),...rest);});
+  // R2FX-D: the plain-send approval checks key the chat by its target too. With the alias
+  // they computed another chat's key than the approval's, so an ordinary DM to the user
+  // "status" was refused at the last check ("Encryption changed…") and never sent.
+  wrap('_e2ePlainApprovalValid',o=>function(approval,cid,target,...rest){ return o.call(this,approval,cid,_e2eRealTarget(target),...rest); });
+  wrap('e2eConfirmPlainTranslation',o=>function(approval,target,...rest){ return o.call(this,approval,_e2eRealTarget(target),...rest); });
   wrap('e2eDecryptIncoming',o=>function(from,target,...rest){ return o.call(this,from,_e2eRealTarget(target),...rest); });
   wrap('handleEncryptCommand',o=>function(args,conn_id,target,...rest){
     if(args?.[1]===_STATUS_NICK_Q) args=[args[0],'status',...args.slice(2)];
@@ -2226,15 +2381,21 @@ function handleEvent(ev) {
       // Avatars: NICK/QUIT/JOIN missed while the socket was down are not replayed.
       avatarForgetAll();
       currentUser=ev.username;ensureTweetAccount();refreshTweetCapabilities();
+      _prepareUnsentUser();
       _checkFrontendId(ev.assets);   // r10: redeployed while this page stayed open? → reload banner
       // If idle on reconnect, tell server immediately after auth
       if(_isIdle&&ws&&ws.readyState===1)ws.send(JSON.stringify({type:'idle'}));
       wsend({type:'load_appearance'}); wsend({type:'load_preferences'}); wsend({type:'upload_list_get'});
+      _prefsRetryAfterConnect();   // a preferences save this page never saw confirmed goes out again
       // r6 (codex-p3 HIGH e2e.js:1007): E2E re-syncs with the server after every
       // (re)connect; until then its targets are blocked and queued lines are held
       // (drainRateQueue). Must run BEFORE the queue is kicked.
       try{ if(typeof e2eOnSocketAuthed==='function') e2eOnSocketAuthed(ev.history_sync===true); }catch(_){}
       // Authenticated: chat lines queued during an outage may go out now (once).
+      // R4FX-B (M2/M4): a lane this page knew may have ended while the socket was down (or the
+      // web process restarted, taking its lane with it): hold at most a few seconds more,
+      // until the state (with the server's lane, if it reports one) or a new report says.
+      _capSendLanes(5000);
       _wsAuthed=true; _prepareVisiblePmReply(); _kickRateQueue();
       fetchNews();  // pull the live news feed on connect so the "new news" dot can show without opening the tab
       // Re-check push subscription after auth
@@ -2287,6 +2448,7 @@ function handleEvent(ev) {
       // before unlock returned empty. Re-request now that vault is open so
       // the server can decrypt and send the real prefs blob.
       wsend({type:'load_preferences'});
+      _prefsRetryAfterConnect();   // saves made while locked were dropped by the server
       // Note: log loading is handled by the 'state' event handler which fires
       // before vault_unlocked — no need to request logs here (avoids double delivery)
       break;
@@ -2298,10 +2460,6 @@ function handleEvent(ev) {
       for(const net of networks){
         const next=ev.networks?.find(item=>item.config.id===net.config.id);
         if(net.reactions&&!next?.reactions) reactionSupport(net.config.id,false);
-        else if(net.reactions&&next?.reactions&&((net.reaction_dislike===true)!==(next.reaction_dislike===true)||
-                (net.reaction_middle===true)!==(next.reaction_middle===true)||(net.reaction_any===true)!==(next.reaction_any===true))){
-          reactionSupport(net.config.id,true,next.reaction_dislike===true,next.reaction_middle===true,next.reaction_any===true);
-        }
       }
       const previousNetworks=networks;
       networks=ev.networks||[];
@@ -2317,6 +2475,8 @@ function handleEvent(ev) {
       if(pskContextChanged&&window.E2E?.keyReady) restoreCachedPskHistory();
       importKeepNicks();
       for(const net of networks){
+        if(typeof e2eNoteSelfUserhost==='function') e2eNoteSelfUserhost(net.config.id,net.connected?net.userhost_len:0);
+        _noteStateSendLane(net);
         if(!net.connected){
           delete lagMap[net.config.id];
           highLagNotified.delete(net.config.id);
@@ -2354,11 +2514,13 @@ function handleEvent(ev) {
         setVaultUnlockNeeded(false);
         if(_wasLocked){ _msgsPreviewAsked.clear(); if(isMessagesActive()) _scheduleMessagesRender(); }
         _vo.classList.remove('show');
-        if(_wasLocked) tweetVaultUnlocked();
+        if(_wasLocked){ tweetVaultUnlocked(); _prefsRetryAfterConnect(); }
         if(!_chanStatsLoaded)loadStatsFromServer();
       }
       renderSidebar();
-      if(ev.vault_unlocked) _recoverPmInbox();
+      // A new socket may have missed private chats that started while this page was
+      // suspended (phone app in the background): look again now, not only on first load.
+      if(ev.vault_unlocked){ _pmInboxScanned.clear(); _recoverPmInbox(); }
       else { _pmInboxPrefsReady=false; _pmInboxScanned.clear(); }
       try{ _onNetworksState(ev); }catch(_){}   // app2: #7 Add&Connect target + H2 TLS-verify offer
       // Detached-mode auto-activation: force the requested target; ignore any
@@ -2392,6 +2554,7 @@ function handleEvent(ev) {
         }
       }
       try{ if(active&&typeof _restoreReloadDraft==='function') _restoreReloadDraft(active.conn_id,active.target); }catch(_){}   // r10
+      void _restoreUnsentQueue().catch(()=>{});   // R4FX-B (H2): lines a closed/reloaded page could not send
       // Load logs for all channels + status when vault is unlocked
       if(ev.vault_unlocked){
         for(const net of networks){
@@ -2429,6 +2592,9 @@ function handleEvent(ev) {
     }
     case 'disconnected':
       reactionSupport(ev.conn_id,false);
+      if(typeof e2eNoteSelfUserhost==='function') e2eNoteSelfUserhost(ev.conn_id,0);
+      _laneDropped(ev.conn_id);   // R4FX-B (M4): its last parts are dropped with the IRC session
+      _noteSendLane(ev.conn_id,0,0);
       highLagNotified.delete(ev.conn_id);
       invalidateChanListNetwork(ev.conn_id,'The IRC network disconnected. Refresh the list after reconnecting.');
       avatarForgetConn(ev.conn_id);
@@ -2441,6 +2607,9 @@ function handleEvent(ev) {
       break;
     case 'reconnecting': {
       reactionSupport(ev.conn_id,false);
+      if(typeof e2eNoteSelfUserhost==='function') e2eNoteSelfUserhost(ev.conn_id,0);
+      _laneDropped(ev.conn_id);
+      _noteSendLane(ev.conn_id,0,0);
       invalidateChanListNetwork(ev.conn_id,'The IRC network disconnected. Refresh the list after reconnecting.');
       avatarForgetConn(ev.conn_id);
       sysMsg(ev.conn_id,'status',`↻ Reconnecting in ${ev.delay_secs}s (attempt ${ev.attempt})…`,'system');
@@ -2458,10 +2627,20 @@ function handleEvent(ev) {
       if(ev.ms<ircLatencyRecoveryThreshold()) highLagNotified.delete(ev.conn_id);
       if(active&&active.conn_id===ev.conn_id) updateLagDisplay();
       break;
-    case 'reaction_support': reactionSupport(ev.conn_id,ev.enabled===true,ev.dislike===true,ev.middle===true,ev.any===true); break;
+    case 'reaction_support': reactionSupport(ev.conn_id,ev.enabled===true); break;
+    // R4: the user@host IRC relays our lines with (0: not known on this IRC session yet) —
+    // encrypted lines are sized for it instead of the worst case.
+    case 'self_userhost': if(typeof e2eNoteSelfUserhost==='function') e2eNoteSelfUserhost(ev.conn_id,ev.len); break;
+    // R4: the server is sending a long encrypted message's lines at the IRC server's pace.
+    // Later queued lines on that connection wait for it, so the order is kept.
+    case 'irc_send_lane': _noteSendLane(ev.conn_id,ev.pending,ev.eta_ms); break;
+    // R4FX-B: the server could not send (the rest of) one of our messages — e.g. the IRC
+    // connection dropped while a long message's lines were still going out.
+    case 'send_failed': case 'e2e_send_failed': void _onSendFailed(ev); break;
     case 'irc_delivery_warning': {
       const target=_dmTarget(ev.target);
       if(typeof e2eForgetChatProbe==='function') e2eForgetChatProbe(ev.conn_id,ev.target);
+      let marked=null;
       if (ev.unsent_wire?.startsWith('[e2edm2]')) {
         const records=window._sentMsgs || [];
         const index=records.findIndex(r=>r.conn===ev.conn_id && r.target===target && r.text===ev.unsent_wire);
@@ -2471,7 +2650,7 @@ function handleEvent(ev) {
         if(row){
           if(row._signalParts===1&&row._dmHistoryState==='ready'&&currentUser)
             _unsentPlainDrafts.set(row,{user:currentUser,connId:ev.conn_id,target,signal:true});
-          _setMsgSendState(row,'failed');
+          _setMsgSendState(row,'failed'); marked=row;
         }
       }else if(typeof ev.unsent_wire==='string'){
         const records=window._sentMsgs||[];
@@ -2479,13 +2658,26 @@ function handleEvent(ev) {
         const row=idx<0?null:records.splice(idx,1)[0].row;
         if(row&&getBuf(ev.conn_id,target).includes(row)){
           _unsentPlainDrafts.set(row,{user:currentUser,connId:ev.conn_id,target});
-          _setMsgSendState(row,'failed');
+          _setMsgSendState(row,'failed'); marked=row;
         }
       }
-      sysMsg(ev.conn_id,target,ev.text,'error');
+      // R4FX-B (M4): a long message is reported minutes after it was handed over (its lines
+      // are paced), when its echo record is gone: found by its wire (shared-key group, plain
+      // text) and marked "not sent" with Restore draft. Without a wire, the long message still
+      // being sent to this target (or finished within the last minute) is "unconfirmed".
+      if(typeof ev.unsent_wire==='string'){
+        const row=marked||_sentRowByWire(ev.conn_id,target,ev.unsent_wire);
+        if(row){ row._sendNote=ev.text||''; _markRowUnsent(ev.conn_id,target,row); }
+      }else{
+        const row=_laneRowFor(ev.conn_id,target);
+        if(row&&row.sendState!=='failed'){ row._sendNote=ev.text||''; _markRowUnsent(ev.conn_id,target,row,'unconfirmed'); }
+      }
+      // BUG5-B (P15): further lines of one refused message only mark their rows.
+      if(ev.text) sysMsg(ev.conn_id,target,ev.text,'error');
       break;
     }
     case 'reaction_anchor': rememberReactionAnchor(ev); break;
+    case 'reaction_anchors': for(const [msg_id,reference] of (Array.isArray(ev.anchors)?ev.anchors:[])) rememberReactionAnchor({conn_id:ev.conn_id,target:ev.target,msg_id,reference}); break;
     case 'reaction_log': void replayReactionLog(ev); break;
     case 'reaction_result': receiveReactionResult(ev); break;
     case 'reaction_receipts': void receiveReactionReceipts(ev); break;
@@ -2522,6 +2714,15 @@ function handleEvent(ev) {
       if(_isDMTarget(ev.target)&&typeof ev.text==='string'&&ev.text.startsWith('[e2ex3dh]')){
         if(idx>=0) window._sentMsgs.splice(idx,1);
         break;
+      }
+      // P8: this device's own shared-key send (each piece) is now logged under ev.msg_id.
+      if(ev.msg_id&&_isPskHistoryWire(ev.text)){
+        const _pb=getBuf(ev.conn_id,ev.target);
+        for(let i=_pb.length-1,n=0;i>=0&&n<400;i--,n++){
+          const part=_pskSendParts.get(_pb[i])?.find(p=>p.wire===ev.text);
+          // R4FX-E: the first stamp binds the send's proof to this logged row (id + time).
+          if(part){ if(typeof e2ePskStampProof==='function'&&e2ePskStampProof(part.proof,ev.msg_id,ev.ts)) _pskRememberHistory(part.proof,ev.msg_id,ev.ts); break; }
+        }
       }
       if(idx>=0){
         // This device sent it — already displayed, skip. Stamp the buffer
@@ -2742,7 +2943,7 @@ function handleEvent(ev) {
         }
         const receiveAttempt=pskAttempt?{...pskAttempt,current:()=>pskAttempt.current()&&
           _historyView?.bk!==displayKey&&!retained()&&!(ev.msg_id&&buffers[displayKey]?.some(m=>m.id===ev.msg_id))}:null;
-        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume });
+        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume, pskRow:ev.msg_id?{id:ev.msg_id,ts:ev.ts}:null });
         // For shared-key messages, finish the async reference before any plaintext
         // publication, including the existing local Notices/blocked-PM previews.
         let pskReactionRef=null;
@@ -2814,8 +3015,11 @@ function handleEvent(ev) {
             const _bpKey='bp:'+ev.conn_id+':'+ev.from.toLowerCase();
             const _bpLast=parseInt(localStorage.getItem(_bpKey)||'0');
             const _bpFirst=Date.now()-_bpLast>cooldownHrs*3600*1000;
+            // R3-C: the rest of the first message (its other pieces) is that message too.
+            const _bpPiece=_pmLinePiece(_dr,_txt,encrypted);
             if(_bpFirst){
               localStorage.setItem(_bpKey,String(Date.now()));
+              if(deliverFirst) _pmFirstStart(ev.conn_id,ev.from,_bpPiece,ev.kind);
               // Never auto-reply to a NOTICE (RFC 1459/2812): two auto-responders
               // would bounce notices at each other forever.
               // Not for a replayed line (it was answered when it first arrived), and through
@@ -2840,7 +3044,7 @@ function handleEvent(ev) {
                 return; // drop even the first message
               }
               // Let the first message through — don't return
-            } else {
+            } else if(!(deliverFirst&&_pmFirstContinues(ev.conn_id,ev.from,_bpPiece,ev.kind))){
               recordBlockedPm(ev.conn_id, ev.from, publishPskPreview&&!publishPskPreview()?PSK_HISTORY_LOCKED:displayText, ev.ts, encrypted);
               return; // silently drop all further messages during cooldown
             }
@@ -2980,6 +3184,18 @@ function handleEvent(ev) {
           }
           return;
         }
+        // INSPFIX: a sync reply (sync_lines, e.g. the one setActive asks for) can carry this
+        // same just-logged line while it is still being decrypted here. Its history copy is
+        // then already in the buffer, unreadable ("No readable copy": the one-shot Signal key
+        // is spent by THIS live decrypt), and addMessage's msg_id dedup would drop the live
+        // copy for good. The live copy replaces it (the history path never notified).
+        let _dmHistoryCopyReplaced=false;
+        if(dmHistoryWire){
+          const _hb=getBuf(ev.conn_id,ev.target), _hcm=_e2eRecvCaseMap(ev.conn_id), _hfrom=_e2eRecvFold(ev.from,_hcm);
+          const _hi=_hb.findIndex(m=>m._dmHistoryWire===dmHistoryWire&&m._dmHistoryState!=='ready'&&
+            !_livePendingSignalRows.has(m)&&_e2eRecvFold(m.from,_hcm)===_hfrom);
+          if(_hi>=0){ _hb.splice(_hi,1); _dmHistoryCopyReplaced=true; }
+        }
         const liveMessage={
           id:        ev.msg_id||0,
           ts:        ev.ts,
@@ -3001,6 +3217,10 @@ function handleEvent(ev) {
         if(liveMessage._dmHistoryState==='pending') _livePendingSignalRows.add(liveMessage);
         markLiveTranslation(ev.conn_id,ev.target,liveMessage);
         addMessage(ev.conn_id,ev.target,liveMessage);
+        if(_dmHistoryCopyReplaced){
+          if(isActive(ev.conn_id,ev.target)) renderChat();
+          if(_splitActive&&_splitTarget===bk(ev.conn_id,ev.target)) renderSplitChat();
+        }
         if(!encrypted&&_isDmIncoming&&_msgKind==='privmsg'&&isActive(ev.conn_id,ev.target)) _prepareVisiblePmReply();
         if(['locked','needs-key'].includes(liveMessage._pskHistoryState)&&E2E.keyReady&&_e2ePskIngressCurrent(pskIngress,ev.conn_id)) void redecryptChannelHistory(_realTarget);
         if(_msgKind==='privmsg' && !ev.replayed && (encrypted ? plaintext!==null : !ev.text?.startsWith('[e2e'))){
@@ -3023,14 +3243,20 @@ function handleEvent(ev) {
     case 'e2e_plain_reply_checked':
     case 'e2e_bundle':
     case 'e2e_bundle_missing':
+    case 'e2e_bundle_progress':
     case 'e2e_bundle_late':
     case 'e2e_bridge_peer_known':
     case 'e2e_dm_policy':
     case 'e2e_help_sent':
     case 'e2e_peer_plain':
     case 'e2e_setup_needed':
+    case 'e2e_encrypt_request':
+    case 'e2e_encrypt_request_done':
+    case 'e2e_encrypt_request_result':
+    case 'e2e_peer_ready':
     case 'e2e_signal_suggestion':
     case 'e2e_channel_key':
+    case 'e2e_channel_key_stored':
     case 'e2e_channel_list':
     case 'e2e_otpk_low':
     case 'e2e_x3dh_header':
@@ -3045,6 +3271,10 @@ function handleEvent(ev) {
     case 'e2e_live_receive':
     case 'e2e_live_receipt':
     case 'e2e_history_sync':
+    case 'e2e_device_status':
+    case 'e2e_device_secret':
+    case 'e2e_device_list':
+    case 'e2e_device_revoked':
       // .catch: e2eHandleEvent is async + fire-and-forget; a malformed server-supplied
       // bundle/header parsing throw would otherwise be an unhandled promise rejection.
       if (window.E2E) e2eHandleEvent(ev).catch(e=>{try{console.error('e2e event error:',e);}catch(_){}});
@@ -3143,8 +3373,10 @@ function handleEvent(ev) {
       const _no=String(ev.old||'').toLowerCase(),_nw=String(ev.new||'').toLowerCase();
       const nickChans=(nNet?.channels||[]).filter(ch=>ch.names.some(n=>{const s=stripPfx(n).toLowerCase();return s===_no||s===_nw;}));
       const nickSelf=(ev.old===getNick(ev.conn_id)||ev.new===getNick(ev.conn_id));
+      // H-1: this account's own nicks never count as "another member" for a shared-key hold.
+      if(nickSelf&&typeof e2eNoteOwnNick==='function') e2eNoteOwnNick(ev.old,ev.new);
       // Someone else's encrypted chat follows them to their new nick.
-      if(!nickSelf&&typeof e2eOnPeerNick==='function') e2eOnPeerNick(ev.conn_id,ev.old,ev.new);
+      if(!nickSelf&&typeof e2eOnPeerNick==='function') e2eOnPeerNick(ev.conn_id,ev.old,ev.new,ev.userhost);
       for(const ch of nickChans){
         sysMsg(ev.conn_id,ch.name,`• ${ev.old} is now known as ${ev.new}`,'nick',{ts:ev.ts,from:ev.new,self:nickSelf,subject:ev.new,subject2:ev.old});
         ch.names=ch.names.map(n=>{const pfx=n.match(/^[@+~&%]*/)[0];return stripPfx(n).toLowerCase()===_no?pfx+ev.new:n;});
@@ -3206,7 +3438,7 @@ function handleEvent(ev) {
     case 'irc_mode': {
       // Parse setter|modes format (e.g. "gh0st|+v felon_1" or just "+v felon_1")
       // The separator is the LAST '|' in the first space-delimited token: nicks may
-      // contain '|' (dan|away) but a mode string never does, and mode ARGUMENTS
+      // contain '|' (erin|away) but a mode string never does, and mode ARGUMENTS
       // (ban masks with '|') only come after the first space.
       let modeSetter='', rawModes=ev.modes||'';
       {
@@ -4063,6 +4295,13 @@ function addMessage(conn_id,target,msg){
   // Optimistic own line whose direct wsend() was refused (offline): show it as not sent.
   if(_unsentChat.length && !msg.sendState && !msg.id && (msg.kind==='privmsg'||msg.kind==='action'||msg.kind==='notice') && _isOwnMsg(conn_id,msg) && _claimUnsentChat(conn_id,target)) msg.sendState='failed';
   if(msg?._pskHistoryWire) _pskCheckPublication(msg,true);
+  // R4FX-B (L1): a long (f1) message keeps the time of its first part but stays where it
+  // arrived (after the lines that came while its parts did), also when the buffer is
+  // sorted later (history merges sort by _ord ?? ts).
+  if(msg&&typeof e2eIsFragText==='function'&&(e2eIsFragText(msg._dmHistoryWire)||e2eIsFragText(msg._pskHistoryWire))){
+    const tail=buf[buf.length-1], at=tail?(tail._ord??tail.ts):0;
+    if(at>(msg.ts||0)) msg._ord=at;
+  }
   buf.push(msg);
   _pskTrimOwnedBuffer(bk(conn_id,target),buf,Math.max(2000,buf._pagedCap||0));   // a page from "Load older" stays (prependLogs)
   // Track channel stats and seen database
@@ -4301,6 +4540,11 @@ const PSK_HISTORY_UNAVAILABLE = '🔒 Shared-key message could not be opened. It
 const ENCRYPTED_LOCKED_INCOMPLETE = '🔒 Encrypted message hidden on lock. This device kept no ciphertext for it, so it cannot be reopened here.';
 
 function _isPskHistoryWire(wire){
+  // R4: a complete shared-key f1 message (its fragments joined by the server).
+  if(typeof wire==='string'&&wire.startsWith('sd8~~f1.')&&typeof e2eFragGroupOf==='function'){
+    const group=e2eFragGroupOf(wire);
+    return !!group&&!group.bad&&group.complete&&group.kind==='psk';
+  }
   if(typeof wire!=='string'||wire.length>8192||!wire.startsWith('sd8~')) return false;
   try{
     const envelope=JSON.parse(atob(wire.slice(4)));
@@ -4479,7 +4723,7 @@ async function _pskOpen(target,line,cid,wire,cap={}){
     for(const slot of slots){
       if(!slot||!attemptCurrent()||!E2E.channelKeys[slot]) continue;
       if(cap.proof&&!e2ePskProofValid(cap.proof,wire,slot,cid)) continue;
-      result=await channelDecryptEx(slot,wire,from,{history:true,conn_id:cid,recipient,
+      result=await channelDecryptEx(slot,wire,from,{history:true,conn_id:cid,recipient,logId:line.id,logTs:line.ts,
         network:first?undefined:loggedNetwork,proof:cap.proof,archive:cap.archive,origin:first?origin:undefined,attemptCurrent});
       if(result&&!result.authFailed&&!result.pending) break;
     }
@@ -4495,10 +4739,24 @@ function _pskCheckPublication(row,final=false){
     const meta=_pskMeta(row);
     if((current?!current():meta?.state!=='published')||
        (final&&!e2ePskPublishProof(meta?.proof,_pskContext(row)?.ingress))) _pskLockRow(row);
-    else if(final) _pskSetMeta(row,meta.wire);
+    else if(final){ _pskSetMeta(row,meta.wire); _pskRememberHistory(meta.proof,row.id,row.ts); }
   }
   if(final||row?._pskHistoryState!=='ready') _pskPendingPublication.delete(row);
   return row;
+}
+// P8: a published shared-key row with its server log id: this device may reopen that same
+// logged row from history after a reload (e2ePskRememberHistory; bound to the exact wire).
+// R4FX-E: e2e.js records it only when the proof was minted for THIS row (log id + logged
+// time); a proof lent to a copy under another log id records nothing.
+function _pskRememberHistory(proof,msgId,ts){
+  if(proof&&msgId>0&&typeof e2ePskRememberHistory==='function') void e2ePskRememberHistory(proof,msgId,ts).catch(()=>{});
+}
+// R4FX-E: a proof that reopened a row from its history record (no receipt, no time window)
+// is never lent to a row with ANOTHER log id (a server/IRC replay copy of the same
+// ciphertext): that copy needs its own durable admission, as before the record existed.
+function _pskLendable(proof,row){
+  const bound=proof&&typeof e2ePskRecordedLogId==='function'?e2ePskRecordedLogId(proof):null;
+  return !bound||!(row?.id>0)||row.id===bound;
 }
 // Opens `line` (a row whose _pskHistoryWire is client-set) and returns a new row
 // carrying its provenance plus any new proof/refusal.
@@ -4694,9 +4952,21 @@ function _pskRestorePresent(history,buf){
     if(owner) retained.push(owner);
     else if(!row.id||!buf.some(m=>m.id===row.id)){buf.push(row);retained.push(row);}
   }
-  buf.sort((a,b)=>a.ts-b.ts);
+  buf.sort((a,b)=>(a._ord??a.ts)-(b._ord??b.ts));
   _pskTrimOwnedBuffer(history.bk,buf,2000);
   _pskScheduleOwners(buf,retained);
+}
+// R4FX-B (L1): history comes in log order — the order the lines arrived in. A long (f1)
+// message is logged when its last part arrived, with its first part's time: it is ordered
+// (_ord) after the lines logged before it, so a reload shows it where it was seen live.
+function _keepFragOrder(lines){
+  if(!Array.isArray(lines)||typeof e2eIsFragText!=='function') return;
+  let at=0;
+  for(const l of lines){
+    if(!l||!Number.isFinite(l.ts)) continue;
+    if((e2eIsFragText(l._dmHistoryWire)||e2eIsFragText(l._pskHistoryWire)||e2eIsFragText(l.text))&&at>l.ts) l._ord=at;
+    at=Math.max(at,l._ord??l.ts);
+  }
 }
 function _pskLaneTarget(target,from){ return /^[#&+!]/.test(target||'')?target:from||target; }
 // First display of a network line (log/sync/search/echo). Only its ciphertext is
@@ -4731,7 +5001,7 @@ async function _pskNetworkRow(target,line,cid,route=null){
     return row;
   }
   const name=_resolveChanKeyName(target,cid);
-  const valid=proof=>proof&&name&&e2ePskProofValid(proof,wire,name,cid)?proof:null;
+  const valid=proof=>proof&&name&&e2ePskProofValid(proof,wire,name,cid)&&_pskLendable(proof,base)?proof:null;
   const known=typeof e2ePskKnownProof==='function'?e2ePskKnownProof(wire):null;
   const opened=await _pskResolve(target,base,cid,{proof:valid(buffered?.state==='published'?buffered.proof:null)||valid(known),attempt:route?.attempt});
   opened.text=_pskLabel(opened,opened.text);
@@ -4748,7 +5018,7 @@ async function _pskReopenRow(target,row,cid,eligible){
   let proof=meta?.wire===wire?meta.proof:null;
   if(!proof&&meta?.state==='pending'&&ingress?.mode==='history'&&_e2ePskIngressCurrent(ingress,cid)){
     const known=e2ePskKnownProof(wire);
-    if(e2ePskProofPublished(known)) proof=known;
+    if(e2ePskProofPublished(known)&&_pskLendable(known,row)) proof=known;
   }
   if(proof&&!slots.some(slot=>slot&&e2ePskProofValid(proof,wire,slot,cid))) proof=null;
   // A receipt on an unpublished row never migrates to a different ingress or key.
@@ -4850,6 +5120,7 @@ function _stampSignalRow(connId,target,row,id){
 
 async function restoreCachedDmHistory(connId,target,retryOwn=false) {
   if(!window.E2E?.keyReady) return;
+  if(!connId) void _sealRestoreAll();   // E2E ready (DSE-6-3)
   const views=connId ? [[connId,target]] : Object.keys(buffers).map(_splitParse);
   const generation=E2E._lockGen;
   for(const [cid,tgt] of views){
@@ -5179,6 +5450,7 @@ async function prependLogs(conn_id,target,lines){
   const raw=lines;
   const generation=window.E2E?._lockGen;
   lines=await _decryptLogLines(target,lines,conn_id,{deferPsk:true});
+  if(typeof _keepFragOrder==='function') _keepFragOrder(lines);
   if(buf!==getBuf(conn_id,target)||windowAtStart!==(_historyView?.bk===key?_historyView:null)) return;
   for(const row of lines) if(row?._pskHistoryWire) _pskCheckPublication(row);
   if(generation===window.E2E?._lockGen) stageLogSignalRecovery(conn_id,target,raw,lines);
@@ -5186,7 +5458,7 @@ async function prependLogs(conn_id,target,lines){
   const _selfNick=getNick(conn_id);
   // Track highest msg_id from log lines
   for(const l of lines) trackMsgId(conn_id,target,l.id||0);
-  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_pskCarry(l,_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id),true));
+  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_pskCarry(l,_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network,_ord:l._ord},conn_id),true));
   // A device that never saw this connection's live 005 (new browser, cleared data)
   // can still learn PREFIX/CHANMODES from the logged copy in the status history.
   if(target==='status'){ for(const m of newMsgs){ if(m.from==='*'&&_isIsupportLine(m.text)) _sniffIsupport(conn_id,m.text); } }
@@ -5223,7 +5495,7 @@ async function prependLogs(conn_id,target,lines){
   if(unique.length>0){
     for(const row of unique) if(row._pskHistoryWire) _pskCheckPublication(row,true);
     buf.unshift(...unique);
-    buf.sort((a,b)=>a.ts-b.ts);
+    buf.sort((a,b)=>(a._ord??a.ts)-(b._ord??b.ts));
     /* Hard ceiling so repeated "Load older" clicks can't grow the buffer
        indefinitely. 5000 = ~25 Load-older clicks at 200/page — well past any
        reasonable scrollback need, but bounded enough to defend memory. Cap is
@@ -5294,6 +5566,7 @@ async function appendSyncLines(conn_id,target,lines){
   const raw=lines;
   const generation=window.E2E?._lockGen;
   lines=await _decryptLogLines(target,lines,conn_id,{deferPsk:true});
+  if(typeof _keepFragOrder==='function') _keepFragOrder(lines);
   // Re-check after the await: decrypt can take seconds, and the user may have
   // jumped into a history window for this target meanwhile — the stale entry
   // check alone would then graft the live tail into the frozen window.
@@ -5361,14 +5634,14 @@ async function appendSyncLines(conn_id,target,lines){
     if(l._pskHistoryWire) _pskCheckPublication(l,true);
     const key=bk(conn_id,target);
     if(_pskWindowOwners.get(l)?.detached){buf.push(l);_pskAttachWindowOwner(key,l);}
-    else buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network},conn_id)));
+    else buf.push(_pskCarry(l,_reconstructStatusFields({id,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network,_ord:l._ord},conn_id)));
     restoreDm ||= l._dmHistoryState==='locked';
     pskOwners.add(buf[buf.length-1]);
     added++;
   }
   if(added>0){
     if(restoreDm) void restoreCachedDmHistory(conn_id,target);
-    buf.sort((a,b)=>a.ts-b.ts);
+    buf.sort((a,b)=>(a._ord??a.ts)-(b._ord??b.ts));
     _pskTrimOwnedBuffer(bk(conn_id,target),buf,Math.max(2000,buf._pagedCap||0));
     if(isActive(conn_id,target)){
       renderChat();
@@ -5693,6 +5966,7 @@ function setActive(conn_id,target,options){
   ++_messageJumpSerial;
   try{ _replyOnSwitch(conn_id,target); }catch(_){}   // r6: a reply quote stays with its conversation
   active={conn_id,target};
+  encSetupKick();   // 0.5.49: this chat's encryption setup progress, if any
   if(typeof e2eIdentityViewChanged==='function') e2eIdentityViewChanged();
   if(followDraft) composer.target=target;
   void restoreCachedDmHistory(conn_id,target);
@@ -6136,20 +6410,32 @@ function appendMsgRow(msg,connId,target){
       scrollBottom();return;
     }
   }
-  // The next piece of a long encrypted message: rebuild its row as the whole message (status
-  // lines that arrived between the pieces stay below it).
+  // The last piece of a long encrypted message completes it (DSE-4-1): its earlier pieces are
+  // the rows just above (status lines may sit between them). They become one row with the
+  // whole message (those status lines stay below it). Until then the pieces stay separate.
+  // R3-C: also a line from the other person (not a piece) — see _contSkippable.
   const _statusRow=el=>!!el&&(el.classList.contains('status-condensed')||
-    (el.classList.contains('msg-row')&&!['row-privmsg','row-action','row-notice'].some(c=>el.classList.contains(c))));
-  let _lastRow=area.lastElementChild;
-  for(let n=0;n<_CONT_SKIP_MAX&&_statusRow(_lastRow);n++) _lastRow=_lastRow.previousElementSibling;
-  const _prevParts=_lastRow?.classList?.contains('msg-row')?(_lastRow._contParts||(_lastRow._msgRef?[_lastRow._msgRef]:null)):null;
-  if(_prevParts&&_contJoinable(_prevParts[_prevParts.length-1],msg)){
-    const parts=[..._prevParts,msg];
-    const joined=buildRow(_contMerge(parts),undefined,(typeof connId==='string'&&typeof target==='string')?tweetConversation(connId,target):undefined);
-    joined._contParts=parts;
-    joined.classList.add('no-anim');
-    area.replaceChild(joined,_lastRow);
-    scrollBottom();return;
+    (el.classList.contains('msg-row')&&!['row-privmsg','row-action','row-notice'].some(c=>el.classList.contains(c)))||
+    (el.classList.contains('msg-row')&&!el._contParts&&!!el._msgRef&&_contSkippable(el._msgRef,msg.from)));
+  const _piece=_contPiece(msg);
+  if(_piece&&_piece.i===_piece.n-1){
+    const pieceRows=[];
+    let el=area.lastElementChild, next=msg;
+    while(pieceRows.length<_piece.n-1){
+      for(let n=0;n<_CONT_SKIP_MAX&&_statusRow(el);n++) el=el.previousElementSibling;
+      const m=el?.classList?.contains('msg-row')&&!el._contParts?el._msgRef:null;
+      if(!m||!_contJoinable(m,next)) break;
+      pieceRows.unshift(el); next=m; el=el.previousElementSibling;
+    }
+    if(pieceRows.length===_piece.n-1){
+      const parts=[...pieceRows.map(r=>r._msgRef),msg];
+      const joined=buildRow(_contMerge(parts),undefined,(typeof connId==='string'&&typeof target==='string')?tweetConversation(connId,target):undefined);
+      joined._contParts=parts;
+      joined.classList.add('no-anim');
+      area.replaceChild(joined,pieceRows[0]);
+      for(const r of pieceRows.slice(1)) r.remove();
+      scrollBottom();return;
+    }
   }
   // X previews: evidence from the buffer this line was appended to (callers pass it;
   // without it the row has no evidence and X previews stay click-to-load).
@@ -6443,40 +6729,81 @@ function buildCondensedRow(group){
 }
 // r7 (codex-p3 app.js:5215): `conv` = the conversation the row is shown for when that is
 // NOT the active one (the split pane) — its Reply quote belongs there.
-// Long encrypted messages travel as several lines, each encrypted on its own; every piece
-// but the last ends with an invisible marker (e2e.js E2E_CONTINUED). Consecutive pieces
-// from one sender are SHOWN as one message (one row, one working link) — the buffer and
-// logs keep the pieces, so history, reactions and dedup stay per line. Reactions attach to
-// the first piece. Older senders send no marker: their pieces stay separate rows.
+// DSE-4-1: long encrypted messages travel as several lines (pieces), each encrypted on its
+// own. A v3 piece carries an authenticated [message id, index, count] (e2e.js e2ePieceOf).
+// The pieces of one message are SHOWN as one message (one row, one working link) only when
+// all of them are here, in order and from one sender — the buffer and logs keep the pieces,
+// so history, reactions and dedup stay per line; reactions attach to the first piece.
+// Anything else stays separate rows: a missing, repeated or reordered piece, pieces of
+// different messages, and older senders' (v2) pieces, whose only link was an invisible end
+// marker and the server-supplied time — nothing authenticates that those belong together.
 const _CONT_MARK='\u2063';
-const _contReady=m=>(m._dmHistoryState===undefined||m._dmHistoryState==='ready')&&
-  (m._pskHistoryState===undefined||m._pskHistoryState==='ready');
+const _contPieces=new WeakMap();
+// The piece descriptor of a row that shows the authenticated text of exactly one v3 wire.
+function _contPiece(m){
+  if(!m||typeof m!=='object'||m.encrypted!==true||!['privmsg','action'].includes(m.kind)||
+     typeof m.text!=='string'||typeof e2ePieceOf!=='function') return null;
+  let wire;
+  if(m._dmHistoryWire&&!m._pskHistoryWire){
+    // _signalParts > 1: this device's own send row, which shows the whole message.
+    if(m._dmHistoryState!=='ready'||m._signalParts>1) return null;
+    wire=m._dmHistoryWire;
+  }else if(m._pskHistoryWire&&!m._dmHistoryWire){
+    if(m._pskHistoryState!=='ready'||_pskSendParts.has(m)||_pskContext(m)?.label) return null;
+    wire=m._pskHistoryWire;
+  }else return null;
+  const cached=_contPieces.get(m);
+  if(cached&&cached.wire===wire) return cached.piece;
+  const piece=e2ePieceOf(wire);
+  _contPieces.set(m,{wire,piece});
+  return piece;
+}
+// b is the piece right after a, of the same message and sender.
 function _contJoinable(a,b){
-  if(!a||!b||a.encrypted!==true||b.encrypted!==true||!['privmsg','action'].includes(a.kind)||b.kind!==a.kind) return false;
-  if(typeof a.text!=='string'||!a.text.endsWith(_CONT_MARK)||typeof b.text!=='string') return false;
-  if(String(a.from||'').toLowerCase()!==String(b.from||'').toLowerCase()||!_contReady(a)||!_contReady(b)) return false;
-  const gap=(b.ts||0)-(a.ts||0);
-  return gap>=0&&gap<=120;
+  const pa=_contPiece(a), pb=_contPiece(b);
+  return !!pa&&!!pb&&pb.id===pa.id&&pb.n===pa.n&&pb.i===pa.i+1&&b.kind===a.kind&&
+    String(a.from||'').toLowerCase()===String(b.from||'').toLowerCase();
 }
 // Lines that may land between the pieces of one long encrypted message without breaking it
-// up: status lines (a high-latency notice, joins, quits, modes…), never another message.
+// up (up to _CONT_SKIP_MAX between two pieces; they are shown right after the message):
+// status lines (a high-latency notice, joins, quits, modes…), and (R3-C) a line from the
+// OTHER person that is not itself a piece of a split message — a reply typed while the
+// pieces were still arriving, their CryptIRC's automatic notice. The pieces go out paced, so
+// such a line routinely lands between them in the log; the message then showed as separate
+// pieces after every reload (and live on the receiving side). This never joins anything: the
+// pieces are still joined only by their authenticated id, index and count, from one sender.
+// Another line from the piece sender, or a piece of any split message, still breaks it up.
 const _CONT_SKIP_MAX=4;
-const _contSkippable=m=>!!m&&!['privmsg','action','notice'].includes(m.kind);
-// The pieces continuing buf[i], across up to _CONT_SKIP_MAX status lines between two pieces:
-// {parts, skipped (those status lines, shown after the message), last (index of the last piece)}.
+function _contChat(m){ return ['privmsg','action','notice'].includes(m.kind); }
+// A row that carries a split-message piece (v3 wire), opened or not.
+function _contWirePiece(m){
+  const wire=m._dmHistoryWire||m._pskHistoryWire;
+  return !!wire&&typeof e2ePieceOf==='function'&&!!e2ePieceOf(wire);
+}
+function _contSkippable(m,sender){
+  return !!m&&(!_contChat(m)||(sender!=null&&!m._contParts&&
+    String(m.from||'').toLowerCase()!==String(sender).toLowerCase()&&!_contWirePiece(m)));
+}
+// The whole message starting at buf[i] (its first piece), across up to _CONT_SKIP_MAX status
+// lines between two pieces: {parts, skipped (those status lines, shown after the message),
+// last (index of the last piece)} — or buf[i] alone unless every piece is there.
 function _contCollect(buf,i){
+  const single={parts:[buf[i]],skipped:[],last:i};
+  const first=_contPiece(buf[i]);
+  if(!first||first.i!==0) return single;
   const parts=[buf[i]], skipped=[];
   let last=i;
-  for(;;){
+  while(parts.length<first.n){
     let k=last+1; const between=[];
-    while(k<buf.length&&_contSkippable(buf[k])&&between.length<_CONT_SKIP_MAX){ between.push(buf[k]); k++; }
-    if(k<buf.length&&_contJoinable(parts[parts.length-1],buf[k])){ parts.push(buf[k]); skipped.push(...between); last=k; }
-    else break;
+    while(k<buf.length&&_contSkippable(buf[k],buf[i].from)&&between.length<_CONT_SKIP_MAX){ between.push(buf[k]); k++; }
+    if(!(k<buf.length&&_contJoinable(parts[parts.length-1],buf[k]))) return single;
+    parts.push(buf[k]); skipped.push(...between); last=k;
   }
   return {parts,skipped,last};
 }
 function _contMerge(parts){
-  const text=parts.map(p=>p.text.endsWith(_CONT_MARK)?p.text.slice(0,-1):p.text).join('');
+  // Every piece but the last ends with the cut marker (e2e.js E2E_CONTINUED).
+  const text=parts.map((p,i)=>i<parts.length-1&&p.text.endsWith(_CONT_MARK)?p.text.slice(0,-1):p.text).join('');
   return {...parts[0],text,_contParts:parts};
 }
 // A row for buf[i] and the pieces that continue it; returns [row, index of the last piece used,
@@ -6563,6 +6890,27 @@ function buildRow(msg,conv,tweetConv){
       button.dataset.e2eVerifyIdentity='';
       button.textContent='Verify Signal identity';
       button.onclick=()=>void e2eReviewIncomingIdentity(msg.e2eSetupConn,_dmTarget(msg.e2eSetupNick));
+    } else if(msg.e2eSetupAction==='encrypt-request'){
+      // "<nick> wants to encrypt this chat": Turn on / Not now (e2eAnswerEncryptRequest).
+      const later=document.createElement('button');
+      later.type='button';
+      later.className='e2e-setup-button';
+      later.textContent='Not now';
+      button.textContent='Turn on';
+      for(const b of [button,later]){ b.dataset.e2eEncryptRequest=''; b._e2eRequest=msg; }
+      const answer=accept=>{
+        button.disabled=later.disabled=true;
+        void e2eAnswerEncryptRequest(msg.e2eSetupConn,msg.e2eSetupNick,accept).then(done=>{
+          if(done) msg.e2eSetupAction='encrypt-request-done';
+          else button.disabled=later.disabled=false;
+        });
+      };
+      button.onclick=()=>answer(true);
+      later.onclick=()=>answer(false);
+      button._e2eLater=later;
+    } else if(msg.e2eSetupAction==='encrypt-request-done'){
+      button.textContent='Answered';
+      button.disabled=true;
     } else if(msg.e2eSetupAction==='send'){
       button.textContent='Send setup instructions';
       button.onclick=()=>{
@@ -6579,6 +6927,7 @@ function buildRow(msg,conv,tweetConv){
       button.disabled=true;
     }
     msgBody.append(document.createTextNode(' '),button);
+    if(button._e2eLater) msgBody.append(document.createTextNode(' '),button._e2eLater);
   }
   if(msg._dmHistoryWire&&msgBody&&setupConversation&&typeof e2eCanReviewIncomingIdentity==='function'&&
       e2eCanReviewIncomingIdentity(setupConversation.conn_id,setupConversation.target,msg)){
@@ -6606,6 +6955,20 @@ function buildRow(msg,conv,tweetConv){
       lock.style.cssText = 'opacity:.5;margin-left:4px;flex-shrink:0;color:var(--accent);';
     }
     msgBody.appendChild(lock);
+  }
+  // DSE-4-1: a piece of a longer encrypted message shown on its own (the rest has not
+  // arrived, or never will: a server can withhold pieces) says so, so a truncated message
+  // never reads as a whole one. Its place and the count are authenticated.
+  if(msgBody&&!msg._contParts){
+    const piece=_contPiece(msg);
+    if(piece&&piece.n>1){
+      const tag=document.createElement('span');
+      tag.className='msg-part-tag';
+      tag.textContent=`part ${piece.i+1} of ${piece.n}`;
+      tag.title='One piece of a longer encrypted message. Until every piece has arrived, this is not the whole message.';
+      tag.style.cssText='font-size:.8em;margin-left:6px;color:var(--text2);';
+      msgBody.appendChild(tag);
+    }
   }
   if(msgBody){
     const context=translationRowContext(msg,tweetConv||conv||active);
@@ -8783,6 +9146,16 @@ document.addEventListener('DOMContentLoaded',()=>{
       return;
     }
     if(attempt.phase==='timeout') void doSend();
+    if(attempt.phase==='psk-unconfirmed'){
+      // DSE-4-2: the user's one-time "Send anyway" for this key (e2e.js asks first).
+      void (async()=>{
+        if(typeof e2ePskSendAnyway!=='function'||!(await e2ePskSendAnyway(attempt.recipient||attempt.target,attempt.connId))) return;
+        if(!_composerSendCurrent(attempt)) return;
+        _clearComposerSendAttempt();
+        void doSend();
+      })();
+      return;
+    }
     if(attempt.phase==='unlock'){
       const readiness=_composerEncryptionReadiness(attempt);
       if(readiness!=='unlock'&&(readiness||E2E.keyReady)){
@@ -9022,15 +9395,20 @@ let _heldSignalDraft=null, _composerRevision=0;
 let _composerSendAttempt=null;
 const _pendingComposerSends=new Set();
 const _COMPOSER_ENCRYPTION_WAIT_MS=8000;
+const _COMPOSER_SETTINGS_WAIT_MS=30000;   // R2FX-D: while the account's settings load
 
 function _clearComposerSendAttempt(){
-  if(!_composerSendAttempt) return;
-  clearTimeout(_composerSendAttempt.timer);
-  clearTimeout(_composerSendAttempt.feedback);
+  const attempt=_composerSendAttempt;
+  if(!attempt) return;
+  clearTimeout(attempt.timer);
+  clearTimeout(attempt.feedback);
   _composerSendAttempt=null;
   document.getElementById('composer-encryption-status').classList.remove('show');
+  { const st=document.getElementById('composer-encryption-status'); if(st?.dataset) delete st.dataset.phase; }
   document.getElementById('composer-encryption-status-text').textContent='';
   document.getElementById('composer-encryption-action').hidden=true;
+  // R3-C: a draft still waiting for the Signal check (edited, chat left, locked): today's line.
+  _signalCheckNotSent(attempt);
 }
 function _setComposerText(input,text){
   if(input.id==='msg-input'&&input.value!==text) _clearComposerSendAttempt();
@@ -9041,9 +9419,38 @@ function _composerSendCurrent(attempt){
     !!active&&bk(active.conn_id,active.target)===bk(attempt.connId,attempt.target)&&!encryptionDeviceLocked()&&
     document.getElementById('msg-input').value===attempt.draft;
 }
+let _composerAutoReleased=null;
+// R3-C: a draft held while "/encrypt on" checked the saved Signal session (phase 'signal-check')
+// is sent by itself once the check confirms the session: typed text or /me, the same draft,
+// view and user, once (not the same draft again within 60 s). e2e.js decides that the chat is
+// ready to send encrypted; doSend repeats every check, and the held draft never goes in clear.
+function _composerSignalReleasable(attempt){
+  const text=String(attempt.draft||'').trim();
+  if(!text||(text.startsWith('/')&&!/^\/me\s+\S/i.test(text))||attempt.recipient||attempt.target==='status'||!_isDMTarget(attempt.target)) return false;
+  const last=_composerAutoReleased;
+  if(last&&last.user===attempt.user&&last.draft===attempt.draft&&Date.now()-last.at<60000) return false;
+  return typeof e2eSignalOnceSettled==='function'&&e2eSignalOnceSettled(attempt.target,attempt.connId);
+}
+// The check did not confirm the session, or the draft was edited / left meanwhile: the line a
+// held message always got ("🔒 Message not sent — …"); the draft stays, Send tries again.
+function _signalCheckNotSent(attempt,toast=false){
+  if(!attempt||attempt.phase!=='signal-check'||attempt.released||attempt.user!==currentUser) return;
+  attempt.released=true;
+  const reason=attempt.heldReason||window.E2E?.lastBlockReason;
+  if(toast&&active&&_sameConvAt(attempt.connId,attempt.target,active.conn_id,active.target))
+    showToast('🔒 Not sent: '+(reason||'encrypted session not ready yet — try again in a moment.'));
+  if(reason) sysMsg(attempt.connId,attempt.target,'🔒 Message not sent — '+reason,'error');
+}
+function _composerAutoReleasable(attempt){
+  const text=String(attempt.draft||'').trim();
+  if(!text||text.startsWith('/')||attempt.recipient||attempt.target==='status'||!_isDMTarget(attempt.target)) return false;
+  const last=_composerAutoReleased;
+  if(last&&last.user===attempt.user&&last.draft===attempt.draft&&Date.now()-last.at<60000) return false;
+  return typeof e2ePlainOnceSettled==='function'&&e2ePlainOnceSettled(attempt.target,attempt.connId);
+}
 function _composerEncryptionReadiness(attempt){
   const state=e2eTargetState(attempt.recipient||attempt.target,{conn_id:attempt.connId});
-  return state.discovery?'checking':state.readiness;
+  return state.signalCheck?'signal-check':state.discovery?'checking':state.readiness;
 }
 function _showComposerEncryptionStatus(attempt,readiness){
   if(!_composerSendCurrent(attempt)){
@@ -9053,14 +9460,57 @@ function _showComposerEncryptionStatus(attempt,readiness){
   clearTimeout(attempt.timer);
   attempt.timer=0;
   let phase=readiness||'finished';
-  if(phase==='checking'||phase==='loading'){
+  // R3-C: the Signal check ended. Confirmed: send now, as pressing Send would. Otherwise
+  // (failed, timed out, another setup step started): today's "Message not sent" line.
+  // (The account's settings being re-checked meanwhile, e.g. after a reconnect: keep waiting.)
+  if(attempt.phase==='signal-check'&&(phase==='checking'||phase==='loading')) phase='signal-check';
+  if(attempt.phase==='signal-check'&&phase!=='signal-check'){
+    if(phase==='finished'&&_composerSignalReleasable(attempt)){
+      // The press that was held is still finishing: release it right after.
+      if(_sendLock){ attempt.timer=setTimeout(()=>_showComposerEncryptionStatus(attempt,_composerSendCurrent(attempt)?_composerEncryptionReadiness(attempt):null),50); return; }
+      attempt.released=true;
+      _composerAutoReleased={user:attempt.user,draft:attempt.draft,at:Date.now()};
+      _clearComposerSendAttempt();
+      void doSend({focus:false});
+      return;
+    }
+    _signalCheckNotSent(attempt,true);
+    _clearComposerSendAttempt();
+    return;
+  }
+  const waiting=attempt.phase==='checking'||attempt.phase==='loading';
+  // R2FX-D: the account's encryption settings are still loading (a reconnect, a cold start
+  // on a phone). A held draft waits for them (up to _COMPOSER_SETTINGS_WAIT_MS): this chat's
+  // state can read as settled a moment before the whole account's has.
+  const settling=!!window.E2E&&(E2E.keyReady?(E2E._bootPhase!=='ready'||E2E._resyncPending):
+    (E2E._krReceived!==true||E2E._bootPhase==='loading'||!!E2E._booting));
+  if(phase==='finished'&&waiting&&settling) phase=attempt.phase;
+  // R2FX-D: held only while the settings loaded, and they say this is an ordinary chat:
+  // send it now, as pressing Send would (the send repeats every check). Once per draft.
+  // Anything else (encrypted on purpose, a known contact, a command) keeps the draft and
+  // says to press Send.
+  if(phase==='finished'&&waiting&&_composerAutoReleasable(attempt)){
+    _composerAutoReleased={user:attempt.user,draft:attempt.draft,at:Date.now()};
+    _clearComposerSendAttempt();
+    void doSend({focus:false});
+    return;
+  }
+  if(phase==='checking'||phase==='loading'||phase==='signal-check'){
     attempt.deadline??=performance.now()+_COMPOSER_ENCRYPTION_WAIT_MS;
-    const remaining=attempt.deadline-performance.now();
+    // The Signal check asks the server for the account's settings and the saved session.
+    const remaining=attempt.deadline+(settling||phase==='signal-check'?_COMPOSER_SETTINGS_WAIT_MS-_COMPOSER_ENCRYPTION_WAIT_MS:0)-performance.now();
+    if(remaining<=0&&phase==='signal-check'){ _signalCheckNotSent(attempt,true); _clearComposerSendAttempt(); return; }
     if(remaining<=0) phase='timeout';
     else attempt.timer=setTimeout(()=>{
       const next=_composerSendCurrent(attempt)?_composerEncryptionReadiness(attempt):null;
       _showComposerEncryptionStatus(attempt,next);
     },Math.min(200,remaining));
+  }else if(phase==='psk-unconfirmed'){
+    // DSE-4-2: a member writing with the key releases it meanwhile; the draft stays here.
+    attempt.timer=setTimeout(()=>{
+      const next=_composerSendCurrent(attempt)?_composerEncryptionReadiness(attempt):null;
+      _showComposerEncryptionStatus(attempt,next);
+    },1000);
   }
   if(attempt.phase===phase) return;
   attempt.phase=phase;
@@ -9068,16 +9518,19 @@ function _showComposerEncryptionStatus(attempt,readiness){
   const labels={
     sending:'Sending…',
     checking:`Checking encryption settings for ${attempt.recipient||attempt.target}…`,
+    'signal-check':`Checking the saved Signal session with ${attempt.recipient||attempt.target}… Your message is sent when it's ready.`,
     loading:'Loading your encryption key…',
     timeout:'Encryption check timed out. Your draft is still here.',
     'peer-check':`Checking whether ${attempt.recipient||attempt.target} supports encryption…`,
     unlock:'Unlock encrypted chats to send.',
+    'psk-unconfirmed':`Sending waits: the shared key for ${attempt.recipient||attempt.target} came from the server and can't be checked yet. It starts when another member writes. Your draft is still here.`,
     finished:'Your draft is still here. Press Send to try again.',
   };
   document.getElementById('composer-encryption-status').classList.add('show');
+  { const st=document.getElementById('composer-encryption-status'); if(st?.dataset) st.dataset.phase=phase; }   // (see #e2e-setup-progress)
   document.getElementById('composer-encryption-status-text').textContent=labels[phase];
   const action=document.getElementById('composer-encryption-action');
-  action.textContent=phase==='timeout'?'Retry':phase==='unlock'?'Unlock':'';
+  action.textContent=phase==='timeout'?'Retry':phase==='unlock'?'Unlock':phase==='psk-unconfirmed'?'Send anyway':'';
   action.hidden=!action.textContent;
 }
 async function _submitComposer(input){
@@ -9094,6 +9547,7 @@ async function _submitComposer(input){
       _showComposerEncryptionStatus(previous,readiness);
       return;
     }
+    previous.released=true;   // R3-C: this press sends it (no "not sent" line for the wait)
   }
   _clearComposerSendAttempt();
   _composerSendAttempt=composer;
@@ -9175,7 +9629,8 @@ function _finishHeldSignalDraft(held,raw){
   if(held&&_heldSignalDraft===held&&document.getElementById('msg-input').value.trim()===raw)
     _heldSignalDraft=null;
 }
-async function doSend(){
+// focus:false: a send the composer starts by itself (R2FX-D) doesn't pop up the keyboard.
+async function doSend(opts){
   const inp=document.getElementById('msg-input');
   if(!inp||!inp.value.trim())return;
   const press=JSON.stringify([currentUser,_composerRevision,inp.value]);
@@ -9185,7 +9640,7 @@ async function doSend(){
   try{ await _submitComposer(inp); }
   catch(_){ showToast('Could not finish sending. Check the conversation before retrying.'); }
   finally{_sendPresses.delete(press);_sendLock=_sendPresses.size>0;}
-  inp.focus();
+  if(opts?.focus!==false) inp.focus();
 }
 // r3 (web side of codex C2-11): /cycle used to send PartChannel, then a keyless
 // JoinChannel. PartChannel makes the server delete the channel's saved key, so a +k
@@ -9369,9 +9824,9 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       _e2eEngineOk()&&(!E2E.keyReady||E2E._resyncPending||E2E._bootPhase==='loading')){
     const readiness=_composerEncryptionReadiness(composer);
     if(!heldSignal) _prepareVisiblePmReply();
-    const scopedReply=!heldSignal&&typeof e2eCanCheckPlainReply==='function'&&
-      e2eCanCheckPlainReply(active.target,active.conn_id);
-    if(readiness&&!scopedReply){
+    // Held until the settings load; a plain chat is then sent by itself (R2FX-D,
+    // _showComposerEncryptionStatus).
+    if(readiness){
       _showComposerEncryptionStatus(composer,readiness);
       return 'keep';
     }
@@ -9486,9 +9941,29 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       case 'NICK':
         if(!args[0]){sysMsg(conn_id,target,'Usage: /nick <newnick>','error');break;}
         wsend({type:'send',conn_id,raw:`NICK ${args[0]}`}); break;
-      case 'AWAY':
-        wsend({type:'send',conn_id,raw:`AWAY :${args.join(' ')||'Away'}`});
-        sysMsg(conn_id,target,`Away: ${args.join(' ')||'Away'}`,'system'); break;
+      case 'AWAY': {
+        // DSE-7-1: a typed away message reaches the channels of this connection in clear
+        // (away-notify); for a shared-key channel only after confirming. Away either way.
+        // R2-J: also everyone who messages you, so the partners of encrypted private chats.
+        let away=args.join(' ')||'Away', clearOk=false;
+        if(args.length){
+          // One question naming everyone who would read it (a shared-key channel, encrypted private chats, or both).
+          const c=await _awayConfirm(conn_id);
+          if(c===null) away='Away'; else clearOk=c;
+        }
+        wsend({type:'send',conn_id,raw:`AWAY :${away}`,...(clearOk?{e2e_clear_ok:true}:{})});
+        sysMsg(conn_id,target,`Away: ${away}`,'system'); break;
+      }
+      case 'SETNAME': {
+        // R2-J: IRCv3 setname shows the new real name in every channel of this connection
+        // (and in WHOIS); for a shared-key channel only after confirming.
+        const realname=args.join(' ').replace(/[\r\n\0]/g,' ').trim();
+        if(!realname){sysMsg(conn_id,target,'Usage: /setname <real name>','error');break;}
+        const c=await _clearTextConfirm(conn_id,_joinedChannelNames(conn_id),'real name','Send in clear','Cancel');
+        if(c===null){sysMsg(conn_id,target,'Real name not changed.','system');break;}
+        wsend({type:'send',conn_id,raw:`SETNAME :${realname}`,...(c?{e2e_clear_ok:true}:{})});
+        break;
+      }
       case 'BACK': case 'UNAWAY':
         wsend({type:'send',conn_id,raw:'AWAY'});
         sysMsg(conn_id,target,'Back','system'); break;
@@ -9516,8 +9991,13 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // configured Quit Message (else the default), which is exactly what the
         // Disconnect button does. Deliberately NOT duplicating that string here: it
         // lives in Rust as DEFAULT_QUIT_MESSAGE and a copy would silently drift.
-        const qreason=String(args.join(' ')||'').replace(/[\r\n\0]/g,' ').trim();
-        wsend({type:'disconnect',id:conn_id,reason:qreason||null});
+        let qreason=String(args.join(' ')||'').replace(/[\r\n\0]/g,' ').trim(), qclear=false;
+        // DSE-7-1: the quit message is shown in clear in every channel of this connection.
+        if(qreason){
+          const c=await _clearTextConfirm(conn_id,_joinedChannelNames(conn_id),'quit message','Send in clear','Quit without it');
+          if(c===null) qreason=''; else qclear=c;
+        }
+        wsend({type:'disconnect',id:conn_id,reason:qreason||null,...(qclear?{reason_clear_ok:true}:{})});
         sysMsg(conn_id,target,'Quit'+(qreason?': '+qreason:'')+' — disconnected. Use /connect to come back.','system');
         break;
       }
@@ -9578,7 +10058,12 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // Arm before sending: a bare /topic is a deliberate question, so its answer
         // must print even when the topic has not changed since we last showed it.
         if(!args.length){ _topicAskArm(conn_id,target); wsend({type:'send',conn_id,raw:`TOPIC ${target}`}); } // fetch topic
-        else wsend({type:'send',conn_id,raw:`TOPIC ${target} :${args.join(' ')}`});
+        else {
+          // DSE-7-1: a topic is never encrypted; for a shared-key channel only after confirming.
+          const clearOk=await _clearTextConfirm(conn_id,[target],'topic','Set topic in clear','Cancel');
+          if(clearOk===null){ sysMsg(conn_id,target,'Topic not changed.','system'); break; }
+          wsend({type:'send',conn_id,raw:`TOPIC ${target} :${args.join(' ')}`,...(clearOk?{e2e_clear_ok:true}:{})});
+        }
         break;
       case 'NAMES':
         wsend({type:'send',conn_id,raw:`NAMES ${args[0]||target}`}); break;
@@ -9750,7 +10235,8 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // on this connection/channel before firing (network-switch / disconnect safety).
         const KICK_CAP=100;
         if(nicks.length>KICK_CAP){ sysMsg(conn_id,target,`Too many users (${nicks.length}); kicking the first ${KICK_CAP}.`,'system'); nicks=nicks.slice(0,KICK_CAP); }
-        nicks.forEach((n,i)=>setTimeout(()=>{ if(networks.some(nw=>nw.config.id===conn_id)) wsend({type:'send',conn_id,raw:`KICK ${target} ${ircSafe(n)} :${ircSafe(reason)}`}); },i*200));
+        _kickReasonNote(conn_id,target,args.length);
+        nicks.forEach((n,i)=>setTimeout(()=>{ if(networks.some(nw=>nw.config.id===conn_id)) wsend({type:'send',conn_id,raw:_kickRaw(conn_id,target,ircSafe(n),ircSafe(reason))}); },i*200));
         sysMsg(conn_id,target,`Kicking ${nicks.length} users…`,'system'); break;
       }
       case 'MASSVOICE': case 'MVALL': {
@@ -9763,7 +10249,8 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       // ── Kick / Ban ───────────────────────────────────────────────────
       case 'KICK': {
         if(!args[0]){sysMsg(conn_id,target,'Usage: /kick <nick> [reason]','error');break;}
-        wsend({type:'send',conn_id,raw:`KICK ${target} ${args[0]} :${args.slice(1).join(' ')||'Kicked'}`}); break;
+        _kickReasonNote(conn_id,target,args.length>1);
+        wsend({type:'send',conn_id,raw:_kickRaw(conn_id,target,args[0],args.slice(1).join(' ')||'Kicked')}); break;
       }
       case 'BAN': {
         if(!args[0]){sysMsg(conn_id,target,'Usage: /ban <nick|mask>','error');break;}
@@ -9780,7 +10267,8 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         const kbnick=args[0], kbreason=args.slice(1).join(' ')||'Banned';
         const kbmask=`${kbnick}!*@*`;
         wsend({type:'send',conn_id,raw:`MODE ${target} +b ${kbmask}`});
-        setTimeout(()=>wsend({type:'send',conn_id,raw:`KICK ${target} ${kbnick} :${kbreason}`}),300);
+        _kickReasonNote(conn_id,target,args.length>1);
+        setTimeout(()=>wsend({type:'send',conn_id,raw:_kickRaw(conn_id,target,kbnick,kbreason)}),300);
         break;
       }
       case 'TBAN': case 'TEMPBAN': {
@@ -9793,7 +10281,8 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         wsend({type:'send',conn_id,raw:`MODE ${target} +b ${tbmask}`});
         // #41: re-validate the connection still exists before the (up-to-24h) unban
         // fires — don't MODE a channel on a network that was since removed.
-        setTimeout(()=>{ if(networks.some(nw=>nw.config.id===conn_id)) wsend({type:'send',conn_id,raw:`KICK ${target} ${ircSafe(tbnick)} :${ircSafe(tbreason)} (${tbsecs}s ban)`}); },300);
+        _kickReasonNote(conn_id,target,args.length>2);
+        setTimeout(()=>{ if(networks.some(nw=>nw.config.id===conn_id)) wsend({type:'send',conn_id,raw:_kickRaw(conn_id,target,ircSafe(tbnick),`${ircSafe(tbreason)} (${tbsecs}s ban)`)}); },300);
         setTimeout(()=>{ if(networks.some(nw=>nw.config.id===conn_id)) wsend({type:'send',conn_id,raw:`MODE ${target} -b ${tbmask}`}); },tbsecs*1000);
         sysMsg(conn_id,target,`Temp-banned ${tbnick} for ${tbsecs}s`,'system'); break;
       }
@@ -10011,6 +10500,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
           else sysMsg(conn_id,target,'No Giphy key set. Run /gif key YOUR_KEY first (free at developers.giphy.com → Create App → API).','error');
           break;
         }
+        if(!(await _lookupConfirmed(conn_id,target,_gifLookupService()))) break;
         const url=await giphyFetchTop(q);
         if(!url){ sysMsg(conn_id,target,'GIF search failed — invalid key, no result, or rate-limited.','error'); break; }
         await sendSlash(conn_id,target,url);   // r7: queued + tracked
@@ -10082,6 +10572,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       }
       case 'UD': case 'URBAN': {
         const term=args.join(' ');if(!term){sysMsg(conn_id,target,'Usage: /ud <word>','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'Urban Dictionary'))) break;
         sysMsg(conn_id,target,`Looking up "${term}" on Urban Dictionary...`,'system');
         try{
           const _ac=new AbortController();const _to=setTimeout(()=>_ac.abort(),10000);
@@ -10102,36 +10593,43 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // Private weather lookup for the owner — routed through the server (wttr.in
         // is blocked by the browser CSP, and the server-side path also works 24/7).
         if(!args.length){sysMsg(conn_id,target,'Usage: /w <zip or city, ST> — e.g. /w 90210','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and wttr.in'))) break;
         wsend({type:'bot_query',bot:'weather',query:args.join(' ')});
         break;
       }
       case 'WIKI': {
         if(!args.length){sysMsg(conn_id,target,'Usage: /wiki <topic> — private Wikipedia lookup','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and Wikipedia'))) break;
         wsend({type:'bot_query',bot:'wiki',query:args.join(' ')});
         break;
       }
       case 'DEFINE': case 'DICT': {
         if(!args.length){sysMsg(conn_id,target,'Usage: /define <word> — private dictionary lookup','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and dictionaryapi.dev'))) break;
         wsend({type:'bot_query',bot:'define',query:args.join(' ')});
         break;
       }
       case 'CRYPTO': case 'PRICE': {
         if(!args.length){sysMsg(conn_id,target,'Usage: /crypto <coin> — e.g. /crypto btc','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and CoinGecko'))) break;
         wsend({type:'bot_query',bot:'crypto',query:args.join(' ')});
         break;
       }
       case 'WTIME': {  // /time is CTCP TIME; use /wtime for the world-time bot
         if(!args.length){sysMsg(conn_id,target,'Usage: /wtime <place> — e.g. /wtime tokyo','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and wttr.in'))) break;
         wsend({type:'bot_query',bot:'time',query:args.join(' ')});
         break;
       }
       case 'CC': case 'CURRENCY': {
         if(args.length<3){sysMsg(conn_id,target,'Usage: /cc <amount> <from> <to> — e.g. /cc 100 usd eur','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and open.er-api.com'))) break;
         wsend({type:'bot_query',bot:'cc',query:args.join(' ')});
         break;
       }
       case 'AI': {
         if(!args.length){sysMsg(conn_id,target,'Usage: /ai <message> — private AI chat','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and your AI provider'))) break;
         // Pass the active connection so the AI gets awareness (its nick + channels)
         // even on the private /ai path, not just /aido.
         wsend({type:'bot_query',bot:'ai',query:args.join(' '),conn_id:conn_id||''});
@@ -10142,6 +10640,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         // you enabled commands). Reply + actions go to the channel.
         if(!/^[#&+!]/.test(target||'')){sysMsg(conn_id,target,'Use /aido inside a channel','error');break;}
         if(!args.length){sysMsg(conn_id,target,'Usage: /aido <what to do> — e.g. /aido op gh0st and set topic to Welcome','error');break;}
+        if(!(await _lookupConfirmed(conn_id,target,'your CryptIRC server and your AI provider'))) break;
         wsend({type:'ai_do',conn_id,target,query:args.join(' ')});
         break;
       }
@@ -10798,6 +11297,17 @@ async function _autoSendUploadLink(id, rec){
   const shareUrl=_pubShareUrl(r);
   const isImg=['jpg','jpeg','png','gif','webp','avif','ico','heic','heif','bmp','tiff','tif'].includes((r.filename||'').split('.').pop().toLowerCase());
   const text=isImg?shareUrl:`${r.original_name}: ${shareUrl}`;
+  // R3-C: a short encryption check (the settings loading after a reload, "/encrypt on"
+  // reading the saved Signal session) is waited for, as a reaction does, instead of
+  // refusing the link at once. Nothing is decided here: the encryption below decides.
+  const account=currentUser;
+  for(let waited=0;waited<10000;waited+=250){
+    let st=null;
+    try{ st=typeof e2eTargetState==='function'?e2eTargetState(target,{conn_id}):null; }catch(_){ break; }
+    if(!st||st.mode!=='blocked'||!(st.waitable||['checking','loading'].includes(st.readiness))) break;
+    await new Promise(resolve=>setTimeout(resolve,250));
+    if(account!==currentUser) return;
+  }
   // Encryption failure of ANY kind (blocked sentinel OR an unexpected throw)
   // must drop the send — never downgrade a confirmed send to plaintext.
   let wire=null,_encFail=false; const tails=[];
@@ -11068,6 +11578,30 @@ function _uploadPark(id){
   }
 }
 
+// DSE-6-1: the chat an upload is for is re-checked before every chunk and before the
+// finalize, not only when the upload starts: a chat that turned encrypted meanwhile
+// (/encrypt on, another device, the peer's first encrypted message) must not get the
+// file stored in clear. 'ok', 'encrypted' or 'checking' (hold the bytes and ask again).
+// An upload from the Uploads view (no chat) is always 'ok'. The server re-checks too.
+const UPLOAD_NOW_ENCRYPTED='this chat is now end-to-end encrypted, so the file was not stored on the server';
+function _uploadSourceState(id){
+  const rec=_uploads[id];
+  if(!rec||!rec.source_target) return 'ok';
+  const st=_chatPublicContentState({conn_id:rec.source_conn_id, target:rec.source_target});
+  return st==='nochat'?'ok':st;
+}
+// Waits while the state is being checked (the loop's cancel flag still applies).
+// true = go on, false = the upload was stopped here.
+async function _uploadSourceGate(id){
+  for(;;){
+    if(!_uploadJobs[id] || _uploadJobs[id].canceled) return false;
+    const st=_uploadSourceState(id);
+    if(st==='ok') return true;
+    if(st==='encrypted'){ await _uploadAbort(id, UPLOAD_NOW_ENCRYPTED); return false; }
+    await new Promise(r=>setTimeout(r, UPLOAD_RETRY_MS));
+  }
+}
+
 // Main chunk-pump. Survives navigation between channels; it stops when
 // `canceled`, when it runs out of bytes, on a permanent server rejection, or
 // after bounded retries of transient errors (see the failure policy below).
@@ -11105,6 +11639,7 @@ async function runUploadLoop(id){
     let fails=0, resyncs=0, readFails=0;
     while(offset < file.size){
       if(!_uploadJobs[id] || _uploadJobs[id].canceled) return;
+      if(!(await _uploadSourceGate(id))) return;
       const end=Math.min(offset+UPLOAD_CHUNK_BYTES, file.size);
       const chunk=file.slice(offset, end);
       let ok=false, why='network', readRetry=false;
@@ -11169,6 +11704,7 @@ async function runUploadLoop(id){
     if(!_uploadJobs[id] || _uploadJobs[id].canceled) return;
     let tries=0;
     while(tries++<5){
+      if(!(await _uploadSourceGate(id))) return;
       try{
         const r=await fetch(`${_uploadBase()}/upload/finalize/${encodeURIComponent(id)}`,{method:'POST',headers:_uploadAuthHeader()});
         if(r.ok){
@@ -11194,6 +11730,12 @@ async function runUploadLoop(id){
           return;
         }
         if(r.status===401){ showToast('Upload finalize: not authenticated'); break; }
+        // The server refused it for good (e.g. the chat became encrypted): say why, stop.
+        if(r.status===403){
+          let err=''; try{ err=String((await r.json())?.error||''); }catch(_){}
+          await _uploadAbort(id, err||'rejected by server (HTTP 403)');
+          return;
+        }
       }catch(_){}
       await new Promise(r=>setTimeout(r, UPLOAD_RETRY_MS));
     }
@@ -12290,13 +12832,62 @@ function deferVaultUnlock(){
   if(window.E2E) E2E._devicePromptPending=false;
   if(typeof e2eNotePassphrase==='function') e2eNotePassphrase(null);
 }
-function doUnlock(){
+// ── DSE-3-3: plain http:// ─────────────────────────────────────────────────────
+// The WebSocket follows the page (ws:// on http://), so the session token and the vault
+// passphrase cross the network in clear text. Nothing is blocked: vault unlock and
+// encryption setup ask once per browser (per host) to continue. Loopback and Tor / I2P
+// hosts (their transport is already end-to-end encrypted) are not asked.
+const _HTTP_ACK_KEY='cryptirc_http_ack';
+function insecureTransport(loc){
+  try{
+    loc=loc||location;
+    if(loc.protocol!=='http:') return false;
+    const h=String(loc.hostname||'').toLowerCase().replace(/^\[|\]$/g,'').replace(/\.$/,'');
+    if(h==='localhost'||h.endsWith('.localhost')||h==='::1'||/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return false;
+    if(h.endsWith('.onion')||h.endsWith('.i2p')) return false;
+    return true;
+  }catch(_){ return false; }
+}
+function _httpAcked(){ try{ return JSON.parse(localStorage.getItem(_HTTP_ACK_KEY)||'[]').includes(location.host); }catch(_){ return false; } }
+function _noteHttpAck(){
+  try{
+    const hosts=JSON.parse(localStorage.getItem(_HTTP_ACK_KEY)||'[]');
+    if(Array.isArray(hosts)&&!hosts.includes(location.host)){ hosts.push(location.host); localStorage.setItem(_HTTP_ACK_KEY,JSON.stringify(hosts.slice(-20))); }
+  }catch(_){}
+}
+let _httpAckAsking=null, _httpUnlockWarned=false;
+async function confirmInsecureTransport(){
+  if(!insecureTransport()||_httpAcked()) return true;
+  if(_httpAckAsking) return _httpAckAsking;
+  _httpAckAsking=(async()=>{
+    const ok=await customConfirm('⚠️ This connection is not encrypted (http://'+location.host+').\n\n'+
+      'Your vault passphrase and your sign-in session are sent in clear text. Anyone who can watch the network between this device and the server can read them, open your vault, and use your account.\n\n'+
+      'Ask the server operator for an https:// address. Continue on this browser anyway? You will not be asked again here.','Continue');
+    if(ok) _noteHttpAck();
+    return !!ok;
+  })();
+  try{ return await _httpAckAsking; } finally{ _httpAckAsking=null; }
+}
+async function doUnlock(){
   const vp=document.getElementById('vault-pass');
   const p=vp.value;
   if(!p){document.getElementById('vault-err').textContent='Passphrase required';return;}
   document.getElementById('vault-err').textContent='';
+  // DSE-3-3: asked inside the unlock screen itself (a dialog would be hidden behind this
+  // device's lock screen): the first Unlock only warns, the second one continues and is
+  // remembered for this browser. The passphrase stays in the field in between.
+  if(!_httpAcked()&&insecureTransport()){
+    if(!_httpUnlockWarned){
+      _httpUnlockWarned=true;
+      document.getElementById('vault-err').textContent='⚠️ This connection is not encrypted (http://'+location.host+'). Your vault passphrase would be sent in clear text: anyone watching the network could read it and open your vault. Use an https:// address if you can. Press Unlock again to continue on this browser anyway (you will not be asked again here).';
+      return;
+    }
+    _noteHttpAck();
+  }
   // e2e: lets e2e.js derive its client-held key when the (passphrase-proven) reply arrives.
-  if(typeof e2eNotePassphrase==='function') e2eNotePassphrase(_vaultUnlockForEncryption?p:null);
+  // DSE-8-1: always (only an account with an old keyring gets the reply that uses it), so
+  // its required keyring upgrade starts at this unlock.
+  if(typeof e2eNotePassphrase==='function') e2eNotePassphrase(p);
   if(_vaultUnlockForEncryption&&window.E2E) E2E._devicePromptPending=true;
   if(_deviceLocked||_devLockFlag()) _devUnlockPending=Date.now();   // this reply may unlock the locked device
   if(!wsend({type:'unlock_vault',passphrase:p})&&typeof e2eOnVaultError==='function') e2eOnVaultError('Connection unavailable');
@@ -12527,6 +13118,7 @@ window.addEventListener('storage',e=>{
 let _chpassPending=false;
 async function showChangePass(){
   if(_chpassPending){showToast('A vault passphrase change is already in progress…');return;}
+  if(!(await confirmInsecureTransport()))return;   // DSE-3-3
   const old=await customPrompt('Current vault passphrase:','',true);if(!old)return;
   const nw=await customPrompt('New vault passphrase:','',true);if(!nw)return;
   const confirm=await customPrompt('Confirm new vault passphrase:','',true);
@@ -12976,9 +13568,11 @@ function _markRefusedSend(){
         for(let j=buf.length-1;j>=0;j--){
           const m=buf[j];
           if(m&&marked.has(m)){ hit=true; break; }   // r9: this recipient's row of the same line (_rowTwins)
-          if(!m||m.id||m.sendState||m.from!==own||(m.ts||0)<now/1000-20) continue;
+          if(!m||m.id||(m.sendState&&m.sendState!=='sending')||m.from!==own||(m.ts||0)<now/1000-20) continue;
           if(m.text!==s.text && !m.encrypted) continue;
-          _setMsgSendState(m,'failed'); hit=true; marked.add(m); for(const x of (_rowTwins.get(m)||[])) marked.add(x); break;
+          // R4FX-B (H2): "⚠ not sent" with Restore draft (a line refused after it waited is
+          // still the user's text).
+          _markRowUnsent(s.conn,t,m); hit=true; marked.add(m); for(const x of (_rowTwins.get(m)||[])) marked.add(x); break;
         }
       }
       if(hit){ window._sentMsgs.splice(window._sentMsgs.indexOf(s),1); return true; }
@@ -13961,8 +14555,9 @@ function _showEncryptPanel(){
   if (!window.E2E?.keyReady) {
     title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
     const setup=window.E2E?._recoverySetup;
-    body.innerHTML=`<div class="encrypt-status">${setup?'Set up an encryption recovery code':'🔒 Encrypted chats are locked on this device'}</div>
-      <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>
+    const required=!!window.E2E?._v2UpgradeRequired;   // DSE-8-1
+    body.innerHTML=`<div class="encrypt-status">${required?'⚠️ Encryption upgrade required: protect your old keyring with a recovery code':setup?'Set up an encryption recovery code':'🔒 Encrypted chats are locked on this device'}</div>
+      <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${required?'Upgrade encryption':setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>
       <div class="encrypt-note">Use Sign Out before leaving a shared browser. If this browser saved a key before this setting was added, unlock with your recovery code to finish removing that saved copy.</div>`;
     if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
     const overlay=document.getElementById('encrypt-overlay');
@@ -13973,14 +14568,26 @@ function _showEncryptPanel(){
 
   if(isChan){
     title.textContent=`Encryption — ${target}`;
-    const hasKey=E2E.channelKeys[_e2ePskSlot(_e2eUiName(target,conn_id),conn_id)];
+    const keySlot=_e2ePskSlot(_e2eUiName(target,conn_id),conn_id);
+    const hasKey=E2E.channelKeys[keySlot];
     if(hasKey){
+      // DSE-4-2 / DSE-4-5: why sending waits, and a key not yet tied to this connection.
+      const held=typeof e2ePskSendConfirmed==='function'&&!e2ePskSendConfirmed(keySlot);
+      const anyConn=!_e2eDmScope(keySlot)&&_e2eScopedPskSlot(keySlot,conn_id)!==keySlot;
       body.innerHTML=`
         <div class="encrypt-status on">
           <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Encrypted</strong><br><span class="encrypt-status-detail">Messages in this channel are encrypted with a shared key</span></div>
+          <div><strong>Encrypted</strong><br><span class="encrypt-status-detail">${held?'Reading works. Sending waits: this key came from the server and can\'t be checked yet. It starts when another member writes with it.':'Messages in this channel are encrypted with a shared key'}</span></div>
         </div>
         <div class="encrypt-actions">
+          ${held?`<button class="encrypt-btn" data-encrypt-cmd="send-anyway">
+            <span class="encrypt-btn-icon">📨</span>
+            <div class="encrypt-btn-text">Send Anyway<div class="encrypt-btn-sub">Use this key for sending now (check with a member first)</div></div>
+          </button>`:''}
+          ${anyConn?`<button class="encrypt-btn" data-encrypt-cmd="scope">
+            <span class="encrypt-btn-icon">📌</span>
+            <div class="encrypt-btn-text">Tie to This Connection<div class="encrypt-btn-sub">This key works on all your connections now</div></div>
+          </button>`:''}
           <button class="encrypt-btn" data-encrypt-cmd="share">
             <span class="encrypt-btn-icon">👁</span>
             <div class="encrypt-btn-text">Show Key<div class="encrypt-btn-sub">Show the 32-word key in a dialog</div></div>
@@ -14111,7 +14718,7 @@ function _showEncryptPanel(){
           </button>
           <button class="encrypt-btn" data-encrypt-cmd="on" data-encrypt-target="1">
             <span class="encrypt-btn-icon">🔐</span>
-            <div class="encrypt-btn-text">Signal E2E<div class="encrypt-btn-sub">Key exchange with ${esc(target)} through this instance or a supported IRC bridge</div></div>
+            <div class="encrypt-btn-text">Signal E2E<div class="encrypt-btn-sub">Key exchange with ${esc(target)} through this server or over IRC</div></div>
           </button>
         </div>`;
     }
@@ -14152,6 +14759,13 @@ function _showEncryptPanel(){
       button.dataset.encryptCmd=remembered?'forget-device':'remember-device';
       button.textContent=remembered?'Forget saved encryption key':'Remember encryption on this browser';
       actions.appendChild(button);
+      // DSE-3-2: revoke the saved key on every other browser (a lost or stolen one).
+      if(typeof e2eForgetRememberedDevices==='function'){
+        const others=document.createElement('button');
+        others.type='button';others.className='encrypt-btn';others.dataset.encryptCmd='forget-other-devices';
+        others.textContent='Forget encryption on other browsers';
+        actions.appendChild(others);
+      }
     }).catch(()=>{note.textContent='Could not check whether this browser remembers encryption.';});
   }
   if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
@@ -14187,12 +14801,21 @@ function _bindEncryptDelegation(){
 }
 async function encryptAction(cmd,arg){
   if(cmd==='reload'){location.reload();return;}
+  if(cmd==='forget-other-devices'){
+    if(typeof e2eForgetRememberedDevices!=='function')return;
+    if(!(await customConfirm('Make every other browser forget its saved encryption key? They will need the recovery code to open encrypted chats again. To also sign them out, use Settings → Sessions.','Forget')))return;
+    const n=await e2eForgetRememberedDevices(null);
+    showToast(n===null?'Could not confirm the change. Try again.':`${n} other browser${n===1?'':'s'} forgot the saved encryption key.`);
+    return;
+  }
   if(cmd==='remember-device'||cmd==='forget-device'){
     const button=document.querySelector('#encrypt-panel-body [data-encrypt-cmd="'+cmd+'"]');
     if(!button||button.disabled||typeof e2eSetRememberDevice!=='function')return;
     button.disabled=true;
     const remember=cmd==='remember-device';
+    if(window.E2E) E2E._rememberQuiet=false;
     const ok=await e2eSetRememberDevice(remember);
+    if(!ok&&window.E2E&&E2E._rememberQuiet){ E2E._rememberQuiet=false; if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel(); return; }
     showToast(ok?(remember?'Encryption key saved on this browser.':'Saved encryption key removed.'):'Could not confirm the change to saved encryption on this browser.');
     if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel();
     return;
@@ -17136,6 +17759,7 @@ document.addEventListener('click',e=>{
     {cmd:'nick',desc:'Change nickname',usage:'/nick newnick'},
     {cmd:'away',desc:'Set away status',usage:'/away [message]'},
     {cmd:'back',desc:'Remove away',usage:'/back'},
+    {cmd:'setname',desc:'Change your real name',usage:'/setname real name'},
     {cmd:'whois',desc:'Look up user info',usage:'/whois nick'},
     {cmd:'whowas',desc:'Look up offline user',usage:'/whowas nick'},
     {cmd:'who',desc:'List channel users',usage:'/who #channel'},
@@ -17611,6 +18235,7 @@ async function giphyFetchTop(query){
     }
     if(_gifCfg.mode==='off'){ renderDisabled(); return; }
     if(!_gifHasSource()){ renderNoKey(); return; }
+    if(_lookupProtected(active?.conn_id,active?.target)){ lastQuery=''; close(); return; }
     _brand();
     renderLoading(q);
     const list=await giphyFetchList(q,LIMIT);
@@ -17646,6 +18271,8 @@ async function giphyFetchTop(query){
     clearTimeout(debounceTimer);
     const q=_extractQuery(inp.value);
     if(!q){ if(picker.style.display!=='none')close(); return; }
+    // DSE-6-2: no search-as-you-type from an encrypted chat; Enter runs /gif, which asks.
+    if(_lookupProtected(active?.conn_id,active?.target)){ if(picker.style.display!=='none')close(); return; }
     debounceTimer=setTimeout(()=>search(q),300);
   });
   // Capture phase so we intercept Enter/Arrows BEFORE msg-input's own bubble
@@ -18396,6 +19023,365 @@ function rateLimitedSend(msg){
   _rateQueue.push(msg);
   if(!_rateTimer)drainRateQueue();
 }
+// R4: per connection, until when the server is still sending a long encrypted message's
+// lines, or the IRC server's flood allowance is used up (the server paces every chat line
+// to the IRC server's limits and says how long to wait: irc_send_lane). The queue's lines
+// on that connection wait, so a short reply never overtakes the long message before it and
+// quick lines never pile up in the IRC server's receive queue.
+// R4FX-B (H1): only that connection's lines wait. drainRateQueue sends the first queued line
+// of another, idle connection meanwhile (the order within each connection is kept).
+const _sendLanes=new Map();
+const SEND_LANE_MAX_WAIT=180000;
+function _setSendLane(connId,pending,etaMs){
+  if(!connId) return;
+  if(!(pending>0)){ _sendLanes.delete(connId); return; }
+  const eta=Math.max(Number(etaMs)||0,0);
+  // Each report renews the wait (the server reports after every line it sends); without
+  // reports the wait ends by itself.
+  _sendLanes.set(connId,{until:Date.now()+Math.min(eta+300,SEND_LANE_MAX_WAIT)});
+}
+// The server's report (irc_send_lane, or the lane state in `state`).
+function _noteSendLane(connId,pending,etaMs){
+  if(!connId) return;
+  _setSendLane(connId,pending,etaMs);
+  _encSetupNoteLane(connId,Number(pending)||0,Math.max(Number(etaMs)||0,0));
+  _laneProgress(connId,Number(pending)||0,Math.max(Number(etaMs)||0,0));
+  _markLaneHeld();
+}
+function _sendLaneBusy(connId){
+  const lane=_sendLanes.get(connId);
+  if(!lane) return false;
+  if(Date.now()>lane.until){ _sendLanes.delete(connId); return false; }
+  return true;
+}
+// Seconds until the connection's lane is expected to be free (0: free).
+function _sendLaneLeft(connId){
+  return _sendLaneBusy(connId) ? Math.max(1,Math.ceil((_sendLanes.get(connId).until-Date.now())/1000)) : 0;
+}
+// After a reconnect of the web socket: keep a known lane's hold for at most `ms` more.
+function _capSendLanes(ms){
+  const cap=Date.now()+ms;
+  for(const lane of _sendLanes.values()) lane.until=Math.min(lane.until,cap);
+}
+// The lane in a network's state, when the server reports it (send_lane {pending, eta_ms}, or
+// lane_pending / lane_eta_ms); a network that is not connected has no lane (its long
+// message's remaining lines were dropped with the IRC session).
+function _noteStateSendLane(net){
+  const id=net?.config?.id; if(!id) return;
+  if(!net.connected){ _laneDropped(id); _noteSendLane(id,0,0); return; }
+  const sl=net.send_lane&&typeof net.send_lane==='object'?net.send_lane:
+    Number.isFinite(net.lane_pending)?{pending:net.lane_pending,eta_ms:net.lane_eta_ms}:null;
+  if(sl) _noteSendLane(id,Number(sl.pending)||0,Number(sl.eta_ms)||0);
+}
+// H1: index of the first queued line that may go now: the first line of a connection whose
+// lane is free (a connection's later lines never pass its earlier ones). -1: none.
+function _rateFreeIndex(){
+  const held=new Set();
+  for(let i=0;i<_rateQueue.length;i++){
+    const c=_rateQueue[i]?.conn_id;
+    if(held.has(c)) continue;
+    if(!_sendLaneBusy(c)) return i;
+    held.add(c);
+  }
+  return -1;
+}
+// H2: a line waiting for its connection's lane shows it (⏳, "waiting for the IRC server's
+// flood limit") instead of looking sent; one whose lane became free drops that reason.
+function _markLaneHeld(){
+  for(const p of _rateQueue){
+    const m=_rateRows.get(p); if(!m||m.sendState==='failed') continue;
+    if(_sendLaneBusy(p.conn_id)){
+      if(m.sendState!=='pending'||!m.waitLane){ m.waitLane=true; m._laneConn=p.conn_id; _setMsgSendState(m,'pending'); }
+    } else if(m.waitLane){ delete m.waitLane; if(m.sendState==='pending') _setMsgSendState(m,'pending'); }
+  }
+}
+// ─── 0.5.49: encryption setup progress ──────────────────────────────────────────
+// While a private chat's encryption is being set up, the composer shows
+// "🔐 Setting up encryption… ~N s" over a bar that fills, from real data: the pieces of the
+// contact's key answer that arrived (e2e_bundle_progress, via e2eSetupRun), then the lines
+// of the offer and the first message still to go (this page's send queue and the server's
+// send lane: irc_send_lane / send_lane {pending, eta_ms}). Then "Encrypted ✓" for a moment.
+// It appears only after ENC_SETUP_SHOW_MS (a fast server never shows it) and disappears at
+// once when the setup fails or times out (the chat says why, as before). Text first: the
+// line says it, the bar repeats it (role=progressbar, aria-valuetext), and a polite live
+// region announces only the start and the end, not every second.
+const ENC_SETUP_SHOW_MS=1500, ENC_SETUP_DONE_MS=3000, ENC_SETUP_OFFER_MAX_MS=180000, ENC_SETUP_LINE_MS=1500;
+const _encSetupLanes=new Map();   // conn_id -> {pending, eta, at} (the latest lane report)
+let _encSetupTimer=0, _encSetupView=null;
+function _encSetupNoteLane(connId,pending,eta){
+  if(pending>0) _encSetupLanes.set(connId,{pending,eta,at:Date.now()});
+  else _encSetupLanes.delete(connId);
+  if(_encSetupTimer||_encSetupView) encSetupKick();
+}
+function encSetupKick(){
+  if(_encSetupTimer||typeof setInterval!=='function') return;
+  _encSetupTimer=setInterval(encSetupRender,250);
+  encSetupRender();
+}
+// Lines of `nick`'s chat on `connId` still waiting in this page's send queue (an f1 group
+// counts its fragments: the server sends each as a line).
+function _encSetupQueued(connId,nick){
+  let lines=0;
+  for(const m of _rateQueue){
+    if(m?.conn_id!==connId||typeof m.raw!=='string') continue;
+    const hit=/^(?:PRIVMSG|NOTICE) (\S+) :(.*)$/s.exec(m.raw);
+    if(!hit||!_sameConvAt(connId,hit[1],connId,nick)) continue;
+    lines+=typeof e2eIsFragText==='function'&&e2eIsFragText(hit[2])?hit[2].split(' ').length:1;
+  }
+  return lines;
+}
+// The view of the active chat's setup: {key, phase, frac (0..1), eta (ms or null), text, done}
+// or null. `prev` (the last view of the same run) keeps the bar from going back.
+function _encSetupCompute(now){
+  if(!active||!_isDMTarget(active.target)||typeof e2eSetupRun!=='function') return null;
+  const got=e2eSetupRun(active.conn_id,active.target);
+  if(!got) return null;
+  const {run,phase}=got, nick=run.nick||active.target;
+  const view={key:run.k+'\n'+run.started,run,phase,frac:0,eta:null,done:phase==='done',failed:phase==='failed'};
+  if(view.done&&typeof e2eSetupFinished==='function'&&!run.finished) e2eSetupFinished(run);   // ("Encrypted ✓": the step is over)
+  if(view.done||view.failed) return view;
+  // The bar: the key answer, then the offer (half each when a typed message waits for both).
+  const keysShare=run.withOffer&&!run.offerOnly?0.5:1;
+  if(phase==='keys'||phase==='installing'||phase==='wait-offer'){
+    let f=0.03,eta=null;   // (a sliver: the request is out, no piece of the answer yet)
+    if(phase!=='keys') f=1;
+    else if(run.count>0){
+      const at=run.chunkAt, last=at[at.length-1]||run.started;
+      const step=at.length>=2?(last-at[0])/(at.length-1):null;
+      const partial=step?Math.min(0.9,(now-last)/step):0;
+      f=Math.min(1,(run.have+partial)/run.count);
+      if(step) eta=Math.max(0,(run.count-run.have)*step-(now-last));
+    }
+    view.frac=f*keysShare;
+    // A typed message waits: its offer follows, about as many lines as are in flight on this
+    // network per piece of their answer (measured above).
+    if(eta!==null&&run.withOffer&&run.chunkAt.length>=2){
+      const at=run.chunkAt; eta+=6*(at[at.length-1]-at[0])/(at.length-1);
+    }
+    view.eta=eta;
+    return view;
+  }
+  // The offer (and the first message after it) on their way to IRC.
+  const net=networks.find(n=>n.config.id===run.cid);
+  if(!net?.connected||now-run.offerAt>ENC_SETUP_OFFER_MAX_MS){ view.failed=true; return view; }
+  const queued=_encSetupQueued(run.cid,nick);
+  const lane=_sendLaneBusy(run.cid)?_encSetupLanes.get(run.cid)||{pending:1,eta:ENC_SETUP_LINE_MS,at:now}:null;
+  const laneLeft=lane?Math.max(0,lane.eta-(now-lane.at)):0;
+  const perLine=lane&&lane.pending>0?Math.max(500,lane.eta/lane.pending):ENC_SETUP_LINE_MS;
+  const inflight=queued+(lane?Math.max(1,lane.pending):0);
+  run.ui||={max:0};
+  run.ui.max=Math.max(run.ui.max,inflight);
+  if(inflight===0&&now-run.offerAt>1000){
+    view.done=true; view.phase='done';
+    if(typeof e2eSetupFinished==='function') e2eSetupFinished(run);   // (later lines of the chat are no setup)
+    return view;
+  }
+  view.eta=laneLeft+queued*perLine;
+  const elapsed=now-run.offerAt;
+  const byLines=run.ui.max?1-inflight/run.ui.max:0;
+  const byTime=view.eta>0?elapsed/(elapsed+view.eta):0;
+  // Where the offer's part of the bar starts: half way for a typed message that waited for
+  // the keys, else where the bar stood when the offer started (it never goes back).
+  if(run.offerBase==null){
+    const shownFrac=_encSetupView?.key===view.key?_encSetupView.frac||0:0;
+    run.offerBase=Math.min(0.9,Math.max(1-keysShare,shownFrac));
+  }
+  view.frac=run.offerBase+(1-run.offerBase)*Math.min(0.97,Math.max(byLines,byTime));
+  return view;
+}
+function _encSetupText(view){
+  if(view.done) return '🔐 Encrypted ✓';
+  const secs=view.eta==null?null:Math.max(1,Math.ceil(view.eta/1000));
+  return '🔐 Setting up encryption…'+(secs?` ~${secs} s`:'');
+}
+function _encSetupDetail(view){
+  const r=view.run;
+  if(view.phase==='keys') return r.count?`receiving ${r.nick}'s keys, ${r.have} of ${r.count} parts`:`waiting for ${r.nick}'s keys`;
+  if(view.phase==='offer') return `sending the key exchange to ${r.nick}`;
+  return `with ${r.nick}`;
+}
+function _encSetupPaint(view){
+  const box=document.getElementById('e2e-setup-progress');
+  if(!box) return;
+  const wrap=document.getElementById('input-wrap');
+  const text=document.getElementById('e2e-setup-progress-text'), bar=document.getElementById('e2e-setup-bar'),
+    fill=document.getElementById('e2e-setup-bar-fill'), live=document.getElementById('e2e-setup-progress-live');
+  if(!view){
+    if(box.classList.contains('show')){ box.classList.remove('show','done'); wrap?.classList.remove('e2e-setup-shown'); }
+    if(text.textContent) text.textContent='';
+    delete box.dataset.run; delete box.dataset.doneRun;
+    return;
+  }
+  const label=_encSetupText(view), pct=Math.round(Math.max(0,Math.min(1,view.done?1:view.frac))*100);
+  if(text.textContent!==label) text.textContent=label;
+  fill.style.width=pct+'%';
+  if(bar.getAttribute('aria-valuenow')!==String(pct)) bar.setAttribute('aria-valuenow',String(pct));
+  const valueText=view.done?'Encrypted':label.replace(/^🔐 /,'').replace(/~(\d+) s$/,'about $1 seconds left')+' ('+_encSetupDetail(view)+')';
+  if(bar.getAttribute('aria-valuetext')!==valueText) bar.setAttribute('aria-valuetext',valueText);
+  box.classList.toggle('done',!!view.done);
+  if(!box.classList.contains('show')){ box.classList.add('show'); wrap?.classList.add('e2e-setup-shown'); }
+  // The live region speaks once at the start of each setup step and once at its end.
+  if(!view.done&&box.dataset.run!==view.key){ box.dataset.run=view.key; live.textContent=`Setting up encryption with ${view.run.nick}.`; }
+  if(view.done&&box.dataset.doneRun!==view.key){ box.dataset.doneRun=view.key; live.textContent=`Encrypted chat with ${view.run.nick} is set up.`; }
+}
+function encSetupRender(){
+  const now=Date.now();
+  let view=null;
+  try{ view=_encSetupCompute(now); }catch(e){ console.warn('[setup progress]',e); }
+  const prev=_encSetupView;
+  // The next step of the same chat's setup while one is on screen (its first message after
+  // /encrypt on): it carries on at once. Another chat's (or none): start over, nothing shown.
+  const carryOn=!!(prev?.shown&&view&&view.key!==prev.key&&view.run.k===prev.run.k&&!view.failed&&!view.done);
+  if(prev&&(!view||view.key!==prev.key)){ _encSetupView=null; if(!carryOn) _encSetupPaint(null); }
+  const shown=_encSetupView?.shown||carryOn;
+  if(view&&!view.failed&&!view.done&&!shown&&now-view.run.started<ENC_SETUP_SHOW_MS) view=null;   // not yet: no flash
+  else if(view?.failed) view=null;
+  else if(view?.done&&!shown) view=null;   // finished before it was worth showing
+  if(view){
+    // The bar never goes back within one setup.
+    if(_encSetupView&&_encSetupView.key===view.key) view.frac=Math.max(view.frac,_encSetupView.frac||0);
+    view.shown=true;
+    if(view.done){
+      const doneAt=_encSetupView?.doneAt||now;
+      view.doneAt=doneAt;
+      if(now-doneAt>ENC_SETUP_DONE_MS){
+        typeof e2eSetupForget==='function'&&e2eSetupForget(view.run.k);
+        view=null;
+      }
+    }
+  }
+  _encSetupView=view;
+  try{ _encSetupPaint(view); }catch(e){ console.warn('[setup progress]',e); }
+  // Keep ticking while something of the active chat may still show; stop otherwise.
+  let more=!!view;
+  if(!more&&active&&typeof e2eSetupRun==='function'){
+    const got=e2eSetupRun(active.conn_id,active.target);
+    more=!!got&&!['done','failed'].includes(got.phase);
+  }
+  if(!more&&_encSetupTimer){ clearInterval(_encSetupTimer); _encSetupTimer=0; }
+}
+// R4FX-B (M1): the long (f1) message each connection's lane is sending, shown on its row as
+// "sending… k of n parts, about N s left" until the lane is empty, so nobody sends it twice.
+// `recent`: rows whose lane finished in the last minute (a late "No such nick" for them).
+const _laneRows=new Map();   // conn_id -> {row, n, sent, eta, target, timer}
+let _laneRecent=[];          // {conn, target, row, done}
+const LANE_RECENT_MS=60000;
+function _laneStart(connId,row,match){
+  const g=typeof e2eFragGroupOf==='function'?e2eFragGroupOf(match?.[3]):null;
+  if(!row||!g||g.bad||g.kind==='hdr'||row.sendState==='failed') return;
+  const old=_laneRows.get(connId); if(old) _laneFinish(connId,old);
+  const e={row,n:g.n,sent:0,eta:0,target:_dmTarget(match[2]),timer:null};
+  _laneRows.set(connId,e);
+  row._lane={n:e.n,sent:0,eta:0};
+  _setMsgSendState(row,'sending');
+  _laneArm(connId,e,3000);
+}
+// Without a further report, the lane ends by itself (as its hold does).
+function _laneArm(connId,e,ms){
+  clearTimeout(e.timer);
+  e.timer=setTimeout(()=>{ if(_laneRows.get(connId)===e) _laneFinish(connId,e); },Math.min(ms+1500,SEND_LANE_MAX_WAIT));
+}
+function _laneProgress(connId,pending,eta){
+  const e=_laneRows.get(connId); if(!e) return;
+  if(e.row.sendState!=='sending'){ clearTimeout(e.timer); _laneRows.delete(connId); return; }
+  if(!(pending>0)){ _laneFinish(connId,e); return; }
+  e.sent=Math.max(e.sent,e.n-Math.min(pending,e.n)); e.eta=eta;
+  e.row._lane={n:e.n,sent:e.sent,eta};
+  _setMsgSendState(e.row,'sending');
+  _laneArm(connId,e,eta+300);
+}
+function _laneFinish(connId,e){
+  clearTimeout(e.timer);
+  if(_laneRows.get(connId)===e) _laneRows.delete(connId);
+  delete e.row._lane;
+  if(e.row.sendState==='sending'){
+    _setMsgSendState(e.row,null);
+    const now=Date.now();
+    _laneRecent=_laneRecent.filter(r=>now-r.done<LANE_RECENT_MS).slice(-15);
+    _laneRecent.push({conn:connId,target:e.target,row:e.row,done:now});
+  }
+}
+// The row of a long message to `target` on `connId` that is still being sent or finished
+// within the last minute (newest first), or null.
+function _laneRowFor(connId,target){
+  const t=_dmTarget(target), same=x=>x&&x.conn===connId&&_sameConvAt(connId,x.target,connId,t);
+  const e=_laneRows.get(connId);
+  if(e&&same({conn:connId,target:e.target})) return e.row;
+  const now=Date.now();
+  for(let i=_laneRecent.length-1;i>=0;i--){ const r=_laneRecent[i]; if(now-r.done<LANE_RECENT_MS&&same(r)) return r.row; }
+  return null;
+}
+// A row whose message did not (fully) go out: "⚠ not sent" + Restore draft (the typed text
+// back into the composer of its conversation).
+function _markRowUnsent(connId,target,row,state='failed'){
+  if(!row) return false;
+  const e=_laneRows.get(connId); if(e&&e.row===row){ clearTimeout(e.timer); _laneRows.delete(connId); }
+  _laneRecent=_laneRecent.filter(r=>r.row!==row);
+  delete row._lane;
+  const t=_dmTarget(target);
+  if(currentUser){
+    if(row._dmHistoryWire){ if(row._signalParts===1&&row._dmHistoryState==='ready') _unsentPlainDrafts.set(row,{user:currentUser,connId,target:t,signal:true}); }
+    else if(!row._pskHistoryWire||row._pskHistoryState==='ready') _unsentPlainDrafts.set(row,{user:currentUser,connId,target:t});
+  }
+  _setMsgSendState(row,state);
+  return true;
+}
+// The IRC connection dropped while the server was still sending a long message: its last
+// parts never went out (the server's lane drops them), so the row is not sent.
+function _laneDropped(connId){
+  const e=_laneRows.get(connId); if(!e) return;
+  _markRowUnsent(connId,e.target,e.row);
+}
+// This tab's own sent row for `wire` in the conversation (newest first): a Signal or
+// shared-key wire (one line or an f1 group) by the wire it keeps; plain text only when long
+// (what the server splits into several lines), never one already marked "not sent".
+function _sentRowByWire(connId,target,wire){
+  if(typeof wire!=='string'||!wire) return null;
+  const buf=getBuf(connId,_dmTarget(target)), own=getNick(connId);
+  const plain=!/^(?:\[e2e(?:dm2|x3dh)\]|sd8~)/.test(wire);
+  if(plain&&wire.length<200) return null;
+  for(let i=buf.length-1,n=0;i>=0&&n<500;i--,n++){
+    const m=buf[i];
+    if(!m||m.sendState==='failed') continue;
+    if(m._dmHistoryWire===wire||m._pskHistoryWire===wire||(_pskSendParts.get(m)||[]).some(p=>p.wire===wire)) return m;
+    if(plain&&!m.encrypted&&m.from===own&&_chatRowText(wire,m.kind)===m.text) return m;
+  }
+  return null;
+}
+async function _sha256HexOf(text){
+  const d=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+// R4FX-B: the server's "this message could not be (fully) sent" report — expected as
+//   {type:'send_failed' (or 'e2e_send_failed'), conn_id, target, client_id?, unsent_wire?|wire?,
+//    text_sha256?, reason?, text?, kind?: 'encrypted'|'plain'}
+// The row is found by the client id it was sent with, else by its wire or the SHA-256 (hex)
+// of the wire, else it is the long message being sent to that target; it is marked
+// "⚠ not sent" with Restore draft, and the conversation says why.
+async function _onSendFailed(ev){
+  const connId=ev?.conn_id; if(!connId||typeof ev.target!=='string') return;
+  const target=_dmTarget(ev.target), user=currentUser;
+  let row=null;
+  const byId=typeof ev.client_id==='string'?_clientSendRows.get(ev.client_id):null;
+  if(byId&&getBuf(connId,target).includes(byId)) row=byId;
+  const wire=typeof ev.unsent_wire==='string'?ev.unsent_wire:typeof ev.wire==='string'?ev.wire:null;
+  if(!row&&wire) row=_sentRowByWire(connId,target,wire);
+  if(!row&&typeof ev.text_sha256==='string'&&/^[0-9a-f]{64}$/i.test(ev.text_sha256)){
+    const want=ev.text_sha256.toLowerCase(), buf=getBuf(connId,target);
+    for(let i=buf.length-1,n=0;i>=0&&n<200&&!row;i--,n++){
+      const m=buf[i]; const w=m?._dmHistoryWire||m?._pskHistoryWire||(m&&!m.encrypted&&m.from===getNick(connId)?m.text:null);
+      if(w&&m.sendState!=='failed'&&await _sha256HexOf(w)===want) row=m;
+    }
+    if(user!==currentUser) return;
+  }
+  if(!row) row=_laneRowFor(connId,target);
+  const encrypted=ev.kind?ev.kind==='encrypted':row?!!row.encrypted:!!(wire&&/^(?:\[e2e(?:dm2|x3dh)\]|sd8~)/.test(wire));
+  const reason=typeof ev.reason==='string'&&ev.reason.trim()?ev.reason.trim().replace(/[.]$/,''):'the IRC connection dropped while it was being sent';
+  const text=typeof ev.text==='string'&&ev.text?ev.text:
+    `⚠ Your ${encrypted?'encrypted ':''}message was not fully sent: ${reason}. ${encrypted?'The recipient sees it as incomplete and cannot open it':'Its last lines did not go out'}. ${row?'Use “Restore draft” on it to send it again':'Send it again'} once you are reconnected.`;
+  if(row){ row._sendNote=text.replace(/^⚠ /,''); _markRowUnsent(connId,target,row); }
+  sysMsg(connId,target,text,'error');
+}
 // PM protection's automatic "private messages are off" NOTICE. It goes through the send
 // queue (paced like typed lines) and at most PM_AUTOREPLY_PER_MIN go out per network per
 // minute: PMs from many clones at once used to make this client write one NOTICE each
@@ -18460,6 +19446,13 @@ function drainRateQueue(){
   // Must be AUTHENTICATED, not just open: a line sent before the auth frame makes
   // the server drop the socket and the line with it (_wsReady, near connectWs).
   if(!_wsReady()){ _rateTimer=setTimeout(drainRateQueue,1000); return; }
+  if(_sendLaneBusy(_rateQueue[0]?.conn_id)){
+    _markLaneHeld();
+    // H1: a busy connection holds only its own lines: the first line of an idle one goes.
+    const free=_rateFreeIndex();
+    if(free<0){ _rateTimer=setTimeout(drainRateQueue,250); return; }
+    _rateQueue.unshift(..._rateQueue.splice(free,1));
+  }
   const msg=_rateQueue[0], match=_queuedChatMatch(msg);
   if(match?.[3]?.startsWith('[e2edm2]')&&window.E2E?.keyReady&&!E2E._resyncPending&&typeof e2eWithQueuedSignal==='function'){
     _rateDmRetry=msg;
@@ -18489,11 +19482,7 @@ async function _drainPlainDm(msg,match,targets,approval){
     if(!key) continue; // The normal final verdict checks the changed method.
     let slot='unknown';
     try{
-      if(approval?.reply){
-        const checked=e2ePlainReplyRecentlyChecked(approval,target,msg.conn_id)||
-          await e2eCheckPlainReply(approval,target,msg.conn_id,current);
-        slot=checked?'empty':'approval-expired';
-      }else if(!approval||(approval.user===user&&approval.conn_id===msg.conn_id))
+      if(!approval||(approval.user===user&&approval.conn_id===msg.conn_id))
         slot=await e2eCheckOptOutSlot(target,msg.conn_id,key,current,approval);
     }catch(_){}
     if(slot!=='empty'){
@@ -18542,15 +19531,25 @@ function _dispatchRateHead(synced,match,plainRefusal=null){
   const msg=_rateQueue.shift();
   if (signalRevision) msg.e2e_identity_revision=signalRevision;
   const plainApproval=_queuedPlainApprovals.get(msg);
-  if(plainApproval?.reply) msg.e2e_plain_revision=plainApproval.checkedRevision;
   const timeoutProbe=plainApproval?.probe?.unconfirmed ? plainApproval.probe : null;
   if(timeoutProbe) msg.e2e_lookup_timeout=timeoutProbe.req;
   const sent=wsend(msg);
-  if(sent && timeoutProbe) _e2eNoteUnansweredPlain(timeoutProbe.key,timeoutProbe.req);
+  if(sent && timeoutProbe){
+    _e2eNoteUnansweredPlain(timeoutProbe.key,timeoutProbe.req);
+    // DSE-5-1: the contact's keys did not arrive, so this went out unencrypted: say so.
+    if(typeof e2eTellTimeoutPlain==='function') e2eTellTimeoutPlain(timeoutProbe.key);
+  }
+  // R4: an f1 message leaves as one frame; the server sends its lines paced and says how
+  // long that takes (irc_send_lane). Hold the connection until it does.
+  const fragSent=sent!==false&&typeof e2eIsFragText==='function'&&e2eIsFragText(match?.[3]);
+  if(fragSent&&!_sendLanes.has(msg.conn_id)) _setSendLane(msg.conn_id,1,3000);
+  const laneRow=fragSent?_rateRows.get(msg):null;
   if(sent===false && msg && _refusedFrames.has(msg)){
     // Refused for good (too many recipients / unencrypted to an E2E peer), not an outage: never retried.
     const m=_rateRows.get(msg); if(m){ _rateRows.delete(msg); _setMsgSendState(m,'failed'); }
   } else _rateSent(msg);
+  // M1: its row says "sending… k of n parts" while the server sends them.
+  if(laneRow) _laneStart(msg.conn_id,laneRow,match);
   _rateTimer=setTimeout(drainRateQueue,getRateLimit());
 }
 
@@ -18581,8 +19580,6 @@ function _queuedPlainVerdict(msg,m=_queuedChatMatch(msg)){
   let hold=false;
   for(const t of m[2].split(',')){
     if(!t) continue;
-    const approval=_queuedPlainApprovals.get(msg);
-    if(approval?.reply&&e2ePlainReplyRecentlyChecked(approval,t,msg.conn_id)) continue;
     let st=null; try{ st=e2eTargetState(t,{conn_id:msg.conn_id}); }catch(_){ return {refuse:true,target:t,reason:'its E2E state could not be checked'}; }
     // Queued as ordinary IRC because the chat was not encrypted, and it is now (turned on
     // here or on another device): the typed text goes back to the composer instead.
@@ -19504,10 +20501,20 @@ function _scrubE2eForSync(g){
 // churn), or when the page is hidden/closed. flushPrefsToServer also skips a save
 // whose content (minus counters) the server already holds, so an idle session on a
 // quiet network sends nothing at all.
+// savePrefsToServer('now'): send on the next tick (closing / reopening a private chat);
+// later calls in the same burst ride along instead of pushing it back to the debounce.
 const PREFS_DEBOUNCE_MS=2000, PREFS_MAX_WAIT_MS=10000, PREFS_LOW_WAIT_MS=60000;
-let _prefsPendingSince=0, _prefsLowSince=0;
+let _prefsPendingSince=0, _prefsLowSince=0, _prefsSoon=false;
 function savePrefsToServer(low){
   const now=Date.now();
+  if(low==='now'||_prefsSoon){
+    if(!_prefsPendingSince) _prefsPendingSince=now;
+    if(_prefsSoon) return;
+    _prefsSoon=true;
+    clearTimeout(_prefsSaveTimer);
+    _prefsSaveTimer=setTimeout(flushPrefsToServer,0);
+    return;
+  }
   if(low===true){
     if(_prefsPendingSince||_prefsLowSince) return;   // a save is already due; it carries this
     _prefsLowSince=now;
@@ -19522,6 +20529,7 @@ function savePrefsToServer(low){
 }
 // Mobile browsers often never fire beforeunload: save pending changes when hidden.
 document.addEventListener('visibilitychange',()=>{ try{ if(document.hidden&&(_prefsPendingSince||_prefsLowSince)) flushPrefsToServer(); }catch(_){} });
+window.addEventListener('pagehide',()=>{ try{ if(_prefsPendingSince||_prefsLowSince) flushPrefsToServer(); }catch(_){} });
 // Size budget for the synced prefs blob. The server rejects a prefs string over
 // 1 MB (SavePreferences, "Preferences too large (max 1MB)") and any WebSocket
 // message over 4 MiB (WS_MAX_FRAME_BYTES). Over budget, trim only the bulky,
@@ -19683,12 +20691,33 @@ function _onServerError(message){
   if(Date.now()-_netSavePendingAt<15000 && (/\(os error \d+\)\s*$/.test(m) || /^Invalid network id\b/i.test(m))){ _netSavePendingAt=0; toast('Network NOT saved — '+m); }
 }
 let _lastFlushTs=0;
-let _prefsRevision=0, _prefsRevisionUser=null;
+let _prefsRevision=0, _prefsRevisionUser=null, _closedQueriesPushedTs=0;
 // Content signature (everything but the save token and the traffic counters) of the
 // last save the server CONFIRMED (its broadcast echo came back), and of the one in
 // flight. A flush whose content equals the confirmed one is skipped; a save the server
 // dropped (vault locked, write error) is never confirmed, so it is simply sent again.
 let _prefsSentSig=null, _prefsAckSig=null, _prefsSeen=false;
+// A save the server never answered with its echo — dropped while the vault was locked
+// (SavePreferences is silently ignored then), written into a socket that was already dead,
+// or never sent (socket closed) — is sent again: a few times with back-off, and again
+// after the next sign-in / vault unlock (_prefsRetryAfterConnect). Without this a closed
+// private chat that only this device knew about came back on the next start.
+const PREFS_RETRY_MS=[4000,8000,16000];
+let _prefsUnconfirmed=false, _prefsRetryN=0, _prefsRetryT=null;
+function _armPrefsRetry(){
+  clearTimeout(_prefsRetryT); _prefsRetryT=null;
+  if(!_prefsUnconfirmed||_prefsRetryN>=PREFS_RETRY_MS.length) return;
+  _prefsRetryT=setTimeout(()=>{
+    _prefsRetryT=null;
+    if(!_prefsUnconfirmed) return;
+    _prefsRetryN++; _prefsAckSig=null;
+    savePrefsToServer('now');
+  },PREFS_RETRY_MS[_prefsRetryN]);
+}
+function _prefsConfirmed(){ _prefsUnconfirmed=false; _prefsRetryN=0; clearTimeout(_prefsRetryT); _prefsRetryT=null; }
+// The socket is (re)authenticated / the vault was just unlocked: a save still unconfirmed
+// gets a fresh round of retries (the load reply arrives first, so it carries a fresh base).
+function _prefsRetryAfterConnect(){ if(_prefsUnconfirmed){ _prefsRetryN=0; _armPrefsRetry(); } }
 let _prefsE2eRetryT=null, _prefsE2eRetryN=0;
 // Until e2e.js knows which conversations are encrypted, older Notices/blocked-PM/monitor
 // entries can't be scrubbed by conversation — save again once it does (bounded).
@@ -19717,7 +20746,7 @@ function _prefsCleanupCheck(p,tries){
 }
 function flushPrefsToServer(){
   clearTimeout(_prefsSaveTimer);
-  _prefsPendingSince=0; _prefsLowSince=0;
+  _prefsPendingSince=0; _prefsLowSince=0; _prefsSoon=false;
   // r4 (C3-1): without the E2E engine the scrub below can't tell which Notices /
   // blocked-PM / monitor entries belong to encrypted conversations — keep everything
   // on this device (localStorage) until a reload brings the engine back.
@@ -19742,6 +20771,7 @@ function flushPrefsToServer(){
     } else {
       _lastFlushTs=saveTs;
       if(wsend({type:'save_preferences',prefs:fit.json,base:_prefsRevisionUser===currentUser?_prefsRevision:0})) _prefsSentSig=sig;
+      _prefsUnconfirmed=true; _armPrefsRetry();
     }
   }catch(e){}
   finally{ try{ _syncPushFiltersToServer(); }catch(_){} }
@@ -19786,7 +20816,7 @@ function restorePreferences(p){
   // all sessions including the sender. Without this check, the echo overwrites
   // local state that the user may have changed since the save was debounced.
   // The echo is also the server's confirmation that it stored that content.
-  if(p._saveTs&&p._saveTs===_lastFlushTs){ _prefsAckSig=_prefsSentSig; return; }
+  if(p._saveTs&&p._saveTs===_lastFlushTs){ _prefsAckSig=_prefsSentSig; _prefsConfirmed(); return; }
   // Anything else (another device's save, the load reply) means the server now holds
   // something other than our last confirmed save: the next flush must send.
   _prefsAckSig=null; _prefsSeen=true;
@@ -19836,7 +20866,7 @@ function restorePreferences(p){
             const l=lm[k];
             if(v&&v.lastMsgHidden&&l&&l.lastMsg&&!l.lastMsgHidden&&l.lastMsgEnc&&(+l.lastSeen||0)>=(+v.lastSeen||0)-60000) mon[k]={...v,lastMsg:l.lastMsg,lastMsgEnc:true,lastMsgHidden:undefined};
           }
-          localStorage.setItem('cryptirc_monitor',JSON.stringify(mon));
+          _storeMonitor(mon);
         }
         if(p.monitorNotifs) localStorage.setItem('cryptirc_monitor_notifs',p.monitorNotifs);
         if(p.monitorPush) localStorage.setItem('cryptirc_monitor_push',p.monitorPush);
@@ -19928,14 +20958,21 @@ function restorePreferences(p){
       const sl=p.inputHistory.filter(l=>typeof l==='string').map(redactSensitive);
       if(p._ihV>=2) for(const l of sl) _histSyncOk.add(l);
       inputHistory=_mergeInputHistory(sl,inputHistory);
-      try{ localStorage.setItem('cryptirc_input_history',JSON.stringify(inputHistory.slice(-100))); localStorage.setItem('cryptirc_input_history_sync',JSON.stringify([..._histSyncOk].slice(-500))); }catch(_){}
+      _persistClearHistory(); void _sealSave('hist');
+      try{ localStorage.setItem('cryptirc_input_history_sync',JSON.stringify([..._histSyncOk].slice(-500))); }catch(_){}
     }
     // (p.queries union-merge moved BELOW the closedQueries merge — it must see the
     // freshest closed-set so it never re-adds a conversation this device closed.)
     if(p.closedQueries){
       const localTs=parseInt(localStorage.getItem('cryptirc_closed_queries_ts')||'0');
       const serverTs=p._closedQueriesTs||0;
-      if(localTs<=serverTs){
+      if(localTs>serverTs){
+        // The server's copy predates a close/reopen made here (its save was lost: app
+        // killed, vault locked, socket dead). Keep ours and send it now — other devices
+        // otherwise keep showing the chat, and one wrong local write later brings it back.
+        // Once per local stamp, so a refused save cannot loop.
+        if(_closedQueriesPushedTs!==localTs){ _closedQueriesPushedTs=localTs; savePrefsToServer('now'); }
+      } else {
         closedQueries=p.closedQueries||{};
         try{localStorage.setItem('cryptirc_closed_queries',JSON.stringify(closedQueries));localStorage.setItem('cryptirc_closed_queries_ts',String(serverTs));}catch(e){}
         // a closed query must not also linger as open in the sidebar
@@ -20027,7 +21064,7 @@ function restorePreferences(p){
       const serverTs=p._pmNetTs||0;
       if(localTs<=serverTs){ localStorage.setItem('cryptirc_pm_net',JSON.stringify(p.pmNet)); localStorage.setItem('cryptirc_pm_net_ts',String(serverTs)); }   // r9: see pmAllow
     }
-    if(Array.isArray(p.pmBlocked)) localStorage.setItem('cryptirc_pm_blocked',JSON.stringify(_keepLocalE2eText(p.pmBlocked.slice(-PM_BLOCKED_MAX),loadPmBlocked(),e=>[e.conn_id,String(e.from||'').toLowerCase(),e.ts].join('|'))));
+    if(Array.isArray(p.pmBlocked)) _storePmBlocked(_keepLocalE2eText(p.pmBlocked.slice(-PM_BLOCKED_MAX),loadPmBlocked(),_pmBlockedKey));
     if(p.highlightWords){
       // F29: timestamp-gate (see ignoreList above) — newest writer wins instead of
       // last-arriving snapshot, so a stale device can't resurrect deleted words.
@@ -21537,9 +22574,10 @@ function _printTranscript(connId,target,buf){
   for(let i=0;i<buf.length;i++){
     const m=buf[i];
     if(!m||!shown.includes(m.kind)) continue;
-    let msg=m;
-    {const {parts,last}=_contCollect(buf,i);if(parts.length>1){msg=_contMerge(parts);i=last;}}
-    rows.push(msg);
+    let msg=m, between=[];
+    // R3-C: the lines that came between its pieces (a reply) follow the joined message.
+    {const {parts,skipped,last}=_contCollect(buf,i);if(parts.length>1){msg=_contMerge(parts);i=last;between=skipped.filter(x=>shown.includes(x.kind));}}
+    rows.push(msg,...between);
   }
   const root=document.createElement('div');
   root.id='print-transcript';
@@ -21839,7 +22877,50 @@ async function editTopic(){
   const current=ch?.topic||'';
   const newTopic=await customPrompt('Edit topic for '+target+':',current);
   if(newTopic===null)return;
-  wsend({type:'send',conn_id,raw:`TOPIC ${target} :${newTopic}`});
+  const clearOk=newTopic.trim()?await _clearTextConfirm(conn_id,[target],'topic','Set topic in clear','Cancel'):false;
+  if(clearOk===null)return;
+  wsend({type:'send',conn_id,raw:`TOPIC ${target} :${newTopic}`,...(clearOk?{e2e_clear_ok:true}:{})});
+}
+// DSE-7-1: IRC carries a TOPIC and KICK / PART / QUIT / AWAY text in clear, also into a
+// shared-key encrypted channel. The first of `chans` with a shared key, or null.
+function _clearTextProtected(conn_id,chans){
+  if(typeof e2eChannelProtected!=='function') return null;
+  return chans.find(ch=>e2eChannelProtected(ch,conn_id))||null;
+}
+function _joinedChannelNames(conn_id){
+  return (networks.find(n=>n.config.id===conn_id)?.channels||[]).map(c=>c.name);
+}
+// false: no shared-key channel shows it (send normally); true: the user chose to send it
+// in clear (the server needs that confirmation); null: the user declined.
+async function _clearTextConfirm(conn_id,chans,what,okLabel,cancelLabel){
+  const hit=_clearTextProtected(conn_id,chans);
+  if(!hit) return false;
+  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, but IRC sends the ${what} in clear: the IRC server and everyone on IRC can read it.\n\nSend it in clear anyway?`,okLabel,cancelLabel);
+  return ok?true:null;
+}
+// R2-J: an away message is shown to everyone who messages you, so also to the partners
+// of this connection's encrypted private chats. Same answers as _clearTextConfirm.
+async function _awayDmConfirm(conn_id){
+  if(typeof e2eDmPartnersEncrypted!=='function'||!e2eDmPartnersEncrypted(conn_id)) return false;
+  const ok=await customConfirm('🔒 People in your encrypted private chats will see this away message unencrypted. Set it anyway?','Set it anyway','Use “Away”');
+  return ok?true:null;
+}
+// /away <text>: the shared-key channel question, the private-chat question, or, when both
+// apply, one question naming both (the server takes one confirmation for both).
+async function _awayConfirm(conn_id){
+  const hit=_clearTextProtected(conn_id,_joinedChannelNames(conn_id));
+  const dm=typeof e2eDmPartnersEncrypted==='function'&&e2eDmPartnersEncrypted(conn_id);
+  if(!hit) return _awayDmConfirm(conn_id);
+  if(!dm) return _clearTextConfirm(conn_id,[hit],'away message','Send in clear','Use “Away”');
+  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, and so are some of your private chats, but IRC sends the away message in clear: the IRC server, everyone in ${hit} and the people in your encrypted private chats can read it.\n\nSet it anyway?`,'Set it anyway','Use “Away”');
+  return ok?true:null;
+}
+// A kick reason in a shared-key channel is left out (the kick itself still happens).
+function _kickRaw(conn_id,target,nick,reason){
+  return _clearTextProtected(conn_id,[target])?`KICK ${target} ${nick}`:`KICK ${target} ${nick} :${reason}`;
+}
+function _kickReasonNote(conn_id,target,typed){
+  if(typed&&_clearTextProtected(conn_id,[target])) sysMsg(conn_id,target,`🔒 Kick reason not sent: ${target} is end-to-end encrypted and IRC would show the reason in clear.`,'system');
 }
 async function promptJoinChannel(conn_id,touch=false){
   // Let the first direct tap focus the editor. Some mobile browsers can focus
@@ -22794,18 +23875,41 @@ try{
 
 // ── PM allow list + per-network settings ─────────────────────────────────────
 let pmAllowList = new Set((()=>{try{return JSON.parse(localStorage.getItem('cryptirc_pm_allow')||'[]');}catch{return[];}})());
-function savePmAllow(){localStorage.setItem('cryptirc_pm_allow',JSON.stringify([...pmAllowList]));stampPreference('cryptirc_pm_allow_ts');savePrefsToServer();}
+// BUG5-B (P16): saved at once — the server answers a key request from someone on the list as
+// from a known contact (e2e_bridge requester_is_contact), often within seconds of allowing them.
+function savePmAllow(){localStorage.setItem('cryptirc_pm_allow',JSON.stringify([...pmAllowList]));stampPreference('cryptirc_pm_allow_ts');savePrefsToServer('now');}
 
 // Per-network overrides: {[conn_id]: {override:bool, enabled, cooldown, notify, deliverFirst, allowList:[]}}
 function loadPmNet(){try{return JSON.parse(localStorage.getItem('cryptirc_pm_net')||'{}');}catch{return{};}}
-function savePmNet(obj){localStorage.setItem('cryptirc_pm_net',JSON.stringify(obj));stampPreference('cryptirc_pm_net_ts');savePrefsToServer();}
+function savePmNet(obj){localStorage.setItem('cryptirc_pm_net',JSON.stringify(obj));stampPreference('cryptirc_pm_net_ts');savePrefsToServer('now');}
 
 // Blocked PMs log — capped at 100 most recent to prevent flood
 const PM_BLOCKED_MAX = 100;
-function loadPmBlocked(){try{const a=JSON.parse(localStorage.getItem('cryptirc_pm_blocked')||'[]');return Array.isArray(a)?a:[];}catch{return[];}}
+// DSE-6-3: decrypted (enc) bodies are stored as the placeholder; their text is kept in
+// memory (_pmBlockedPlain) and sealed, and put back here.
+let _pmBlockedPlain=[];
+const _pmBlockedKey=e=>[e.conn_id,String(e.from||'').toLowerCase(),e.ts].join('|');
+function _pmBlockedStored(){try{const a=JSON.parse(localStorage.getItem('cryptirc_pm_blocked')||'[]');return Array.isArray(a)?a:[];}catch{return[];}}
+function loadPmBlocked(){ return _keepLocalE2eText(_pmBlockedStored(),_pmBlockedPlain,_pmBlockedKey); }
+function _storePmBlocked(arr){
+  _pmBlockedPlain=arr.filter(e=>e&&typeof e==='object'&&e.enc&&!e.e2eHidden);
+  localStorage.setItem('cryptirc_pm_blocked',JSON.stringify(arr.map(e=>
+    e&&typeof e==='object'&&e.enc&&!e.e2eHidden?{...e,text:_E2E_HIDDEN_TEXT,e2eHidden:true}:e)));
+  void _sealSave('pmBlocked');
+}
+function _pmBlockedSealSnapshot(){
+  const keys=new Set(_pmBlockedStored().filter(e=>e&&e.e2eHidden).map(_pmBlockedKey));
+  const plain=_pmBlockedPlain.filter(e=>keys.has(_pmBlockedKey(e)));
+  return plain.length?plain:null;
+}
+function _pmBlockedSealRestore(v){
+  if(!Array.isArray(v)) return;
+  const have=new Set(_pmBlockedPlain.map(_pmBlockedKey));
+  for(const e of v) if(e&&typeof e==='object'&&e.enc&&typeof e.text==='string'&&!have.has(_pmBlockedKey(e))) _pmBlockedPlain.push(e);
+}
 function savePmBlocked(arr){
   if(arr.length>PM_BLOCKED_MAX) arr=arr.slice(-PM_BLOCKED_MAX);
-  localStorage.setItem('cryptirc_pm_blocked',JSON.stringify(arr));
+  _storePmBlocked(arr);
   savePrefsToServer(true);   // recorded from incoming traffic: background save
 }
 // The blocked log travels in the synced prefs blob, so it must stay small no
@@ -22813,6 +23917,52 @@ function savePmBlocked(arr){
 // (newest kept — one flooder can no longer evict everyone else or push the blob
 // past the server cap), 300 chars each, nothing older than 30 days.
 const PM_BLOCKED_PER_SENDER = 10, PM_BLOCKED_MAX_AGE = 30*86400;
+// R3-C: PM protection's "deliver the first message" delivers the WHOLE first message. A long
+// message arrives as several IRC lines; each line used to be judged on its own, so only the
+// first piece was shown and the rest went to the blocked list. Now, after the first line:
+//  - a v3 piece (Signal or shared key) is followed by the other pieces of the SAME message:
+//    the same authenticated message id and count, the next index in order, only pieces this
+//    browser opened and authenticated (as the join rule requires), within 10 minutes;
+//  - any other first line (plain, a one-line encrypted message) is followed by lines of the
+//    same kind from that sender that arrive within 4 s of the previous one: at most 8 lines,
+//    within 15 s of the first (a long plain message the sender's client split up).
+// The auto-reply is still sent once (with the first line); the cooldown runs from it. Only
+// this page's memory: a reload in the middle of a message blocks the rest, as before.
+const PM_FIRST_PIECES_MS=10*60*1000, PM_FIRST_GAP_MS=4000, PM_FIRST_SPAN_MS=15000, PM_FIRST_LINES=8;
+const _pmFirstMessages=new Map();   // 'conn|nick' -> what may still follow the first line
+const _pmFirstKey=(cid,from)=>String(cid||'')+'|'+String(from||'').toLowerCase();
+// The authenticated piece descriptor of a line just opened, or null. `unauthenticated`: a line
+// that carries a v3 piece this browser could not open and authenticate (never released).
+function _pmLinePiece(dr,wire,encrypted){
+  if(typeof wire!=='string'||typeof e2ePieceOf!=='function') return null;
+  const piece=e2ePieceOf(wire);
+  if(!piece) return null;
+  const signal=typeof e2eIsDmHistoryWire==='function'&&e2eIsDmHistoryWire(wire);
+  const opened=encrypted===true&&dr?.reactionReady===true&&!dr.historyPending&&(signal||(dr.pskStatus==='ready'&&_isPskHistoryWire(wire)));
+  return opened?piece:{unauthenticated:true};
+}
+function _pmFirstStart(cid,from,piece,kind){
+  const now=Date.now(), key=_pmFirstKey(cid,from);
+  _pmFirstMessages.delete(key);
+  for(const [k,v] of _pmFirstMessages) if(now-v.t>PM_FIRST_PIECES_MS) _pmFirstMessages.delete(k);
+  if(_pmFirstMessages.size>=256) _pmFirstMessages.delete(_pmFirstMessages.keys().next().value);
+  if(piece?.unauthenticated||(piece&&piece.i!==0)) return;   // nothing can follow it
+  _pmFirstMessages.set(key,piece?{t:now,id:piece.id,n:piece.n,next:1}:{t:now,last:now,kind,lines:0});
+}
+function _pmFirstContinues(cid,from,piece,kind){
+  const key=_pmFirstKey(cid,from), rec=_pmFirstMessages.get(key), now=Date.now();
+  if(!rec) return false;
+  if(rec.id){
+    if(now-rec.t>PM_FIRST_PIECES_MS){ _pmFirstMessages.delete(key); return false; }
+    if(!piece||piece.unauthenticated||piece.id!==rec.id||piece.n!==rec.n||piece.i!==rec.next) return false;
+    if(++rec.next>=rec.n) _pmFirstMessages.delete(key);
+    return true;
+  }
+  if(now-rec.t>PM_FIRST_SPAN_MS||now-rec.last>PM_FIRST_GAP_MS||rec.lines>=PM_FIRST_LINES){ _pmFirstMessages.delete(key); return false; }
+  if(piece||kind!==rec.kind) return false;
+  rec.lines++; rec.last=now;
+  return true;
+}
 function recordBlockedPm(conn_id, from, text, ts, enc){
   let arr=loadPmBlocked();
   const cid=String(conn_id||''), f=String(from||''), fl=f.toLowerCase();
@@ -22833,23 +23983,26 @@ function recordBlockedPm(conn_id, from, text, ts, enc){
   }
   savePmBlocked(arr);
 }
-function clearPmBlocked(){localStorage.setItem('cryptirc_pm_blocked','[]');savePrefsToServer();}
+function clearPmBlocked(){_storePmBlocked([]);savePrefsToServer();}
 
 // Returns effective PM protection settings for a network (network override OR global)
 let _pmInboxPrefsReady=false;
 const _pmInboxScanned=new Map();
+const PM_INBOX_RESCAN_MS=15000;   // server allows 10 per minute per user and network
 function _recoverPmInbox(){
   if(!_pmInboxPrefsReady||_vaultNeedsUnlock||encryptionDeviceLocked()||!_wsReady()||_detMode) return;
   const now=Date.now();
   for(const {config:{id}} of networks){
     if((_pmInboxScanned.get(id)||0)>now) continue;
-    if(wsend({type:'recent_private_threads',conn_id:id})) _pmInboxScanned.set(id,now+60000);
+    if(wsend({type:'recent_private_threads',conn_id:id})) _pmInboxScanned.set(id,now+PM_INBOX_RESCAN_MS);
   }
 }
 function _applyRecoveredPmThreads(ev){
   const id=ev.conn_id;
   if(!_pmInboxPrefsReady||_vaultNeedsUnlock||encryptionDeviceLocked()||!networks.some(net=>net.config.id===id)) return;
-  _pmInboxScanned.set(id,Infinity);
+  // Not once per page load: a phone that brings the app back (or a reconnect) may have
+  // missed a new private chat while it was suspended, so it asks again (throttled).
+  _pmInboxScanned.set(id,Date.now()+PM_INBOX_RESCAN_MS);
   const pm=getPmSettings(id);
   const queries=queryBufs[id]||=new Map();
   let changed=false;
@@ -23470,6 +24623,7 @@ const HELP_TEXT = {
   nick:        '/nick <newnick>               — Change your nickname',
   away:        '/away [message]               — Set away status',
   back:        '/back                         — Clear away status',
+  setname:     '/setname <real name>          — Change your real name (if the server supports it)',
   // Messaging
   me:          '/me <action>                  — Send an action (/me waves)',
   say:         '/say <text>                   — Send message (bypasses / detection)',
@@ -23673,6 +24827,8 @@ function showHelpPanel(){
       'encrypt off — Disable E2E for current DM',
       'encrypt add #channel — Set a channel encryption key',
       'encrypt rotate — Rotate your E2E keys',
+      'encrypt scope — Tie an older channel key to this connection',
+      'encrypt send-anyway — Send with a channel key this device could not check yet',
     ],
     ['Client',
       'close — Close the current DM or channel tab',
@@ -23857,6 +25013,71 @@ function _pendingSendCount(){
   for(const p of _rateQueue){ const m=_rateRows.get(p); if(!m) n++; else if(!rows.has(m)){ rows.add(m); n++; } }
   return n;
 }
+// R4FX-B (H2): lines still waiting in the send queue (behind a long message on their
+// network, offline, or for the E2E check) exist only in this page. Closing or reloading it
+// asks first; and when the page goes away anyway (mobile browsers discard background tabs
+// without asking) the next load of this tab marks each of them "⚠ not sent" in its
+// conversation — a plain line with its text and Restore draft; an encrypted line only as
+// "an encrypted message was not sent" (its text is never written to storage).
+const UNSENT_QUEUE_KEY='cryptirc_unsent_queue';
+let _unsentUserHash=null;     // {user, hash}: whose lines the record is (the account name is not stored)
+function _pendingUserRows(){
+  const seen=new Set(), out=[];
+  for(const p of _rateQueue){ const m=_rateRows.get(p); if(m&&m.sendState!=='failed'&&!seen.has(m)){ seen.add(m); out.push({m,p}); } }
+  return out;
+}
+function _prepareUnsentUser(){
+  const user=currentUser;
+  if(!user||_unsentUserHash?.user===user) return;
+  void _sha256HexOf('cryptirc-unsent\n'+user).then(hash=>{ if(currentUser===user) _unsentUserHash={user,hash}; }).catch(()=>{});
+}
+function _saveUnsentQueue(){
+  try{
+    const rows=_pendingUserRows();
+    if(!rows.length||window._cryptircWiping||!_unsentUserHash||_unsentUserHash.user!==currentUser){ sessionStorage.removeItem(UNSENT_QUEUE_KEY); return; }
+    const list=rows.slice(-50).map(({m,p})=>{
+      const target=m._tgt||(_queuedChatMatch(p)?.[2]||'');
+      const r={c:p.conn_id,g:String(target),k:m.kind==='action'||m.kind==='notice'?m.kind:'privmsg',ts:m.ts||0};
+      if(m.encrypted) r.e=1; else r.v=String(m.text||'').slice(0,4000);
+      return r;
+    });
+    sessionStorage.setItem(UNSENT_QUEUE_KEY,JSON.stringify({u:_unsentUserHash.hash,t:Date.now(),rows:list}));
+  }catch(_){}
+}
+function _clearUnsentQueueRecord(){ try{ sessionStorage.removeItem(UNSENT_QUEUE_KEY); }catch(_){} }
+// Read once at startup (a visibility change of this new page must not clear it first).
+let _unsentQueueRecord=(()=>{ try{ return JSON.parse(sessionStorage.getItem(UNSENT_QUEUE_KEY)||'null'); }catch(_){ return null; } })();
+async function _restoreUnsentQueue(){
+  const rec=_unsentQueueRecord;
+  if(!rec||!currentUser) return;
+  _unsentQueueRecord=null;
+  if(!Array.isArray(rec.rows)||typeof rec.u!=='string'||Date.now()-(+rec.t||0)>86400000) return;
+  const user=currentUser, hash=await _sha256HexOf('cryptirc-unsent\n'+user);
+  if(currentUser!==user||hash!==rec.u) return;
+  const perConv=new Map();
+  for(const r of rec.rows.slice(0,50)){
+    if(!r||typeof r.c!=='string'||typeof r.g!=='string'||!r.g||!networks.some(n=>n.config.id===r.c)) continue;
+    const kind=r.k==='action'||r.k==='notice'?r.k:'privmsg';
+    const plain=!r.e&&typeof r.v==='string';
+    const row={ts:Number.isSafeInteger(r.ts)&&r.ts>0?r.ts:Date.now()/1000|0,from:getNick(r.c),kind:plain?kind:'privmsg',
+      text:plain?r.v:'🔒 An encrypted message you typed here was not sent: the page was closed or reloaded while it waited. Its text was not kept.',
+      encrypted:!plain,sendState:'failed',_sendNote:'NOT sent: this page was closed or reloaded while the line was still waiting in its send queue.'};
+    if(plain) _unsentPlainDrafts.set(row,{user,connId:r.c,target:_dmTarget(r.g)});
+    addMessage(r.c,r.g,row);
+    const key=r.c+'\n'+r.g; perConv.set(key,{c:r.c,g:r.g,n:(perConv.get(key)?.n||0)+1});
+  }
+  for(const {c,g,n} of perConv.values())
+    sysMsg(c,g,`⚠ ${n} message${n===1?' you typed here was':'s you typed here were'} still waiting to be sent when this page was closed or reloaded, and ${n===1?'was':'were'} NOT sent (marked "⚠ not sent" above${n===1?'':'; Restore draft puts a line back in the input box'}).`,'error');
+}
+window.addEventListener('beforeunload',e=>{
+  if(window._updateReloading||window._cryptircWiping||!currentUser) return;
+  _saveUnsentQueue();
+  if(!_pendingUserRows().length) return;
+  // The browser asks "Leave site? Changes you made may not be saved."
+  e.preventDefault(); e.returnValue='';
+});
+window.addEventListener('pagehide',()=>{ if(!window._updateReloading) _saveUnsentQueue(); });
+document.addEventListener('visibilitychange',()=>{ if(document.hidden) _saveUnsentQueue(); else _clearUnsentQueueRecord(); });
 // The service worker already serves the page and the app scripts network-first (and the
 // server sends them no-store), so a plain reload gets the new files. For an older worker:
 // drop CryptIRC's app-shell caches first and let the worker update itself (bounded — a slow
@@ -24851,6 +26072,25 @@ function markLiveTranslation(connId,target,msg){
 function translationProtected(ctx){
   return ctx.protected||!_e2eKnown()||_isE2eConversation(ctx.target,ctx.connId,ctx.outgoing===true);
 }
+// DSE-6-2: lookups (/gif, /ud, /w, /wiki, /define, /crypto, /wtime, /cc, /ai, /aido)
+// hand what was typed to an outside service, from the browser or through this server,
+// unencrypted. In an encrypted chat (the same test translation uses) they ask first,
+// naming the service; the live GIF picker stays off there. Status/no chat: unchanged.
+function _lookupProtected(conn_id,target){
+  if(!conn_id||!target||target==='status'||conn_id===CHAN_LIST_CONN||isUploadsConn(conn_id)) return false;
+  return translationProtected({connId:conn_id,target,outgoing:true});
+}
+async function _lookupConfirmed(conn_id,target,service){
+  if(!_lookupProtected(conn_id,target)) return true;
+  if(!_e2eKnown()){ sysMsg(conn_id,target,'Still checking whether this chat is encrypted. Nothing was looked up; try again in a moment.','error'); return false; }
+  const ok=await customConfirm(`This chat is end-to-end encrypted, but a lookup is not: what you typed goes unencrypted to ${service}. Look it up anyway?`,'Look up','Cancel');
+  if(!ok) sysMsg(conn_id,target,'Lookup canceled. Nothing was sent.','system');
+  return !!ok;
+}
+function _gifLookupService(){
+  const prov=_gifProviderLabel();
+  return _giphyKey()?prov:`your CryptIRC server and ${prov}`;
+}
 function translationPlainText(text){
   return String(text||'').replace(/\x03\d{0,2}(?:,\d{1,2})?|\x04(?:[\da-f]{6}(?:,[\da-f]{6})?)?/gi,'')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g,'').trim();
@@ -25713,7 +26953,7 @@ function showHelp(conn_id, target, specific) {
   }
   const categories = [
     ['Navigation',     ['join','part','cycle','query','list']],
-    ['Identity',       ['nick','away','back']],
+    ['Identity',       ['nick','away','back','setname']],
     ['Messaging',      ['me','say','msg','notice','ctcp','ping','slap']],
     ['Channel info',   ['topic','names','who','whois','banlist']],
     ['Mode shortcuts', ['op','deop','voice','devoice','halfop','protect','owner','mode']],
@@ -26130,7 +27370,8 @@ function syncLocalNotices(force=false){
     const updated=Number(localStorage.getItem('cryptirc_mentions_ts'))||0;
     const cleared=Number(localStorage.getItem('cryptirc_mentions_clear_ts'))||0;
     if(!force&&updated===_noticesTs&&cleared===_noticesClearTs)return;
-    mentionsList=validNotices(JSON.parse(localStorage.getItem('cryptirc_mentions')||'[]'));
+    // DSE-6-3: decrypted texts are stored as the placeholder; keep this tab's own.
+    mentionsList=_keepLocalE2eText(validNotices(JSON.parse(localStorage.getItem('cryptirc_mentions')||'[]')),mentionsList,noticeIdentity);
     _noticesTs=updated;
     _noticesClearTs=cleared;
   }catch(e){}
@@ -26147,8 +27388,19 @@ function storeNotices(updated,cleared){
   try{
     localStorage.setItem('cryptirc_mentions_clear_ts',String(cleared));
     localStorage.setItem('cryptirc_mentions_ts',String(updated));
-    localStorage.setItem('cryptirc_mentions',JSON.stringify(mentionsList));
+    localStorage.setItem('cryptirc_mentions',JSON.stringify(mentionsList.map(m=>
+      m&&m.enc&&!m.e2eHidden?{...m,text:_E2E_HIDDEN_TEXT,e2eHidden:true,textTrunc:undefined}:m)));
   }catch(e){}
+  void _sealSave('notices');
+}
+function _noticesSealSnapshot(){
+  const plain=mentionsList.filter(m=>m&&m.enc&&!m.e2eHidden);
+  return plain.length?plain:null;
+}
+function _noticesSealRestore(v){
+  if(!Array.isArray(v)) return;
+  mentionsList=_keepLocalE2eText(mentionsList,v,noticeIdentity);
+  try{ if(document.getElementById('mentions-panel')?.classList.contains('show')) renderMentionsList(); }catch(_){}
 }
 // Read and clear changes save with user priority. Incoming traffic saves in the background.
 function saveMentions(low,clear=false){
@@ -26637,7 +27889,43 @@ function stripPfx(n){let i=0;while(i<n.length&&'~&@%+'.includes(n[i]))i++;return
 function getNick(conn_id){return networks.find(n=>n.config.id===conn_id)?.nick||currentUser||'me';}
 
 // ─── Nick Monitor ─────────────────────────────────────────────────────────────
-function loadMonitor(){try{return JSON.parse(localStorage.getItem('cryptirc_monitor')||'{}');}catch{return {};}}
+// DSE-6-3: a decrypted last message is stored as the placeholder with a random
+// reference; the text stays in memory (_monitorPlain, sealed) and is put back here.
+let _monitorPlain={};
+function _monitorStored(){try{const m=JSON.parse(localStorage.getItem('cryptirc_monitor')||'{}');return m&&typeof m==='object'?m:{};}catch{return {};}}
+function loadMonitor(){
+  const m=_monitorStored();
+  for(const[k,v] of Object.entries(m)){
+    const p=_monitorPlain[k];
+    if(v&&typeof v==='object'&&v.lastMsgHidden&&v.lastMsgRef&&p&&p.ref===v.lastMsgRef){
+      m[k]={...v,lastMsg:p.text,lastMsgEnc:true}; delete m[k].lastMsgHidden; delete m[k].lastMsgRef;
+    }
+  }
+  return m;
+}
+function _storeMonitor(m){
+  const plain={}, out={};
+  for(const[k,v] of Object.entries(m||{})){
+    if(v&&typeof v==='object'&&v.lastMsgEnc&&v.lastMsg&&!v.lastMsgHidden){
+      const prev=_monitorPlain[k];
+      const ref=prev&&prev.text===v.lastMsg?prev.ref:Math.random().toString(36).slice(2,12);
+      plain[k]={text:v.lastMsg,ref};
+      out[k]={...v,lastMsg:_E2E_HIDDEN_TEXT,lastMsgHidden:true,lastMsgRef:ref};
+    } else out[k]=v;
+  }
+  _monitorPlain=plain;
+  try{localStorage.setItem('cryptirc_monitor',JSON.stringify(out));}catch(e){}
+  void _sealSave('monitor');
+}
+function _monitorSealSnapshot(){
+  const st=_monitorStored(), out={};
+  for(const[k,p] of Object.entries(_monitorPlain)) if(st[k]?.lastMsgRef===p.ref) out[k]=p;
+  return Object.keys(out).length?out:null;
+}
+function _monitorSealRestore(v){
+  if(!v||typeof v!=='object') return;
+  for(const[k,p] of Object.entries(v)) if(!_monitorPlain[k]&&p&&typeof p.text==='string'&&typeof p.ref==='string') _monitorPlain[k]={text:p.text,ref:p.ref};
+}
 // NB: saveMonitor does NOT stamp cryptirc_monitor_ts — it is called by the
 // high-frequency event-driven status updaters (monitorUpdate/monitorOffline/
 // monitorRefreshOnline) too, and bumping the sync timestamp on every monitored-
@@ -26646,7 +27934,7 @@ function loadMonitor(){try{return JSON.parse(localStorage.getItem('cryptirc_moni
 // Only the user LIST-INTENT changes below (add/remove/toggle) stamp the ts.
 // `low`: status churn driven by incoming traffic (online/last-seen/last message) — a
 // background save (see savePrefsToServer), not a user change.
-function saveMonitor(m,low){try{localStorage.setItem('cryptirc_monitor',JSON.stringify(m));}catch(e){} savePrefsToServer(low===true);}
+function saveMonitor(m,low){_storeMonitor(m); savePrefsToServer(low===true);}
 function _stampMonitorTs(){try{stampPreference('cryptirc_monitor_ts');}catch(e){}}
 function monitorAdd(nick){
   const m=loadMonitor();

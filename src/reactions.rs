@@ -9,12 +9,12 @@ use cryptirc::ircproto::IrcLine;
 use crate::irc::{incoming_channel_target, IrcConnection};
 use crate::{AppState, ServerEvent};
 
-pub(crate) const CAP: &str = "cryptirc.com/reactions";
-pub(crate) const DISLIKE_CAP: &str = "cryptirc.com/reactions-dislike";
-/// Servers whose reactions module accepts 🖕 (module 1.2.0+) advertise this.
-pub(crate) const MIDDLE_CAP: &str = "cryptirc.com/reactions-middle-finger";
-/// Servers whose reactions module accepts any single emoji (module 1.2.0+) advertise this.
-pub(crate) const ANY_CAP: &str = "cryptirc.com/reactions-any";
+// Reactions need no IRC server module: a plaintext reaction IS a readable ACTION line
+// ("* gh0st hearted bob's \"pizza tonight?\"", see reaction_text), which every IRC server
+// relays and every client shows; CryptIRC recognises exactly that wording and shows a chip
+// instead. Sealed (encrypted) reactions travel as a PRIVMSG carrying the `e2r1:` / `e2r1p:`
+// wire. The tag form below (`+draft/react` on a TAGMSG) is only still READ, from older
+// CryptIRC versions; it is never sent.
 const REPLY: &str = "+reply";
 const LEGACY_REPLY: &str = "+draft/reply";
 const ADD: &str = "+draft/react";
@@ -22,31 +22,55 @@ const REMOVE: &str = "+draft/unreact";
 const SEALED: &str = "+cryptirc.com/sealed-reaction";
 const EMOJI: &[&str] = &["❤️", "👍", "😂", "🎉", "🔥", "👀", "✅", "🙏", "👎", "🖕"];
 const MAX_ANCHOR_TARGETS: usize = 48;
+/// How far back a reaction line is matched: the newest this many messages of the conversation
+/// (live ones, plus, once per conversation, what its log holds — see `prime_from_logs`).
 const MAX_TARGET_ANCHORS: usize = 256;
 const MAX_PENDING: usize = 128;
 const ECHO_LIFETIME: Duration = Duration::from_secs(15);
 const PENDING_RECEIPT_TTL: Duration = Duration::from_secs(60);
 const MAX_RECEIPTS: usize = 128;
+/// Longest sealed reaction wire accepted as PRIVMSG text (an IRC line is at most 512 bytes; a
+/// sender keeps it shorter still, see `privmsg_room`).
+const MAX_SEALED_WIRE: usize = 510;
 
 #[derive(Default)]
 pub(crate) struct Reactions {
-    pub(crate) advertised: bool,
-    pub(crate) dislike_advertised: bool,
-    pub(crate) middle_advertised: bool,
-    pub(crate) any_advertised: bool,
     pub(crate) labeled_response: bool,
-    anchors: VecDeque<(String, VecDeque<Anchor>)>,
+    anchors: VecDeque<TargetAnchors>,
     local_echoes: VecDeque<PendingEcho<u64>>,
     wire_echoes: VecDeque<PendingEcho<String>>,
     /// Reactions just received (folded sender, msgid): their readable fallback line follows
     /// right behind and is hidden (`is_fallback_text`). Servers may strip the reaction tag from
-    /// that PRIVMSG, so the pairing with the TAGMSG is what identifies it.
+    /// that PRIVMSG, so the pairing with the TAGMSG is what identifies it. (Older CryptIRC only.)
     recent_adds: VecDeque<(String, String, std::time::Instant)>,
+    /// Reaction lines this connection sent and IRC has not echoed yet: the echo is matched to
+    /// the exact message the user reacted to (not only by author and quote).
+    own_sent: VecDeque<PendingEcho<OwnSent>>,
+    /// /me lines in reaction wording the user typed (see `note_typed`).
+    typed: VecDeque<PendingEcho<()>>,
+}
+
+struct TargetAnchors {
+    name: String,
+    anchors: VecDeque<Anchor>,
+    /// This conversation's log was read into `anchors` (once; see `prime_from_logs`).
+    primed: bool,
 }
 
 struct Anchor {
     reference: String,
     encrypted: bool,
+    /// `message_key` of who wrote it and its excerpt (0: not known, never matched).
+    key: u64,
+    /// (IRC time, log id): the newest matching message wins.
+    order: (i64, u64),
+}
+
+#[derive(Clone)]
+struct OwnSent {
+    reference: String,
+    emoji: String,
+    remove: bool,
 }
 
 struct PendingEcho<T> {
@@ -56,12 +80,26 @@ struct PendingEcho<T> {
     sent_at: Instant,
 }
 
+/// What a message said, for matching reaction lines to it later.
+pub(crate) struct Said<'a> {
+    pub(crate) from: &'a str,
+    /// The text as shown (an ACTION's body without the CTCP framing).
+    pub(crate) text: &'a str,
+    pub(crate) ts: i64,
+    pub(crate) id: u64,
+}
+
 fn token(value: &str, max: usize) -> bool {
     !value.is_empty()
         && value.len() <= max
         && value
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+/// The IRCv3 label `send` puts on a reaction PRIVMSG (`cr-` + 32 hex digits).
+pub(crate) fn is_reaction_label(value: &str) -> bool {
+    value.len() == 35 && value.strip_prefix("cr-").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub(crate) fn valid_request_id(value: &str) -> bool {
@@ -124,32 +162,25 @@ pub(crate) fn refuse_echo(c: &mut IrcConnection, target: &str) {
         .retain(|entry| entry.target != folded);
 }
 
-fn has_plain_anchor(c: &IrcConnection, target: &str, reference: &str) -> bool {
+fn target_anchors<'a>(c: &'a IrcConnection, target: &str) -> Option<&'a TargetAnchors> {
     let target = c.casemapping.fold(target);
-    c.reactions
-        .anchors
-        .iter()
-        .find(|(name, _)| *name == target)
-        .is_some_and(|(_, anchors)| {
-            anchors
-                .iter()
-                .any(|a| !a.encrypted && a.reference == reference)
-        })
+    c.reactions.anchors.iter().find(|entry| entry.name == target)
 }
 
+fn has_plain_anchor(c: &IrcConnection, target: &str, reference: &str) -> bool {
+    target_anchors(c, target).is_some_and(|entry| {
+        entry.anchors.iter().any(|a| !a.encrypted && a.reference == reference)
+    })
+}
+
+/// Reactions work on every registered connection: they are ordinary IRC lines.
 pub(crate) fn available(c: &IrcConnection) -> bool {
-    c.connected
-        && c.registered
-        && c.message_tags
-        && c.echo_message_enabled
-        && c.reactions.advertised
+    c.connected && c.registered
 }
 
-/// (reactions, 👎 allowed, 🖕 allowed, any single emoji allowed) on this connection.
-pub(crate) fn support(c: &IrcConnection) -> (bool, bool, bool, bool) {
-    let enabled = available(c);
-    (enabled, enabled && c.reactions.dislike_advertised, enabled && c.reactions.middle_advertised,
-     enabled && c.reactions.any_advertised)
+/// Whether this connection offers reactions (the browser's `reaction_support`).
+pub(crate) fn support(c: &IrcConnection) -> bool {
+    available(c)
 }
 
 pub(crate) fn note_capabilities(c: &mut IrcConnection, sub: &str, caps: &str) {
@@ -160,37 +191,8 @@ pub(crate) fn note_capabilities(c: &mut IrcConnection, sub: &str, caps: &str) {
             if has("labeled-response") { reactions.labeled_response = true; }
             if has("-labeled-response") { reactions.labeled_response = false; }
         }
-        "LS" | "NEW" => {
-            reactions.advertised |= has(CAP);
-            reactions.dislike_advertised |= has(DISLIKE_CAP);
-            reactions.middle_advertised |= has(MIDDLE_CAP);
-            reactions.any_advertised |= has(ANY_CAP);
-        }
-        "DEL" => {
-            reactions.labeled_response &= !has("labeled-response");
-            reactions.dislike_advertised &= !has(DISLIKE_CAP);
-            reactions.middle_advertised &= !has(MIDDLE_CAP);
-            reactions.any_advertised &= !has(ANY_CAP);
-            if has(CAP) {
-                *reactions = Reactions {
-                    dislike_advertised: reactions.dislike_advertised,
-                    middle_advertised: reactions.middle_advertised,
-                    any_advertised: reactions.any_advertised,
-                    labeled_response: reactions.labeled_response,
-                    ..Reactions::default()
-                };
-            }
-        }
+        "DEL" => reactions.labeled_response &= !has("labeled-response"),
         _ => {}
-    }
-}
-
-fn plain_emoji(c: &IrcConnection, emoji: &str) -> bool {
-    if !EMOJI.contains(&emoji) { return c.reactions.any_advertised && is_single_emoji(emoji); }
-    match emoji {
-        "👎" => c.reactions.dislike_advertised,
-        "🖕" => c.reactions.middle_advertised,
-        _ => true,
     }
 }
 
@@ -200,7 +202,7 @@ fn known_emoji(emoji: &str) -> bool {
 }
 
 /// One emoji (possibly a sequence: skin tone, ZWJ family, flag, keycap), nothing else.
-/// The same rule as the IRC server module and the browser (`reactionEmojiValid`).
+/// The same rule as the browser (`reactionEmojiValid`).
 pub(crate) fn is_single_emoji(s: &str) -> bool {
     if s.is_empty() || s.len() > 32 || s.chars().count() > 10 { return false; }
     let keycap = s.contains('\u{20E3}');
@@ -229,33 +231,192 @@ pub(crate) fn is_single_emoji(s: &str) -> bool {
     emoji == 1
 }
 
-pub(crate) fn remember(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool) {
+/// Emoji whose plain character shows as text unless U+FE0F follows ("❤" vs "❤️"): one
+/// reaction either way (static/reactions.js `canonicalReactionEmoji`, the same table).
+const TEXT_DEFAULT_EMOJI: &[char] = &['\u{203C}', '\u{2049}', '\u{2600}', '\u{2618}', '\u{261D}', '\u{2620}', '\u{2639}', '\u{263A}',
+    '\u{2665}', '\u{267B}', '\u{26A0}', '\u{2708}', '\u{270C}', '\u{270D}', '\u{2714}', '\u{2744}', '\u{2763}', '\u{2764}'];
+
+/// The emoji form of a reaction emoji: U+FE0F added after a text-default character that lacks
+/// it (not before a skin tone, which already makes the emoji form: "☝🏽").
+pub(crate) fn canonical_emoji(emoji: &str) -> String {
+    let chars: Vec<char> = emoji.chars().collect();
+    let mut out = String::with_capacity(emoji.len() + 3);
+    for (i, &ch) in chars.iter().enumerate() {
+        out.push(ch);
+        let next = chars.get(i + 1).map_or(0, |&n| n as u32);
+        if TEXT_DEFAULT_EMOJI.contains(&ch) && next != 0xFE0F && !(0x1F3FB..=0x1F3FF).contains(&next) { out.push('\u{FE0F}'); }
+    }
+    if out != emoji && is_single_emoji(&out) { out } else { emoji.to_string() }
+}
+
+/// Who wrote a message and what it said, as one number: the key a reaction line's author and
+/// quote are matched by (`recognize`).
+fn message_key(author_folded: &str, excerpt: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new().chain_update(author_folded.as_bytes()).chain_update([0]).chain_update(excerpt.as_bytes()).finalize();
+    // 0 means "unknown" in Anchor::key.
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default()).max(1)
+}
+
+/// Remember a message of `target` (by its IRC msgid or CryptIRC text reference) so reactions
+/// to it are accepted, and, with `said`, so reaction lines quoting it are recognised.
+pub(crate) fn remember(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool, said: Option<Said>) {
+    let key = said.as_ref().filter(|_| !encrypted).map_or(0, |said| {
+        let excerpt = fallback_excerpt(said.text);
+        if excerpt.is_empty() { 0 } else { message_key(&c.casemapping.fold(said.from), &excerpt) }
+    });
+    let order = said.as_ref().map_or_else(|| (chrono::Utc::now().timestamp(), 0), |said| (said.ts, said.id));
+    keep_anchor(c, target, reference, encrypted, key, order);
+}
+
+/// A plaintext message from further back (a "load older" page, a search result, a message
+/// reacted to from its stored anchor): reactions to it are accepted, but a reaction line is
+/// never matched to it by quote (only the newest messages are, see `recognize`), and it never
+/// pushes a newer message out (`order` is where it belongs; older than everything kept in a
+/// full list, it is not kept).
+pub(crate) fn remember_older(c: &mut IrcConnection, target: &str, reference: &str, order: (i64, u64)) {
+    keep_anchor(c, target, reference, false, 0, order);
+}
+
+fn keep_anchor(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool, key: u64, order: (i64, u64)) {
     // Callers supply a real IRC message target, including users nicknamed status.
-    if !available(c) || !valid_reference(reference) {
+    if !valid_reference(reference) {
         return;
     }
     let target = c.casemapping.fold(target);
-    let mut anchors = c
+    let mut entry = c
         .reactions
         .anchors
         .iter()
-        .position(|(name, _)| *name == target)
+        .position(|entry| entry.name == target)
         .and_then(|index| c.reactions.anchors.remove(index))
-        .map(|(_, anchors)| anchors)
-        .unwrap_or_default();
-    if !anchors.iter().any(|a| a.reference == reference) {
-        if anchors.len() == MAX_TARGET_ANCHORS {
-            anchors.pop_front();
+        .unwrap_or(TargetAnchors { name: target, anchors: VecDeque::new(), primed: false });
+    match entry.anchors.iter_mut().find(|a| a.reference == reference) {
+        // Learnt again from history or the log: keep it, adding what it said.
+        Some(known) => if known.key == 0 && key != 0 { known.key = key; known.order = order; },
+        None => {
+            // Full: the OLDEST message goes, by when it was said, not by when it was learnt
+            // (a history page or search result loaded now is old news).
+            let oldest = entry.anchors.iter().enumerate().min_by_key(|(_, a)| a.order).map(|(at, a)| (at, a.order));
+            match oldest {
+                Some((_, oldest)) if entry.anchors.len() >= MAX_TARGET_ANCHORS && order < oldest => {}
+                Some((at, _)) if entry.anchors.len() >= MAX_TARGET_ANCHORS => {
+                    entry.anchors.remove(at);
+                    entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, order });
+                }
+                _ => entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, order }),
+            }
         }
-        anchors.push_back(Anchor {
-            reference: reference.into(),
-            encrypted,
-        });
     }
     if c.reactions.anchors.len() == MAX_ANCHOR_TARGETS {
         c.reactions.anchors.pop_front();
     }
-    c.reactions.anchors.push_back((target, anchors));
+    c.reactions.anchors.push_back(entry);
+}
+
+/// History rows served to the browser (main.rs `restore_reactions`): each plaintext message
+/// becomes a reaction target. Only the newest page (`newest`: the first page of a chat and a
+/// catch-up Sync) is learnt for matching reaction lines by quote; "load older" pages and
+/// search results are not, so they can never push the newest messages out or be taken for
+/// the newest message with those words. Returns (log id, msgid) of each row with a stored
+/// IRC msgid, for its anchor event and its recorded reactions.
+pub(crate) fn learn_history(c: &mut IrcConnection, target: &str, lines: &[crate::LogLine],
+                            stored: &std::collections::HashMap<u64, (String, bool)>, newest: bool) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    for line in lines {
+        // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
+        if !matches!(line.kind.as_str(), "privmsg" | "action") || line.from == "*" { continue; }
+        let said = Some(Said { from: &line.from, text: &line.text, ts: line.ts, id: line.id });
+        let Some((reference, encrypted)) = stored.get(&line.id) else {
+            // No msgid: what it said still lets a reaction line be matched to it. (Reacting to
+            // it needs no anchor: its text reference is accepted as it is.)
+            if newest && !encrypted_wire(&line.text) && anchorable_wire(&line.text) {
+                let reference = text_reference(&c.casemapping.fold(&line.from), &line.kind, &line.text);
+                remember(c, target, &reference, false, said);
+            }
+            continue;
+        };
+        if *encrypted { continue; }
+        if newest { remember(c, target, reference, false, said); }
+        else { remember_older(c, target, reference, (line.ts, line.id)); }
+        found.push((line.id, reference.clone()));
+    }
+    found
+}
+
+/// The message of `target` a reaction line by author and quote is about: the newest one by
+/// that author whose excerpt is that quote, or None.
+fn recognize(c: &IrcConnection, target: &str, author: &str, quote: &str) -> Option<String> {
+    let key = message_key(&c.casemapping.fold(author), quote);
+    target_anchors(c, target)?.anchors.iter()
+        .filter(|a| !a.encrypted && a.key == key)
+        // max_by_key keeps the last of equal orders: the later one learnt.
+        .max_by_key(|a| a.order)
+        .map(|a| a.reference.clone())
+}
+
+fn primed(c: &IrcConnection, target: &str) -> bool {
+    target_anchors(c, target).is_some_and(|entry| entry.primed)
+}
+
+/// Once per conversation (and again only after this connection forgot it), read the newest
+/// MAX_TARGET_ANCHORS lines of its log into the anchors, so a reaction line can be matched to a
+/// message from before a reconnect or web restart. Plaintext messages only.
+async fn prime_from_logs(state: &AppState, username: &str, conn: &tokio::sync::Mutex<IrcConnection>, conn_id: &str, target: &str) {
+    let Ok(lines) = state.logger.read_logs(username, conn_id, target, MAX_TARGET_ANCHORS).await else { return };
+    let stored = state.logger.reaction_anchors(username, conn_id, target).await;
+    let mut c = conn.lock().await;
+    for line in &lines {
+        if !matches!(line.kind.as_str(), "privmsg" | "action") || line.from == "*" || line.from.is_empty()
+            || encrypted_wire(&line.text) || !anchorable_wire(&line.text) { continue; }
+        let reference = match stored.get(&line.id) {
+            Some((_, true)) => continue,
+            Some((reference, false)) => reference.clone(),
+            None => text_reference(&c.casemapping.fold(&line.from), &line.kind, &line.text),
+        };
+        remember(&mut c, target, &reference, false, Some(Said { from: &line.from, text: &line.text, ts: line.ts, id: line.id }));
+    }
+    let folded = c.casemapping.fold(target);
+    match c.reactions.anchors.iter_mut().find(|entry| entry.name == folded) {
+        Some(entry) => {
+            entry.primed = true;
+            // What came from the log goes before what arrived live, oldest first.
+            entry.anchors.make_contiguous().sort_by_key(|a| a.order);
+        }
+        None => {
+            if c.reactions.anchors.len() == MAX_ANCHOR_TARGETS { c.reactions.anchors.pop_front(); }
+            c.reactions.anchors.push_back(TargetAnchors { name: folded, anchors: VecDeque::new(), primed: true });
+        }
+    }
+}
+
+/// The CryptIRC text reference of a message (see `is_text_reference`): the same value as
+/// static/reactions.js `textReactionRef` (cyrb128 over UTF-16 code units, base62).
+pub(crate) fn text_reference(from_folded: &str, kind: &str, text: &str) -> String {
+    let input = format!("{from_folded}\n{kind}\n{text}");
+    let (mut h1, mut h2, mut h3, mut h4): (u32, u32, u32, u32) = (1779033703, 3144134277, 1013904242, 2773480762);
+    for k in input.encode_utf16().map(u32::from) {
+        h1 = h2 ^ (h1 ^ k).wrapping_mul(597399067);
+        h2 = h3 ^ (h2 ^ k).wrapping_mul(2869860233);
+        h3 = h4 ^ (h3 ^ k).wrapping_mul(951274213);
+        h4 = h1 ^ (h4 ^ k).wrapping_mul(2716044179);
+    }
+    h1 = (h3 ^ (h1 >> 18)).wrapping_mul(597399067);
+    h2 = (h4 ^ (h2 >> 22)).wrapping_mul(2869860233);
+    h3 = (h1 ^ (h3 >> 17)).wrapping_mul(951274213);
+    h4 = (h2 ^ (h4 >> 19)).wrapping_mul(2716044179);
+    h1 ^= h2 ^ h3 ^ h4;
+    h2 ^= h1;
+    h3 ^= h1;
+    h4 ^= h1;
+    let mut n = (u128::from(h1) << 96) | (u128::from(h2) << 64) | (u128::from(h3) << 32) | u128::from(h4);
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = String::from("CRt");
+    for _ in 0..19 {
+        out.push(DIGITS[(n % 62) as usize] as char);
+        n /= 62;
+    }
+    out
 }
 
 pub(crate) fn encrypted_wire(text: &str) -> bool {
@@ -264,6 +425,15 @@ pub(crate) fn encrypted_wire(text: &str) -> bool {
 
 pub(crate) fn anchorable_wire(text: &str) -> bool {
     !text.starts_with("[e2ex3dh]")
+}
+
+/// The user typed a /me line in exactly the reaction wording: its echo stays the line they
+/// wrote (the send handler shows and logs it) instead of becoming a chip in their own view.
+pub(crate) fn note_typed(c: &mut IrcConnection, target: &str, action: &str) {
+    if parse_reaction_text(action).is_some() {
+        let target = c.casemapping.fold(target);
+        push_echo(&mut c.reactions.typed, target, action, ());
+    }
 }
 
 pub(crate) fn own_local(
@@ -288,11 +458,12 @@ pub(crate) fn own_wire(
     target: &str,
     text: &str,
     reference: &str,
+    said: Said,
 ) -> Option<u64> {
     if !available(c) || !valid_reference(reference) || !anchorable_wire(text) {
         return None;
     }
-    remember(c, target, reference, encrypted_wire(text));
+    remember(c, target, reference, encrypted_wire(text), Some(said));
     let target = c.casemapping.fold(target);
     if let Some(id) = take_echo(&mut c.reactions.local_echoes, &target, text) {
         return Some(id);
@@ -314,6 +485,23 @@ pub(crate) fn persist_anchor(state: &AppState, username: &str, conn_id: &str, ta
     tokio::spawn(async move {
         state.logger.append_reaction_anchor(&username, &conn_id, &target, msg_id, &reference, encrypted).await;
     });
+}
+
+/// When a reaction change is recorded (ms since the epoch), strictly increasing in this web
+/// process: of two changes by one person to one emoji, the later always has the later stamp,
+/// whatever order their detached writes land in (logs.rs keeps the newest stamp).
+pub(crate) fn op_stamp() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut last = LAST.load(Ordering::Acquire);
+    loop {
+        let next = now.max(last + 1);
+        match LAST.compare_exchange_weak(last, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 /// Record a plaintext reaction in the conversation's reaction log. Detached: the IRC read
@@ -342,6 +530,30 @@ pub(crate) fn anchor_event(
     })
 }
 
+#[derive(Debug, PartialEq)]
+enum TagReaction<'a> {
+    Sealed(&'a str),
+    Plain { reference: &'a str, emoji: &'a str, remove: bool },
+}
+
+/// The reaction an older CryptIRC put in a TAGMSG's tags, or None.
+fn read_tag_reaction(tags: &std::collections::HashMap<String, String>) -> Option<TagReaction<'_>> {
+    let (add, remove, sealed) = (tags.get(ADD), tags.get(REMOVE), tags.get(SEALED));
+    let reply = match (tags.get(REPLY), tags.get(LEGACY_REPLY)) {
+        (Some(_), Some(_)) => return None,
+        (reply, legacy) => reply.or(legacy),
+    };
+    match (add, remove, reply, sealed) {
+        (None, None, None, Some(body)) if sealed_token(body) => Some(TagReaction::Sealed(body)),
+        (Some(emoji), None, Some(reference), None) | (None, Some(emoji), Some(reference), None)
+            if known_emoji(emoji) && valid_reference(reference) =>
+            Some(TagReaction::Plain { reference, emoji, remove: remove.is_some() }),
+        _ => None,
+    }
+}
+
+/// A tag reaction (TAGMSG with `+draft/react` / `+draft/unreact` or the sealed tag) from an
+/// older CryptIRC version or server. Read only: this version never sends them.
 pub(crate) async fn receive(
     state: &AppState,
     username: &str,
@@ -383,49 +595,37 @@ pub(crate) async fn receive(
         None if c.casemapping.fold(target) == c.casemapping.fold(&c.nick) => from.into(),
         None => return None,
     };
-    let add = line.tags.get(ADD);
-    let remove = line.tags.get(REMOVE);
-    let reply = line.tags.get(REPLY);
-    let legacy = line.tags.get(LEGACY_REPLY);
-    if reply.is_some() && legacy.is_some() {
-        return None;
-    }
-    let reply = reply.or(legacy);
-    let sealed = line.tags.get(SEALED);
-    let (mut event, wire) = match (add, remove, reply, sealed) {
-        (None, None, None, Some(body)) if sealed_token(body) => (ServerEvent::SealedReaction {
+    let (mut event, wire) = match read_tag_reaction(&line.tags)? {
+        TagReaction::Sealed(body) => (ServerEvent::SealedReaction {
             conn_id: c.conn_id.clone(),
             target: target.clone(),
             from: from.into(),
             prefix: line.prefix.clone(),
-            body: body.clone(),
+            body: body.into(),
             own,
             receipt: None,
-        }, sealed_reaction_tags(body)),
-        (Some(emoji), None, Some(reference), None) | (None, Some(emoji), Some(reference), None)
-            if known_emoji(emoji) && valid_reference(reference) =>
-        {
-            display &= plain_emoji(&c, emoji) && (has_plain_anchor(&c, &target, reference) || is_text_reference(reference));
+        }, format!("{SEALED}={body}")),
+        TagReaction::Plain { reference, emoji, remove } => {
+            display &= has_plain_anchor(&c, &target, reference) || is_text_reference(reference);
             (ServerEvent::IrcReaction {
                 conn_id: c.conn_id.clone(),
                 target: target.clone(),
-                reference: reference.clone(),
+                reference: reference.into(),
                 from: from.into(),
                 prefix: line.prefix.clone(),
-                emoji: emoji.clone(),
-                remove: remove.is_some(),
+                emoji: canonical_emoji(emoji),
+                remove,
                 own,
                 receipt: None,
-            }, plain_reaction_tags(reference, emoji, remove.is_some()))
+            }, format!("{REPLY}={reference};{}={emoji}", if remove { REMOVE } else { ADD }))
         }
-        _ => return None,
     };
     // Every device of this account sees it later too (logs.rs reaction log).
     if let ServerEvent::IrcReaction { reference, emoji, remove, .. } = &event {
         let op = crate::logs::ReactionOp {
             reference: reference.clone(), emoji: emoji.clone(),
             actor: if own { String::new() } else { c.casemapping.fold(from) },
-            from: from.to_string(), remove: *remove, ts: chrono::Utc::now().timestamp_millis(),
+            from: from.to_string(), remove: *remove, ts: op_stamp(), irc_ts: 0,
         };
         persist_reaction(state, username, &c.conn_id, &target, op);
     }
@@ -448,6 +648,188 @@ pub(crate) async fn receive(
         }
     }
     display.then_some(event)
+}
+
+/// Room for a PRIVMSG's text, so the line IRC relays (with our nick!user@host in front) still
+/// fits the 512-byte IRC line and arrives whole.
+fn privmsg_room(c: &IrcConnection, target: &str) -> usize {
+    let userhost = if c.self_userhost.is_empty() { 80 } else { c.self_userhost.len() };
+    510usize.saturating_sub(1 + c.nick.len() + 1 + userhost + " PRIVMSG ".len() + target.len() + " :".len())
+}
+
+/// The `e2r1:` / `e2r1p:` wire of a sealed reaction sent as PRIVMSG text, or None.
+///
+/// The wire is compact so that it fits one IRC line with any emoji (static/e2e.js
+/// `_e2eReactionWire`): base64url fields joined by '.', not base64 of a JSON envelope (whose
+/// key and ciphertext were base64 already):
+/// - Signal: `e2r1:<ratchet key>.<previous chain length>.<message number>.<ciphertext>`
+/// - shared key: `e2r1p:<nonce>.<ciphertext>.<time>.<0|1 shared scope>`
+///
+/// The JSON form (`e2r1:` + base64 of `{…}`), which older CryptIRC carried in a tag, is still
+/// recognised. Ordinary text that merely starts with `e2r1:` is neither.
+pub(crate) fn sealed_wire(text: &str) -> Option<&str> {
+    if text.len() > MAX_SEALED_WIRE { return None; }
+    let b64url = |s: &str, min: usize, max: usize| (min..=max).contains(&s.len()) && s.len() % 4 != 1
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let number = |s: &str| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    fn fields(payload: &str) -> Vec<&str> { payload.split('.').collect() }
+    let (payload, compact) = if let Some(payload) = text.strip_prefix("e2r1:") {
+        (payload, matches!(fields(payload)[..], [d, p, n, c] if b64url(d, 40, 200) && number(p) && number(n) && b64url(c, 22, 480)))
+    } else if let Some(payload) = text.strip_prefix("e2r1p:") {
+        (payload, matches!(fields(payload)[..], [n, c, t, a] if b64url(n, 16, 16) && b64url(c, 22, 480) && number(t) && (a == "0" || a == "1")))
+    } else {
+        return None;
+    };
+    let json = || payload.len() >= 8
+        && base64::engine::general_purpose::STANDARD.decode(payload).is_ok_and(|json| json.first() == Some(&b'{'));
+    (compact || json()).then_some(text)
+}
+
+/// Whether a sealed reaction wire can be a real one in this conversation: only where this
+/// account has that kind of encrypted chat (a Signal chat with that person for `e2r1:`, a
+/// shared key for `e2r1p:`). Anywhere else it is shown as the ordinary line it is, so nobody
+/// can hide text from CryptIRC users behind the prefix.
+fn sealed_reaction_fits(wire: &str, conversation: &str, channel: bool, conn_id: &str, channels: Vec<String>, peers: Vec<String>) -> bool {
+    if wire.starts_with("e2r1:") {
+        !channel && crate::match_e2e_target(conversation, conn_id, Vec::new(), peers).is_some()
+    } else {
+        crate::match_e2e_target(conversation, conn_id, channels, Vec::new()).is_some()
+    }
+}
+
+/// A sealed reaction PRIVMSG (see `sealed_wire`) in an encrypted chat of this account: never a
+/// chat line (not shown, logged, counted or pushed). Live from someone else: handed to the
+/// browser to open. Our own echo: settles the click (receipt). Returns None when the line is
+/// not one here (`sealed_reaction_fits`): the caller then handles it as an ordinary message.
+/// Some(None): hidden, nothing to show (a replayed or STATUSMSG copy).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn receive_sealed_line(
+    state: &AppState,
+    username: &str,
+    conn: &tokio::sync::Mutex<IrcConnection>,
+    line: &IrcLine,
+    from: &str,
+    wire: &str,
+    replayed: bool,
+    backlog: bool,
+    received_at: i64,
+) -> Option<Option<ServerEvent>> {
+    if line.params.len() != 2 || from == "*" || from.contains('.') || from.is_empty() { return None; }
+    let c = conn.lock().await;
+    let own = c.casemapping.fold(from) == c.casemapping.fold(&c.echo_nick(replayed));
+    let (target, channel, statusmsg) = match incoming_channel_target(&c, &line.params[0]) {
+        Some((channel, statusmsg)) => (channel, true, statusmsg),
+        None if own => (line.params[0].clone(), false, false),
+        None if c.casemapping.fold(&line.params[0]) == c.casemapping.fold(&c.nick) => (from.to_string(), false, false),
+        None => return None,
+    };
+    let conn_id = c.conn_id.clone();
+    // Our own echo inside the labeled-response batch of the PRIVMSG that sent it (Solanum
+    // batches even a single echo): live, with that label. Any other batch is history.
+    let reply_label = if own { c.reaction_reply_label(&line.tags) } else { None };
+    let batched = line.tags.contains_key("batch") && reply_label.is_none();
+    drop(c);
+    // An unreadable inventory: not known to be an encrypted chat, so the line is shown.
+    let (channels, peers) = state.e2e_store.protected_names(username).await.ok()?;
+    if !sealed_reaction_fits(wire, &target, channel, &conn_id, channels, peers) { return None; }
+    if (replayed && !backlog) || batched || statusmsg { return Some(None); }
+    let c = conn.lock().await;
+    if !available(&c) { return Some(None); }
+    let body = URL_SAFE_NO_PAD.encode(wire);
+    if !sealed_token(&body) { return Some(None); }
+    let mut receipt = None;
+    if own {
+        let folded = c.casemapping.fold(&target);
+        drop(c);
+        match confirm_echo(state, username, &conn_id, &folded, wire, reply_label.as_deref(), received_at).await {
+            Ok(found) => receipt = found,
+            Err(error) => tracing::warn!(%error, "could not save IRC reaction confirmation"),
+        }
+    }
+    Some(Some(ServerEvent::SealedReaction { conn_id, target, from: from.into(), prefix: line.prefix.clone(), body, own, receipt }))
+}
+
+/// A plaintext reaction line (exactly `reaction_text`'s wording, an ACTION) in `target`.
+/// Returns None when it is not one (or matches no message here): the line is then an ordinary
+/// /me. Some(event) when it is: the caller shows `event` (a chip; None for a line the web
+/// already handled before a restart) instead of the line. The line is logged as kind
+/// "reaction" (kept as sent, never shown as a message, logs.rs), and the reaction goes into
+/// the conversation's reaction log so every device and later history show the chip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn receive_line(
+    state: &AppState,
+    username: &str,
+    conn: &tokio::sync::Mutex<IrcConnection>,
+    line: &IrcLine,
+    from: &str,
+    target: &str,
+    body: &str,
+    own: bool,
+    ts: i64,
+    first_seen: bool,
+    received_at: i64,
+) -> Option<Option<ServerEvent>> {
+    let parsed = parse_reaction_text(body)?;
+    let wire = format!("\x01ACTION {body}\x01");
+    let mut c = conn.lock().await;
+    let conn_id = c.conn_id.clone();
+    let folded = c.casemapping.fold(target);
+    // Our own echo inside the labeled-response batch of the PRIVMSG that sent it (Solanum):
+    // live, with that label (not a bouncer's or chathistory's playback batch).
+    let reply_label = if own { c.reaction_reply_label(&line.tags) } else { None };
+    // Typed by hand in this CryptIRC (/me): already shown and logged as written by the send
+    // handler, on every device of this account; other people's CryptIRC show a chip.
+    if own && take_echo(&mut c.reactions.typed, &folded, body).is_some() { return None; }
+    // Our own line from this web server: exactly the message the user reacted to.
+    let sent = if own {
+        take_echo(&mut c.reactions.own_sent, &folded, &wire)
+            .filter(|sent| sent.emoji == parsed.emoji && sent.remove == parsed.remove)
+    } else { None };
+    let reference = match sent.as_ref() {
+        Some(sent) => sent.reference.clone(),
+        None => match recognize(&c, target, &parsed.author, &parsed.quote) {
+            Some(reference) => reference,
+            None if primed(&c, target) => return None,
+            None => {
+                drop(c);
+                prime_from_logs(state, username, conn, &conn_id, target).await;
+                c = conn.lock().await;
+                recognize(&c, target, &parsed.author, &parsed.quote)?
+            }
+        },
+    };
+    // The web handled this line before it restarted (its log, reaction log and receipt are
+    // written): only keep it hidden.
+    if !first_seen { return Some(None); }
+    let actor = if own { String::new() } else { c.casemapping.fold(from) };
+    let display = available(&c);
+    drop(c);
+    let mut op = crate::logs::ReactionOp {
+        reference: reference.clone(), emoji: parsed.emoji.clone(), actor, from: from.to_string(),
+        remove: parsed.remove, ts: op_stamp(), irc_ts: ts,
+    };
+    // A bouncer's or chathistory's playback (an IRC batch) of a line recorded when it first
+    // arrived: only keep it hidden (no second log line or reaction record, no receipt). One
+    // this account never saw is recorded at its IRC time, so it never outranks a later change.
+    let batch = line.tags.contains_key("batch") && reply_label.is_none();
+    if batch {
+        if state.logger.has_reaction_op(username, &conn_id, target, &op).await { return Some(None); }
+        op.ts = ts.saturating_mul(1000);
+    }
+    if own { crate::irc::log_own_line(state, username, &conn_id, target, ts, from, body, "reaction").await; }
+    else { crate::irc::log_line(state, username, &conn_id, target, ts, from, body, "reaction").await; }
+    persist_reaction(state, username, &conn_id, target, op);
+    let mut receipt = None;
+    if own && !batch {
+        match confirm_echo(state, username, &conn_id, &folded, &wire, reply_label.as_deref(), received_at).await {
+            Ok(found) => receipt = found,
+            Err(error) => tracing::warn!(%error, "could not save IRC reaction confirmation"),
+        }
+    }
+    Some(display.then(|| ServerEvent::IrcReaction {
+        conn_id, target: target.into(), reference, from: from.into(), prefix: line.prefix.clone(),
+        emoji: parsed.emoji, remove: parsed.remove, own, receipt,
+    }))
 }
 
 /// Longest excerpt of the reacted-to message quoted in the readable fallback line.
@@ -510,13 +892,52 @@ fn looks_like_link(word: &str) -> bool {
         && labels.iter().all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
 }
 
-/// The readable line sent alongside a reaction, for people whose client shows no reactions:
-/// an ACTION ("* gh0st hearted \"blah\"") carrying the reaction tags, so CryptIRC (which
-/// shows the reaction itself) recognises and hides it (see `is_fallback_text`).
-pub(crate) fn fallback_line(tags: &str, target: &str, emoji: &str, excerpt: &str) -> Option<String> {
-    let excerpt = fallback_excerpt(excerpt);
-    if excerpt.is_empty() || target.contains([' ', '\r', '\n']) { return None; }
-    Some(format!("@{tags} PRIVMSG {target} :\x01ACTION {} \"{excerpt}\"\x01", reaction_verb(emoji)))
+/// A reaction as people read it, the ACTION text sent for it on every network:
+/// `hearted bob's "pizza tonight?"` (shown as "* gh0st hearted bob's …") and, taken back,
+/// `took back ❤️ from bob's "pizza tonight?"`. `excerpt` is `fallback_excerpt` of the message.
+pub(crate) fn reaction_text(emoji: &str, remove: bool, author: &str, excerpt: &str) -> String {
+    if remove { format!("took back {emoji} from {author}'s \"{excerpt}\"") }
+    else { format!("{} {author}'s \"{excerpt}\"", reaction_verb(emoji)) }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct TextReaction {
+    pub(crate) emoji: String,
+    pub(crate) remove: bool,
+    pub(crate) author: String,
+    pub(crate) quote: String,
+}
+
+/// A nick as quoted in a reaction line: no spaces, quotes or IRC prefix characters.
+fn valid_author(author: &str) -> bool {
+    !author.is_empty() && author.len() <= 64 && !author.starts_with(['#', '&', '+', '!', '$', ':'])
+        && author.chars().all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '\'' | '"' | ',' | '!' | '@' | '*' | '?'))
+}
+
+/// Exactly the wording `reaction_text` produces (an ordinary /me never matches), or None.
+pub(crate) fn parse_reaction_text(body: &str) -> Option<TextReaction> {
+    const VERBS: [(&str, &str); 4] = [("liked ", "👍"), ("disliked ", "👎"), ("hearted ", "❤️"), ("laughed at ", "😂")];
+    let (emoji, remove, rest) = if let Some(rest) = body.strip_prefix("took back ") {
+        let (emoji, rest) = rest.split_once(" from ")?;
+        (emoji, true, rest)
+    } else if let Some(rest) = body.strip_prefix("reacted ") {
+        let (emoji, rest) = rest.split_once(" to ")?;
+        // These four have their own verb; "reacted 👍 to" is not our wording.
+        if VERBS.iter().any(|(_, e)| *e == emoji) { return None; }
+        (emoji, false, rest)
+    } else {
+        let (verb, emoji) = VERBS.iter().find(|(verb, _)| body.starts_with(verb))?;
+        (*emoji, false, &body[verb.len()..])
+    };
+    if !known_emoji(emoji) { return None; }
+    // "❤" and "❤️" are one reaction (a client may drop the U+FE0F).
+    let emoji = canonical_emoji(emoji);
+    let (author, quoted) = rest.split_once("'s \"")?;
+    let quote = quoted.strip_suffix('"')?;
+    // A quote is an excerpt as fallback_excerpt makes it (no links, no controls, one line,
+    // at most FALLBACK_EXCERPT_CHARS).
+    if !valid_author(author) || quote.is_empty() || fallback_excerpt(quote) != quote { return None; }
+    Some(TextReaction { emoji, remove, author: author.into(), quote: quote.into() })
 }
 
 /// A received reaction's readable fallback line: hidden here, because the reaction itself
@@ -535,15 +956,6 @@ pub(crate) fn is_fallback_text(c: &IrcConnection, from: &str, tags: &std::collec
 
 /// How long after a reaction its readable line is still recognised as its fallback.
 const FALLBACK_PAIRING: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn plain_reaction_tags(reference: &str, emoji: &str, remove: bool) -> String {
-    let action = if remove { REMOVE } else { ADD };
-    format!("{REPLY}={reference};{action}={emoji}")
-}
-
-fn sealed_reaction_tags(body: &str) -> String {
-    format!("{SEALED}={body}")
-}
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct ReactionReceipt {
@@ -713,11 +1125,12 @@ mod receipt_tests {
     }
 
     #[test]
-    fn fallback_line_reads_naturally_and_is_clean() {
-        assert_eq!(fallback_line("+reply=Ab12;+draft/react=❤️", "#chan", "❤️", "pizza tonight?").unwrap(),
-            "@+reply=Ab12;+draft/react=❤️ PRIVMSG #chan :\x01ACTION hearted \"pizza tonight?\"\x01");
-        for (emoji, verb) in [("👍", "liked"), ("👎", "disliked"), ("😂", "laughed at"), ("🔥", "reacted 🔥 to"), ("🖕", "reacted 🖕 to")] {
-            assert!(fallback_line("t", "#c", emoji, "x").unwrap().contains(&format!("ACTION {verb} \"x\"")), "{emoji}");
+    fn reaction_line_reads_naturally_and_is_clean() {
+        // The owner's wording: verb, author's, quoted excerpt; taken back names the emoji.
+        assert_eq!(reaction_text("❤️", false, "bob", "pizza tonight?"), "hearted bob's \"pizza tonight?\"");
+        assert_eq!(reaction_text("❤️", true, "bob", "pizza tonight?"), "took back ❤️ from bob's \"pizza tonight?\"");
+        for (emoji, verb) in [("👍", "liked"), ("👎", "disliked"), ("😂", "laughed at"), ("🔥", "reacted 🔥 to"), ("🖕", "reacted 🖕 to"), ("🦄", "reacted 🦄 to")] {
+            assert_eq!(reaction_text(emoji, false, "Bob", "x"), format!("{verb} Bob's \"x\""), "{emoji}");
         }
         assert_eq!(fallback_excerpt("\x02bold\x02 \x0304,12red\x03 a\r\nb\x01 \x0312"), "bold red a b");
         assert_eq!(fallback_excerpt("\x0304,text"), ",text", "a comma without background digits stays");
@@ -729,64 +1142,158 @@ mod receipt_tests {
         assert_eq!(fallback_excerpt("HTTP://X.ORG/Y ftp://h/f irc://irc.twistednet.org/#c"), "[link]");
         assert_eq!(fallback_excerpt("Next.js is great, e.g. node.js... and 3.5/10 or and/or"), "Next.js is great, e.g. node.js... and 3.5/10 or and/or");
         assert_eq!(fallback_excerpt("\x02\x0304"), "", "formatting alone still quotes nothing");
-        assert_eq!(fallback_line("t", "#c", "👍", "https://x.org/a.gif").unwrap(), "@t PRIVMSG #c :\x01ACTION liked \"[link]\"\x01");
         let long = fallback_excerpt(&"word ".repeat(40));
         assert!(long.ends_with('…') && long.chars().count() <= FALLBACK_EXCERPT_CHARS, "{long}");
-        assert!(fallback_line("t", "#c", "👍", " \x02\x03 ").is_none(), "nothing to quote");
-        assert!(fallback_line("t", "#c d", "👍", "x").is_none(), "no injection through the target");
-        assert!(!fallback_line("t", "#c", "👍", "a\r\nQUIT :bye").unwrap().contains('\n'));
+        assert!(!reaction_text("👍", false, "bob", &fallback_excerpt("a\r\nQUIT :bye")).contains(['\r', '\n']));
+        // Every excerpt is read back as itself, so the line it is quoted in is recognised.
+        for text in ["pizza tonight?", "look https://i.imgur.com/cat.png lol", &"word ".repeat(40), "say \"hi\" to bob's dog", "日本語 ok 👋", "[link]"] {
+            let excerpt = fallback_excerpt(text);
+            for remove in [false, true] {
+                let parsed = parse_reaction_text(&reaction_text("🦄", remove, "Bob", &excerpt)).unwrap();
+                assert_eq!(parsed, TextReaction { emoji: "🦄".into(), remove, author: "Bob".into(), quote: excerpt.clone() }, "{text:?}");
+            }
+        }
     }
 
     #[test]
-    fn text_references_are_msgid_shaped_and_distinct() {
-        assert!(is_text_reference("CRt0123456789ABCDEFabc"));
-        assert!(!is_text_reference("CRt0123456789ABCDEFab"), "21 characters");
-        assert!(!is_text_reference("CRt0123456789ABCDEFab."), "msgid characters only");
-        assert!(!is_text_reference("LBIzUHw8gHMK47dvK2N9ou"), "an ordinary msgid");
-        assert!(valid_reference("CRt0123456789ABCDEFabc"));
+    fn only_the_exact_wording_is_a_reaction() {
+        let ok = |body: &str| parse_reaction_text(body).map(|r| (r.emoji, r.remove, r.author, r.quote));
+        assert_eq!(ok("liked bob's \"pizza\""), Some(("👍".into(), false, "bob".into(), "pizza".into())));
+        assert_eq!(ok("laughed at [x]`^{}|_-'s \"a b\""), Some(("😂".into(), false, "[x]`^{}|_-".into(), "a b".into())));
+        assert_eq!(ok("took back 👍 from bob's \"pizza\""), Some(("👍".into(), true, "bob".into(), "pizza".into())));
+        assert_eq!(ok("reacted 👨‍👩‍👧‍👦 to bob's \"pizza\""), Some(("👨‍👩‍👧‍👦".into(), false, "bob".into(), "pizza".into())));
+        for other in [
+            "hugs everyone",                         // an ordinary /me
+            "liked \"pizza\"",                       // an older CryptIRC's line: no author
+            "liked bob's pizza",                     // no quotes
+            "liked bob's \"pizza\" a lot",           // more after the quote
+            "liked bob's \"\"",                      // nothing quoted
+            "liked bob and carol's \"pizza\"",       // not a nick
+            "liked #chan's \"pizza\"",
+            "Liked bob's \"pizza\"",                 // other capitalisation
+            "liked  bob's \"pizza\"",                // other spacing
+            "liked bob's \"two  spaces\"",           // not an excerpt CryptIRC makes
+            "liked bob's \"see https://x.org/a\"",   // excerpts never carry links
+            "liked bob's \"\x02bold\"",
+            "reacted lol to bob's \"pizza\"",        // not an emoji
+            "reacted 👍👍 to bob's \"pizza\"",       // two emoji
+            "reacted 👍 to bob's \"pizza\"",         // 👍 has its own verb
+            "took back lol from bob's \"pizza\"",
+            "took back 👍 bob's \"pizza\"",
+            "hearted bob's \"pizza\" ",
+        ] {
+            assert_eq!(ok(other), None, "{other:?}");
+        }
+        assert!(ok(&format!("liked bob's \"{}\"", "x".repeat(FALLBACK_EXCERPT_CHARS + 1))).is_none(), "longer than an excerpt");
     }
 
     #[test]
-    fn any_single_emoji_needs_the_any_capability() {
-        for ok in ["🦄", "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "🇺🇸", "1️⃣", "#️⃣", "❤️", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "☺️", "🫠", "©️"] {
-            assert!(is_single_emoji(ok), "{ok}");
+    fn text_reference_is_the_browsers() {
+        // Vectors from static/reactions.js textReactionRef (node).
+        assert_eq!(text_reference("bob", "privmsg", "pizza tonight?"), "CRtJD3ViynC5Cv2Z9MRjBt");
+        assert_eq!(text_reference("gh0st", "action", "waves 👋 at everyone"), "CRtrG0GRKPlss5zqCHPZyP");
+        assert_eq!(text_reference("alice", "privmsg", "日本語 ok"), "CRtJDZrjAvBotjAO0nixUm");
+        assert!(is_text_reference(&text_reference("a", "privmsg", "b")));
+    }
+
+    fn said<'a>(from: &'a str, text: &'a str, ts: i64) -> Option<Said<'a>> {
+        Some(Said { from, text, ts, id: ts as u64 })
+    }
+
+    #[test]
+    fn a_reaction_line_lands_on_the_newest_message_by_that_author_with_that_quote() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        remember(&mut c, "#Room", "m1", false, said("Bob", "pizza tonight?", 10));
+        remember(&mut c, "#room", "m2", false, said("carol", "pizza tonight?", 11));
+        remember(&mut c, "#room", "m3", false, said("bob", "something else", 12));
+        remember(&mut c, "#room", "sd", true, said("bob", "pizza tonight?", 13));
+        assert_eq!(recognize(&c, "#ROOM", "BOB", "pizza tonight?").as_deref(), Some("m1"), "author by nick fold, any case");
+        assert_eq!(recognize(&c, "#room", "carol", "pizza tonight?").as_deref(), Some("m2"), "the author decides");
+        assert_eq!(recognize(&c, "#room", "dave", "pizza tonight?"), None, "nobody else's");
+        assert_eq!(recognize(&c, "#other", "bob", "pizza tonight?"), None, "only in that conversation");
+        assert_eq!(recognize(&c, "#room", "bob", "pizza"), None, "the whole quote");
+        // The same words again: the newest wins (also when the older one is learnt later, from the log).
+        remember(&mut c, "#room", "m4", false, said("bob", "pizza tonight?", 20));
+        remember(&mut c, "#room", "m0", false, said("bob", "pizza tonight?", 5));
+        assert_eq!(recognize(&c, "#room", "bob", "pizza tonight?").as_deref(), Some("m4"));
+        // Matched by the excerpt: links, formatting and long text as the line quotes them.
+        let long = "word ".repeat(30);
+        remember(&mut c, "#room", "m5", false, said("bob", &long, 21));
+        remember(&mut c, "#room", "m6", false, said("bob", "\x02lol\x02 https://x.org/cat.gif", 22));
+        assert_eq!(recognize(&c, "#room", "bob", &fallback_excerpt(&long)).as_deref(), Some("m5"));
+        assert_eq!(recognize(&c, "#room", "bob", "lol").as_deref(), Some("m6"));
+        // Only the newest MAX_TARGET_ANCHORS messages are looked at.
+        for n in 0..MAX_TARGET_ANCHORS { remember(&mut c, "#room", &format!("n{n}"), false, said("eve", "spam", 100 + n as i64)); }
+        assert_eq!(recognize(&c, "#room", "bob", "lol"), None);
+        assert_eq!(recognize(&c, "#room", "eve", "spam").as_deref(), Some(format!("n{}", MAX_TARGET_ANCHORS - 1).as_str()));
+    }
+
+    #[test]
+    fn sealed_reactions_are_recognised_only_as_their_wire() {
+        let psk = format!("e2r1p:{}", base64::engine::general_purpose::STANDARD.encode(br#"{"v":2,"n":"AAAA","c":"BBBB","t":1}"#));
+        let dm = format!("e2r1:{}", base64::engine::general_purpose::STANDARD.encode(br#"{"h":{"d":"x","p":0,"n":1},"c":"y"}"#));
+        assert_eq!(sealed_wire(&psk), Some(psk.as_str()));
+        assert_eq!(sealed_wire(&dm), Some(dm.as_str()));
+        for text in ["e2r1: hello there", "e2r1:short", "e2r1p:bm90IGpzb24gYXQgYWxs", "E2R1:eyJ2IjoyfQ==", "say e2r1:eyJ2IjoyfQ==", &format!("{psk} ")] {
+            assert_eq!(sealed_wire(text), None, "{text:?}");
+        }
+        assert_eq!(sealed_wire(&format!("e2r1:{}", base64::engine::general_purpose::STANDARD.encode(format!("{{{}}}", "a".repeat(400))))), None, "longer than an IRC line");
+        // What the browser opens: base64url of the wire, as the tag used to carry.
+        assert!(sealed_token(&URL_SAFE_NO_PAD.encode(&psk)));
+    }
+
+    #[test]
+    fn tag_reactions_from_older_versions_are_still_read_but_never_sent() {
+        let plain = tag_map(&[("+reply", "Ref1"), ("+draft/react", "🦄")]);
+        assert_eq!(read_tag_reaction(&plain), Some(TagReaction::Plain { reference: "Ref1", emoji: "🦄", remove: false }));
+        let legacy = tag_map(&[("+draft/reply", "Ref1"), ("+draft/unreact", "🖕")]);
+        assert_eq!(read_tag_reaction(&legacy), Some(TagReaction::Plain { reference: "Ref1", emoji: "🖕", remove: true }),
+            "any emoji: no capability decides any more");
+        let sealed = tag_map(&[("+cryptirc.com/sealed-reaction", "ZTJyMXA6eyJ2IjoyfQ")]);
+        assert_eq!(read_tag_reaction(&sealed), Some(TagReaction::Sealed("ZTJyMXA6eyJ2IjoyfQ")));
+        for bad in [tag_map(&[("+reply", "R"), ("+draft/reply", "R"), ("+draft/react", "👍")]), tag_map(&[("+reply", "R"), ("+draft/react", "lol")]),
+                    tag_map(&[("+reply", "R"), ("+draft/react", "👍"), ("+draft/unreact", "👍")]), tag_map(&[("+draft/react", "👍")]), tag_map(&[("+typing", "active")])] {
+            assert_eq!(read_tag_reaction(&bad), None, "{bad:?}");
+        }
+        // Sending: one PRIVMSG line (the readable line or the sealed wire), never a tag.
+        let src = include_str!("reactions.rs");
+        let send = &src[src.find(concat!("pub(crate) async fn ", "send(")).unwrap()..];
+        assert!(send.contains("PRIVMSG {target} :{wire}"));
+        for tag in ["TAGMSG", "+draft/", "sealed-reaction", "{ADD}", "{REMOVE}", "{SEALED}", "{REPLY}", "_reaction_tags"] {
+            assert!(!send.contains(tag), "send() mentions {tag}");
+        }
+    }
+
+    #[test]
+    fn a_hand_typed_line_in_the_wording_is_noted_once_and_ordinary_lines_never() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        note_typed(&mut c, "#Room", "waves at everyone");
+        note_typed(&mut c, "#Room", "liked bob's \"pizza\"");
+        assert_eq!(c.reactions.typed.len(), 1, "only the reaction wording");
+        assert!(take_echo(&mut c.reactions.typed, "#room", "liked bob's \"pizza\"").is_some());
+        assert!(take_echo(&mut c.reactions.typed, "#room", "liked bob's \"pizza\"").is_none(), "once");
+    }
+
+    #[test]
+    fn reactions_need_no_server_capability() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        assert!(support(&c), "any registered connection: plain IRC, no tags, no echo-message");
+        note_capabilities(&mut c, "DEL", "cryptirc.com/reactions labeled-response");
+        assert!(support(&c));
+        c.registered = false;
+        assert!(!support(&c));
+        // Every emoji the picker offers, everywhere: one emoji, nothing else.
+        for ok in ["🦄", "👍🏽", "👨‍👩‍👧‍👦", "🏳️‍🌈", "🇺🇸", "1️⃣", "#️⃣", "❤️", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "☺️", "🫠", "©️", "🖕", "👎"] {
+            assert!(known_emoji(ok), "{ok}");
         }
         for bad in ["👍👍", "🇺🇸🇬🇧", "🇺🇸👍", "1️⃣2️⃣", "", "a", "ok", "👍 ", " 👍", "👍👍👍👍👍👍👍👍👍👍👍", "1", "#", "\u{200D}", "\u{FE0F}", "🏽", "x👍",
                     "👍;", "👍\r\nQUIT", "\u{1F44D}\u{0301}", "日本", "€", "→"] {
-            assert!(!is_single_emoji(bad), "{bad:?}");
+            assert!(!known_emoji(bad), "{bad:?}");
         }
-        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
-        note_capabilities(&mut c, "LS", &format!("{CAP} {DISLIKE_CAP} {MIDDLE_CAP}"));
-        assert!(!plain_emoji(&c, "🦄") && plain_emoji(&c, "🖕"), "module 1.2.0 without any: list only");
-        note_capabilities(&mut c, "NEW", ANY_CAP);
-        assert!(plain_emoji(&c, "🦄") && plain_emoji(&c, "👨‍👩‍👧‍👦") && !plain_emoji(&c, "nope"), "any single emoji");
-        assert!(!plain_emoji(&c, "👍👍"), "two emoji are not one reaction");
-        assert_eq!(support(&c).3, false, "not available before registration");
-        note_capabilities(&mut c, "DEL", ANY_CAP);
-        assert!(!plain_emoji(&c, "🦄"));
-        assert_eq!(fallback_line("t", "#c", "🦄", "x").unwrap(), "@t PRIVMSG #c :\x01ACTION reacted 🦄 to \"x\"\x01");
-        assert!(is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🦄")]), "\x01ACTION reacted 🦄 to \"x\"\x01"));
-        assert!(!is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🦄")]), "\x01ACTION reacted lol to \"x\"\x01"),
-            "only an emoji in our wording");
-    }
-
-    #[test]
-    fn middle_finger_needs_the_servers_capability() {
-        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
-        assert!(plain_emoji(&c, "👍") && !plain_emoji(&c, "👎") && !plain_emoji(&c, "🖕"), "older modules: neither");
-        note_capabilities(&mut c, "LS", &format!("{CAP} {DISLIKE_CAP}"));
-        assert!(plain_emoji(&c, "👎") && !plain_emoji(&c, "🖕"), "module 1.1.0 drops 🖕");
-        note_capabilities(&mut c, "NEW", MIDDLE_CAP);
-        assert!(plain_emoji(&c, "🖕"), "module 1.2.0 (also announced after a rehash)");
-        note_capabilities(&mut c, "DEL", MIDDLE_CAP);
-        assert!(!plain_emoji(&c, "🖕") && plain_emoji(&c, "👎"), "withdrawn alone");
-        note_capabilities(&mut c, "LS", MIDDLE_CAP);
-        note_capabilities(&mut c, "DEL", CAP);
-        assert!(c.reactions.middle_advertised && !c.reactions.advertised, "kept across a reactions DEL, like 👎");
-        assert!(!plain_emoji(&c, "🌮"), "outside the list only with the any-emoji capability");
-        // The readable line for people without CryptIRC, and CryptIRC hiding it again.
-        assert_eq!(fallback_line("t", "#c", "🖕", "x").unwrap(), "@t PRIVMSG #c :\x01ACTION reacted 🖕 to \"x\"\x01");
-        assert!(is_fallback_text(&c, "bob", &tag_map(&[("+reply", "R"), ("+draft/react", "🖕")]), "\x01ACTION reacted 🖕 to \"x\"\x01"));
+        // The line fits on the wire: our nick!user@host and the target are left room for.
+        c.nick = "n".repeat(30);
+        c.self_userhost = "u".repeat(70);
+        assert_eq!(privmsg_room(&c, "#chan"), 510 - (1 + 30 + 1 + 70 + 9 + 5 + 2));
     }
 
     #[test]
@@ -809,6 +1316,125 @@ mod receipt_tests {
     }
 
     use super::*;
+
+    fn log_line(id: u64, from: &str, text: &str) -> crate::LogLine {
+        crate::LogLine { id, ts: id as i64, from: from.into(), text: text.into(), kind: "privmsg".into(), irc_recipient: None, irc_network: None }
+    }
+
+    /// R2-B M1: a "load older" page or search results (hundreds of old lines) never push the
+    /// newest messages out of the matching window and are never taken for the newest message
+    /// with those words; the user's own reaction to the newest one is not refused.
+    #[test]
+    fn older_history_never_pushes_out_or_outranks_the_newest_messages() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        // bob said "lol" a minute ago (live)...
+        remember(&mut c, "#c", "new-lol", false, said("bob", "lol", 1_000_000));
+        // ...and yesterday, in a page of 300 older lines the user scrolls up to.
+        let mut older: Vec<crate::LogLine> = (1..=300).map(|i| log_line(i, "eve", &format!("old line {i}"))).collect();
+        older.push(log_line(301, "bob", "lol"));
+        let stored: std::collections::HashMap<u64, (String, bool)> = older.iter()
+            .map(|l| (l.id, (if l.id == 301 { "old-lol".to_string() } else { format!("old{}", l.id) }, false))).collect();
+        let found = learn_history(&mut c, "#c", &older, &stored, false);
+        assert_eq!(found.len(), 301, "every row can still be reacted to");
+        assert!(has_plain_anchor(&c, "#c", "new-lol"), "the newest message is kept");
+        assert_eq!(recognize(&c, "#c", "bob", "lol").as_deref(), Some("new-lol"), "a reaction line lands on the newest one");
+        // The same old lines learnt with what they said (as history pages used to be): the
+        // window still keeps the newest messages by when they were said, not when learnt.
+        for i in 0..300 { remember(&mut c, "#c", &format!("x{i}"), false, said("eve", &format!("old {i}"), 10 + i)); }
+        remember(&mut c, "#c", "older-lol", false, said("bob", "lol", 5));
+        assert_eq!(recognize(&c, "#c", "bob", "lol").as_deref(), Some("new-lol"));
+        // A full window of newer messages: an older page changes nothing in it.
+        let mut full = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        for n in 0..MAX_TARGET_ANCHORS { remember(&mut full, "#c", &format!("n{n}"), false, said("eve", "spam", 1000 + n as i64)); }
+        learn_history(&mut full, "#c", &older, &stored, false);
+        remember_older(&mut full, "#c", "sidecar", (i64::MIN, 0));
+        assert!((0..MAX_TARGET_ANCHORS).all(|n| has_plain_anchor(&full, "#c", &format!("n{n}"))));
+        assert!(!has_plain_anchor(&full, "#c", "old-lol") && !has_plain_anchor(&full, "#c", "sidecar"));
+        // The newest page (a chat's first page, a catch-up) is what reaction lines match.
+        let mut fresh = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        learn_history(&mut fresh, "#c", &older, &stored, true);
+        assert_eq!(recognize(&fresh, "#c", "bob", "lol").as_deref(), Some("old-lol"));
+        let mut paged = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        learn_history(&mut paged, "#c", &older, &stored, false);
+        assert_eq!(recognize(&paged, "#c", "bob", "lol"), None, "an older page alone is never matched by quote");
+    }
+
+    /// R2-B M2: the longest encrypted reaction (the longest emoji the picker offers is 28
+    /// bytes; 32 is allowed) fits one IRC line with a 30-character nick, an unknown or long
+    /// user@host and a 50-character channel or 30-character nick as target, in a Signal chat
+    /// and with a shared key. scripts/test-e2e-r2fx-B.mjs makes these wires with real keys.
+    #[test]
+    fn a_sealed_reaction_fits_one_irc_line_with_any_emoji_and_long_names() {
+        // Plaintext {"v":1,"ref":"<32 hex>","emoji":-1,"e":"<32 bytes>","remove":0}: 109 bytes,
+        // + 16-byte tag = 125 bytes = 167 base64url characters. A P-256 ratchet key: 65 bytes.
+        let b = |n: usize| "A".repeat(n);
+        let dm = format!("e2r1:{}.{}.{}.{}", b(87), "9".repeat(9), "9".repeat(9), b(167));
+        let psk = format!("e2r1p:{}.{}.{}.1", b(16), b(167), 1_800_000_000u64);
+        for wire in [&dm, &psk] { assert_eq!(sealed_wire(wire), Some(wire.as_str()), "{wire}"); }
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        c.nick = "n".repeat(30);
+        let (nick, channel) = ("d".repeat(30), format!("#{}", "c".repeat(49)));
+        for userhost in [String::new(), format!("{}@{}", "u".repeat(10), "h".repeat(63))] {
+            c.self_userhost = userhost;
+            assert!(dm.len() <= privmsg_room(&c, &nick), "Signal: {} > {}", dm.len(), privmsg_room(&c, &nick));
+            assert!(psk.len() <= privmsg_room(&c, &channel), "shared key: {} > {}", psk.len(), privmsg_room(&c, &channel));
+            assert!(psk.len() <= privmsg_room(&c, &nick) && dm.len() <= privmsg_room(&c, &channel));
+        }
+        // The JSON form of the same Signal reaction (base64 of JSON holding base64) did not.
+        let json = format!(r#"{{"h":{{"d":"{}=","p":999999999,"n":999999999}},"c":"{}"}}"#, b(87), b(168));
+        let old = format!("e2r1:{}", base64::engine::general_purpose::STANDARD.encode(json));
+        c.self_userhost.clear();
+        assert!(old.len() > privmsg_room(&c, &nick), "{}", old.len());
+        // Only the exact shapes.
+        for bad in [format!("e2r1:{}.1.2", b(87)), format!("e2r1:{}.1.2.{}.x", b(87), b(40)), format!("e2r1:{}.-1.2.{}", b(87), b(40)),
+                    format!("e2r1:{}.1.2.{}", b(20), b(40)), format!("e2r1:{}.1.2.{}+", b(87), b(40)), format!("e2r1p:{}.{}.1.2", b(16), b(40)),
+                    format!("e2r1p:{}.{}.1.1", b(12), b(40)), format!("e2r1p:{}.{}..1", b(16), b(40)), format!("e2r1:{}.1.2.{}", b(87), b(600)),
+                    "e2r1: lol.1.2.x".to_string(), format!("e2r1p:{}.{}.1.1 ", b(16), b(40))] {
+            assert_eq!(sealed_wire(&bad), None, "{bad}");
+        }
+    }
+
+    /// R2-B L3: an `e2r1:` / `e2r1p:` line is a sealed reaction (hidden) only in a chat this
+    /// account encrypts that way; anywhere else it is shown as the ordinary line it is.
+    #[test]
+    fn a_sealed_reaction_is_hidden_only_in_a_chat_encrypted_that_way() {
+        let (conn, other) = ("10000000-0000-4000-8000-000000000001", "10000000-0000-4000-8000-000000000002");
+        let (signal, psk) = ("e2r1:x", "e2r1p:x");
+        let keys = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(!sealed_reaction_fits(psk, "#plain", true, conn, keys(&["#secret"]), keys(&["bob"])), "an unencrypted channel");
+        assert!(sealed_reaction_fits(psk, "#Secret", true, conn, keys(&["#secret"]), vec![]));
+        assert!(!sealed_reaction_fits(psk, "#secret", true, conn, keys(&[&format!("@{other}:#secret")]), vec![]), "a key for another network");
+        assert!(!sealed_reaction_fits(signal, "#secret", true, conn, keys(&["#secret"]), keys(&["#secret"])), "Signal is never a channel's");
+        assert!(sealed_reaction_fits(signal, "Bob", false, conn, vec![], keys(&["bob"])));
+        assert!(!sealed_reaction_fits(signal, "mallory", false, conn, keys(&["mallory"]), keys(&["bob"])), "no Signal chat with them");
+        assert!(!sealed_reaction_fits(psk, "bob", false, conn, vec![], keys(&["bob"])), "a Signal chat is not a shared key");
+        assert!(sealed_reaction_fits(psk, "bob", false, conn, keys(&["bob"]), vec![]));
+        assert!(!sealed_reaction_fits(signal, "__state__", false, conn, vec![], keys(&["__state__"])));
+    }
+
+    /// R2-B note: "❤" (without U+FE0F) and "❤️" are one reaction, in reaction lines (either
+    /// way, and taken back either way), in what is sent, and in older CryptIRC's tags.
+    #[test]
+    fn a_heart_with_or_without_the_emoji_selector_is_one_reaction() {
+        assert_eq!(canonical_emoji("❤"), "❤️");
+        assert_eq!(canonical_emoji("❤️"), "❤️");
+        assert_eq!(canonical_emoji("❤\u{200D}🔥"), "❤️\u{200D}🔥");
+        assert_eq!(canonical_emoji("☝🏽"), "☝🏽", "a skin tone already makes the emoji form");
+        for same in ["👍", "🦄", "✅", "👨‍👩‍👧‍👦", "1️⃣", "🇺🇸"] { assert_eq!(canonical_emoji(same), same); }
+        let heart = |body: &str| parse_reaction_text(body).map(|r| (r.emoji, r.remove));
+        assert_eq!(heart("hearted bob's \"x\""), Some(("❤️".into(), false)));
+        assert_eq!(heart("reacted ❤ to bob's \"x\""), Some(("❤️".into(), false)));
+        assert_eq!(heart("took back ❤ from bob's \"x\""), Some(("❤️".into(), true)));
+        assert_eq!(heart("took back ❤️ from bob's \"x\""), Some(("❤️".into(), true)));
+        assert_eq!(heart("reacted ❤️ to bob's \"x\""), None, "still not our wording");
+        assert_eq!(reaction_text(&canonical_emoji("❤"), false, "bob", "x"), "hearted bob's \"x\"");
+    }
+
+    #[test]
+    fn reaction_stamps_always_increase() {
+        let stamps: Vec<i64> = (0..1000).map(|_| op_stamp()).collect();
+        assert!(stamps.windows(2).all(|w| w[0] < w[1]));
+    }
 
     #[test]
     fn paced_signal_echo_matches_its_exact_target_and_ciphertext_once() {
@@ -833,17 +1459,17 @@ mod receipt_tests {
         let mut conn = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
         conn.message_tags = true;
         conn.echo_message_enabled = true;
-        conn.reactions.advertised = true;
         let delay = ECHO_LIFETIME + Duration::from_secs(1);
 
+        let said = |text| Said { from: "Alice", text, ts: 1, id: 0 };
         assert_eq!(own_local(&mut conn, "#Room", first, 7), None);
         conn.reactions.local_echoes[0].sent_at -= delay;
-        assert_eq!(own_wire(&mut conn, "#else", first, "other-room"), None);
-        assert_eq!(own_wire(&mut conn, "#room", second, "msg-two"), None);
+        assert_eq!(own_wire(&mut conn, "#else", first, "other-room", said(first)), None);
+        assert_eq!(own_wire(&mut conn, "#room", second, "msg-two", said(second)), None);
         conn.reactions.wire_echoes.back_mut().unwrap().sent_at -= delay;
-        assert_eq!(own_wire(&mut conn, "#room", first, "msg-one"), Some(7));
+        assert_eq!(own_wire(&mut conn, "#room", first, "msg-one", said(first)), Some(7));
         assert_eq!(own_local(&mut conn, "#Room", second, 8).as_deref(), Some("msg-two"));
-        assert_eq!(own_wire(&mut conn, "#room", first, "msg-one"), None);
+        assert_eq!(own_wire(&mut conn, "#room", first, "msg-one", said(first)), None);
         assert_eq!(own_local(&mut conn, "#Room", second, 8), None);
     }
 
@@ -884,20 +1510,18 @@ mod receipt_tests {
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReactionSend {
+    /// A reaction in an unencrypted chat: sent as its readable line (`reaction_text`), which
+    /// quotes the reacted-to message's text and author.
     Plain {
         reference: String,
         emoji: String,
         remove: bool,
-        /// The reacted-to message's text, for the readable line people without CryptIRC see.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
     },
-    /// A message with no known IRC msgid (e.g. logged before anchors were kept): only the
-    /// readable line can be sent, so everyone sees "* nick liked \"…\"".
-    Text {
-        emoji: String,
-        text: String,
-    },
+    /// An encrypted chat's reaction (base64url of its `e2r1:` / `e2r1p:` wire), sent as a PRIVMSG.
     Sealed {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -927,6 +1551,11 @@ pub(crate) async fn send(
         .get(conn_id)
         .map(|c| c.clone())
         .ok_or(REFUSED)?;
+    // The duplicate-quote check below needs this conversation's messages from before a
+    // reconnect or web restart. Read them now, before any account lock is held.
+    if matches!(reaction, ReactionSend::Plain { .. }) && !primed(&*conn.lock().await, target) {
+        prime_from_logs(state, username, &conn, conn_id, target).await;
+    }
     let user_lock = state.auth.user_lock(username);
     let _held = user_lock.lock().await;
     if !state.auth.account_exists(username).await { return Err(REFUSED); }
@@ -971,52 +1600,44 @@ pub(crate) async fn send(
     {
         return Err(REFUSED);
     }
-    // Text-only reaction (no msgid known): just the readable line, which this sender's own
-    // view also shows (echoed and logged like a typed /me).
-    if let ReactionSend::Text { emoji, text } = &reaction {
-        if protected || !plain_emoji(&c, emoji) { return Err(REFUSED); }
-        let Some(line) = fallback_line(&format!("{ADD}={emoji}"), target, emoji, text) else { return Err(REFUSED) };
-        let action = line.split_once(" :\x01ACTION ").map(|(_, rest)| rest.trim_end_matches('\x01').to_string()).unwrap_or_default();
-        let nick = c.nick.clone();
-        if c.send_raw(&line).await.is_err() { return Err(REFUSED); }
-        drop(c);
-        let ts = chrono::Utc::now().timestamp();
-        let msg_id = crate::irc::log_own_line(state, username, conn_id, target, ts, &nick, &action, "action").await;
-        state.send_to_user(username, crate::ServerEvent::IrcEcho { conn_id: conn_id.into(), from: nick, target: target.into(),
-            text: action, ts, kind: crate::MessageKind::Action, msg_id });
-        return Ok(());
-    }
-    let mut fallback: Option<String> = None;
-    let tag = match reaction {
-        ReactionSend::Plain {
-            reference,
-            emoji,
-            remove,
-            text,
-        } if !protected && plain_emoji(&c, &emoji) => {
+    // The PRIVMSG text: the readable line, or the sealed wire.
+    let (wire, own_sent) = match reaction {
+        ReactionSend::Plain { reference, emoji, remove, text, author } if !protected && known_emoji(&emoji) => {
+            let emoji = canonical_emoji(&emoji);
             if !has_plain_anchor(&c, target, &reference) && !is_text_reference(&reference) {
                 if !stored.values().any(|(stored_ref, encrypted)| !*encrypted && *stored_ref == reference) {
                     return Err(REFUSED);
                 }
-                remember(&mut c, target, &reference, false);
+                // From further back than this connection keeps: never displaces a newer one.
+                remember_older(&mut c, target, &reference, (i64::MIN, 0));
             }
-            let tags = plain_reaction_tags(&reference, &emoji, remove);
-            // Adding (never removing) also tells people without reaction support, in words.
-            if !remove { fallback = text.as_deref().and_then(|t| fallback_line(&tags, target, &emoji, t)); }
-            tags
+            let (Some(text), Some(author)) = (text, author) else { return Err(REFUSED) };
+            if !valid_author(&author) { return Err(REFUSED); }
+            let excerpt = fallback_excerpt(&text);
+            if excerpt.is_empty() { return Err("This message has no text to react to."); }
+            // Every CryptIRC puts the chip on the NEWEST message by this author with this
+            // quote, so an older message with the same words cannot be reacted to.
+            if recognize(&c, target, &author, &excerpt).is_some_and(|newest| newest != reference) {
+                return Err("The same words were sent again later. React to the newer message.");
+            }
+            (format!("\x01ACTION {}\x01", reaction_text(&emoji, remove, &author, &excerpt)),
+             Some(OwnSent { reference, emoji, remove }))
         }
         ReactionSend::Sealed { body, .. } if protected && sealed_token(&body) => {
-            sealed_reaction_tags(&body)
+            let wire = URL_SAFE_NO_PAD.decode(&body).ok().and_then(|wire| String::from_utf8(wire).ok()).ok_or(REFUSED)?;
+            if sealed_wire(&wire).is_none() && wire.len() <= MAX_SEALED_WIRE { return Err(REFUSED); }
+            (wire, None)
         }
         _ => return Err(REFUSED),
     };
+    if wire.len() > privmsg_room(&c, target) { return Err("This reaction is too large to send."); }
     let folded = c.casemapping.fold(target);
     let confirmed = receipt_path(state, username);
     if read_receipts(&confirmed).await.map_err(|_| REFUSED)?.iter().any(|row|
         row.conn_id == conn_id && row.receipt.request_id == request_id) { return Ok(()); }
     let path = confirmed.with_file_name("reaction-pending.json");
     let mut pending = outstanding(&path).await.map_err(|_| REFUSED)?;
-    let digest = wire_digest(&folded, &tag);
+    let digest = wire_digest(&folded, &wire);
     let now = chrono::Utc::now().timestamp_millis();
     let lifetime = PENDING_RECEIPT_TTL.as_millis() as i64;
     if let Some(prior) = pending.iter().find(|row| row.conn_id == conn_id && row.request_id == request_id) {
@@ -1030,22 +1651,49 @@ pub(crate) async fn send(
             .ok_or("Waiting for IRC to confirm earlier reactions.")?;
         pending.remove(expired);
     }
+    // Without echo-message IRC never repeats the line back: sending it is the confirmation.
+    let echoed = c.echo_message_enabled;
     // A negotiated IRCv3 label is echoed only to the sender. The stored tuple
     // binds that unpredictable label to its account, connection and exact wire.
-    let label = c.reactions.labeled_response.then(|| format!("cr-{}", uuid::Uuid::new_v4().simple()));
+    let label = (echoed && c.reactions.labeled_response).then(|| format!("cr-{}", uuid::Uuid::new_v4().simple()));
     let line = match &label {
-        Some(value) => format!("@label={value};{tag} TAGMSG {target}"),
-        None => format!("@{tag} TAGMSG {target}"),
+        Some(value) => format!("@label={value} PRIVMSG {target} :{wire}"),
+        None => format!("PRIVMSG {target} :{wire}"),
     };
-    pending.push(OutstandingReaction { conn_id: conn_id.into(), request_id, sent_at: now, digest, label });
-    save_outstanding(&path, &pending).await.map_err(|_| REFUSED)?;
-    if c.send_raw(&line).await.is_err() {
-        pending.pop();
-        let _ = save_outstanding(&path, &pending).await;
+    if echoed {
+        pending.push(OutstandingReaction { conn_id: conn_id.into(), request_id: request_id.clone(), sent_at: now, digest, label });
+        save_outstanding(&path, &pending).await.map_err(|_| REFUSED)?;
+    }
+    // R4: counted toward the connection's flood allowance by send_raw (irc::pace_wait).
+    let sent = c.send_raw(&line).await;
+    if sent.is_err() {
+        if echoed {
+            pending.pop();
+            let _ = save_outstanding(&path, &pending).await;
+        }
         return Err(REFUSED);
     }
-    if let Some(text_line) = fallback {
-        let _ = c.send_raw(&text_line).await;
+    if echoed {
+        if let Some(sent) = own_sent { push_echo(&mut c.reactions.own_sent, folded, &wire, sent); }
+        return Ok(());
     }
+    let (nick, prefix) = (c.nick.clone(), None);
+    drop(c);
+    let receipt = record_receipt_locked(state, username, conn_id, &request_id).await
+        .map_err(|error| tracing::warn!(%error, "could not save a reaction confirmation")).ok();
+    let event = match own_sent {
+        Some(OwnSent { reference, emoji, remove }) => {
+            let body = wire.trim_start_matches("\x01ACTION ").trim_end_matches('\x01');
+            crate::irc::log_own_line(state, username, conn_id, target, now / 1000, &nick, body, "reaction").await;
+            persist_reaction(state, username, conn_id, target, crate::logs::ReactionOp {
+                reference: reference.clone(), emoji: emoji.clone(), actor: String::new(), from: nick.clone(), remove,
+                ts: op_stamp(), irc_ts: now / 1000,
+            });
+            ServerEvent::IrcReaction { conn_id: conn_id.into(), target: target.into(), reference, from: nick, prefix, emoji, remove, own: true, receipt }
+        }
+        None => ServerEvent::SealedReaction { conn_id: conn_id.into(), target: target.into(), from: nick, prefix,
+            body: URL_SAFE_NO_PAD.encode(&wire), own: true, receipt },
+    };
+    state.send_to_user(username, event);
     Ok(())
 }

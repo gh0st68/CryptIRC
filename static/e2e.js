@@ -70,6 +70,135 @@ function _e2eSetupNick(nick, namedStatusQuery=false) {
     (namedStatusQuery || nick.toLowerCase() !== 'status') && !_e2eReservedNamespace(nick) && !_isServiceNick(nick);
 }
 
+// ─── "<nick> wants to encrypt this chat" (round 2) ─────────────────────────────────────
+// A contact who uses CryptIRC asked to encrypt a chat that this account keeps unencrypted.
+// The server keeps at most one open prompt per chat (capped per requester and per day) and
+// sends the open ones to every device; each shows it once, in that chat.
+const _e2eEncryptPrompts = new Set();
+function _e2eEncryptPromptKey(cid, nick) { return cid + '|' + _e2eRecvFold(nick, _e2eCaseMap(cid)); }
+function e2eOnEncryptRequest(ev) {
+  const cid = ev.conn_id, nick = String(ev.nick || '');
+  if (!cid || !_e2eSetupNick(nick, true) || !networks.some(net => net.config.id === cid)) return;
+  const key = _e2eEncryptPromptKey(cid, nick);
+  if (_e2eEncryptPrompts.has(key)) return;
+  if (_e2eEncryptPrompts.size >= 64) _e2eEncryptPrompts.delete(_e2eEncryptPrompts.values().next().value);
+  _e2eEncryptPrompts.add(key);
+  // An ignored sender, or one who may not send private messages, isn't shown; the server is
+  // told, so the prompt doesn't count toward the caps that protect real contacts (L-5).
+  if ((typeof isIgnored === 'function' && isIgnored(nick, null)) ||
+      (typeof getPmSettings === 'function' && getPmSettings(cid).enabled && !isPmAllowedFor(cid, nick))) {
+    if (_wsReady()) wsend({ type:'e2e_encrypt_request_answer', conn_id:cid, nick, accept:false, ignored:true });
+    return;
+  }
+  sysMsg(cid, _dmTarget(nick), `🔐 ${nick} wants to encrypt this chat.`, 'system',
+    {e2eSetupAction:'encrypt-request', e2eSetupConn:cid, e2eSetupNick:nick});
+}
+// Answered on this or another device: the buttons go, and a later request for this chat
+// (the next day, say) is shown again (L-7).
+function e2eOnEncryptRequestDone(ev) {
+  const cid = ev.conn_id, nick = String(ev.nick || '');
+  if (!cid || !_e2eSetupNick(nick, true)) return;
+  _e2eEncryptPrompts.delete(_e2eEncryptPromptKey(cid, nick));
+  const fold = _e2eRecvFold(nick, _e2eCaseMap(cid));
+  let changed = false;
+  for (const m of getBuf(cid, _dmTarget(nick))) {
+    if (m.e2eSetupAction === 'encrypt-request' && _e2eRecvFold(m.e2eSetupNick || '', _e2eCaseMap(cid)) === fold) {
+      m.e2eSetupAction = 'encrypt-request-done';
+      changed = true;
+    }
+  }
+  if (changed) try {
+    for (const button of document.querySelectorAll('[data-e2e-encrypt-request]')) {
+      if (button._e2eRequest?.e2eSetupAction === 'encrypt-request-done') button.disabled = true;
+    }
+  } catch (_) {}
+}
+// Turn on: this chat is encrypted on purpose from now on, exactly like /encrypt on (a chat
+// turned off earlier is turned on again, with a newer version, and that is saved before
+// anything is said), and the server tells the requester's CryptIRC, which then starts the
+// encrypted chat (it has the message waiting). Not now: nothing more, and no new prompt for
+// this chat for a day.
+async function e2eAnswerEncryptRequest(cid, nick, accept) {
+  if (!cid || !_e2eSetupNick(nick, true) || !_wsReady()) { try { showToast('Reconnect, then try again.'); } catch (_) {} return false; }
+  if (!accept) return wsend({ type:'e2e_encrypt_request_answer', conn_id:cid, nick, accept:false }) !== false;
+  if (!_e2eDmPolicy()) return false;
+  if (!(E2E.keyReady && E2E.identityReady)) await e2ePromptDeviceUnlock();
+  if (!(E2E.keyReady && E2E.identityReady)) return false;
+  const gen = E2E._lockGen, dm = _dmTarget(nick);
+  const c0 = _e2eCanon(nick, cid);
+  if (c0 === null) { e2eSysMsg(dm, '🔐 Use the exact IRC nick to manage its encryption.', cid); return false; }
+  const k = _e2eDmKey(c0, cid);
+  // Another device may have changed this chat's setting: start from the saved one.
+  if (!await _e2eRefreshAccountState(gen) || !E2E.state) {
+    if (!_e2eBootStale(gen)) e2eSysMsg(dm, '🔐 Could not confirm the account’s encryption settings. Try again when connected.', cid);
+    return false;
+  }
+  e2eMarkDmExplicit(k, true);
+  // H-1: a chat turned off earlier (/encrypt off) is turned on again, as /encrypt on does;
+  // otherwise the contact's encrypted messages would be refused and replies sent in clear.
+  const setting = E2E.state.dm?.[k];
+  if (setting?.on === 0) _e2eStateSetDm(k, true, true, setting.n);
+  const saved = await e2eSaveState();
+  if (_e2eBootStale(gen)) return false;
+  if (saved !== true || E2E.state?.dm?.[k]?.on === 0) {
+    e2eSysMsg(dm, '🔐 Could not save the encryption setting for this chat. Check your connection and try again.', cid);
+    return false;
+  }
+  try { updateE2EIndicator(dm); } catch (_) {}
+  const req = _e2eBundleRequestId();
+  const result = await _e2eReq({ type:'e2e_encrypt_request_answer', conn_id:cid, nick, accept:true, req },
+    'e2e_encrypt_request_result', 10000, ev => ev.req === req, 0);
+  if (!result) {
+    e2eSysMsg(dm, `🔐 Encryption is on for this chat, but the server didn't confirm that ${nick} was told. Ask ${nick} to send their message again.`, cid);
+    return true;
+  }
+  // L-1: say what really happened. When their request is gone (it expired, another device
+  // answered it, or the server restarted), they have to send again.
+  e2eSysMsg(dm, result.notified ? `🔐 Encryption is on for this chat. ${nick}'s CryptIRC is setting it up.`
+    : `🔐 Encryption is on for this chat. ${nick}'s request has expired, so ask ${nick} to send their message again.`, cid);
+  return true;
+}
+// The contact we asked turned encryption on. Only the page that sent the request they answered
+// (it holds the request ID) sets the chat up, so the contact gets one new request, not one per
+// device or tab (ML-2); the others just say so. At most once per chat in E2E_PEER_READY_MS,
+// so whoever holds the contact's nick can't loop "keeps it off" / "turned on" (L-2).
+const E2E_PEER_READY_MS = 10 * 60 * 1000;
+const _e2eAskedReqs = new Map(), _e2ePeerReadyAt = new Map();
+function _e2eNoteAsked(key, req) {
+  if (typeof req !== 'string' || !req) return;
+  _e2eAskedReqs.delete(key);
+  if (_e2eAskedReqs.size >= 64) _e2eAskedReqs.delete(_e2eAskedReqs.keys().next().value);
+  _e2eAskedReqs.set(key, req);
+}
+function e2eOnPeerReady(ev) {
+  const cid = ev.conn_id, nick = String(ev.nick || '');
+  if (!cid || !_e2eSetupNick(nick, true) || !networks.some(net => net.config.id === cid && net.connected)) return;
+  const c0 = _e2eCanon(nick, cid);
+  if (c0 === null) return;
+  const k = _e2eDmKey(c0, cid), key = String(cid).toLowerCase() + '\n' + k;
+  const explicit = !!_e2eDmPolicy() && _e2eDmExplicit(k);
+  // A chat encrypted on purpose, or a contact known to use CryptIRC (L-4); a stray "ready"
+  // for any other chat does nothing.
+  if (!explicit && !_e2eKnownPeer(k)) return;
+  const mine = typeof ev.req === 'string' && _e2eAskedReqs.get(key) === ev.req;
+  if (mine) _e2eAskedReqs.delete(key);
+  const now = Date.now();
+  if (now - (_e2ePeerReadyAt.get(key) || 0) < E2E_PEER_READY_MS) return;
+  if (_e2ePeerReadyAt.size >= 128) _e2ePeerReadyAt.delete(_e2ePeerReadyAt.keys().next().value);
+  _e2ePeerReadyAt.set(key, now);
+  _e2eNoCryptirc.delete(key);
+  const s = E2E.dmSessions[k];
+  if ((s && !s._unusable) || E2E._pendingOn?.[k]) return;
+  const dm = _dmTarget(nick);
+  if (!mine || !explicit) {
+    sysMsg(cid, dm, `🔐 ${nick} turned on encryption for this chat. Send your message again to encrypt it.`, 'system');
+    return;
+  }
+  sysMsg(cid, dm, `🔐 ${nick} turned on encryption for this chat.`, 'system');
+  if (E2E.keyReady && E2E.identityReady) void _e2eRunEncryptCommand(['on', nick], cid, dm, dm);
+  else sysMsg(cid, dm, 'Unlock encryption, then send your message again to encrypt it.', 'system');
+}
+
 function e2eSendSetupInstructions(connId,nick) {
   if (!E2E.keyReady) return 'Unlock encryption to send setup instructions.';
   if (E2E._bootPhase !== 'ready' || E2E._resyncPending) return 'Wait for encryption to finish loading, then try again.';
@@ -81,7 +210,7 @@ function e2eSendSetupInstructions(connId,nick) {
   const key = JSON.stringify(['sent',connId,_e2eRecvFold(nick,_e2eCaseMap(connId))]);
   const now = Date.now();
   if (now - (_e2eSetupNotices.get(key)||0) < E2E_SETUP_NOTICE_MS) return 'Setup instructions were sent recently.';
-  const text = 'I’d like to send you an encrypted DM. Open CryptIRC (https://cryptirc.com/), join this IRC network, and run /encrypt unlock. For Signal chats, use my CryptIRC service or a network with the CryptIRC bridge.';
+  const text = `I’d like to send you an encrypted DM. Open CryptIRC (https://cryptirc.com/), join this IRC network, and run /encrypt on ${getNick(connId) || 'me'} in our chat.`;
   if (wsend({type:'send',conn_id:connId,raw:`NOTICE ${nick} :${text}`}) === false) return 'Could not send setup instructions.';
   if (_e2eSetupNotices.size >= 128) _e2eSetupNotices.delete(_e2eSetupNotices.keys().next().value);
   _e2eSetupNotices.set(key,now);
@@ -90,6 +219,40 @@ function e2eSendSetupInstructions(connId,nick) {
 const E2E_REACTION_DM_PREFIX = 'e2r1:';
 const E2E_REACTION_PSK_PREFIX = 'e2r1p:';
 const E2E_REACTION_AD = new TextEncoder().encode('\nCryptIRC-Reaction-v1');
+// An encrypted reaction travels as one PRIVMSG line, so its wire is compact enough for any
+// emoji with long nicks and hosts: base64url fields joined by '.' (src/reactions.rs
+// sealed_wire), not base64 of a JSON envelope whose key and ciphertext were base64 already.
+//   Signal:     e2r1:<ratchet key>.<previous chain length>.<message number>.<ciphertext>
+//   shared key: e2r1p:<nonce>.<ciphertext>.<time>.<1 if the key's scope is shared, else 0>
+// The JSON form (older CryptIRC's tag reactions) is still read.
+const _e2eB64u = bytes => bytesToBase64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+function _e2eReactionWire(prefix, env) {
+  const raw = s => _e2eB64u(base64ToBytes(s));
+  if (prefix === E2E_REACTION_DM_PREFIX) return prefix + [raw(env.h.d), env.h.p, env.h.n, raw(env.c)].join('.');
+  return prefix + [raw(env.n), raw(env.c), env.t, env.a === 1 ? 1 : 0].join('.');
+}
+// The envelope of an encrypted reaction wire (either form), shaped as the JSON form was, or null.
+function _e2eReactionEnvelope(text, prefix) {
+  if (typeof text !== 'string' || !text.startsWith(prefix)) return null;
+  const payload = text.slice(prefix.length);
+  try {
+    if (!payload.includes('.')) {
+      const env = JSON.parse(atob(payload));
+      return env && typeof env === 'object' && !Array.isArray(env) ? env : null;
+    }
+    const f = payload.split('.');
+    const b64 = s => /^[A-Za-z0-9_-]+$/.test(s) && s.length % 4 !== 1 ? bytesToBase64(base64ToBytes(s)) : null;
+    const num = s => /^[0-9]{1,16}$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null;
+    if (f.length !== 4) return null;
+    if (prefix === E2E_REACTION_DM_PREFIX) {
+      const [d, p, n, c] = [b64(f[0]), num(f[1]), num(f[2]), b64(f[3])];
+      return d && p !== null && n !== null && c ? {h:{d,p,n},c} : null;
+    }
+    const [n, c, t] = [b64(f[0]), b64(f[1]), num(f[2])];
+    if (!n || !c || t === null || (f[3] !== '0' && f[3] !== '1')) return null;
+    return {v:2,n,c,t,...(f[3] === '1' ? {a:1} : {})};
+  } catch (_) { return null; }
+}
 const E2E_HDR_PREFIX    = '[e2ex3dh]';  // single-line X3DH header (legacy senders)
 const E2E_HDR_FRAG      = '[e2ex3dh]~'; // H6: fragmented header ([e2ex3dh]~id~i~n~data)
 const E2E_MAX_SKIP      = 100;   // max buffered out-of-order message keys per session
@@ -245,9 +408,12 @@ function _e2eSameScope(a, b) {
   const sa = _e2eDmScope(a), sb = _e2eDmScope(b);
   return !sa || !sb || sa[1] === sb[1];
 }
-function _e2eHasOwnDmState(k) {
+// `ignorePending`: a key request of this page for that nick that nothing answered yet does not
+// count (BUG5-B: a message that proves the nick is someone's renamed chat may arrive meanwhile).
+function _e2eHasOwnDmState(k, ignorePending = false) {
+  const pend = E2E._pendingOn?.[k];
   return !!(E2E.dmSessions[k] || E2E.trustStore[k]?.fingerprint || E2E.state?.dm?.[k] || E2E.state?.trust?.[k]?.fp ||
-    E2E._serverHints?.peers?.includes(k) || E2E._pendingOn?.[k] ||
+    E2E._serverHints?.peers?.includes(k) || (pend && !(ignorePending && !pend.answered && !pend.closing)) ||
     // a key exchange of its own in progress (that nick is starting its own session)
     E2E._pendingIncomingX3DH?.[k] || (E2E._hdrFrags && Object.keys(E2E._hdrFrags[k] || {}).length));
 }
@@ -287,8 +453,63 @@ function _e2eIdentityTwin(k, fp) {
   }
   return null;
 }
-// The IRC server announced that `oldNick` is now `newNick` (someone else, on `cid`).
-function e2eOnPeerNick(cid, oldNick, newNick) {
+// DSE-2-2: the user@host each chat's contact last wrote from in a message that AUTHENTICATED
+// with that chat's keys (this page's memory only, like _senderPfx).
+const _e2eAuthHosts = new Map();
+function _e2eUserHost(prefix) {
+  return typeof prefix === 'string' && prefix.includes('!') ? prefix.slice(prefix.indexOf('!') + 1).toLowerCase() : '';
+}
+function _e2eNoteAuthHost(k, prefix) {
+  const uh = _e2eUserHost(prefix);
+  if (!k || !uh) return;
+  _e2eAuthHosts.delete(k); _e2eAuthHosts.set(k, uh);
+  while (_e2eAuthHosts.size > 256) _e2eAuthHosts.delete(_e2eAuthHosts.keys().next().value);
+}
+// BUG5-B (P9): a contact's nick change this page saw but could not prove (no authenticated
+// user@host for the chat yet, e.g. right after a reload), and nicks whose encrypted lines this
+// page could not open yet. Neither links anything (a NICK line or a ciphertext alone proves
+// nothing about who it is). They keep clear text away from that nick (e2eExplicitPending,
+// _e2eDmGated, the typed message's key request waits for an answer) until it proves itself:
+// an encrypted line from it opens with the old chat's keys (e2eDecryptIncoming, which also
+// tries the old chat for such a nick), or its key bundle carries the old chat's pinned
+// identity (/encrypt on, or the key request of the first typed message). Page memory only.
+const E2E_RENAME_HOLD_MS = 24 * 3600 * 1000, E2E_ENC_SENDER_MS = 30 * 60 * 1000;
+const _e2eRenames = new Map();     // raw key of the new nick -> {from: the chat's key, t}
+const _e2eEncSenders = new Map();  // raw key -> when an encrypted line from it could not be opened
+function _e2eBoundedSet(map, key, value, max = 128) {
+  map.delete(key); map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+function _e2eNoteRename(rawOld, rawNew, chat) {
+  const from = _e2eRenames.get(rawOld)?.from || chat;
+  _e2eRenames.delete(rawOld);
+  if (!rawNew || rawNew === from) { _e2eRenames.delete(rawNew); return; }
+  _e2eBoundedSet(_e2eRenames, rawNew, { from, t: Date.now() });
+}
+function _e2eNoteEncSender(k) { if (k) _e2eBoundedSet(_e2eEncSenders, k, Date.now()); }
+function _e2eForgetHold(k) { _e2eRenames.delete(k); _e2eEncSenders.delete(k); }
+// A chat this account encrypts: a usable session, a pinned identity, or its settings say on.
+function _e2eEncryptedChat(k) {
+  if (E2E.state?.dm?.[k]?.on === 0) return false;
+  const s = E2E.dmSessions[k], pin = E2E.trustStore[k];
+  return !!((s && !s._unusable) || (pin?.fingerprint && !pin.keyChanged) || E2E.state?.dm?.[k]?.on === 1);
+}
+// Why nothing may go to the nick of chat key `k` in clear right now (null: no such reason).
+// Only for a nick with no chat of its own (an own setting, such as /encrypt off, wins).
+function _e2eHoldFor(k) {
+  try {
+    if (!k || !E2E.keyReady || _e2eIsChan(_e2eDmNick(k)) || _e2eHasOwnDmState(k, true)) return null;
+    const now = Date.now(), r = _e2eRenames.get(k);
+    if (r && now - r.t < E2E_RENAME_HOLD_MS && r.from !== k && _e2eSameScope(k, r.from) &&
+        _e2eEncryptedChat(r.from) && !_e2eDmGated(r.from)) return { why: 'renamed', from: r.from };
+    const t = _e2eEncSenders.get(k);
+    if (t && now - t < E2E_ENC_SENDER_MS && e2eDmOptedIn()) return { why: 'encrypted' };
+  } catch (_) {}
+  return null;
+}
+// The IRC server announced that `oldNick` is now `newNick` (someone else, on `cid`);
+// `userhost`: the renamed user's user@host (the NICK line's source).
+function e2eOnPeerNick(cid, oldNick, newNick, userhost = '') {
   try {
     if (!cid || !oldNick || !newNick || !E2E.keyReady || _e2eIsChan(newNick)) return;
     const me = typeof getNick === 'function' ? _e2eK(getNick(cid)) : '';
@@ -297,17 +518,27 @@ function e2eOnPeerNick(cid, oldNick, newNick) {
     // Someone else taking a nick that was linked to a chat: that link is no longer them.
     const taken = _e2eAliasMap()[rawNew];
     if (taken && taken.k !== chat) _e2eDropAlias(rawNew);
+    _e2eNoteRename(rawOld, rawNew, chat);   // BUG5-B (P9)
     // Back to the chat's own nick: the temporary nick no longer names this person.
     if (rawNew === chat) { _e2eDropAlias(rawNew); if (rawOld !== chat) _e2eDropAlias(rawOld); return; }
     const pin = E2E.trustStore[chat];
     if (!(E2E.dmSessions[chat] || (pin?.fingerprint && !pin.keyChanged)) || _e2eHasOwnDmState(rawNew)) return;
-    _e2eSetAlias(rawNew, chat);
     if (rawOld !== chat) _e2eDropAlias(rawOld);   // the old nick no longer names this person
+    // DSE-2-2: a NICK line proves nothing about WHO renamed — someone who took the contact's
+    // nick can rename it too, and the chat would follow them (the contact never gets the
+    // messages). Follow it only when the renamed user@host is the one the contact's last
+    // authenticated message came from. Otherwise the new nick is linked once it proves
+    // itself: a message from it that opens with this chat's keys (e2eDecryptIncoming), or its
+    // key bundle carrying this chat's pinned identity (the /encrypt on bundle reply).
+    const known = _e2eAuthHosts.get(chat);
+    if (!known || known !== String(userhost || '').toLowerCase()) return;
+    _e2eSetAlias(rawNew, chat);
+    _e2eForgetHold(rawNew);
   } catch (_) {}
 }
 // A linked nick that quits no longer names the person.
 function e2eOnPeerQuit(cid, nick) {
-  try { if (cid && nick && E2E.keyReady) _e2eDropAlias(_e2eDmKeyRaw(nick, cid)); } catch (_) {}
+  try { if (cid && nick && E2E.keyReady) { const raw = _e2eDmKeyRaw(nick, cid); _e2eDropAlias(raw); _e2eRenames.delete(raw); } } catch (_) {}
 }
 function _e2eDmKey(nick, cid) {
   const raw = _e2eDmKeyRaw(nick, cid);
@@ -323,14 +554,18 @@ function _e2eDmKeyRaw(nick, cid) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(scope) || _e2eIsChan(k) || _e2eDmScope(k)) return k;
   const scoped = `@${scope}:${k}`;
   const hints = _e2eHints();
-  const sh = E2E._serverHints;
+  // Which of the two keys a chat uses is decided only by what this account itself holds
+  // (decrypted sessions, the sealed settings and pins, this device's hints and pending
+  // setups), never by the server's list of stored sessions: listing "@net:bob" must not
+  // move a chat off its nick-only session (to a fresh first contact), and listing "bob"
+  // must not make a new chat global across networks. A locked page that only has the
+  // server's list blocks for either name (e2eTargetState) until it can read its own.
   const known = key => [E2E.dmSessions, E2E.state?.dm, E2E.trustStore, E2E._pendingOn]
-    .some(map => map && Object.hasOwn(map, key)) || sh?.peers.includes(key) || hints.dm.includes(key);
+    .some(map => map && Object.hasOwn(map, key)) || hints.dm.includes(key);
   if (known(scoped)) return scoped;
   // Keep existing nick-only sessions usable. A leftover pin by itself must not
   // make a new session global across all of the user's networks.
-  return (E2E.dmSessions[k] || E2E.state?.dm[k]?.on || E2E._pendingOn?.[k] ||
-    sh?.peers.includes(k) || hints.dm.includes(k)) ? k : scoped;
+  return (E2E.dmSessions[k] || E2E.state?.dm[k]?.on || E2E._pendingOn?.[k] || hints.dm.includes(k)) ? k : scoped;
 }
 function _e2eKnownNames(cid, scopedOnly = false) {
   const out = new Set();
@@ -557,7 +792,54 @@ function _e2eDev() {
   }
   return _e2eDevMerge(E2E._devCache, _e2eLsGet(_e2eDevKey()));
 }
-function _e2eDevSave() { const d = _e2eDev(); _e2eLsSet(_e2eDevKey(), { seq: d.seq, ep: d.ep, gen: d.gen, st: d.st }); }
+function _e2eDevSave() {
+  _e2ePskAnchors();   // set up before this version's first write (see _e2ePskAnchors)
+  const d = _e2eDev(); _e2eLsSet(_e2eDevKey(), { seq: d.seq, ep: d.ep, gen: d.gen, st: d.st });
+}
+// DSE-4-2 (round 2): the shared keys THIS device can vouch for, per key slot: {g, i} = the
+// newest generation (and key id) it created or imported from a key code, saw another
+// member use live, or the user confirmed ("Send anyway"). The server cannot add one, so a
+// key that only came from the server (a new or wiped browser, which a server can feed an
+// old consistent snapshot) is held for sending until it is confirmed. Device-local only;
+// a newer generation of an already vouched slot continues it (see _e2ePskVouched).
+const E2E_PSK_ANCHOR_MAX = 2048;
+function _e2eAnchorKey() { return 'cryptirc_e2e_psk_anchor_' + _e2eUser(); }
+function _e2ePskAnchors() {
+  const user = _e2eUser();
+  if (E2E._pskAnchorUser !== user) { E2E._pskAnchorMem = Object.create(null); E2E._pskAnchorUser = user; }
+  const mem = E2E._pskAnchorMem;
+  let stored = _e2eLsGet(_e2eAnchorKey());
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+    // First run of this version here: the generations this device already used before
+    // the update count as vouched for (existing devices keep sending). A new browser has
+    // no record yet, so nothing is vouched for.
+    stored = Object.create(null);
+    const old = _e2eLsGet(_e2eDevKey());
+    for (const [k, g] of Object.entries(old?.gen || {})) if (Number.isSafeInteger(g) && g > 0) stored[k] = { g };
+    if (user) _e2eLsSet(_e2eAnchorKey(), stored);
+  }
+  const out = Object.create(null);
+  for (const src of [stored, mem]) for (const [k, a] of Object.entries(src)) {
+    if (!a || !Number.isSafeInteger(a.g) || a.g < 0 || (a.i !== undefined && typeof a.i !== 'string')) continue;
+    const cur = out[k];
+    if (!cur || a.g > cur.g || (a.g === cur.g && !cur.i && a.i)) out[k] = a.i ? { g:a.g, i:a.i } : { g:a.g };
+  }
+  return out;
+}
+function _e2ePskAnchorCovers(a, g, id) {
+  return !!a && Number.isSafeInteger(g) && (a.g < g || (a.g === g && (!a.i || a.i === id)));
+}
+function _e2ePskSetAnchor(slot, g, id) {
+  const k = _e2eK(slot);
+  if (!k || !_e2eUser() || !Number.isSafeInteger(g) || g < 0 || typeof id !== 'string' || !id) return;
+  const m = _e2ePskAnchors(), a = m[k];
+  if (a && (a.g > g || (a.g === g && a.i))) return;
+  m[k] = { g, i:id };
+  E2E._pskAnchorMem[k] = m[k];
+  const keys = Object.keys(m);
+  if (keys.length > E2E_PSK_ANCHOR_MAX) for (const x of keys.slice(0, keys.length - E2E_PSK_ANCHOR_MAX)) if (x !== k) delete m[x];
+  _e2eLsSet(_e2eAnchorKey(), m);
+}
 // A close may lose its reply after the server removed the active snapshot.
 // Keep that observed floor separately until the close or a newer save succeeds.
 function _e2ePendingCloseKey() { return 'cryptirc_e2e_pending_close_' + _e2eUser(); }
@@ -576,9 +858,15 @@ function _e2ePendingCloseFloor(key, floor) {
 }
 // Targets with E2E on (names only — so a page that can't unlock E2E yet still
 // BLOCKS sends to them instead of leaking cleartext).
+// The authenticated state's account-wide record (see _e2eDmKeptEncrypted).
+const E2E_ACCT_KEY = '*acct';
 function _e2eHints() {
   const h = _e2eLsGet(_e2eHintKey()) || {};
-  return { dm: Array.isArray(h.dm) ? h.dm : [], ch: Array.isArray(h.ch) ? h.ch : [] };
+  const list = v => Array.isArray(v) ? v.filter(x => typeof x === 'string') : [];
+  // pd: private chats this account's encrypted settings know are encrypted (C-NEW-1: a locked
+  // page must not follow the server's word for them); px: encrypted on purpose; ao: the
+  // owner turned automatic encryption off (authenticated).
+  return { dm: list(h.dm), ch: list(h.ch), pd: list(h.pd), pdKnown: Array.isArray(h.pd), px: list(h.px), ao: h.ao === true };
 }
 // r2 (NEW-2): union with what other tabs recorded; a name is only dropped when THIS
 // state explicitly turned it off (tombstone) — never because another tab's (older)
@@ -591,7 +879,21 @@ function _e2eHintsRefresh() {
   const ch = new Set(h.ch.filter(k => !isOff(st.ch || {}, k)));
   for (const k of Object.keys(st.dm || {})) if (st.dm[k] && st.dm[k].on) dm.add(k);
   for (const k of Object.keys(st.ch || {})) if (st.ch[k] && st.ch[k].on) ch.add(k);
-  _e2eLsSet(_e2eHintKey(), { dm: [...dm], ch: [...ch] });
+  dm.delete(E2E_ACCT_KEY);
+  const pd = [], px = [];
+  for (const [k, d] of Object.entries(st.dm || {})) {
+    if (k === E2E_ACCT_KEY || !d || d.on === 0) continue;
+    if (d.x === 1 || d.signal === 1) px.push(k);
+    if (d.on === 1 && d.po !== 1) pd.push(k);
+  }
+  // A pinned identity is an encrypted chat too (_e2eDmKeptEncrypted counts it when the state
+  // is loaded), so a locked page keeps it encrypted against a "keeps encryption off" answer
+  // that a nick squatter can send (round 2, item 7).
+  for (const [k, t] of Object.entries(st.trust || {})) {
+    const d = st.dm?.[k];
+    if (k !== E2E_ACCT_KEY && t?.fp && d?.on !== 0 && d?.po !== 1 && !pd.includes(k)) pd.push(k);
+  }
+  _e2eLsSet(_e2eHintKey(), { dm: [...dm], ch: [...ch], pd, px, ao: st.dm?.[E2E_ACCT_KEY]?.off === 1 });
 }
 
 // ─── r2: same-browser tab coordination (v-e2e NEW-7, codex-p3 MED e2e.js:1264) ────
@@ -651,6 +953,21 @@ function _e2eHistoryScope(connId,target) {
 function e2eIsDmHistoryWire(wire) {
   return typeof wire === 'string' && /^\[e2edm[12]\]/.test(wire);
 }
+// R4: an f1 group can be longer than a history-sync request allows: the history cache
+// and the sync protocol identify it by its SHA-256 ("f1#<hex>"); other wires by themselves.
+const E2E_HISTORY_KEY_RE = /^f1#[0-9a-f]{64}$/;
+const _e2eWireKeys = new Map();
+function _e2eHistoryWireMax(wire) { return e2eIsFragText(wire) ? E2E_FRAG_WIRE_MAX : 8192; }
+async function _e2eHistoryWireKey(text) {
+  if (typeof text !== 'string' || !e2eIsFragText(text)) return text;
+  let key = _e2eWireKeys.get(text);
+  if (!key) {
+    key = 'f1#' + await _e2eSha256Hex(text);
+    _e2eWireKeys.set(text,key);
+    if (_e2eWireKeys.size > 512) _e2eWireKeys.delete(_e2eWireKeys.keys().next().value);
+  }
+  return key;
+}
 
 function _e2eSentDigest(envelope) {
   const {d,p,n} = envelope.h;
@@ -667,19 +984,40 @@ function _e2eOwnDigestMatches(peer,session,header,digest) {
 // An account echo from another open device uses our sending chain. Opening it
 // locally must never advance either ratchet or send a receipt to the peer.
 async function e2eReadOwnEcho(cid,target,line,sync) {
-  if (!cid || _e2eIsChan(target) || !E2E.keyReady || !line.text?.startsWith(E2E_DM_PREFIX) ||
-      line.text.length > 8192 || !line.from) return;
+  // r4: also an own long message (f1 fragments, reassembled by the server).
+  if (!line.text?.startsWith(E2E_DM_PREFIX) || line.text.length > E2E_FRAG_WIRE_MAX) return;
+  let env;
+  try { env = e2eDmEnvelopeOf(line.text); } catch (_) { return; }
+  if (!env) return;
+  return _e2eOpenOwnEcho(cid,target,line.from,env,sync,false,
+    plaintext=>e2eRememberDmHistory(cid,target,line.from,line.text,plaintext));
+}
+
+// BUG5-A: an encrypted reaction this account made on ANOTHER of its devices (the IRC echo of
+// its `e2r1:` line, which every device of the account receives). It was sealed with our own
+// sending chain, so it opens here exactly like an own message echo (the keys an adopted
+// session update crossed, bound to the sender's recorded ciphertext digest), under the
+// reaction AD. Never advances a ratchet, never answers the peer. Returns the plaintext or
+// undefined.
+async function e2eReadOwnReactionEcho(cid,target,from,wire) {
+  if (typeof wire !== 'string' || wire.length > 1024) return;
+  const env = _e2eReactionEnvelope(wire,E2E_REACTION_DM_PREFIX);
+  if (!env?.h) return;
+  return _e2eOpenOwnEcho(cid,target,from,env,true,true);
+}
+
+async function _e2eOpenOwnEcho(cid,target,from,env,sync,reaction,remember = null) {
+  if (!cid || _e2eIsChan(target) || !E2E.keyReady || !from) return;
   const mapping = _e2eRecvCaseMap(cid);
-  if (_e2eRecvFold(line.from,mapping) !== _e2eRecvFold(getNick(cid),mapping)) return;
+  if (_e2eRecvFold(from,mapping) !== _e2eRecvFold(getNick(cid),mapping)) return;
   const peer = _e2eDmKey(target,cid), gen = E2E._lockGen;
   const historyCurrent = _e2eHistoryCurrent(_e2eUser(),_e2eHistoryScope(cid,target));
   const current = () => E2E.keyReady && !_e2eBootStale(gen) && historyCurrent() &&
     E2E.trustStore[peer]?.fingerprint && !E2E.trustStore[peer].keyChanged;
   if (!current()) return;
   try {
-    const env = JSON.parse(atob(line.text.slice(E2E_DM_PREFIX.length)));
-    if (!_e2eEnvelopeOk(env) || !env.h) return;
-    const header = {dh:env.h.d,pn:env.h.p,n:env.h.n};
+    if (!_e2eEnvelopeOk(env) || !env.h || (reaction && env.s !== undefined)) return;
+    const header = _e2eEnvHeader(env);
     const digest = await _e2eSentDigest(env);
     return await _withRatchetLock(peer,async()=>{
       if (sync && current() && !_e2eOwnDigestMatches(peer,E2E.dmSessions[peer],header,digest)) _e2eMarkMaybeMoved(peer);
@@ -696,13 +1034,15 @@ async function e2eReadOwnEcho(cid,target,line,sync) {
       if (!_e2eEchoKeys.has(id)) await _e2eReadInitialEchoKeys(peer,session,header,usable);
       const record = _e2eEchoKeys.get(id);
       if (!record || !usable()) return;
+      const identities = sessionIdentityAD(session);
+      if (reaction && !identities) return;
       const mk = record.mk.slice();
       let bytes;
       try {
-        bytes = await messageDecrypt(mk,base64ToBytes(env.c),header,sessionIdentityAD(session));
+        bytes = await messageDecrypt(mk,base64ToBytes(env.c),header,reaction ? concat(identities,E2E_REACTION_AD) : identities);
         if (!usable()) return;
         const plaintext = new TextDecoder().decode(bytes);
-        await e2eRememberDmHistory(cid,target,line.from,line.text,plaintext);
+        if (remember) await remember(plaintext);
         if (!usable()) return;
         record.mk.fill(0); _e2eEchoKeys.delete(id);
         // A long paste can drain slowly at the user's configured IRC line rate.
@@ -783,14 +1123,15 @@ async function e2eRememberDmHistory(connId,target,from,wire,plaintext,deviceCopy
   const scope = _e2eHistoryScope(connId,target);
   const user = _e2eUser(), key = E2E.e2eEncKey, generation = E2E._lockGen;
   if (!scope || !user || !key || !E2E.keyReady || !from || !e2eIsDmHistoryWire(wire) ||
-      wire.length > 8192 || typeof plaintext !== 'string' || plaintext.length > 8192) return;
+      wire.length > _e2eHistoryWireMax(wire) || typeof plaintext !== 'string' || plaintext.length > _e2eHistoryWireMax(wire)) return;
   const sameHistory = _e2eHistoryCurrent(user,scope);
   const current = () => E2E.keyReady && E2E.e2eEncKey === key && !_e2eBootStale(generation) && sameHistory();
   try {
     await _e2eXLock('dm-history',async()=>{
       if (!current()) return;
       const idKey = await _e2eHistoryKey(user,key);
-      const [id,bucket] = await Promise.all([_e2eHistoryId(idKey,['message',scope,_e2eK(from),wire]),_e2eHistoryId(idKey,['scope',scope])]);
+      const [id,bucket] = await Promise.all([_e2eHistoryId(idKey,['message',scope,_e2eK(from),await _e2eHistoryWireKey(wire)]),
+        _e2eHistoryId(idKey,['scope',scope])]);
       const data = new TextEncoder().encode(plaintext);
       let blob;
       const context = deviceCopy?'dmhistory-device\n':'dmhistory\n';
@@ -829,11 +1170,12 @@ async function e2eReadDmHistory(connId,target,lines,{cachedOnly = false, deviceC
   const results = new Map();
   if (!scope || !user || !key || !E2E.keyReady || !lines.length) return results;
   try {
-    const candidates = lines.filter(l=>l?.from && e2eIsDmHistoryWire(l.text) && l.text.length<=8192);
+    const candidates = lines.filter(l=>l?.from && ((e2eIsDmHistoryWire(l.text) && l.text.length<=_e2eHistoryWireMax(l.text)) ||
+      E2E_HISTORY_KEY_RE.test(l.text)));
     if (!candidates.length) return results;
     const idKey = await _e2eHistoryKey(user,key);
     const entries = await Promise.all(candidates.map(async line=>
-      ({line,id:await _e2eHistoryId(idKey,['message',scope,_e2eK(line.from),line.text])})));
+      ({line,id:await _e2eHistoryId(idKey,['message',scope,_e2eK(line.from),await _e2eHistoryWireKey(line.text)])})));
     if (!current()) return results;
     await _e2eIdbOp('readonly',store=>{
       for (const entry of entries) {
@@ -939,7 +1281,7 @@ function _e2eAnnounceHistorySync() {
   requestVisibleDmHistorySync();
 }
 
-function e2eSyncDmHistory(connId,target,rows,sourceReady = false) {
+function e2eSyncDmHistory(connId,target,rows,sourceReady = false,keyed = false) {
   const ctx = _e2eHistorySyncContext();
   if (!ctx || !_e2eHistorySyncChat(connId,target)) return;
   if (_e2eHistoryPending && !_e2eHistoryPending.fresh()) {
@@ -952,26 +1294,35 @@ function e2eSyncDmHistory(connId,target,rows,sourceReady = false) {
   }
   const now = performance.now();
   const findRows = row => row._dmHistoryState === 'unavailable' && typeof row.from === 'string' && row.from.length <= 128 &&
-    e2eIsDmHistoryWire(row._dmHistoryWire) && row._dmHistoryWire.length <= 8192 &&
+    e2eIsDmHistoryWire(row._dmHistoryWire) && row._dmHistoryWire.length <= _e2eHistoryWireMax(row._dmHistoryWire) &&
     (sourceReady || (_e2eHistoryAsked.get(row)||0) <= now);
-  const missing = [], lines = [];
+  // R4: f1 rows are asked for by their digest; compute the missing ones first.
+  const unkeyed = rows.filter(row => findRows(row) && e2eIsFragText(row._dmHistoryWire) && !_e2eWireKeys.has(row._dmHistoryWire));
+  if (unkeyed.length && !keyed) {
+    void Promise.all(unkeyed.map(row => _e2eHistoryWireKey(row._dmHistoryWire)))
+      .then(() => e2eSyncDmHistory(connId,target,rows,sourceReady,true), () => {});
+    return;
+  }
+  const missing = [], lines = [], wires = [];
   let used = _e2eUtf8len(JSON.stringify({connId,target,lines}));
   for (let i=rows.length-1; i>=0 && lines.length<E2E_HISTORY_SYNC_ROWS; i--) {
     const row = rows[i];
     if (!findRows(row)) continue;
-    const line = {from:row.from,text:row._dmHistoryWire};
+    if (e2eIsFragText(row._dmHistoryWire) && !_e2eWireKeys.has(row._dmHistoryWire)) continue;
+    const line = {from:row.from,text:_e2eWireKeys.get(row._dmHistoryWire) || row._dmHistoryWire};
     const size = _e2eUtf8len(JSON.stringify(line))+1;
     if (used + size > E2E_HISTORY_SYNC_PAYLOAD) continue;
     used += size;
     missing.push(row);
     lines.push(line);
+    wires.push(row._dmHistoryWire);
   }
   if (!lines.length) return;
   const id = crypto.randomUUID(), until = now+E2E_HISTORY_SYNC_WAIT;
   const sameHistory = _e2eHistoryCurrent(ctx.user,_e2eHistoryScope(connId,target));
   const fresh = () => _e2eHistoryPending === request && performance.now() < until && ctx.current() &&
     sameHistory() && isActive(connId,target) && _e2eHistorySyncChat(connId,target);
-  const request = { id, connId, target, lines, fresh, progress:false, retry:false };
+  const request = { id, connId, target, lines, wires, fresh, progress:false, retry:false };
   _e2eHistoryPending = request;
   request.timer = setTimeout(()=>{
     if (_e2eHistoryPending !== request) return;
@@ -1007,7 +1358,8 @@ async function _e2eHandleHistorySync({id,kind,blob}) {
     const {connId,target,lines} = data || {};
     if (!_e2eHistorySyncChat(connId,target) || !Array.isArray(lines) || !lines.length || lines.length > E2E_HISTORY_SYNC_ROWS ||
         !lines.every(line=>typeof line?.from === 'string' && line.from && line.from.length <= 128 &&
-          e2eIsDmHistoryWire(line.text) && line.text.length <= 8192) || _e2eHistorySeenBefore(kind,id)) return;
+          ((e2eIsDmHistoryWire(line.text) && line.text.length <= 8192) || E2E_HISTORY_KEY_RE.test(line.text))) ||
+        _e2eHistorySeenBefore(kind,id)) return;
     const sameHistory = _e2eHistoryCurrent(ctx.user,_e2eHistoryScope(connId,target));
     const until = performance.now()+E2E_HISTORY_SYNC_WAIT;
     const current = () => performance.now()<until && ctx.current() && sameHistory() && _e2eHistorySyncChat(connId,target);
@@ -1028,12 +1380,12 @@ async function _e2eHandleHistorySync({id,kind,blob}) {
     return;
   }
   if (!Array.isArray(data) || data.length > E2E_HISTORY_SYNC_ROWS) return;
-  const {connId,target,lines,fresh} = pending;
+  const {connId,target,lines,wires,fresh} = pending;
   for (const item of data) {
     if (!fresh()) return;
     if (!Array.isArray(item) || !Number.isInteger(item[0]) || !lines[item[0]] ||
-        typeof item[1] !== 'string' || item[1].length > 8192) continue;
-    const line = lines[item[0]];
+        typeof item[1] !== 'string' || item[1].length > E2E_HISTORY_SYNC_PAYLOAD) continue;
+    const line = {from:lines[item[0]].from,text:wires?.[item[0]] || lines[item[0]].text};
     let text, bytes;
     try {
       bytes = base64ToBytes(item[1]);
@@ -1354,7 +1706,10 @@ async function _e2eUnwrapV2Keyring(blob, pass, pepperB64, user) {
   const kek = await _e2eDeriveV2Kek(pass, o.s, o.it, pepperB64, user);
   return _e2eGcmDec(kek, base64ToBytes(o.w), new TextEncoder().encode('CryptIRC-E2E-KEYRING-v2\n' + user));
 }
-async function _e2eUnwrapKeyring(blob, code, user) {
+// r2 (DSE-3-2): `withRaw` also returns the raw master bytes, held encrypted (`held`, see
+// _e2eHoldRaw): the one moment they exist is the recovery-code entry, and remembering a
+// browser seals exactly these bytes. Stored keys never become extractable.
+async function _e2eUnwrapKeyring(blob, code, user, withRaw = false) {
   const o = _e2eKringParse(blob);
   if (o.v !== 3) throw new Error('expected v3 keyring');
   const kek = await _e2eRecoveryKek(code, base64ToBytes(o.s), user);
@@ -1366,8 +1721,28 @@ async function _e2eUnwrapKeyring(blob, code, user) {
     const finalized = previous
       ? await _e2eWrapKeyring(raw.subarray(0, 32), null, code, user)
       : null;
-    return { k, previous, finalized };
+    return withRaw ? { k, previous, finalized, held: await _e2eHoldRaw(raw.slice(0, 32)) } : { k, previous, finalized };
   } finally { raw.fill(0); }
+}
+// L-1: remembering seals the raw master bytes only once the server's secret has arrived,
+// which can be many seconds after the recovery code (a boot, a register round trip). Until
+// then they are kept only encrypted under a throwaway non-extractable key, and the bytes
+// themselves are zeroed at once; they exist again only for the moment of sealing.
+async function _e2eHoldRaw(raw) {
+  try {
+    const k = await crypto.subtle.generateKey({ name:'AES-GCM', length:256 }, false, ['encrypt', 'decrypt']);
+    return { k, ct: await _e2eGcmEnc(k, raw, new TextEncoder().encode('CryptIRC-E2E-HELD-v1')) };
+  } finally { raw.fill(0); }
+}
+async function _e2eUseHeldRaw(held, fn) {
+  const raw = await _e2eGcmDec(held.k, held.ct, new TextEncoder().encode('CryptIRC-E2E-HELD-v1'));
+  try { return await fn(raw); } finally { raw.fill(0); }
+}
+function _e2eDropHeld(held) {
+  if (!held) return;
+  held.k = null;
+  if (held.ct) held.ct.fill(0);
+  held.ct = null;
 }
 async function _e2eMasterMatchesCheck(check, key, user, version = 3) {
   try {
@@ -1521,8 +1896,10 @@ async function _e2eIdbGetKey(user, strict = false, includeUnconsented = false) {
     // The V2 client stored its key as v:1. Only continuity reads may see it;
     // it is neither a V3 master nor remembered-device consent.
     const legacy = rec?.v === 1 && rec.k && rec.optIn === undefined;
-    if (rec && !(rec.v === 3 && rec.k) && !legacy && strict) throw new Error('invalid device key record');
+    const sealed = rec?.v === 4 && _e2eRememberRecord(rec);
+    if (rec && !(rec.v === 3 && rec.k) && !legacy && !sealed && strict) throw new Error('invalid device key record');
     if (legacy) return includeUnconsented ? rec : null;
+    if (sealed) return rec;
     return rec?.v === 3 && rec.k && (includeUnconsented || rec.optIn === true) ? rec : null;
   } catch (err) { if (strict) throw err; return null; }
 }
@@ -1557,25 +1934,93 @@ async function e2eSetRememberDevice(remember) {
   const user = _e2eUser(), gen = E2E._lockGen, digest = E2E._rememberPin, key = E2E.e2eEncKey;
   const current = () => !_e2eBootStale(gen) && user === _e2eUser() && digest === E2E._rememberPin &&
     key === E2E.e2eEncKey && _e2eRememberContext();
-  if (!remember) return _e2eDeleteRememberedKey(user, current);
-  let written = false;
+  if (!remember) {
+    // DSE-3-2: also take this browser off the account's list of remembered browsers.
+    let dev = null;
+    const done = await _e2eDeleteRememberedKey(user, current, record => { dev = record?.dev; });
+    if (done && typeof dev === 'string') _e2eQueueRevoke(user, dev);
+    return done;
+  }
+  // Only a final, authenticated checkpoint can authorize remembering (re-checked below).
+  try {
+    const pin = await _e2eIdbOp('readonly', s => s.get('pin:' + user), E2E_DEVICE_KEY_TIMEOUT_MS);
+    if (pin?.digest !== digest || pin?.previous !== false) return false;
+  } catch (_) { return false; }
+  if (!current()) return false;
+  // r2 (DSE-3-2): the saved copy is sealed from the raw master key, which only the
+  // recovery code yields (the key in memory is not extractable), so ask for it once.
+  const held = await _e2eRawMasterFromCode(user, digest, key, current);
+  if (!held) return false;
+  try { return await _e2eRememberWithRaw(user, held, current) === true; }
+  finally { _e2eDropHeld(held); }
+}
+// The recovery code, checked against this browser's pinned keyring and the key in use.
+// Returns the raw master key held encrypted (_e2eHoldRaw), or null.
+async function _e2eRawMasterFromCode(user, digest, key, current) {
+  const kr = await _e2eReq({ type:'e2e_load_keyring' }, 'e2e_keyring');
+  if (!current() || typeof kr?.blob !== 'string' || !kr.blob.startsWith(E2E_KEYRING_PREFIX) || !_e2eKringValid(kr.blob) ||
+      await _e2eSha256Hex(kr.blob) !== digest || !current()) return null;
+  const code = await _e2ePrompt('Enter your recovery code to remember encryption on this browser.');
+  // Cancelled: the caller shows no "could not confirm" message (nothing went wrong).
+  if (!code) { E2E._rememberQuiet = true; return null; }
+  if (!current()) return null;
+  let keys = null;
+  try {
+    keys = await _e2eUnwrapKeyring(kr.blob, code, user, true);
+    if (!keys.previous && current() && await _e2eKeyringCheck(kr.blob, key, user)) { const held = keys.held; keys.held = null; return held; }
+  } catch (_) {
+    E2E._rememberQuiet = true;   // this message says it all
+    _e2eToast('That recovery code did not match. Nothing was saved on this browser.');
+  } finally { _e2eDropHeld(keys?.held); }
+  return null;
+}
+// Register this browser (the owner can revoke it from anywhere), take the server's secret
+// for it and save the sealed master key (`held`: _e2eHoldRaw). `prior`: the marker of a key
+// saved in the old format (reuses its id; `legacy` if it had none). true; 'refused' (the
+// account revoked it); false (no answer, storage, or the page moved on: nothing saved, try
+// again later).
+async function _e2eRememberWithRaw(user, held, current, prior = null) {
+  const digest = E2E._rememberPin;
+  const fresh = typeof prior?.dev !== 'string';
+  const dev = fresh ? _e2eNewDeviceId() : prior.dev;
+  const reg = await _e2eReq({ type:'e2e_device_register', id:dev, label:_e2eDeviceLabel(), legacy:!!prior && fresh },
+    'e2e_device_status', 6000, ev => ev.id === dev, 1);
+  const registered = !!reg && !reg.error && reg.ok === true && typeof reg.secret === 'string';
+  // L-5: a new id the server listed (with a secret) but no copy here was saved for leaves
+  // the list again. An old-format key's own id stays: its marker retries with it.
+  const fail = () => { if (registered && fresh) _e2eQueueRevoke(user, dev); return false; };
+  if (!current() || !reg || reg.error) return fail();
+  if (!registered) return 'refused';
+  let rec;
+  try { rec = await _e2eUseHeldRaw(held, raw => _e2eSealRemembered(raw, reg.secret, user, dev)); } catch (_) { return fail(); }
+  if (!current() || digest !== E2E._rememberPin) return fail();
+  let written = false, replaced = null;
   try {
     await _e2eIdbOp('readwrite', s => {
       const pin = s.get('pin:' + user);
       pin.onsuccess = () => {
         if (!current() || pin.result?.digest !== digest || pin.result?.previous !== false) return;
-        s.put({ v:3, k:key, optIn:true }, 'm:' + user);
-        written = true;
+        const old = s.get('m:' + user);
+        old.onsuccess = () => {
+          if (!current()) return;
+          replaced = old.result?.optIn === true ? old.result : null;
+          s.put(rec, 'm:' + user);
+          written = true;
+        };
       };
     }, E2E_DEVICE_KEY_TIMEOUT_MS);
-  } catch (_) { return false; }
-  if (!written || !current()) return false;
+  } catch (_) { return fail(); }
+  if (!written) return fail();
+  // A copy saved earlier under another id leaves the account's list.
+  if (typeof replaced?.dev === 'string' && replaced.dev !== dev) _e2eQueueRevoke(user, replaced.dev);
   _e2eBcPost({ t:'key' });
   return true;
 }
 async function e2eRememberDeviceStatus() {
   if (!_e2eRememberContext()) return null;
-  return !!await _e2eIdbGetKey(_e2eUser(), true);
+  const rec = await _e2eIdbGetKey(_e2eUser(), true);
+  // A key in the old format, or one waiting for the recovery code, does not open anything.
+  return rec?.v === 4 && !rec.pending;
 }
 // This non-secret pin survives vault lock / forget-key; logout still wipes the
 // origin's account data. Compare inside a transaction even without Web Locks.
@@ -1584,12 +2029,18 @@ async function _e2eReadKeyringPin(user) {
   _e2eNoteLastPin(user, record);
   return record;
 }
+// DSE-4-2: the checkpoint also holds every shared-key generation. A settings copy that
+// rolls a channel back to a replaced key (an older copy, or one written by a device the
+// server kept from seeing the rotation) does not follow it, even with a larger seq.
 function _e2eStateCheckpoint(state) {
-  return { idfp: state.idfp, generation: state.idfpGeneration || 0, seq: state.seq };
+  const ch = {};
+  for (const [k, c] of Object.entries(state.ch || {})) if (c && Number.isSafeInteger(c.g) && c.g > 0) ch[k] = c.g;
+  return { idfp: state.idfp, generation: state.idfpGeneration || 0, seq: state.seq, ch };
 }
 function _e2eStateFollows(old, next) {
   return !old || (next.seq >= old.seq && (next.generation > old.generation ||
-    (next.generation === old.generation && next.idfp === old.idfp)));
+    (next.generation === old.generation && next.idfp === old.idfp)) &&
+    Object.entries(old.ch || {}).every(([k, g]) => ((next.ch || {})[k] | 0) >= (g | 0)));
 }
 // The pin record this page last read or saved (same user): the continuity reference for a
 // re-sync while the browser's storage is briefly unavailable (mobile resume).
@@ -1629,21 +2080,289 @@ async function _e2eSaveKeyringPinEx(user, expected, next, checkpoint = null) {
 }
 // Lock/forget revoke opt-in without deleting pins. An unconsented upgrade cache
 // is retired separately after validation; sign-out still wipes all account data.
-async function _e2eDeleteRememberedKey(user, current = () => true) {
+// onRemoved(record) is told what was deleted; match(record) limits it to one record.
+async function _e2eDeleteRememberedKey(user, current = () => true, onRemoved = null, match = null) {
   if (!user) return false;
-  let done = false;
+  let done = false, removed = null;
   try {
     await _e2eIdbOp('readwrite', s => {
       const slot = 'm:' + user;
       const key = s.get(slot);
       key.onsuccess = () => {
         if (!current()) return;
-        if (key.result?.optIn === true) s.delete(slot);
+        if (key.result?.optIn === true && (!match || match(key.result))) { removed = key.result; s.delete(slot); }
         done = true;
       };
     }, E2E_DEVICE_KEY_TIMEOUT_MS);
   } catch (_) { return false; }
+  if (done && removed && onRemoved) onRemoved(removed);
   return done;
+}
+
+// ─── DSE-3-2: the account's list of remembered browsers ──────────────────────
+// Each browser that remembers the key has a random id on the server (e2e_devices.rs).
+// Before a saved key opens encrypted chats it must still be on that list; the owner can
+// remove one browser or all others (/encrypt devices, /encrypt forget-device, Encryption
+// panel). A removed browser deletes its saved key and needs the recovery code again.
+// This browser's own forgets (a forgotten or replaced copy, the vault-lock forget, forgetting
+// its own id): their revocation event is quiet and locks no tab of this browser (the page
+// that forgot keeps what it has open, as before). Shared by the tabs (localStorage), a day.
+const E2E_OWN_REVOKE_TTL_MS = 24 * 3600 * 1000, E2E_OWN_REVOKE_MAX = 64;
+const _e2eOwnRevokes = new Set();   // also in memory, if storage fails
+function _e2eOwnRevokeKey(user) { return 'cryptirc_e2e_own_revokes_' + user; }
+function _e2eOwnRevokeMap(user) {
+  const m = _e2eLsGet(_e2eOwnRevokeKey(user)), now = Date.now(), out = {};
+  if (m && typeof m === 'object') {
+    for (const [id, t] of Object.entries(m)) if (typeof t === 'number' && now - t < E2E_OWN_REVOKE_TTL_MS) out[id] = t;
+  }
+  return out;
+}
+function _e2eNoteOwnRevoke(user, id) {
+  _e2eOwnRevokes.add(id);
+  const m = _e2eOwnRevokeMap(user);
+  m[id] = Date.now();
+  _e2eLsSet(_e2eOwnRevokeKey(user), Object.fromEntries(Object.entries(m).slice(-E2E_OWN_REVOKE_MAX)));
+}
+function _e2eOwnRevoked(user, id) {
+  return _e2eOwnRevokes.has(id) || Object.prototype.hasOwnProperty.call(_e2eOwnRevokeMap(user), id);
+}
+// L-5: a revocation this browser asks for (its own forget, a replaced copy, a new id that
+// ended up with no copy) is kept until the server confirms it, and sent again after a
+// reconnect: forgetting must also delete the server's secret. Ids are not secret.
+function _e2eRevokeQueueKey(user) { return 'cryptirc_e2e_revoke_queue_' + user; }
+const _e2eRevokeQueueMem = new Map();
+function _e2eRevokeQueue(user) {
+  const q = _e2eLsGet(_e2eRevokeQueueKey(user));
+  return [...new Set([...(Array.isArray(q) ? q.filter(x => typeof x === 'string') : []), ...(_e2eRevokeQueueMem.get(user) || [])])];
+}
+function _e2eSetRevokeQueue(user, list) {
+  const q = list.slice(-E2E_OWN_REVOKE_MAX);
+  _e2eRevokeQueueMem.set(user, new Set(q));
+  if (q.length) _e2eLsSet(_e2eRevokeQueueKey(user), q); else _e2eLsDel(_e2eRevokeQueueKey(user));
+}
+function _e2eQueueRevoke(user, id) {
+  if (!user || typeof id !== 'string') return;
+  _e2eNoteOwnRevoke(user, id);
+  const q = _e2eRevokeQueue(user);
+  if (!q.includes(id)) _e2eSetRevokeQueue(user, [...q, id]);
+  void _e2eFlushRevokes(user);
+}
+async function _e2eFlushRevokes(user = _e2eUser()) {
+  if (!user || E2E._revokeFlushing === user) return;
+  E2E._revokeFlushing = user;
+  const tried = new Set();
+  try {
+    for (;;) {
+      const id = _e2eRevokeQueue(user).find(x => !tried.has(x));
+      if (!id) break;
+      tried.add(id);
+      const r = await _e2eReq({ type:'e2e_device_revoke', id }, 'e2e_device_revoked', 6000, ev => ev.id === id, 0);
+      if (!r) break;   // no answer: sent again after the next reconnect
+      _e2eSetRevokeQueue(user, _e2eRevokeQueue(user).filter(x => x !== id));
+    }
+  } finally { if (E2E._revokeFlushing === user) E2E._revokeFlushing = null; }
+}
+function _e2eNewDeviceId() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  return bytesToBase64(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function _e2eDeviceLabel() {
+  const ua = String(globalThis.navigator?.userAgent || '');
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? `${browser} on ${os}` : browser;
+}
+// ─── r2 (DSE-3-2): server-enforced revocation ─────────────────────────────────
+// The saved copy is { v:4, optIn:true, dev, l, w }: w = AES-GCM of the raw master key
+// under a key derived (HKDF) from `l`, a random non-extractable key kept only in this
+// browser, salted with a 256-bit secret that the server keeps for `dev` and releases only
+// to a session of the account, with the vault unlocked, while `dev` is listed. Revoking
+// the browser deletes the secret: the copy can never open again, even from developer
+// tools. A copy of this browser's storage alone, or the server alone, does not open it.
+// { v:4, optIn:true, pending:true, dev? } marks a key saved in the old format (usable
+// without the server): it was removed, and this browser remembers again (new format) the
+// next time the recovery code is entered here.
+const E2E_REMEMBER_UPGRADE = 'For better protection, enter your recovery code once more on this browser to keep remembering encryption here.';
+function _e2eRememberRecord(rec) {
+  return !!rec && rec.v === 4 && rec.optIn === true && (rec.pending === true
+    ? rec.dev === undefined || typeof rec.dev === 'string'
+    : typeof rec.dev === 'string' && !!rec.l && typeof rec.w === 'string');
+}
+function _e2eRememberContextBytes(user, dev) { return new TextEncoder().encode('CryptIRC-E2E-REMEMBER-v4\n' + user + '\n' + dev); }
+async function _e2eRememberKek(local, secret, user, dev) {
+  const salt = base64ToBytes(secret);
+  try {
+    if (salt.length !== 32) throw new Error('bad remembered-browser secret');
+    return await crypto.subtle.deriveKey({ name:'HKDF', hash:'SHA-256', salt, info:_e2eRememberContextBytes(user, dev) },
+      local, { name:'AES-GCM', length:256 }, false, ['encrypt', 'unwrapKey']);
+  } finally { salt.fill(0); }
+}
+async function _e2eSealRemembered(raw, secret, user, dev) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  let local;
+  try { local = await crypto.subtle.importKey('raw', seed, 'HKDF', false, ['deriveKey']); }
+  finally { seed.fill(0); }
+  const kek = await _e2eRememberKek(local, secret, user, dev);
+  const w = await _e2eGcmEnc(kek, raw, _e2eRememberContextBytes(user, dev));
+  return { v:4, optIn:true, dev, l:local, w:bytesToBase64(w) };
+}
+// Opens straight into a non-extractable key: the raw bytes never reach script.
+async function _e2eUnsealRemembered(rec, secret, user) {
+  const kek = await _e2eRememberKek(rec.l, secret, user, rec.dev);
+  const data = base64ToBytes(rec.w);
+  return crypto.subtle.unwrapKey('raw', data.slice(12), kek,
+    { name:'AES-GCM', iv:data.slice(0, 12), additionalData:_e2eRememberContextBytes(user, rec.dev) },
+    { name:'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+// { status:'ok', k } | 'revoked' (in the account's revoked list: never opens again) |
+// 'broken' (the secret does not open it) | 'unknown' (not listed, not revoked: a missing
+// registry, or one from an older build or backup) | 'unavailable' (no answer, storage, vault
+// locked, rate limit). 'unknown' and 'unavailable' can't open NOW; the copy is kept.
+async function _e2eOpenRemembered(user, rec, gen = null) {
+  const r = await _e2eReq({ type:'e2e_device_secret', id:rec.dev }, 'e2e_device_secret', 6000, ev => ev.id === rec.dev, 1);
+  if ((gen !== null && _e2eBootStale(gen)) || !r || r.error) return { status:'unavailable' };
+  if (r.unknown === true) return { status:'unknown' };
+  if (!r.ok || typeof r.secret !== 'string') return { status:'revoked' };
+  try { return { status:'ok', k:await _e2eUnsealRemembered(rec, r.secret, user) }; }
+  catch (_) { return { status:'broken' }; }
+}
+// A key saved in the old format becomes a marker (see above). null = storage failed (the
+// old key is not used anyway; the next load retries).
+async function _e2eRetireOldRemembered(user) {
+  let marker = null;
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const slot = 'm:' + user;
+      const g = s.get(slot);
+      g.onsuccess = () => {
+        marker = null;
+        const old = g.result;
+        if (old?.v !== 3 || old.optIn !== true) return;
+        marker = typeof old.dev === 'string' ? { v:4, optIn:true, pending:true, dev:old.dev } : { v:4, optIn:true, pending:true };
+        s.put(marker, slot);
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { return null; }
+  return marker;
+}
+function _e2eNoteRememberUpgrade(locked) {
+  if (E2E._rememberUpgradeNoted) return;
+  E2E._rememberUpgradeNoted = true;
+  _e2eSys(_e2eStatusTarget(), '🔐 ' + E2E_REMEMBER_UPGRADE + (locked ? ' Until then, run /encrypt unlock to open encrypted chats.'
+    : ' Use "Remember encryption on this browser" in the Encryption panel.'));
+}
+// After the recovery code was entered: remember again in the new format (boot, once ready).
+async function _e2eFinishRememberUpgrade(user, held, prior, gen) {
+  const current = () => !_e2eBootStale(gen) && user === _e2eUser() && _e2eRememberContext();
+  if (!current()) return;
+  const done = await _e2eRememberWithRaw(user, held, current, prior);
+  if (done === true) _e2eSys(_e2eStatusTarget(), '🔐 This browser remembers encrypted chats again.');
+  else if (done === 'refused') {
+    await _e2eDeleteRememberedKey(user, () => true, null, r => r.pending === true && r.dev === prior.dev);
+    // L-4: a key saved before the list existed is refused only after another browser chose
+    // "Forget encryption on other browsers" (this one would have been given an id).
+    if (typeof prior?.dev === 'string') _e2eNoteRememberRevoked();
+    else _e2eSys(_e2eStatusTarget(), '🔐 Encryption was forgotten on your other browsers since this browser saved its key, so it no longer remembers encrypted chats. Choose "Remember encryption on this browser" in the Encryption panel to remember again.');
+  }
+}
+// The remembered key for a check made before encryption has loaded (a cold plain reply).
+// Nothing is deleted here; one answer serves this page for a minute.
+function _e2eRememberedDeviceKey(user) {
+  const now = Date.now();
+  const c = E2E._coldRemembered;
+  if (c && c.user === user && now - c.at < 60000) return c.promise;
+  const promise = (async () => {
+    const rec = await _e2eIdbGetKey(user);
+    if (rec?.v !== 4 || rec.pending) return null;
+    const got = await _e2eOpenRemembered(user, rec);
+    return got.status === 'ok' ? { k:got.k, dev:rec.dev } : null;
+  })().catch(() => null);
+  E2E._coldRemembered = { user, at:now, promise };
+  return promise;
+}
+function _e2eNoteRememberRevoked() {
+  _e2eSys(_e2eStatusTarget(), '🔐 This browser no longer remembers encrypted chats: its saved key was removed from the account\'s remembered browsers. Unlock with your recovery code.');
+}
+function _e2eNoteRememberBroken() {
+  _e2eSys(_e2eStatusTarget(), '🔐 This browser\'s saved encryption key could not be opened, so it was removed. Unlock with your recovery code, then choose "Remember encryption on this browser" again if you want.');
+}
+function _e2eNoteRememberUnknown() {
+  _e2eSys(_e2eStatusTarget(), '🔐 The server does not know this browser\'s saved encryption key right now, so it was kept. Run /encrypt unlock to use your recovery code. If this keeps happening, choose "Forget saved encryption key" and then "Remember encryption on this browser" in the Encryption panel.');
+}
+function _e2eNoteRememberUnavailable() {
+  _e2eSys(_e2eStatusTarget(), '🔐 Could not reach the server to open this browser\'s saved encryption key. Run /encrypt unlock to use your recovery code, or reload to try again.');
+}
+// e2e_device_revoked (every session of the account): drop our saved key if it is meant,
+// and lock this page if it opened from that key. Every tab of the browser gets the event,
+// but only the first finds the saved copy to delete, so whether THIS page is affected is
+// decided by the id it opened from (M-2), not by which tab deleted the copy.
+async function _e2eOnDeviceRevoked(ev) {
+  const user = _e2eUser();
+  if (!user) return;
+  const meant = dev => typeof ev.id === 'string' ? dev === ev.id : dev !== ev.keep;
+  const mine = record => record?.optIn === true && meant(record.dev);
+  // A key or secret this page was given before must not be reused (the cold-check cache).
+  E2E._coldRemembered = null;
+  let removed = null;
+  await _e2eDeleteRememberedKey(user, () => true, r => { removed = r; }, mine);
+  const opened = E2E._openedFromRemembered && E2E.keyReady;
+  const openedDev = E2E._openedFromRememberedDev;
+  // A page that opened before the id was recorded here falls back to "this tab deleted it".
+  const affected = opened && (typeof openedDev === 'string' ? meant(openedDev) : !!removed);
+  if (!removed && !affected) return;
+  const dev = typeof removed?.dev === 'string' ? removed.dev : affected ? openedDev : null;
+  if (typeof dev === 'string' && _e2eOwnRevoked(user, dev)) return;
+  _e2eNoteRememberRevoked();
+  // Opened from the saved key on this page: lock encrypted chats here as well.
+  if (affected) {
+    E2E._openedFromRemembered = false;
+    E2E._openedFromRememberedDev = null;
+    E2E._lockGen++;
+    _e2eCancelPrompt();
+    _e2eCloseIdentityQuestions();
+    _e2eWipeMemory();
+    E2E._bootPhase = 'locked';
+    E2E._lockReason = 'nokey';
+    try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
+  }
+}
+async function e2eListRememberedDevices() {
+  const r = await _e2eReq({ type:'e2e_device_list' }, 'e2e_device_list');
+  return Array.isArray(r?.devices) ? r.devices : null;
+}
+// This browser's saved key's id (giving one to a key or marker saved without), or null.
+async function _e2eOwnRememberedId(user) {
+  let id = null;
+  try {
+    await _e2eIdbOp('readwrite', s => {
+      const slot = 'm:' + user;
+      const g = s.get(slot);
+      g.onsuccess = () => {
+        id = null;
+        const r = g.result;
+        if (r?.optIn !== true) return;
+        if (typeof r.dev === 'string') { id = r.dev; return; }
+        if (!((r.v === 4 && r.pending === true) || (r.v === 3 && r.k))) return;
+        id = _e2eNewDeviceId();
+        s.put({ ...r, dev:id }, slot);
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { return null; }
+  return typeof id === 'string' ? id : null;
+}
+// id = one browser (its full id); null = every browser but this one.
+async function e2eForgetRememberedDevices(id = null) {
+  const user = _e2eUser();
+  if (!user) return null;
+  // L-4: "all others" spares this browser by its id. A key saved here before the list
+  // existed has none (nor has its upgrade marker): it gets one now, so this browser can
+  // still remember again after the recovery code (it is not one of the "others").
+  const keep = id ? (await _e2eIdbGetKey(user).catch(() => null))?.dev ?? null : await _e2eOwnRememberedId(user);
+  if (id && id === keep) _e2eNoteOwnRevoke(user, id);
+  const msg = id ? { type:'e2e_device_revoke', id } : { type:'e2e_device_revoke', keep };
+  const r = await _e2eReq(msg, 'e2e_device_revoked', 6000,
+    ev => (id ? ev.id === id : ev.id === undefined && (ev.keep ?? null) === keep), 0);
+  return r ? r.count : null;
 }
 
 // ─── Blob encrypt / decrypt ───────────────────────────────────────────────────
@@ -1758,11 +2477,18 @@ async function e2eOnVaultUnlocked(ev) {
   const pass = ev.e2e_pepper ? E2E._pendingPass : null;
   const verified = ev.vault_verified || ev.e2e_pepper || ev.e2e_legacy_key;
   const resumeSetup = !!(verified && E2E._devicePromptPending);
+  // DSE-8-1: the server only sends the pepper while the account still has the old (v2)
+  // keyring, which the server itself can open. Its upgrade to a recovery code is required:
+  // it starts at this unlock (the passphrase just typed opens the old keyring) instead of
+  // waiting for the user to ask for encrypted chats.
+  const requiredUpgrade = !!(ev.e2e_pepper && pass && !E2E.keyReady &&
+    !(typeof encryptionDeviceLocked === 'function' && encryptionDeviceLocked()));
+  if (requiredUpgrade) E2E._v2UpgradeRequired = true;
   if (verified) {
     e2eNotePassphrase(null);
     E2E._devicePromptPending = false;
   }
-  return resumeSetup ? _e2eRunInteractive(pass, true) : _e2eRun(() => _e2eBoot(null));
+  return resumeSetup || requiredUpgrade ? _e2eRunInteractive(pass, true) : _e2eRun(() => _e2eBoot(null));
 }
 // Back-compat entry point (an app.js from before this change called e2eInit(key)).
 function e2eInit(e2eEncKeyB64) { return e2eOnVaultUnlocked({ e2e_enc_key: e2eEncKeyB64 || '' }); }
@@ -1792,6 +2518,7 @@ function e2eOnVaultStateUnlocked() {
 // or kept the old key. Now every reconnect re-runs discovery, and until it completed
 // every outgoing target is BLOCKED (like a fresh load: _krReceived / the r5 F1 guard).
 function e2eOnSocketAuthed(historySync = false) {
+  setTimeout(() => { void _e2eFlushRevokes(); }, 0);   // L-5: forgets the server has not confirmed
   _e2eResetHistorySync();
   _e2eHistorySyncSocket = historySync ? ws : null;
   _e2ePlainConnections.clear();
@@ -1998,8 +2725,18 @@ async function e2eOnVaultLocked(opts) {
   E2E._bootPhase = 'locked';
   if (E2E._lockReason !== 'continuity') E2E._lockReason = 'vault';
   E2E._lockedNoticeShown = false;
-  if (user && !await _e2eDeleteRememberedKey(user)) {
-    _e2eToast('Could not confirm removal of the remembered encryption key. Retry or clear CryptIRC site data on this browser.');
+  E2E._openedFromRemembered = false;
+  E2E._openedFromRememberedDev = null;
+  // DSE-3-4: this browser's own auto-lock (deviceOnly) is unlocked again with the vault
+  // passphrase, so it keeps the remembered key. A vault lock still removes it, and says so.
+  if (user && !(opts && opts.deviceOnly)) {
+    let removed = null;
+    if (!await _e2eDeleteRememberedKey(user, () => true, r => { removed = r; })) {
+      _e2eToast('Could not confirm removal of the remembered encryption key. Retry or clear CryptIRC site data on this browser.');
+    } else if (removed) {
+      if (typeof removed.dev === 'string') _e2eQueueRevoke(user, removed.dev);
+      _e2eSys(_e2eStatusTarget(), '🔐 The vault was locked, so this browser no longer remembers encrypted chats. After unlocking, enter your recovery code once and choose "Remember encryption on this browser" again in the Encryption panel if you want.');
+    }
   }
   if (had) await _e2eDevSessWipe(user);
   try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
@@ -2012,6 +2749,7 @@ function _e2eWipeMemory() {
   if (typeof clearEncryptedChatReactions === 'function') clearEncryptedChatReactions();
   E2E._v2Slots = new Set();
   E2E._rememberPin = null;
+  E2E._coldRemembered = null;
   E2E.e2eEncKey = null; E2E._previousKey = null; E2E._finalKeyring = null; E2E._legacyKey = null; E2E._pepper = null; E2E.identityKeys = null;
   e2eNotePassphrase(null);
   E2E._devicePromptPending = false;
@@ -2036,6 +2774,7 @@ function _e2eWipeMemory() {
   E2E._orphans = Object.create(null); E2E._hdrWait = Object.create(null); E2E._lazyTried = Object.create(null);   // r8
   E2E._pendingIncomingX3DH = Object.create(null); E2E._hdrFrags = Object.create(null);
   _e2eRecentOffers.clear();
+  E2E._offerF1.clear(); _e2eSetupRuns.clear();   // 0.5.49 (a lock ends every setup in progress)
   _e2eCrossedStarts.clear();
   _e2eLiveReceipts.clear();
   _e2eSiblingReceives.clear();
@@ -2099,6 +2838,22 @@ function _e2eDiscardSetupCode() {
   _e2eSys(_e2eStatusTarget(), '🔐 The recovery code just shown was not saved. Discard it and run /encrypt unlock.');
 }
 function _e2eSetupPreference() { return 'cryptirc_e2e_setup_ignored_' + _e2eUser(); }
+// DSE-8-1: an old (v2) keyring can be opened by the server (it holds the pepper, the
+// wrapped keyring and, at every unlock, the passphrase). Its upgrade is required, and the
+// identity keys it protected must be replaced afterwards.
+const E2E_V2_UPGRADE_PENDING = '⚠️ Encryption upgrade required: this account still uses an old encryption keyring that the server could open. Encrypted chats stay locked until you protect it with a recovery code. You will be asked at your next vault unlock, or run /encrypt unlock now.';
+const E2E_V2_UPGRADE_LOCKED_OUT = '🔐 If you no longer know the vault passphrase that protected the old keyring, the old encrypted data cannot be opened. To start encryption over, ask the server operator to remove your encryption data (the e2e/<your account>/ folder in the CryptIRC data directory), then sign out and back in on each browser and run /encrypt unlock to set up a new recovery code. Contacts will see a key change.';
+const E2E_V2_ROTATE_IDENTITY = '⚠️ Your encryption identity was protected by the old keyring, which the server could open. Create new identity keys now with /encrypt reset-identity (contacts see a key change), then compare safety phrases with /encrypt verify <nick>.';
+// The identity in use when this browser learned about the legacy keyring; the rotation
+// advice stops once /encrypt reset-identity replaced it.
+function _e2eLegacyIdentityStillInUse(user) {
+  const idfp = E2E.state?.idfp;
+  if (!idfp) return true;
+  const key = 'cryptirc_e2e_legacy_idfp_' + user;
+  const known = _e2eLsGet(key);
+  if (typeof known !== 'string') { _e2eLsSet(key, idfp); return true; }
+  return known === idfp;
+}
 function e2eIgnoreRecoverySetup() {
   const user = _e2eUser();
   if (!user) return;
@@ -2106,17 +2861,21 @@ function e2eIgnoreRecoverySetup() {
   _e2eLsSet(_e2eSetupPreference(), true);
   updateE2EIndicator();
 }
-async function _e2eSetupCode(gen) {
+async function _e2eSetupCode(gen, required = false) {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const code = bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   bytes.fill(0);
-  const ignore = () => { if (!_e2eBootStale(gen)) e2eIgnoreRecoverySetup(); };
-  const saved = await _e2ePrompt('Copy this E2E recovery code and save it somewhere safe. The app will confirm when it is active. You’ll need it on other devices and after clearing browser data.', code, false, 'Ignore', ignore);
+  // DSE-8-1: the upgrade of an old keyring cannot be ignored; "Not now" only postpones
+  // it to the next unlock (encrypted chats stay locked until then).
+  const ignore = required ? null : () => { if (!_e2eBootStale(gen)) e2eIgnoreRecoverySetup(); };
+  const cancel = required ? 'Not now' : 'Ignore';
+  const saved = await _e2ePrompt('Copy this E2E recovery code and save it somewhere safe. The app will confirm when it is active. You’ll need it on other devices and after clearing browser data.', code, false, cancel, ignore);
   if (saved === code && !_e2eBootStale(gen)) {
-    const confirm = await _e2ePrompt('Paste your saved E2E recovery code to confirm.', '', true, 'Ignore', ignore);
+    const confirm = await _e2ePrompt('Paste your saved E2E recovery code to confirm.', '', true, cancel, ignore);
     if (!_e2eBootStale(gen) && confirm?.trim() === code) return code;
   }
   _e2eDiscardSetupCode();
+  if (required) _e2eSys(_e2eStatusTarget(), E2E_V2_UPGRADE_PENDING);
   return null;
 }
 async function e2ePromptDeviceUnlock() {
@@ -2189,7 +2948,13 @@ async function _e2eStoreKeyring(blob, migrated, expect) {
   return { ok: true, migrated: !!r.migrated };
 }
 
+// DSE-3-3: on plain http:// the vault passphrase and session cross the network in clear;
+// app.js asks once per browser before vault unlock / encryption setup continue.
+async function _e2eTransportOk() {
+  return typeof confirmInsecureTransport !== 'function' || await confirmInsecureTransport();
+}
 async function _e2eProveVault(gen, message) {
+  if (!(await _e2eTransportOk()) || _e2eBootStale(gen)) return;
   const pass = await _e2ePrompt(message);
   if (!pass || _e2eBootStale(gen)) return;
   e2eNotePassphrase(pass);
@@ -2246,24 +3011,67 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
   if (isV3) {
     // A different tab may finalize with a different ciphertext. Unless we made
     // that exact wrapper, verify its recovery envelope before accepting it.
-    const available = E2E.e2eEncKey
+    let usable = E2E.e2eEncKey
       ? { k: E2E.e2eEncKey, previous: E2E._previousKey, finalized: E2E._finalKeyring }
-      : cached?.optIn === true ? cached : null;
+      : null;
     // After a continuity failure a cached decryption key alone never unlocks
     // the device. Re-entering the code still cannot waive the stored checkpoints.
-    if (E2E._lockReason !== 'continuity' && available &&
-        (!pin || pin.digest === next.digest || available.finalized === kr.blob)) {
-      return { keys: next.previous ? available : { k: available.k }, pin, next,
-        localPrevious: next.previous ? null : available.previous || cached?.previous };
+    // r2 (DSE-3-2): a remembered key opens chats only with the secret the server keeps for
+    // this browser (see _e2eOpenRemembered); a key saved in the old format no longer opens
+    // anything and becomes a marker to remember again after the recovery code.
+    let rememberPrior = null, openedDev = null;
+    if (E2E._lockReason !== 'continuity') {
+      if (cached?.v === 3 && cached.optIn === true) {
+        cached = await _e2eRetireOldRemembered(user);
+        if (_e2eBootStale(gen)) return null;
+        _e2eNoteRememberUpgrade(!usable);
+      }
+      if (cached?.v === 4 && cached.pending === true) {
+        rememberPrior = cached;
+        _e2eNoteRememberUpgrade(!usable);
+      } else if (!usable && cached?.v === 4 && _e2eRememberRecord(cached)) {
+        const got = await _e2eOpenRemembered(user, cached, gen);
+        if (_e2eBootStale(gen)) return null;
+        if (got.status === 'ok') {
+          if (!await _e2eKeyringFollows(pin, next, got.k, user)) {
+            if (!_e2eBootStale(gen)) _e2eContinuityLock('The returned keyring does not open with this browser’s encryption key.');
+            return null;
+          }
+          usable = { k: got.k };
+          openedDev = cached.dev;
+        } else if (got.status === 'unavailable') {
+          // Fail closed for opening, but never lose the saved copy over a passing error.
+          _e2eNoteRememberUnavailable();
+        } else if (got.status === 'unknown') {
+          // L-3: not revoked, but the server does not know it now: keep the copy too.
+          _e2eNoteRememberUnknown();
+        } else {
+          const same = cached;
+          await _e2eDeleteRememberedKey(user, () => true, null, r => r.dev === same.dev && r.w === same.w);
+          if (got.status === 'revoked') _e2eNoteRememberRevoked(); else _e2eNoteRememberBroken();
+        }
+      }
+    }
+    if (_e2eBootStale(gen)) return null;
+    if (E2E._lockReason !== 'continuity' && usable &&
+        (!pin || pin.digest === next.digest || usable.finalized === kr.blob)) {
+      // M-2: the id this page opened from, so a revocation of it locks every such tab. A
+      // re-sync (the key is already in memory) keeps what the page opened from.
+      if (!E2E.e2eEncKey) { E2E._openedFromRemembered = true; E2E._openedFromRememberedDev = openedDev; }
+      return { keys: next.previous ? usable : { k: usable.k }, pin, next,
+        localPrevious: next.previous ? null : usable.previous || cached?.previous };
     }
     if (!interactive) {
       if (pin && pin.digest !== next.digest) _e2eContinuityLock('Run /encrypt unlock to verify the finalized keyring with your recovery code.');
       return null;
     }
-    const code = await _e2ePrompt('Enter your E2E recovery code to unlock encrypted chats on this device.');
+    const code = await _e2ePrompt(rememberPrior ? E2E_REMEMBER_UPGRADE : 'Enter your E2E recovery code to unlock encrypted chats on this device.');
     if (!code || _e2eBootStale(gen)) return null;
+    let rememberHeld = null;
     try {
-      const keys = await _e2eUnwrapKeyring(kr.blob, code, user);
+      const keys = await _e2eUnwrapKeyring(kr.blob, code, user, !!rememberPrior);
+      rememberHeld = keys.held || null;
+      delete keys.held;
       if (!await _e2eKeyringFollows(pin, next, keys.k, user)) {
         if (!_e2eBootStale(gen)) _e2eContinuityLock('The recovery code opened a keyring that does not match this browser’s trusted keyring.');
         return null;
@@ -2273,15 +3081,20 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
         return null;
       }
       if (legacyCache) next.legacy = true;
-      return { keys, pin, next,
-        localPrevious: next.previous ? null : available?.previous || cached?.previous || legacyCache?.k,
+      E2E._openedFromRemembered = false;
+      E2E._openedFromRememberedDev = null;
+      // r2: the boot remembers this browser again (new format) once it is ready.
+      const remember = rememberHeld ? { held: rememberHeld, prior: rememberPrior } : null;
+      rememberHeld = null;
+      return { keys, pin, next, remember,
+        localPrevious: next.previous ? null : usable?.previous || cached?.previous || legacyCache?.k,
         bridgeLegacy: !!(legacyCache && !pin && !next.previous) };
     } catch (_) {
       const message = 'That recovery code did not unlock your encrypted chats. Try again.';
       _e2eSys(_e2eStatusTarget(), '🔐 ' + message);
       _e2eToast(message);
       return null;
-    }
+    } finally { _e2eDropHeld(rememberHeld); }
   }
 
   // A normal vault unlock can return legacy material. Only an explicit encryption
@@ -2312,9 +3125,13 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
       try { previous = await _e2eUnwrapV2Keyring(kr.blob, vaultPass, E2E._pepper, user); }
       catch (_) {
         const oldPass = await _e2ePrompt('Enter the previous vault passphrase that protected your old E2E keyring.');
-        if (!oldPass || _e2eBootStale(gen)) return null;
+        if (!oldPass || _e2eBootStale(gen)) { if (!_e2eBootStale(gen)) _e2eSys(_e2eStatusTarget(), E2E_V2_UPGRADE_LOCKED_OUT); return null; }
         try { previous = await _e2eUnwrapV2Keyring(kr.blob, oldPass, E2E._pepper, user); }
-        catch (_) { _e2eSys(_e2eStatusTarget(), '🔐 That passphrase did not open the old E2E keyring.'); return null; }
+        catch (_) {
+          _e2eSys(_e2eStatusTarget(), '🔐 That passphrase did not open the old E2E keyring.');
+          _e2eSys(_e2eStatusTarget(), E2E_V2_UPGRADE_LOCKED_OUT);
+          return null;
+        }
       }
     }
     if (_e2eBootStale(gen)) return null;
@@ -2336,8 +3153,9 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
       }
       if (_e2eBootStale(gen)) return null;
       E2E._idDialogClose?.(null);
-      const ok = await _e2eIdentityDialog('Upgrade this older encryption keyring? This preserves encrypted data and your existing identity. The old server could access the legacy identity keys. Rewrapping does not undo that exposure; review identity reset and contact verification separately. Continue?');
-      if (!ok || _e2eBootStale(gen)) return null;
+      // DSE-8-1: required, not optional. Declining only postpones it (chats stay locked).
+      const ok = await _e2eIdentityDialog('Encryption upgrade required.\n\nThis account still uses an old encryption keyring that the server could open with your vault passphrase. To keep using encrypted chats, protect it with a new recovery code now. Your encrypted data and contacts are kept.\n\nAfterwards, create new identity keys with /encrypt reset-identity: the old keys may have been exposed to the server.');
+      if (!ok || _e2eBootStale(gen)) { if (!_e2eBootStale(gen)) _e2eSys(_e2eStatusTarget(), E2E_V2_UPGRADE_PENDING); return null; }
     }
     const latest = await _e2eReq({ type: 'e2e_load_keyring' }, 'e2e_keyring');
     if (!latest || _e2eBootStale(gen)) return null;
@@ -2349,7 +3167,9 @@ async function _e2eOpenKeys(kr, user, gen, vaultPass, interactive) {
       _e2eSys(_e2eStatusTarget(), '🔐 E2E setup changed on another device. Run /encrypt unlock to retry.');
       return null;
     }
-    const code = await _e2eSetupCode(gen);
+    // DSE-3-3 (see _e2eTransportOk): plain http:// is confirmed once per browser.
+    if ((typeof confirmInsecureTransport === 'function' && !(await confirmInsecureTransport())) || _e2eBootStale(gen)) return null;
+    const code = await _e2eSetupCode(gen, upgrade);
     if (!code) return null;
     raw = crypto.getRandomValues(new Uint8Array(32));
     const blob = await _e2eWrapKeyring(raw, previous, code, user);
@@ -2413,6 +3233,7 @@ async function _e2eBoot(vaultPass, interactive = false) {
   if (E2E.keyReady && E2E.identityReady) return E2E._resyncPending ? _e2eResync() : undefined;
   const gen = E2E._lockGen;
   const ticket = E2E._resyncTicket;
+  let remember = null;   // r2: raw master from the recovery code, to remember again (zeroed below)
   E2E._booting = true;
   E2E._bootPhase = 'loading';
   E2E._bootStarted = Date.now();
@@ -2441,7 +3262,9 @@ async function _e2eBoot(vaultPass, interactive = false) {
     }
     E2E._recoverySetup = !kr.blob?.startsWith(E2E_KEYRING_PREFIX);
     E2E._offerRecoverySetup = E2E._recoverySetup && !!(kr.blob || kr.has_identity || kr.peers.length || kr.channels.length);
+    E2E._v2UpgradeRequired = !!kr.blob?.startsWith(E2E_V2_KEYRING);
     const opened = await _e2eOpenKeys(kr, user, gen, vaultPass, interactive);
+    remember = opened?.remember || null;
     if (_e2eBootStale(gen)) return;
     if (!opened) {
       E2E._bootPhase = 'locked';
@@ -2450,6 +3273,13 @@ async function _e2eBoot(vaultPass, interactive = false) {
       if (interactive && (kr.has_identity || kr.blob) && !E2E._lockedNoticeShown) {
         E2E._lockedNoticeShown = true;
         _e2eSys(_e2eStatusTarget(), '🔐 E2E is locked on this device — run /encrypt unlock to enable it');
+      }
+      // DSE-8-1: an old keyring found without an unlock (the vault was already open) is not
+      // left for "later": say so and ask for the vault passphrase once on this page.
+      if (!interactive && E2E._v2UpgradeRequired && !E2E._v2UpgradeAsked && E2E._lockReason !== 'continuity') {
+        E2E._v2UpgradeAsked = true;
+        _e2eSys(_e2eStatusTarget(), E2E_V2_UPGRADE_PENDING);
+        setTimeout(() => { if (!E2E.keyReady && E2E._vaultUp) void e2ePromptDeviceUnlock(); }, 0);
       }
       try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
       return;
@@ -2493,9 +3323,11 @@ async function _e2eBoot(vaultPass, interactive = false) {
         } else if (r && !r.ok) console.warn('[E2E] keyring changed during migration — not marking migrated');
       }
     }
-    if ((opened.next.previous || opened.next.legacy || opened.pin?.legacy) && E2E._v2NoticeUser !== user) {
+    E2E._v2UpgradeRequired = false;
+    if ((opened.next.previous || opened.next.legacy || opened.pin?.legacy) && E2E._v2NoticeUser !== user &&
+        _e2eLegacyIdentityStillInUse(user)) {
       E2E._v2NoticeUser = user;
-      _e2eSys(_e2eStatusTarget(), '⚠️ This device has seen legacy encryption for this account. The old server could access the legacy identity keys; rewrapping preserves them but does not undo that exposure. Review identity reset and contact verification separately.');
+      _e2eSys(_e2eStatusTarget(), E2E_V2_ROTATE_IDENTITY);
     }
     if (kr.migrated && E2E._previousKey && E2E._finalKeyring) {
       const done = await _e2eRewrapV2(gen, kr, user, opened.next);
@@ -2540,10 +3372,12 @@ async function _e2eBoot(vaultPass, interactive = false) {
         _isE2eConversation(active.target,active.conn_id)) {
       _e2eWs({type:'get_logs',conn_id:active.conn_id,target:active.target,limit:60});
     }
+    if (remember && !_e2eBootStale(gen)) await _e2eFinishRememberUpgrade(user, remember.held, remember.prior, gen);
     if (typeof showEncryptPanel === 'function' && document.getElementById('encrypt-overlay')?.classList.contains('show')) {
       showEncryptPanel();
     }
   } finally {
+    _e2eDropHeld(remember?.held);
     E2E._booting = false;
     if (ticket !== E2E._resyncTicket) _e2eKickResync();
     if (E2E._bootPhase === 'loading') E2E._bootPhase = 'failed';
@@ -2781,10 +3615,23 @@ function _e2eMergeStateInto(dst, src) {
       let w = pick(cur, e, true);
       if (sec === 'ch') {
         const g = Math.max((cur && cur.g) | 0, e.g | 0);
-        if (g && (w.g | 0) !== g) w = { ...w, g };
+        // DSE-4-2: the key id `i` belongs to the generation it was recorded with.
+        const owner = (e.g | 0) === g && ((cur?.g | 0) !== g || w === e) ? e : (cur?.g | 0) === g ? cur : w;
+        if (g && ((w.g | 0) !== g || w.i !== owner?.i)) {
+          w = { ...w, g };
+          if (owner?.i) w.i = owner.i; else delete w.i;
+        }
       } else {
         const closed = Math.max(cur?.closedEpoch || 0,e.closedEpoch || 0);
         if (closed && w.closedEpoch !== closed) w = { ...w, closedEpoch:closed };
+        // DSE-2-1: spent offers of closed sessions are a union (never forgotten by a merge).
+        if (cur?.so || e.so) {
+          const so = _e2ePackSpent([cur?.so, e.so], [], E2E_SPENT_CLOSED_MAX);
+          if (so && w.so !== so) w = { ...w, so };
+        }
+        // Two devices wrote the same version: "encrypted on purpose" from either is kept
+        // (C-NEW-1; the safe side). /encrypt off drops it with a newer version.
+        if (cur && (cur.n | 0) === (e.n | 0) && (cur.x === 1 || e.x === 1) && w.x !== 1 && w.on !== 0) w = { ...w, x:1 };
       }
       if (w !== cur) { dst[sec][k] = { ...w }; changed = true; }
     }
@@ -2796,6 +3643,7 @@ function _e2eMergeStateInto(dst, src) {
     let w = pick(cur, e, false);
     // The same pinned identity keeps its observed PQ support across concurrent edits.
     if (cur?.fp === e.fp && w.pq !== 1 && (cur.pq === 1 || e.pq === 1)) w = { ...w, pq: 1 };
+    if (cur?.fp === e.fp && w.to !== 1 && (cur.to === 1 || e.to === 1)) w = { ...w, to: 1 };
     if (w !== cur) { dst.trust[k] = { ...w }; changed = true; }
   }
   // Trust the newer explicit identity decision even when an unrelated setting
@@ -2823,6 +3671,7 @@ function _e2eApplyMergedState() {
   }
   for (const [ch, c] of Object.entries(st.ch || {})) { if (c && Number.isInteger(c.g)) E2E._chanGen[ch] = Math.max(E2E._chanGen[ch] || 0, c.g); }
   _e2eHintsRefresh();
+  try { _e2eApplyAcctIntent(); _e2eWarnPolicyMismatch(); } catch (_) {}
   for (const k of _e2eSiblingReceives.keys()) _e2eRetrySiblingHeld(k);
 }
 // Record a local change: applied now, and again on top of whatever the next save merges in.
@@ -2965,21 +3814,33 @@ async function e2eSaveState() {
 function _e2eStateSetDm(k, on, force = false, reopeningVersion = null) {
   if (!E2E.state) return;
   const cur = E2E.state.dm[k];
-  if (!force && (on ? (cur && cur.on) : !(cur && cur.on))) return;
+  // Turning on again (they encrypt again) also clears the user's "send normally" choice.
+  if (!force && (on ? (cur && cur.on && cur.po !== 1) : !(cur && cur.on))) return;
   // A second device can explicitly start a new session while this device still
   // holds its deletion marker. Carry that marker in the authenticated account
   // settings so the new handshake is strictly newer on both devices.
   const closed = on ? 0 : E2E._sessionTombstones.get(k) || 0;
   const plainFingerprint = on ? null : E2E.trustStore[k]?.fingerprint || '';
+  // DSE-2-1: the closed session's spent offers outlive it (a reopened chat refuses them).
+  const closing = on ? '' : _e2eSpentOnClose.get(k) || _e2eSpentOffers(E2E.dmSessions[k], k, E2E_SPENT_CLOSED_MAX);
+  if (!on) _e2eSpentOnClose.delete(k);
   _e2eStateOp('dm', k, c => {
     const closedEpoch = Math.max(closed,c?.closedEpoch || 0);
+    const so = _e2ePackSpent([c?.so, closing], [], E2E_SPENT_CLOSED_MAX);
     return { on:on ? 1 : 0,n:((c && c.n) | 0)+1,...(closedEpoch ? {closedEpoch} : {}),
-      ...(on && c?.signal===1 ? {signal:1} : {}),...(!on ? {plainFingerprint:E2E.state.trust[k]?.fp||plainFingerprint} : {}) };
+      ...(on && c?.signal===1 ? {signal:1} : {}),...(on && c?.x===1 ? {x:1} : {}),...(so ? {so} : {}),
+      ...(!on ? {plainFingerprint:E2E.state.trust[k]?.fp||plainFingerprint} : {}) };
   }, reopeningVersion===null ? null : published=>published?.on===0 && published.n>reopeningVersion);
 }
-function _e2eStateSetChan(k, on, g, legacyOff = false) {
+// `id`: the key id (SHA-256 of the key, base64) of generation `g`, kept beside the
+// generation so a different key re-served for the same generation is noticed (DSE-4-2/-3).
+function _e2eStateSetChan(k, on, g, legacyOff = false, id = null) {
   if (!E2E.state) return;
-  _e2eStateOp('ch', k, (c) => ({ on: on ? 1 : 0, g: Math.max((c && c.g) | 0, g | 0), n: ((c && c.n) | 0) + 1, ...(legacyOff ? {legacyOff:1} : {}) }));
+  _e2eStateOp('ch', k, (c) => {
+    const cg = (c && c.g) | 0, ng = Math.max(cg, g | 0);
+    const i = id && (g | 0) === ng ? id : ng === cg ? c?.i : undefined;
+    return { on: on ? 1 : 0, g: ng, n: ((c && c.n) | 0) + 1, ...(i ? {i} : {}), ...(legacyOff ? {legacyOff:1} : {}) };
+  });
 }
 function _e2eStateSetTrust(k) {
   if (!E2E.state) return;
@@ -2993,7 +3854,8 @@ function _e2eStateSetTrust(k) {
   const superseded = entry => entry?.fp && entry.fp!==fp && entry.fp!==cur?.fp && (entry.n||0)>=(cur?.n||0);
   _e2eStateOp('trust', k, c => superseded(c) ? c : {
     fp, ver, t: (c && c.fp === fp && c.t) || Math.floor(Date.now() / 1000), n: ((c && c.n) | 0) + 1,
-    ...(c && c.fp === fp && c.pq === 1 ? { pq: 1 } : {})
+    ...(c && c.fp === fp && c.pq === 1 ? { pq: 1 } : {}),
+    ...(c && c.fp === fp && c.to === 1 ? { to: 1 } : {})
   },superseded);
 }
 // PQXDH downgrade detection: the sealed account settings remember that a contact's pinned
@@ -3007,10 +3869,30 @@ function _e2eStateMarkPq(k, fp) {
   if (!cur || cur.fp !== fp || cur.pq === 1) return;
   _e2eStateOp('trust', k, c => c && c.fp === fp && c.pq !== 1 ? { ...c, pq: 1, n: ((c.n) | 0) + 1 } : c);
 }
-function _e2eWarnPqDowngrade(k, fp, nick, cid) {
+// DSE-2-1 (residual): the same pinned identity sent a dated key exchange (see _e2eOfferTimeCheck).
+function _e2eStateMarkTimed(k, fp) {
+  if (!E2E.state || !fp) return;
+  const cur = E2E.state.trust?.[k];
+  if (!cur || cur.fp !== fp || cur.to === 1) return;
+  _e2eStateOp('trust', k, c => c && c.fp === fp && c.to !== 1 ? { ...c, to: 1, n: ((c.n) | 0) + 1 } : c);
+}
+// DSE-1-1 (owner's decision: visible, never blocking): a FIRST session (firstContact: the
+// identity was pinned just now) without post-quantum protection is told too, whenever this
+// page can do PQXDH: the request asked for it, and nothing in the classic bundle or header
+// shows whether the peer lacks it or someone on the way removed it.
+function _e2eWarnPqDowngrade(k, fp, nick, cid, firstContact = false) {
   const cur = E2E.state?.trust?.[k];
-  if (!cur || cur.fp !== fp || cur.pq !== 1) return;
-  e2eSysMsg(nick, `⚠️ This encrypted session with ${nick} was set up without post-quantum protection, although ${nick} had it before (a server or IRC network may have removed it). Messages are still end-to-end encrypted. Run /encrypt restart ${nick} to try again.`, cid);
+  if (cur && cur.fp === fp && cur.pq === 1) {
+    e2eSysMsg(nick, `⚠️ This encrypted session with ${nick} was set up without post-quantum protection, although ${nick} had it before (a server or IRC network may have removed it). Messages are still end-to-end encrypted. Run /encrypt restart ${nick} to try again.`, cid);
+  } else if (firstContact && _e2eMlkem()) {
+    e2eSysMsg(nick, `⚠️ This new encrypted chat with ${nick} was set up without post-quantum protection, although your CryptIRC asked for it. Their CryptIRC, a server or the IRC network may not support it yet, or someone in between removed it. Messages are still end-to-end encrypted. Run /encrypt restart ${nick} later to try again.`, cid);
+  }
+}
+// DSE-1-4 / DSE-7-5: a session set up without one of the peer's one-time prekeys (their
+// pool was empty or rate-limited, e.g. drained by repeated requests) lacks that key's
+// protection of its setup. It still works; say so instead of falling back silently.
+function _e2eNoteNoOneTimeKey(nick, cid) {
+  e2eSysMsg(nick, `ℹ️ This encrypted session with ${nick} was set up without a one-time key (their supply was used up). It is end-to-end encrypted, but its setup is less protected if their long-term keys ever leak. Run /encrypt restart ${nick} later to set it up with one.`, cid);
 }
 
 // ─── Identity keys ────────────────────────────────────────────────────────────
@@ -3712,6 +4594,61 @@ function _x3dhHeaderSigMsg(senderIk, ephemeralPub, spkId, usedOtpkId) {
     (usedOtpkId == null ? '' : String(usedOtpkId))
   );
 }
+// DSE-2-1 (residual): an offer that never set up a session on this device is in no spent
+// record, so a recording of it could be replayed later. New offers carry their creation
+// time `ts` (Unix seconds) and `ts_sig`, a second identity signature over the time and the
+// signed offer fields (older CryptIRC ignores both and keeps checking sender_sign_sig).
+// An offer can legitimately wait while the receiver is offline (it rides with the first
+// message, the server's history and pending delivery), and a sender re-dates the offer it
+// is still waiting on when it sends it again, so 30 days covers a long absence; a dated
+// offer older than that, or more than a day ahead (wrong clock), is refused. Once a
+// contact's pinned identity sent a dated offer, its undated ones are refused (`to:1` in the
+// pin, like `pq:1`): they can only be recordings, or come from an outdated CryptIRC tab.
+const E2E_OFFER_MAX_AGE_S = 30 * 86400, E2E_OFFER_MAX_AHEAD_S = 86400, E2E_OFFER_RESTAMP_S = 86400;
+async function _e2eOfferTimeSigData(header) {
+  const head = new TextEncoder().encode('CryptIRC-OFFER-TIME-v1\n' + String(header.ts) + '\n');
+  return concat(head, await _x3dhHeaderSigData(header));
+}
+// Dates (or re-dates) our own offer. Mutates `header`; the caller sends it next.
+async function _e2eStampOffer(header, now = Date.now()) {
+  header.ts = Math.floor(now / 1000);
+  header.ts_sig = bytesToBase64(new Uint8Array(await crypto.subtle.sign({ name:'ECDSA', hash:'SHA-256' },
+    E2E.identityKeys.signKeyPair.privateKey, await _e2eOfferTimeSigData(header))));
+  return header;
+}
+// Before our pending offer goes out again: re-date it when its date is a day old, so a
+// contact who was away for long still accepts the offer we are still using (a replay of
+// it is harmless while it is our live offer). Never for an offer of another identity.
+async function _e2eRefreshOfferTime(session) {
+  const header = session?.x3dhPending;
+  if (!header?.ephemeral_pub || !header.sender_sign_sig || !E2E.identityKeys?.signKeyPair) return;
+  const now = Date.now();
+  if (Number.isSafeInteger(header.ts) && typeof header.ts_sig === 'string' &&
+      now / 1000 - header.ts < E2E_OFFER_RESTAMP_S && header.ts - now / 1000 < 60) return;
+  try {
+    const own = (await _e2ePublicIdentity(E2E.identityKeys))?.[1];
+    if (own && own === header.sender_sign_ik) await _e2eStampOffer(header, now);
+  } catch (_) { /* An undated offer still works with contacts that never saw a dated one. */ }
+}
+// '' (accept), or why a verified offer is refused: 'stale' (dated too long ago), 'future'
+// (dated ahead), 'untimed' (undated from an identity that dates its offers), 'invalid'.
+async function _e2eOfferTimeCheck(header, pin, now = Date.now()) {
+  const dated = header.ts != null || header.ts_sig != null;
+  if (!dated) {
+    return pin?.to === 1 && typeof pin.fp === 'string' &&
+      await e2ePinMatchesIdentity(pin.fp, header.sender_ik, header.sender_sign_ik) ? 'untimed' : '';
+  }
+  if (!Number.isSafeInteger(header.ts) || header.ts <= 0 || typeof header.ts_sig !== 'string' || header.ts_sig.length !== 88) return 'invalid';
+  try {
+    const key = await importPub(header.sender_sign_ik, 'ECDSA');
+    if (!await crypto.subtle.verify({ name:'ECDSA', hash:'SHA-256' }, key,
+      base64ToBytes(header.ts_sig), await _e2eOfferTimeSigData(header))) return 'invalid';
+  } catch (_) { return 'invalid'; }
+  const age = now / 1000 - header.ts;
+  if (age > E2E_OFFER_MAX_AGE_S) return 'stale';
+  if (-age > E2E_OFFER_MAX_AHEAD_S) return 'future';
+  return '';
+}
 // The ordinary X3DH offer signature remains usable by older clients. This
 // optional second signature binds a deliberate restart to its predecessor.
 function _e2eRestartSignatureData(previous,header) {
@@ -3744,6 +4681,21 @@ async function _e2eIsSignedSuccessor(peer,session,header,cid,fromHistory=false) 
       typeof header.restart_sig!=='string' || header.restart_sig.length!==88) return false;
   try {
     if (!await _e2eUsesCurrentIdentity(session)) return false;
+    const signer=await importPub(session.theirSignPub,'ECDSA');
+    return await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},signer,
+      base64ToBytes(header.restart_sig),_e2eRestartSignatureData(session,header));
+  } catch (_) { return false; }
+}
+// DSE-2-3: offers whose prekey this account no longer has (tag → the failure), this page only.
+const _e2eDeadOffers = new Map();
+// The contact signed this restart for `session` (any role): the offer's restart_sig binds
+// it to the session it replaces (_e2eRestartSignatureData), which a recording cannot do.
+async function _e2eSignedRestartOf(peer,session,header,cid) {
+  if (!session?.startEph || !session.identityAD || !session.theirSignPub || session.connId!==cid ||
+      session.theirIdentityPub!==header.sender_ik || session.theirSignPub!==header.sender_sign_ik ||
+      typeof header.restart_sig!=='string' || header.restart_sig.length!==88 ||
+      !E2E.trustStore[peer]?.fingerprint || E2E.trustStore[peer].keyChanged) return false;
+  try {
     const signer=await importPub(session.theirSignPub,'ECDSA');
     return await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'},signer,
       base64ToBytes(header.restart_sig),_e2eRestartSignatureData(session,header));
@@ -3805,9 +4757,16 @@ async function _e2eEstablishInner(from, header, opts = {}) {
     const pt = opts.envelope ? await _ratchetDecryptInner(nk, opts.envelope) : undefined;
     return { ok: true, why: 'replay', pt };
   }
+  // DSE-2-1: an offer that established any earlier session with this contact (or was
+  // seen before a close) is a recording: it never establishes again.
+  if (_e2eOfferSpent(nk, current, header, useAlt)) return { ok:false, why:'replayed' };
   // #25: REQUIRE a non-empty signing identity key so the pin always covers BOTH keys.
   // #47: verify the header before using it or asking the user to trust a new identity.
   if (!await _e2eVerifyOffer(header)) return { ok:false, why:'invalid' };
+  // DSE-2-1 (residual): a dated offer expires; an identity that dates its offers is not
+  // taken from an undated one (a recording made before it updated).
+  const timing = await _e2eOfferTimeCheck(header, E2E.state?.trust?.[nk]);
+  if (timing) return { ok:false, why:timing };
   // #11/#25: pin BOTH identity keys (dh + sign), validated P-256 points.
   const fp    = await computeIdentityFingerprint(header.sender_ik, header.sender_sign_ik).catch(() => null);
   if (!fp) return { ok:false, why:'invalid' };
@@ -3835,25 +4794,46 @@ async function _e2eEstablishInner(from, header, opts = {}) {
   // NOT overwrite a live session: defer to the header+envelope path, which commits the
   // new session only if its first message decrypts. Envelope-driven re-establishment is
   // rate-limited per peer.
-  if (_existing && !_existing._unusable) {
+  // DSE-2-3: injected lines must not hold off a genuine restart. A restart the contact signed
+  // for THIS session (restart_sig) is not limited; other attempts are checked here and
+  // charged only once the offer's prekeys loaded. An offer whose prekey is gone fails the
+  // same way every time: it is refused at once on later deliveries, at no cost.
+  const tag = _e2eOfferTag(header.ephemeral_pub);
+  // Entries last a minute: a lookup that failed only because the connection dropped (the
+  // session read times out like a miss) is tried again, not refused until a reload.
+  const dead = _e2eDeadOffers.get(tag);
+  if (dead && Date.now() - dead.at < 60000) throw new Error(dead.message);
+  if (dead) _e2eDeadOffers.delete(tag);
+  let charge = null;
+  if (_existing && !_existing._unusable && !successor && !await _e2eSignedRestartOf(nk,_existing,header,opts.connId)) {
     const _now = Date.now();
     E2E._reestablishLog = E2E._reestablishLog || Object.create(null);
     const _log = (E2E._reestablishLog[nk] || []).filter(t => _now - t < 60000);
+    E2E._reestablishLog[nk] = _log;
     if (_log.length >= 10) {
       console.warn('[E2E] refusing X3DH re-establishment — rate limit exceeded for', from);
-      E2E._reestablishLog[nk] = _log;
       return { ok: false, why: 'ratelimited' };
     }
-    _log.push(_now);
-    E2E._reestablishLog[nk] = _log;
+    charge = () => (E2E._reestablishLog[nk] ||= []).push(Date.now());
   }
 
-  const { sharedSecret, identityAD, consumedOtpkId, selectedSpk } = await x3dhRespond(header);
+  let responded;
+  try { responded = await x3dhRespond(header); }
+  catch (error) {
+    const message = String(error?.message || '');
+    if (tag && /^E2E_(SPK|OTPK|PQ)_MISSING/.test(message)) {
+      _e2eDeadOffers.set(tag, { message, at: Date.now() });
+      while (_e2eDeadOffers.size > 256) _e2eDeadOffers.delete(_e2eDeadOffers.keys().next().value);
+    }
+    throw error;
+  }
+  charge?.();
+  const { sharedSecret, identityAD, consumedOtpkId, selectedSpk } = responded;
   // #2: pin the initiator's long-term identity DH pub (header.sender_ik). Pin the
   // establishing ephemeral for the replay guard. P4: seed the ratchet's initial DHs from
   // the spk_id-selected SPK. opts.alt: build the session WITHOUT installing it (glare).
   const sess = await ratchetInitRecv(nk, sharedSecret, header.sender_ik, identityAD, header.ephemeral_pub, selectedSpk,
-                                     { previous: _existing, theirSignPub: header.sender_sign_ik, connId:_e2eDmScope(nk)?.[1] });
+                                     { previous: _existing, spentFrom: current, theirSignPub: header.sender_sign_ik, connId:_e2eDmScope(nk)?.[1] });
   // A signed offer proves who sent it, not that they hold the derived message keys.
   // Keep the private one-time prekey until a ciphertext authenticates under this
   // session and that receive is durably committed (_ratchetDecryptInner moves it
@@ -3879,10 +4859,12 @@ async function _e2eEstablishInner(from, header, opts = {}) {
     catch (_) { /* A sibling receipt is optional to the authenticated local delivery. */ }
   }
   if (!E2E.keyReady || _e2eBootStale(gen)) return { ok:false, why:'invalid' };
+  // This pinned identity dates its offers: its undated ones are refused from now on.
+  if (header.ts != null) _e2eStateMarkTimed(nk, trust.pin);
   if (!useAlt) {
     _e2eStateSetDm(nk, true);
     if (header.pq_ct != null) _e2eStateMarkPq(nk, trust.pin);
-    else _e2eWarnPqDowngrade(nk, trust.pin, _e2eDmNick(nk), opts.connId);
+    else _e2eWarnPqDowngrade(nk, trust.pin, _e2eDmNick(nk), opts.connId, trust.status === 'tofu');
   }
   if (successor && E2E._glareAlt) delete E2E._glareAlt[nk];
   return { ok: true, why: '', pt };
@@ -4421,6 +5403,51 @@ async function _e2eReadyToSendInner(key) {
 
 // ─── Double Ratchet ───────────────────────────────────────────────────────────
 
+// DSE-2-1: a compact, permanent record of the X3DH offers that established a session with
+// this contact. The 32 full offers in priorEstablishEphs (and nothing at all after the chat
+// was closed and reopened) were the only memory: a recorded older offer + its first
+// message then re-derived that old session and replaced the live one (rolling a PQXDH chat
+// back to a recorded classic one, re-showing old messages, desyncing both sides). A tag is
+// 16 base64 characters of the offer's ephemeral public key (96 bits of its X coordinate:
+// random per offer, and the peer signs the exact string, so a replay cannot re-encode it).
+// Tags carry over every replacement (spentOffers, sealed in the session) and over a close
+// (the chat's authenticated account setting, `so`). An offer seen before never establishes.
+const E2E_SPENT_TAG_LEN = 16, E2E_SPENT_OFFERS_MAX = 512, E2E_SPENT_CLOSED_MAX = 128;
+function _e2eOfferTag(eph) {
+  return typeof eph === 'string' && eph.length >= 2 + E2E_SPENT_TAG_LEN ? eph.slice(2, 2 + E2E_SPENT_TAG_LEN) : '';
+}
+function _e2eSpentTags(packed) {
+  const out = [];
+  if (typeof packed !== 'string' || packed.length % E2E_SPENT_TAG_LEN) return out;
+  for (let i = 0; i < packed.length; i += E2E_SPENT_TAG_LEN) out.push(packed.slice(i, i + E2E_SPENT_TAG_LEN));
+  return out;
+}
+// The packed tags (oldest first, newest kept): `packed` strings and full offer ephemerals.
+function _e2ePackSpent(packed, ephs, max = E2E_SPENT_OFFERS_MAX) {
+  const tags = [];
+  for (const p of packed) tags.push(..._e2eSpentTags(p));
+  for (const e of ephs) { const t = _e2eOfferTag(e); if (t) tags.push(t); }
+  const seen = new Set(), keep = [];
+  for (let i = tags.length - 1; i >= 0 && keep.length < max; i--) if (!seen.has(tags[i])) { seen.add(tags[i]); keep.push(tags[i]); }
+  return keep.reverse().join('');
+}
+// Every offer known spent for chat `k`: the session's own record, its offers in full, and
+// the closed-chat record in the account settings.
+function _e2eSpentOffers(session, k, max = E2E_SPENT_OFFERS_MAX) {
+  const prior = Array.isArray(session?.priorEstablishEphs) ? session.priorEstablishEphs : [];
+  return _e2ePackSpent([E2E.state?.dm?.[k]?.so, session?.spentOffers], [...prior, session?.establishEph], max);
+}
+// `allowAlternate`: a simultaneous start's alternate offer of this very session (glare,
+// held aside in memory, or recorded in glareEphs) may be read again; never an older offer —
+// priorEstablishEphs also lists earlier sessions, whose replay would re-show old messages.
+const _e2eSpentOnClose = new Map();
+function _e2eOfferSpent(k, session, header, allowAlternate = false) {
+  const eph = header?.ephemeral_pub, tag = _e2eOfferTag(eph);
+  if (!tag) return false;
+  if (allowAlternate && (E2E._glareAlt?.[k]?.establishEph === eph ||
+      (Array.isArray(session?.glareEphs) && session.glareEphs.includes(eph)))) return false;
+  return _e2eSpentTags(_e2eSpentOffers(session, k)).includes(tag);
+}
 function _e2ePriorEstablishEphs(previous, except = null) {
   if (!previous) return [];
   const prior = Array.isArray(previous.priorEstablishEphs) ? previous.priorEstablishEphs : [];
@@ -4487,6 +5514,7 @@ async function ratchetInitSend(nick, sharedSecret, theirSPKPub, theirIdentityPub
     offerVersion: 2,  // Sealed local format for an initiator that supports bound restarts.
     startEph:    extra.x3dhHeader?.ephemeral_pub || null,
     priorEstablishEphs: _e2ePriorEstablishEphs(extra.previous),
+    spentOffers: _e2eSpentOffers(extra.spentFrom ?? extra.previous, nick),   // DSE-2-1
   };
 
   if (extra.stillPending && !extra.stillPending()) return null;
@@ -4549,6 +5577,7 @@ async function ratchetInitRecv(nick, sharedSecret, theirIdentityPub, identityAD,
     establishEph: establishEph || null,
     startEph:    establishEph || null,
     priorEstablishEphs: prior,
+    spentOffers: _e2eSpentOffers(opts.spentFrom ?? opts.previous, nick),   // DSE-2-1
     skipped:     {},
     isInitiator: false,
   };
@@ -4690,7 +5719,7 @@ async function ratchetEncrypt(nick, plaintext, reaction = false) {
   });
 }
 
-async function _ratchetEncryptInner(nick, plaintext, reaction = false, canCommit = null) {
+async function _ratchetEncryptInner(nick, plaintext, reaction = false, canCommit = null, piece = null) {
   const initial = E2E.dmSessions[nick], generation = E2E._lockGen;
   for (let attempt = 0; attempt < 8; attempt++) {
     const live = E2E.dmSessions[nick];
@@ -4698,15 +5727,18 @@ async function _ratchetEncryptInner(nick, plaintext, reaction = false, canCommit
         live.startEph !== initial.startEph || _e2eSessPinMismatch(nick,live) !== false || E2E.trustStore[nick]?.keyChanged)) {
       throw new Error('Encryption changed while preparing this message. Try again.');
     }
-    try { return await _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit); }
+    try { return await _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit,piece); }
     catch (error) { if (!(error instanceof E2ESessionConflict)) throw error; }
   }
   throw new Error('Another device is busy sending. Your message is still in the composer.');
 }
 
-async function _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit) {
+async function _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit,piece = null) {
   const live = E2E.dmSessions[nick], generation = E2E._lockGen;
   if (!live) throw new Error(`No ratchet session with ${nick}`);
+  // R4: `piece` is a v3 piece descriptor [id, index, count] or an f1 message {f:[id, count]}.
+  const frag = piece !== null && !Array.isArray(piece) ? piece?.f : null;
+  if (piece !== null && (reaction || (frag ? !_e2eFragDescOk(frag) : !_e2ePieceOk(piece)))) throw new Error('Invalid message piece');
   if (live._unusable) throw new Error(live._unusable);
   const session = {...live};
   // Older clients may miss every reaction. Leave most of the skipped-key budget
@@ -4771,6 +5803,9 @@ async function _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit) {
     dh: session.DHs.pub,
     pn: session.PN,
     n:  session.Ns,
+    // DSE-4-1: a v3 piece's descriptor is part of the header AD (messageEncrypt).
+    // R4: so are an f1 message's id and fragment count.
+    ...(frag ? { f: frag } : piece ? { s: piece } : {}),
   };
   session.Ns++;
 
@@ -4779,12 +5814,19 @@ async function _e2eEncryptAndCommit(nick,plaintext,reaction,canCommit) {
   if (reaction && !boundIdentities) throw new Error('Encrypted reaction identity unavailable');
   const identAD = reaction && boundIdentities ? concat(boundIdentities, E2E_REACTION_AD) : boundIdentities;
   const ct = await messageEncrypt(mk, new TextEncoder().encode(plaintext), header, identAD);
-  const envelope = {h:{d:header.dh,p:header.pn,n:header.n},c:bytesToBase64(ct)};
+  const envelope = {h:{d:header.dh,p:header.pn,n:header.n},...(frag ? {f:frag} : piece ? {s:piece} : {}),c:bytesToBase64(ct)};
   // Bind each sibling echo to the exact ciphertext our account authorized.
   // These hashes live inside the sealed session and do not change the IRC wire.
-  if (!reaction) session.sentDigests = [...(session.sentDigests || []).slice(1-E2E_MAX_SKIP),
+  // BUG5-A: reactions too, so the account's other devices can open (and show) a sealed
+  // reaction made here (e2eReadOwnReactionEcho); the reaction AD keeps it from ever opening
+  // as a message.
+  session.sentDigests = [...(session.sentDigests || []).slice(1-E2E_MAX_SKIP),
     [header.dh,header.n,await _e2eSentDigest(envelope)]];
   session.reactionRun = reaction ? (session.reactionRun || 0) + 1 : 0;
+  // R4FX-E (review R4-A 6): an f1 message is cut into its fragments BEFORE the ratchet step
+  // is committed, so a cutting error spends no ratchet step with nothing sent. The cut is
+  // deterministic: the caller's own cut of this envelope gives the same group.
+  if (frag) _e2eFragJoin('dm', _e2eFragEncodeEnv('dm', envelope), frag[0], frag[1]);
   if (!E2E.keyReady || _e2eBootStale(generation)) throw new Error('Encrypted chats were locked while preparing the message');
   if (canCommit && !canCommit()) throw new Error('Queued Signal message is no longer ready to send');
   await saveSession(nick, session, { snd: true });
@@ -4827,7 +5869,7 @@ async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = 
   const session = structuredClone(live);
 
   // Support both compact (h/c) and legacy (header/ciphertext) formats
-  const header = envelope.h ? { dh: envelope.h.d, pn: envelope.h.p, n: envelope.h.n } : envelope.header;
+  const header = _e2eEnvHeader(envelope);
   const ct = base64ToBytes(envelope.c || envelope.ciphertext);
 
   // Check skipped keys
@@ -4980,6 +6022,8 @@ async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = 
     throw new Error('Signal history message key is no longer available');
   }
 
+  // DSE-2-3: chain-key derivations walked for this line (charged if it fails to authenticate).
+  const work = { steps: 0 };
   // DH ratchet step if new ratchet key
   if (header.dh !== session.DHr) {
     if (session.DHr === null) {
@@ -4994,21 +6038,23 @@ async function _ratchetDecryptInner(nick, envelope, {useAlt = false, reaction = 
       const d0 = await hkdf(concat(base64ToBytes(session.RK), dh0), 'DR-Ratchet-v1', 64);
       session.RK = bytesToBase64(d0.slice(0, 32));
       // Now do normal ratchet step with the new DH pub
-      await skipMessageKeys(session, nick, header.pn);
+      await skipMessageKeys(session, nick, header.pn, work);
       await dhRatchetStep(session, header.dh);
     } else {
-      await skipMessageKeys(session, nick, header.pn);
+      await skipMessageKeys(session, nick, header.pn, work);
       await dhRatchetStep(session, header.dh);
     }
   }
 
-  await skipMessageKeys(session, nick, header.n);
+  await skipMessageKeys(session, nick, header.n, work);
 
   const [mk, newCKr] = await chainKeyStep(base64ToBytes(session.CKr));
   session.CKr = bytesToBase64(newCKr);
   session.Nr++;
 
-  const pt = await messageDecrypt(mk, ct, header, identAD);
+  let pt;
+  try { pt = await messageDecrypt(mk, ct, header, identAD); }
+  catch (error) { _e2eChargeFailedSkips(nick, work.steps); throw error; }
   await commit(mk);
   return new TextDecoder().decode(pt);
 }
@@ -5045,10 +6091,33 @@ async function dhRatchetStep(session, theirNewDHPub) {
   session.DHs     = { pub: newDHsPub, priv: await exportPriv(newDHs.privateKey) };
 }
 
-async function skipMessageKeys(session, nick, until) {
+// DSE-2-3: a forged line can claim a position up to E2E_MAX_CHAIN_SKIP ahead, and the chain
+// key must be walked there (one HMAC derivation per position) before its tag can fail.
+// Derivations spent on lines that then FAILED authentication are counted per contact; once
+// a minute's budget is used up, a line claiming a gap larger than E2E_MAX_SKIP is refused
+// without walking the chain until that minute is over. Ordinary gaps always decrypt, and a
+// genuine large gap (lost lines) authenticates, so it never counts against the budget.
+const E2E_FAILED_SKIP_BUDGET = 4000, E2E_FAILED_SKIP_WINDOW_MS = 60000;
+const _e2eFailedSkips = new Map();
+function _e2eFailedSkipEntry(nick) {
+  const entry = _e2eFailedSkips.get(nick);
+  return entry && Date.now() - entry.at < E2E_FAILED_SKIP_WINDOW_MS ? entry : null;
+}
+function _e2eChargeFailedSkips(nick, steps) {
+  if (!(steps > 0)) return;
+  const entry = _e2eFailedSkipEntry(nick) || { at: Date.now(), steps: 0 };
+  entry.steps += steps;
+  _e2eFailedSkips.delete(nick); _e2eFailedSkips.set(nick, entry);
+  while (_e2eFailedSkips.size > 256) _e2eFailedSkips.delete(_e2eFailedSkips.keys().next().value);
+}
+async function skipMessageKeys(session, nick, until, work = null) {
   if (session.Nr >= until) return;
   if (until - session.Nr > E2E_MAX_CHAIN_SKIP) throw Object.assign(new Error('Too many skipped messages'),{name:'E2ETooManySkipped'});
   if (!session.CKr) return;
+  if (until - session.Nr > E2E_MAX_SKIP && (_e2eFailedSkipEntry(nick)?.steps || 0) >= E2E_FAILED_SKIP_BUDGET) {
+    throw Object.assign(new Error('Too many unauthenticated messages claimed a large gap; try again in a minute'),{name:'OperationError'});
+  }
+  if (work) work.steps += until - session.Nr;
 
   // #39: stamp each buffered key with its (generation, n) so eviction below is by true
   // sequence, not raw Object.keys insertion order. session.rgen advances on every DH
@@ -5155,12 +6224,25 @@ E2E._pskMacKeys = new WeakMap();
 // Only digests and expiry times are stored, not plaintext, wire data or PSKs.
 const E2E_PSK_LIVE_PREFIX = 'psk-live:v1';
 const E2E_PSK_LIVE_CLOCK = 'psk-live:clock:v1';
-const E2E_PSK_LIVE_CAP = 16384; // global per origin (including all scopes/accounts)
+const E2E_PSK_LIVE_CAP = 65536; // global per origin (including all scopes/accounts)
+// DSE-4-4: per-conversation quotas inside the global bound. One key holder flooding
+// fills only the quota of their own conversation (sender scope) and key, never the
+// receipts every other shared-key chat of this origin needs. Each is still fail-closed.
+const E2E_PSK_QUOTA_PREFIX = 'psk-quota:v1';
+const E2E_PSK_SCOPE_CAP = 8192;  // per (account, key, authenticated scope incl. sender)
+const E2E_PSK_KEY_CAP = 16384;   // per (account, key): one chat's whole budget
 const E2E_PSK_WINDOW_MS = E2E_PSK_OLD_SECS * 1000;
-async function _e2ePskAdmitLive(id, ts, current) {
+async function _e2ePskQuotas(account, keyId, scope) {
+  return [[await _e2eSha256Hex(JSON.stringify(['psk-quota-scope',account,keyId,scope])), E2E_PSK_SCOPE_CAP],
+          [await _e2eSha256Hex(JSON.stringify(['psk-quota-key',account,keyId])), E2E_PSK_KEY_CAP]];
+}
+// `quotas`: [[tag, cap], ...]. A receipt's value lists its tags; each tag also holds an
+// index entry [QUOTA_PREFIX, tag, expires, id], pruned together with the receipt.
+async function _e2ePskAdmitLive(id, ts, current, quotas = []) {
   const expires = ts * 1000 + E2E_PSK_WINDOW_MS;
   const first = [E2E_PSK_LIVE_PREFIX], last = [E2E_PSK_LIVE_PREFIX, []];
   const slot = [...first, expires, id];
+  const tags = quotas.map(([tag]) => tag);
   let status = 'unavailable', cancelled = false;
   try {
     await _e2eIdbOp('readwrite', s => {
@@ -5177,15 +6259,42 @@ async function _e2ePskAdmitLive(id, ts, current) {
         seen.onsuccess = () => {
           if (!current()) { cancelled = true; return; }
           if (seen.result !== undefined) { status = 'duplicate'; return; }
-          // The short upper array sorts before all entries expiring exactly now.
-          s.delete(IDBKeyRange.bound(first, [...first, now], false, true));
-          const count = s.count(IDBKeyRange.bound(first, last));
-          count.onsuccess = () => {
+          // Expired receipts go, with their quota index entries. The short upper array
+          // sorts before all entries expiring exactly now.
+          const counts = [];
+          const expired = s.openCursor(IDBKeyRange.bound(first, [...first, now], false, true));
+          expired.onsuccess = () => {
             if (!current()) { cancelled = true; s.transaction.abort(); return; }
+            const old = expired.result;
+            if (old) {
+              if (Array.isArray(old.value)) for (const tag of old.value)
+                if (typeof tag === 'string') s.delete([E2E_PSK_QUOTA_PREFIX, tag, old.key[1], old.key[2]]);
+              old.delete();
+              old.continue();
+              return;
+            }
+            // Then the global count and each quota, one request after another.
+            const ranges = [IDBKeyRange.bound(first, last),
+              ...tags.map(tag => IDBKeyRange.bound([E2E_PSK_QUOTA_PREFIX, tag], [E2E_PSK_QUOTA_PREFIX, tag, []]))];
+            const next = () => {
+              const count = s.count(ranges[counts.length]);
+              count.onsuccess = () => {
+                if (!current()) { cancelled = true; s.transaction.abort(); return; }
+                counts.push(count.result);
+                if (counts.length < ranges.length) next(); else decide();
+              };
+            };
+            next();
+          };
+          const decide = () => {
             // Never evict a still-eligible receipt to make room for new traffic.
             const clockWrite = s.put(now, E2E_PSK_LIVE_CLOCK);
-            const full = count.result >= E2E_PSK_LIVE_CAP;
-            const lastWrite = full ? clockWrite : s.add(1, slot);
+            const full = counts[0] >= E2E_PSK_LIVE_CAP || quotas.some(([, cap], i) => counts[i + 1] >= cap);
+            let lastWrite = clockWrite;
+            if (!full) {
+              lastWrite = s.add(tags.length ? tags : 1, slot);
+              for (const tag of tags) lastWrite = s.add(1, [E2E_PSK_QUOTA_PREFIX, tag, expires, id]);
+            }
             lastWrite.onsuccess = () => {
               // IDB is still active here. Abort both pruning and writes if the original
               // route or this attempt changed before the final request completed.
@@ -5199,6 +6308,145 @@ async function _e2ePskAdmitLive(id, ts, current) {
     }, E2E_DEVICE_KEY_TIMEOUT_MS, {durability:'strict'});
     return cancelled ? 'cancelled' : status; // Only after transaction completion, including any writes.
   } catch (_) { return cancelled ? 'cancelled' : 'unavailable'; }
+}
+// P8: this device's durable record of a shared-key history row it has already displayed
+// (admitted, or its own send) — bound to the account, key, authenticated scope, connection,
+// the server's log id AND logged time for that row and the exact ciphertext. Reopening
+// that SAME logged row after a reload (or a server restart) is not a replay: it needs no
+// second receipt and no time window. A copy of the ciphertext under any other log id or
+// logged time, connection, scope, key or account still needs a fresh durable admission
+// (and is refused as already received).
+// R4FX-E (review R4-A 1/3/4): a record is written only for the row its proof was MINTED
+// for — the proof carries that row's log id and logged time (bound when the row was
+// admitted, from history or live, or from this device's own send's first server stamp);
+// a proof lent to a copy under another log id never records the copy. The first record
+// also needs the logged time close to the authenticated envelope time. Records have
+// per-conversation (scope) and per-key quotas inside the global cap, like the receipts;
+// a writer evicts its own oldest records first, ordered by a monotonic counter.
+// Only digests and counters are stored.
+const E2E_PSK_HIST_PREFIX = 'psk-hist:v2';
+const E2E_PSK_HIST_ORDER = 'psk-hist-order:v2';
+const E2E_PSK_HIST_QUOTA = 'psk-hist-quota:v2';
+const E2E_PSK_HIST_SEQ = 'psk-hist-seq:v2';
+// Mutable only for tests (small caps); scope ≤ key ≤ global.
+const E2E_PSK_HIST_LIMITS = {global:65536, key:16384, scope:8192};
+// Logged time vs the authenticated envelope time at the first record (a long message can
+// wait on the IRC server's flood allowance and in the joiner for minutes).
+const E2E_PSK_HIST_SKEW_S = 20 * 60;
+async function _e2ePskHistoryId(account, keyId, scope, conn, msgId, ts, wire) {
+  return _e2eSha256Hex(JSON.stringify(['psk-hist', account, keyId, scope, conn, msgId, ts, wire]));
+}
+const _e2ePskHistoryValidId = msgId => Number.isSafeInteger(msgId) && msgId > 0;
+const _e2ePskHistoryRow = (id, ts) => _e2ePskHistoryValidId(id) && Number.isSafeInteger(ts) && ts > 0 ?
+  Object.freeze({id, ts}) : null;
+async function _e2ePskHistorySeen(account, keyId, scope, cid, row, wire) {
+  if (!account || !keyId || !scope || !cid || !row) return false;
+  try {
+    const id = await _e2ePskHistoryId(account, keyId, scope, _e2eK(cid), row.id, row.ts, wire);
+    return (await _e2eIdbOp('readonly', s => s.get([E2E_PSK_HIST_PREFIX, id]), E2E_DEVICE_KEY_TIMEOUT_MS)) !== undefined;
+  } catch (_) { return false; }
+}
+// This device's own send: the server echo stamps the log id and logged time of the row it
+// wrote. The FIRST stamp binds the send's proof to that row (a later echo or copy cannot
+// move it). Returns true when the proof is bound to exactly this row.
+function e2ePskStampProof(token, msgId, ts) {
+  const b = token ? _e2ePskProofs.get(token) : null;
+  const row = _e2ePskHistoryRow(msgId, ts);
+  if (!b || b.kind !== 'local' || b.row || !row) return false;
+  if (!_e2ePskStamps.has(token)) _e2ePskStamps.set(token, row);
+  const bound = _e2ePskStamps.get(token);
+  return bound.id === row.id && bound.ts === row.ts;
+}
+function _e2ePskProofRow(token) {
+  const b = token ? _e2ePskProofs.get(token) : null;
+  return b ? b.row || _e2ePskStamps.get(token) || null : null;
+}
+// The log id of the row a proof was minted FROM ITS HISTORY RECORD for (no fresh receipt,
+// no time window), or null. Such a proof re-shows that logged row only: app.js never lends
+// it to a copy under another log id (which needs its own durable admission). Proofs from a
+// fresh admission or a local send lend to copies as before (their time window was checked).
+function e2ePskRecordedLogId(token) {
+  const b = token ? _e2ePskProofs.get(token) : null;
+  return b?.kind === 'recorded' ? b.row?.id ?? null : null;
+}
+// Record that the row with server log id `msgId` and logged time `ts`, carrying the proof's
+// exact wire, was shown here. Only for a proof this page minted and published (a local send
+// or an admitted display) FOR THAT ROW, still valid for the current account and key.
+async function e2ePskRememberHistory(token, msgId, ts) {
+  const b = token ? _e2ePskProofs.get(token) : null;
+  const row = _e2ePskProofRow(token);
+  if (!b || !row || row.id !== msgId || row.ts !== ts || !e2ePskProofPublished(token) || b.account !== _e2eUser()) return false;
+  // Freshness of the logged time (review R4-A 3): close to the authenticated time.
+  if (!Number.isSafeInteger(b.t) || Math.abs(row.ts - b.t) > E2E_PSK_HIST_SKEW_S) return false;
+  const key = E2E.channelKeys[b.slot];
+  if (!key || !E2E.keyReady || _e2ePskIds.get(key) !== b.keyId) return false;
+  try {
+    const id = await _e2ePskHistoryId(b.account, b.keyId, b.scope, b.conn, row.id, row.ts, b.wire);
+    const [[scopeTag], [keyTag]] = await _e2ePskQuotas(b.account, b.keyId, b.scope);
+    let written = false;
+    await _e2eIdbOp('readwrite', s => _e2ePskHistoryWrite(s, id, [[scopeTag, E2E_PSK_HIST_LIMITS.scope],
+      [keyTag, E2E_PSK_HIST_LIMITS.key]], () => { written = true; }), E2E_DEVICE_KEY_TIMEOUT_MS);
+    return written;
+  } catch (_) { return false; }
+}
+// One IndexedDB transaction: insert, then trim the writer's scope and key quotas (oldest of
+// its own first), then the global cap — from the writer's own key quota first, and only
+// when that holds nothing else, the globally oldest record.
+function _e2ePskHistoryWrite(s, id, quotas, done) {
+  const tagRange = tag => IDBKeyRange.bound([E2E_PSK_HIST_QUOTA, tag], [E2E_PSK_HIST_QUOTA, tag, []]);
+  const order = IDBKeyRange.bound([E2E_PSK_HIST_ORDER], [E2E_PSK_HIST_ORDER, []]);
+  const drop = rid => {
+    const rec = s.get([E2E_PSK_HIST_PREFIX, rid]);
+    rec.onsuccess = () => {
+      const v = rec.result;
+      s.delete([E2E_PSK_HIST_PREFIX, rid]);
+      if (!Array.isArray(v)) return;
+      s.delete([E2E_PSK_HIST_ORDER, v[0], rid]);
+      for (const tag of v.slice(1)) if (typeof tag === 'string') s.delete([E2E_PSK_HIST_QUOTA, tag, v[0], rid]);
+    };
+  };
+  // Drop the `extra` oldest records of `range` (index keys end with [seq, id]).
+  const evict = (range, extra, next) => {
+    if (extra <= 0) return next();
+    const cur = s.openCursor(range);
+    cur.onsuccess = () => {
+      const c = cur.result;
+      if (!c || extra <= 0) return next();
+      const rid = c.key[c.key.length - 1];
+      if (rid !== id) { extra--; drop(rid); }
+      c.continue();
+    };
+  };
+  const count = (range, then) => { const r = s.count(range); r.onsuccess = () => then(r.result); };
+  const seen = s.get([E2E_PSK_HIST_PREFIX, id]);
+  seen.onsuccess = () => {
+    if (seen.result !== undefined) { done(); return; }
+    const last = s.get(E2E_PSK_HIST_SEQ);
+    last.onsuccess = () => {
+      const seq = (Number.isSafeInteger(last.result) && last.result > 0 ? last.result : 0) + 1;
+      s.put(seq, E2E_PSK_HIST_SEQ);
+      s.put([seq, ...quotas.map(([tag]) => tag)], [E2E_PSK_HIST_PREFIX, id]);
+      s.put(1, [E2E_PSK_HIST_ORDER, seq, id]);
+      for (const [tag] of quotas) s.put(1, [E2E_PSK_HIST_QUOTA, tag, seq, id]);
+      const own = tagRange(quotas[quotas.length - 1][0]);
+      const trim = i => {
+        if (i < quotas.length) {
+          const [tag, cap] = quotas[i];
+          count(tagRange(tag), n => evict(tagRange(tag), n - cap, () => trim(i + 1)));
+          return;
+        }
+        count(order, total => {
+          const extra = total - E2E_PSK_HIST_LIMITS.global;
+          if (extra <= 0) { done(); return; }
+          count(own, mine => {
+            const fromOwn = Math.min(extra, mine - 1);
+            evict(own, fromOwn, () => evict(order, extra - Math.max(0, fromOwn), done));
+          });
+        });
+      };
+      trim(0);
+    };
+  };
 }
 async function _e2ePskMacKey(key) {
   let mk = E2E._pskMacKeys.get(key);
@@ -5247,10 +6495,175 @@ function _e2ePskNetworkName(cid) {
   const advertised = _e2eIsupport(cid)?.network || snapshot?.network_name;
   return _e2eK([...String(advertised || '').replace(/[\x00-\x1f\x7f-\x9f]/g,'')].slice(0,64).join(''));
 }
-function _e2ePskScopeAvailable(slot,scope) {
+function _e2ePskScopeAvailable(slot,scope,except = null) {
   const cid = _e2eDmScope(slot)?.[1];
   return !!cid && !Object.entries(E2E.channelKeys).some(([other,key])=>
-    _e2ePskScopes.get(key) === scope && _e2eDmScope(other)?.[1] !== cid);
+    other !== except && _e2ePskScopes.get(key) === scope && _e2eDmScope(other)?.[1] !== cid);
+}
+// DSE-4-5: a key bound only to the advertised NETWORK name authenticates the same
+// messages on every connection whose server advertises that name. When this key is in
+// use on another connection with the same name but a different server, say so once:
+// messages captured there could be shown here as new within the hour. (The name in the
+// encryption stays as it is: older CryptIRC must keep reading these messages.)
+const _e2ePskCollisionsWarned = new Set();
+function _e2ePskConnHost(cid) {
+  const net = typeof networks === 'undefined' ? null : networks.find(n => n.config.id === cid);
+  return net ? `${String(net.config.server || '').toLowerCase()}:${net.config.port || ''}` : '';
+}
+function _e2ePskCollision(slot, cid) {
+  const key = E2E.channelKeys[slot];
+  if (!key || !cid || _e2ePskScopes.get(key) || typeof networks === 'undefined') return null;
+  const name = _e2ePskNetworkName(cid), host = _e2ePskConnHost(cid), id = _e2ePskIds.get(key);
+  if (!name || !host || !id) return null;
+  const chan = _e2eDmNick(slot);
+  for (const net of networks) {
+    const other = net.config.id;
+    if (!other || _e2eK(other) === _e2eK(cid) || _e2ePskNetworkName(other) !== name || _e2ePskConnHost(other) === host) continue;
+    // The same key on that connection: its own slot, or this bare (any-connection) slot.
+    const theirs = E2E.channelKeys[_e2ePskSlot(chan, other)];
+    if (theirs && !_e2ePskScopes.get(theirs) && _e2ePskIds.get(theirs) === id) return net;
+  }
+  return null;
+}
+function _e2ePskCollisionWarn(slot, cid) {
+  try {
+    const other = _e2ePskCollision(slot, cid);
+    if (!other) return;
+    const once = JSON.stringify([slot, _e2eK(cid), _e2eK(other.config.id)]);
+    if (_e2ePskCollisionsWarned.has(once)) return;
+    _e2ePskCollisionsWarned.add(once);
+    const chan = _e2eDmNick(slot), here = _e2ePskConnHost(cid).replace(/:$/, '');
+    const there = `${other.config.label || other.config.server} (${_e2ePskConnHost(other.config.id).replace(/:$/, '')})`;
+    e2eSysMsg(chan, `⚠️ The shared key for ${chan} is also used on ${there}, which calls itself the same IRC network as ${here}. Encrypted messages from one can be shown on the other as if new (for up to an hour). If these are not the same network, use a different key on each: /encrypt rotate.`, cid);
+  } catch (_) {}
+}
+// DSE-4-5 (round 2): new and rotated keys are tied to the connection they are added on
+// (their own slot, @<connection>:<name>; local policy only — the encryption and its
+// network binding are unchanged, so members on other servers and older CryptIRC read on).
+// A key from before that (one slot for every connection) keeps working; once per key this
+// device suggests tying it here (/encrypt scope).
+const E2E_PSK_SCOPE_HINT_MAX = 512;
+function _e2ePskScopeHintKey() { return 'cryptirc_e2e_psk_scope_hint_' + _e2eUser(); }
+function _e2ePskConnLabel(cid) {
+  const net = typeof networks === 'undefined' ? null : networks.find(n => n.config.id === cid);
+  return net ? String(net.config.label || net.config.server || '') : '';
+}
+function _e2ePskScopeSuggest(slot, cid) {
+  try {
+    const key = E2E.channelKeys[slot], id = key && _e2ePskIds.get(key);
+    if (!id || !E2E.keyReady || E2E.chanRemoved[slot] || _e2eDmScope(slot) || _e2eScopedPskSlot(slot, cid) === slot || !_e2eUser()) return;
+    const mark = slot + '\n' + id.slice(0, 16);
+    const seen = _e2eLsGet(_e2ePskScopeHintKey()), list = Array.isArray(seen) ? seen : [];
+    if (list.includes(mark) || E2E._pskScopeHinted?.has(mark)) return;
+    (E2E._pskScopeHinted ||= new Set()).add(mark);
+    _e2eLsSet(_e2ePskScopeHintKey(), [...list, mark].slice(-E2E_PSK_SCOPE_HINT_MAX));
+    const name = _e2eDmNick(slot), label = _e2ePskConnLabel(cid);
+    e2eSysMsg(name, `🔐 The shared key for ${name} works on all your connections, not only this one${label ? ` (${label})` : ''}. To tie it to this connection, run /encrypt scope here. Your other connections then stop using it for ${name} and hold messages there until you add the key there too.`, cid);
+  } catch (_) {}
+}
+// DSE-4-2 (round 2): sending with a key this device can't vouch for waits for a live
+// message from another member that opens with it (_e2ePskNoteLiveUse) or the user's
+// "Send anyway" (e2ePskSendAnyway). The authenticated time of that message must be recent:
+// the server keeps every old ciphertext and can replay it as if live, so only a message
+// written in the last few minutes counts. 3 minutes allows some clock difference between
+// devices; a clock further off just means the user gets the Send anyway choice instead.
+const E2E_PSK_CONFIRM_WINDOW_MS = 3 * 60 * 1000;
+function _e2ePskHoldReason(t) {
+  return `Sending in ${t} waits: its shared key came from the server and this device can't check it yet. It starts when another member writes with this key, or choose Send anyway (/encrypt send-anyway).`;
+}
+// H-1: the nicks this account uses: every connection's current and configured nick (all of
+// the account's browsers share its connections), and every one seen here in the last 30
+// days (nick changes, fallbacks). A message from any of them never releases a hold: this
+// account's other connections and browsers may have been kept on an old key too.
+const E2E_OWN_NICK_TTL_MS = 30 * 24 * 3600 * 1000, E2E_OWN_NICK_MAX = 64;
+function _e2eOwnNickKey() { return 'cryptirc_e2e_own_nicks_' + _e2eUser(); }
+const _e2eOwnNicksMem = new Map();   // if storage fails
+function e2eNoteOwnNick(...nicks) {
+  try {
+    if (!_e2eUser()) return;
+    const now = Date.now(), stored = _e2eLsGet(_e2eOwnNickKey()), m = {};
+    if (stored && typeof stored === 'object') {
+      for (const [n, t] of Object.entries(stored)) if (typeof t === 'number' && now - t < E2E_OWN_NICK_TTL_MS) m[n] = t;
+    }
+    let changed = false;
+    for (const n of nicks) {
+      if (typeof n !== 'string' || !n.trim()) continue;
+      _e2eOwnNicksMem.set(n, now);
+      // Rewritten at most hourly per nick (this runs on every live check).
+      if (!(n in m) || now - m[n] > 3600 * 1000) { m[n] = now; changed = true; }
+    }
+    if (changed) _e2eLsSet(_e2eOwnNickKey(), Object.fromEntries(Object.entries(m).sort((a, b) => a[1] - b[1]).slice(-E2E_OWN_NICK_MAX)));
+  } catch (_) {}
+}
+function _e2eAccountNicks() {
+  const current = [];
+  try {
+    for (const n of (typeof networks === 'undefined' ? [] : networks)) current.push(n?.nick, n?.config?.nick);
+  } catch (_) {}
+  e2eNoteOwnNick(...current);
+  const out = new Set([...current.filter(n => typeof n === 'string' && n), ..._e2eOwnNicksMem.keys()]);
+  const stored = _e2eLsGet(_e2eOwnNickKey());
+  if (stored && typeof stored === 'object') for (const n of Object.keys(stored)) out.add(n);
+  return out;
+}
+function _e2eIsAccountNick(sender, ownHere, cm) {
+  const fold = n => [_e2eRecvFold(n, cm), _e2eRecvFold(n, 'rfc1459')];
+  const [a, b] = fold(sender);
+  for (const n of [ownHere, ..._e2eAccountNicks()]) {
+    if (typeof n !== 'string' || !n) continue;
+    const [x, y] = fold(n);
+    if (a === x || b === y) return true;
+  }
+  return false;
+}
+// `r`: what channelDecryptEx returned for a message opened with slot `slot`.
+// Limit (H-1, stated in the Send anyway dialog, /encrypt help, README and runbook): a member
+// removed by a rotation still holds the old key and can write a fresh message under it for
+// the server to relay, so this release stops a server acting alone, not a removed member
+// working with the server. Entering the key code from a member, or rotating, is the strong fix.
+function _e2ePskNoteLiveUse(slot, r, ingress, opts) {
+  try {
+    // Not history, a server replay, a message held while locked, or a reaction.
+    if (!opts.live || opts.held || opts.recovering || opts.reaction || ingress?.mode !== 'live') return;
+    if (!r || r.trusted || !r.proof || !r.verified || e2ePskSendConfirmed(slot)) return;
+    // Not a nick of this account on any connection (its other connections and browsers
+    // may have been kept on an old key too).
+    if (!ingress.nick || !ingress.sender || _e2eIsAccountNick(ingress.sender, ingress.nick, ingress.cm)) return;
+    if (!Number.isSafeInteger(r.ts) || Math.abs(Date.now() - r.ts * 1000) > E2E_PSK_CONFIRM_WINDOW_MS) return;
+    if (typeof r.current !== 'function' || !r.current()) return;
+    const key = E2E.channelKeys[slot], id = key && _e2ePskIds.get(key), proof = _e2ePskProofs.get(r.proof);
+    if (!id || proof?.keyId !== id || proof.slot !== slot) return;
+    _e2ePskSetAnchor(slot, E2E._chanKeyGen[slot], id);
+    if (!e2ePskSendConfirmed(slot)) return;
+    const name = _e2eDmNick(slot);
+    updateE2EIndicator(name);
+    // Said in the chat only when a message of the user's was held there.
+    if (!E2E._pskHeldSends?.delete(slot)) return;
+    e2eSysMsg(name, `🔐 ${ingress.sender} wrote with the shared key for ${name}, so it is the key in use. You can send now.`, ingress.cid);
+  } catch (_) {}
+}
+// The user's one-time "Send anyway" for the key in use for `target`. Asks first, naming the
+// chat; true when sending with that key is allowed now.
+async function e2ePskSendAnyway(target, cid) {
+  try {
+    if (!E2E.keyReady) return false;
+    const canonical = _e2eCanon(target, cid);
+    if (canonical === null) return false;
+    const slot = _e2ePskSlot(canonical, cid);
+    const key = E2E.channelKeys[slot], g = E2E._chanKeyGen[slot], id = key && _e2ePskIds.get(key);
+    if (!id || E2E.chanRemoved[slot] || !Number.isSafeInteger(g)) return false;
+    if (e2ePskSendConfirmed(slot)) return true;
+    const name = _e2eDmNick(slot), gen = E2E._lockGen;
+    const ok = await _e2eKeyCmdConfirm(`Send in ${name} with this shared key?\n\n` +
+      `The key for ${name} came from the server, and this device can't check yet that it is the key the other members use now. ` +
+      `If the key was changed to remove someone, that person could read what you send with an older key.\n\n` +
+      `To be sure, ask a member to write in ${name} (sending then starts by itself), or compare the key with them (/encrypt share). ` +
+      `A member's message only protects you from the server acting alone, not from a removed member working with the server: for that, add the key code from a member (/encrypt add) or rotate the key (/encrypt rotate).`, 'Send anyway');
+    if (!ok || _e2eBootStale(gen) || !E2E.keyReady || E2E.channelKeys[slot] !== key || E2E._chanKeyGen[slot] !== g) return false;
+    _e2ePskSetAnchor(slot, g, id);
+    updateE2EIndicator(name);
+    return e2ePskSendConfirmed(slot);
+  } catch (_) { return false; }
 }
 function _e2ePskSendBinding(slot,cid,key) {
   const connection = _e2eDmScope(slot)?.[1];
@@ -5267,9 +6680,12 @@ function _e2ePskConversation(name, sender, recipient, cid, network) {
   if (!recipient) return null;
   return JSON.stringify([network,'dm',from,_e2eRecvFold(recipient,cm)]);
 }
-function _e2ePskParams(nonce, scope, ts, reaction) {
-  return {name:'AES-GCM',iv:nonce,additionalData:new TextEncoder().encode(
-    JSON.stringify(['CryptIRC-PSK-v2',reaction,scope,ts]))};
+// DSE-4-1: a v3 piece (`piece` = [id, index, count]) binds its descriptor into the AD.
+function _e2ePskParams(nonce, scope, ts, reaction, piece = null) {
+  // R4: an f1 message ({f:[id, count]}) binds its id and fragment count.
+  const ad = piece?.f ? ['CryptIRC-PSK-f1',reaction,scope,ts,...piece.f] :
+    piece ? ['CryptIRC-PSK-v3',reaction,scope,ts,...piece] : ['CryptIRC-PSK-v2',reaction,scope,ts];
+  return {name:'AES-GCM',iv:nonce,additionalData:new TextEncoder().encode(JSON.stringify(ad))};
 }
 
 // Shared-key display provenance. Plaintext is shown without a fresh durable admission
@@ -5282,12 +6698,16 @@ const _e2ePskProofs = new WeakMap();
 const _e2ePskKnown = new Map();
 const _e2ePskPublished = new WeakSet();
 const _e2ePskArchiveGrants = new WeakMap();
+// A local send's proof → the logged row of its first server stamp (e2ePskStampProof).
+const _e2ePskStamps = new WeakMap();
 const E2E_PSK_KNOWN_CAP = 4096;
-function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser(), origin = null) {
+// `t`: the authenticated envelope time. `row`: the logged row ({id, ts}) this proof was
+// minted for (an admitted history or live row), or null (a local send, stamped later).
+function _e2ePskMintProof(kind, wire, slot, key, cid, scope, account = _e2eUser(), origin = null, t = null, row = null) {
   const keyId = _e2ePskIds.get(key);
   if (!account || !keyId || typeof wire !== 'string' || !cid || typeof scope !== 'string') return null;
   const token = Object.freeze(Object.create(null));
-  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid), scope, origin}));
+  _e2ePskProofs.set(token, Object.freeze({kind, wire, slot, keyId, account, conn:_e2eK(cid), scope, origin, t, row}));
   if (kind === 'local') _e2ePskRememberPublished(wire,token);
   return token;
 }
@@ -5343,7 +6763,9 @@ function _e2ePskTrusted(opts, wire, slot) {
   return binding.origin && binding.origin === opts.origin && _e2ePskIngressCurrent(opts.origin,opts.conn_id) ? 'committed' : null;
 }
 
-async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = null) {
+async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = null, piece = null) {
+  const frag = piece !== null && !Array.isArray(piece) ? piece?.f : null;
+  if (piece !== null && (reaction || (frag ? !_e2eFragDescOk(frag) : !_e2ePieceOk(piece)))) throw new Error('Invalid message piece');
   const key = E2E.channelKeys[slot];
   const name = _e2eDmNick(slot);
   const network = _e2ePskSendBinding(slot,cid,key);
@@ -5351,17 +6773,20 @@ async function channelEncrypt(slot, plaintext, sender, reaction = false, cid = n
   if (!key || !scope) throw new Error('Shared-key network scope is unavailable. Share a new key code for this network.');
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const t = Math.floor(Date.now()/1000);
-  const ct = await crypto.subtle.encrypt(_e2ePskParams(nonce,scope,t,reaction),key,new TextEncoder().encode(plaintext));
-  const wire = (reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX) +
-    btoa(JSON.stringify({v:2,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(ct)),t,...(network[0]==='shared'?{a:1}:{})}));
+  const ct = await crypto.subtle.encrypt(_e2ePskParams(nonce,scope,t,reaction,piece),key,new TextEncoder().encode(plaintext));
+  const env = {v:frag ? 4 : piece ? 3 : 2,n:bytesToBase64(nonce),c:bytesToBase64(new Uint8Array(ct)),t,
+    ...(network[0]==='shared'?{a:1}:{}),...(frag ? {f:frag} : piece ? {s:piece} : {})};
+  const wire = reaction ? _e2eReactionWire(E2E_REACTION_PSK_PREFIX, env) :
+    frag ? _e2eFragJoin('psk', _e2eFragEncodeEnv('psk', env), frag[0], frag[1]) : E2E_CHAN_PREFIX + btoa(JSON.stringify(env));
   // Local send provenance: this device produced this exact ciphertext.
-  if (!reaction) _e2ePskMintProof('local',wire,slot,key,cid,scope);
+  if (!reaction) _e2ePskMintProof('local',wire,slot,key,cid,scope,_e2eUser(),null,t);
   return wire;
 }
 async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const reaction = !!opts.reaction;
   const prefix = reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX;
-  if (typeof wire !== 'string' || wire.length > 8192 || !wire.startsWith(prefix) || !sender) return null;
+  if (typeof wire !== 'string' || wire.length > (!reaction && e2eIsFragText(wire) ? E2E_FRAG_WIRE_MAX : 8192) ||
+      !wire.startsWith(prefix) || !sender) return null;
   const generation = E2E._lockGen, keyGeneration = E2E._chanKeyGen[slot];
   const key = E2E.channelKeys[slot], name = _e2eDmNick(slot);
   const scoped = _e2eDmScope(slot);
@@ -5387,13 +6812,20 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   let env, plaintext, scope, nonce;
   const refused = {bad:true,verified:false};
   try {
-    env = JSON.parse(atob(wire.slice(prefix.length)));
+    env = reaction ? _e2eReactionEnvelope(wire, prefix) : e2eIsFragText(wire) ? _e2eFragEnvelope(e2eFragGroupOf(wire), 'psk') :
+      JSON.parse(atob(wire.slice(prefix.length)));
     if (!env || typeof env.n !== 'string' || typeof env.c !== 'string') return null;
+    // v4 exists only as f1 fragments (its AD binds them), never as a one-line JSON envelope.
+    if (env.v === 4 && (reaction || !e2eIsFragText(wire))) return refused;
     nonce = base64ToBytes(env.n);
     const ct = base64ToBytes(env.c);
     if (nonce.length !== 12 || ct.length < 16) return null;
-    if (env.v === 2) {
+    if (env.v === 2 || env.v === 3 || env.v === 4) {
       if (!Number.isSafeInteger(env.t) || env.t < 0 || (env.a !== undefined && env.a !== 1)) return refused;
+      // v3: a piece of a split message; its descriptor is authenticated below (AD).
+      // R4 (v4, only from f1 fragments): the message id and fragment count, likewise.
+      if (env.v === 4 ? reaction || !_e2eFragDescOk(env.f) || env.s !== undefined :
+          env.f !== undefined || (env.v === 3 ? reaction || !_e2ePieceOk(env.s) : env.s !== undefined)) return refused;
       const cid = opts.conn_id;
       const bindings = [];
       if (env.a === 1) {
@@ -5425,7 +6857,8 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       }
       for (const candidate of scopes) {
         try {
-          plaintext = await crypto.subtle.decrypt(_e2ePskParams(nonce,candidate,env.t,reaction),key,ct);
+          plaintext = await crypto.subtle.decrypt(_e2ePskParams(nonce,candidate,env.t,reaction,
+            env.v === 3 ? env.s : env.v === 4 ? {f:env.f} : null),key,ct);
           scope = candidate;
           break;
         } catch (_) {}
@@ -5447,11 +6880,31 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
   const pt = new Uint8Array(plaintext);
   try {
     if (!current()) return null;
-    const r = {verified:env.v===2,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
+    const r = {verified:env.v===2||env.v===3||env.v===4,legacy:env.v===1,bad:false,replay:false,old:false,ts:env.t};
     if (trusted) r.trusted = trusted;
     if (trusted === 'archive') r.archive = true;
     if (live) {
       if (!scope) return refused;
+      // The logged row this display is for: `logId`/`logTs` from app.js's history opener
+      // (_pskOpen; also looked up below), or `rowId`/`rowTs` of a live line the server
+      // logged (binding only, never a lookup). A proof minted here records only that row.
+      const logged = opts.logId !== undefined ? _e2ePskHistoryRow(opts.logId, opts.logTs) :
+        _e2ePskHistoryRow(opts.rowId, opts.rowTs);
+      // P8: the same logged row (server log id + exact wire, this account/key/scope/connection)
+      // this device already displayed or sent reopens from fetched history without a second
+      // receipt. Decrypted above under the CURRENT network's scope only (no historical labels).
+      // `logId` is passed only by app.js's history opener (_pskOpen), never for network traffic.
+      // R4FX-E: the record is keyed by the log id AND the logged time; the proof minted here
+      // is bound to that row, so it can never record another one.
+      if (!reaction && logged && opts.logId !== undefined) {
+        const keyId = _e2ePskIds.get(key);
+        const seen = await _e2ePskHistorySeen(account,keyId,scope,opts.conn_id,logged,wire);
+        if (!current() || !E2E.keyReady || _e2eUser() !== account) return null;
+        if (seen) {
+          r.proof = _e2ePskMintProof('recorded',wire,slot,key,opts.conn_id,scope,account,opts.origin,env.t,logged);
+          if (r.proof) return {...r,pt:new TextDecoder().decode(pt),current};
+        }
+      }
       if (Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
       // Every first network display is admitted durably: live, server replay, fetched
       // history and key-deferred rows, including self-labelled traffic.
@@ -5463,23 +6916,28 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
       try {
         // Scope is the authenticated network, conversation and sender/recipient.
         const id = await _e2eSha256Hex(JSON.stringify([account,keyId,scope,reaction,bytesToBase64(nonce)]));
+        const quotas = await _e2ePskQuotas(account,keyId,scope);
         if (!liveCurrent()) return null;
-        status = await _e2ePskAdmitLive(id,env.t,liveCurrent);
+        status = await _e2ePskAdmitLive(id,env.t,liveCurrent,quotas);
       } catch (_) { status = 'unavailable'; }
       if (status === 'cancelled') return null;
       if (status === 'duplicate') return {...r,replay:true};
       if (status === 'old' || Math.abs(Date.now() - env.t * 1000) > E2E_PSK_WINDOW_MS) return {...r,old:true};
       if (status !== 'accepted') return {storage:status};
+      // R4FX-E (M5): an authenticated, freshly admitted long message tells which format the
+      // sender's CryptIRC uses (never from this account's own lines).
+      if (!reaction && (env.v === 3 || env.v === 4) && !_e2eFmtIsSelf(sender, opts.conn_id))
+        void _e2eFmtNote('psk', opts.conn_id, slot, _e2eRecvFold(sender, _e2eRecvCaseMap(opts.conn_id)), _e2eFmtOfEnvelope(env));
       if (!liveCurrent()) {
         // The receipt committed but the device locked, or the account/key changed, before
         // display: no plaintext, but keep the capability bound to the ORIGINAL account, key,
         // wire and scope so genuine deferred recovery reopens it without a second receipt.
         // It is never valid for another account or key (e2ePskProofValid).
         if (reaction) return null;
-        const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin);
+        const proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin,env.t,logged);
         return proof ? {locked:true,proof} : null;
       }
-      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin);
+      if (!reaction) r.proof = _e2ePskMintProof('admitted',wire,slot,key,opts.conn_id,scope,account,opts.origin,env.t,logged);
     }
     return {...r,pt:new TextDecoder().decode(pt),current};
   } finally { pt.fill(0); }
@@ -5499,6 +6957,7 @@ const _e2eFixRows = new Map();
 // checking, waiting) that fix themselves.
 function e2eClassifyProblem(text, readiness = null) {
   if (readiness === 'unlock') return 'locked';
+  if (readiness === 'psk-unconfirmed') return null;   // the composer says why and offers Send anyway
   const t = String(text || '').toLowerCase();
   if (!t) return null;
   if (/still loading|checking|being set up|try again in a moment|waiting for|re-checked|timed out|no longer current|pause a moment|temporarily busy|disabling encryption|confirming that signal is off/.test(t)) return null;
@@ -5552,7 +7011,9 @@ function _e2eFixGuide(code, cid, target) {
         {text: 'Or wait until they turn encryption on, then send your message again.'},
       ],
       them: [{text: 'Turn encryption on (or only for your chat).', cmd: '/encrypt enable', alt: `/encrypt on ${meName}`}],
-      notify: 'setup' };
+      // R2FX-D: no automatic text notice. When their CryptIRC says they keep encryption off,
+      // they are asked with the CTCP key request instead (_e2eAskToEncrypt).
+      notify: null };
     case 'update': return {
       title: 'CryptIRC needs an update',
       what: 'One of you is using an older CryptIRC that can’t read the other’s encrypted messages.',
@@ -5568,11 +7029,25 @@ function _e2eFixGuide(code, cid, target) {
       title: `${nick} may have turned encryption off`,
       what: `${nick}'s CryptIRC says they keep encryption off, so they may not be able to read encrypted messages. Your chat stays encrypted until you choose: a message like that can't prove it really came from ${nick}.`,
       you: [
-        {text: `If ${nick} did turn encryption off, send to them normally.`, cmd: `/encrypt off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption?`},
+        {text: `If ${nick} did turn encryption off, send to them normally (encryption resumes when they turn it back on).`, cmd: `/encrypt peer-off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption until they turn it back on?`},
         {text: 'Or keep encrypting and ask them to turn encryption on.'},
       ],
       them: [{text: 'Turn encryption on to keep your chat encrypted.', cmd: '/encrypt enable'}],
       notify: null };
+    case 'renamed': {   // BUG5-B (P9)
+      const hold = nick ? _e2eHoldFor(_e2eDmKey(_e2eCanon(nick, cid) || _e2eK(nick), cid)) : null;
+      const was = hold?.from ? _e2eDmNick(hold.from) : '';
+      return {
+        title: was ? `Can't confirm yet that ${nick} is ${was}` : `${nick} writes encrypted`,
+        what: was
+          ? `The IRC network says ${was} is now called ${nick}, and your chat with ${was} is encrypted. CryptIRC can't confirm yet that it is the same person, so nothing is sent to ${nick} unencrypted. ${nick}'s next encrypted message confirms it by itself.`
+          : `${nick} sent you encrypted messages that wait here for the key exchange, so nothing is sent to ${nick} unencrypted.`,
+        you: [
+          {text: was ? `Ask ${nick} for their encryption keys: if they are ${was}'s, your encrypted chat continues.` : 'Set up encryption for this chat.', cmd: `/encrypt on ${nick}`, run: true},
+          {text: 'Or send to them unencrypted.', cmd: `/encrypt off ${nick}`, run: true, confirm: `Send messages to ${nick} without encryption?`},
+        ],
+        them: [], notify: null };
+    }
     case 'impostor': return {
       title: `Someone else may be using ${nick}'s nick`,
       what: `The account using the nick ${nick} has a different encryption identity than the ${nick} you have an encrypted chat with, so your message was not sent.`,
@@ -5822,36 +7297,118 @@ async function importChannelKeyFromWords(wordsStr) {
 // device, so a server re-serving a PRE-rotation blob is refused (a removed member can't
 // be let back in), and the AAD binds the blob to its channel name.
 function _e2eKnownChanGen(k) {
-  return Math.max(E2E._chanGen[k] || 0, (E2E.state && E2E.state.ch[k] && E2E.state.ch[k].g) || 0, _e2eDev().gen[k] || 0);
+  return Math.max(E2E._chanGen[k] || 0, (E2E.state && E2E.state.ch[k] && E2E.state.ch[k].g) || 0, _e2eDev().gen[k] || 0,
+    _e2ePskAnchors()[k]?.g || 0);
 }
-async function storeChannelKey(channel, key, keyB64) {
+// DSE-4-2 (round 2): may this device send with generation `g` (key id `id`) of slot `k`?
+// Yes when it vouches for that slot at this or an older generation (a newer generation of
+// a slot it already vouched for is the same chain: a server that withholds rotations can
+// keep any device on an older key, so holding there would protect nothing), or for the
+// same key held as an any-connection key (/encrypt scope moves a key into its own slot).
+function _e2ePskVouched(k, g, id) {
+  const anchors = _e2ePskAnchors();
+  if (_e2ePskAnchorCovers(anchors[k], g, id)) return true;
+  const bare = _e2eDmScope(k)?.[2], a = bare ? anchors[bare] : null;
+  if (!a || !id) return false;
+  if (a.i) return a.i === id;
+  const cur = E2E.channelKeys[bare];
+  return !!cur && !E2E.chanRemoved[bare] && _e2ePskIds.get(cur) === id && _e2ePskAnchorCovers(a, E2E._chanKeyGen[bare], id);
+}
+// The key installed for slot `k` may be used for sending (see _e2ePskVouched).
+function e2ePskSendConfirmed(k) {
+  k = _e2eK(k);
+  const key = E2E.channelKeys[k];
+  return !!key && _e2ePskVouched(k, E2E._chanKeyGen[k], _e2ePskIds.get(key));
+}
+// opts.anchor (default true): a key this device made or the user entered is vouched for
+// (DSE-4-2); /encrypt scope passes whether the moved key was. opts.except: the slot that
+// /encrypt scope moves this key (and its shared scope) out of.
+async function storeChannelKey(channel, key, keyB64, opts = {}) {
   const scope = _e2ePskScopes.get(key);
   const k = _e2eK(channel);
   const generation = E2E._lockGen;
   const persist = async()=>{
-    if (scope && !_e2ePskScopeAvailable(k,scope)) throw new Error('This shared-key code belongs to another IRC connection.');
+    if (scope && !_e2ePskScopeAvailable(k,scope,opts.except)) throw new Error('This shared-key code belongs to another IRC connection.');
     const raw = base64ToBytes(keyB64);
     try { await _e2eRecordPskKey(key,raw); }
     finally { raw.fill(0); }
     if (!E2E.keyReady || _e2eBootStale(generation)) throw new Error('Unlock encryption and try again.');
-    const g = _e2eKnownChanGen(k) + 1;
-    const bytes = new TextEncoder().encode(JSON.stringify({k:keyB64,g,...(scope?{scope}:{})}));
-    let blob;
-    try { blob = await aesEncryptBlob(bytes,_e2eCtxChan(k)); }
-    finally { bytes.fill(0); }
-    if (!E2E.keyReady || _e2eBootStale(generation)) throw new Error('Unlock encryption and try again.');
-    E2E.channelKeys[k] = key;
-    E2E._chanGen[k] = g;
-    E2E._chanKeyGen[k] = g;
-    delete E2E.chanRemoved[k];
-    _e2eRecentPskWrites.delete(k);
-    _e2eRecentPskWrites.set(k,{generation:g,id:_e2ePskIds.get(key),scope,until:Date.now()+60_000});
-    if (_e2eRecentPskWrites.size > 64) _e2eRecentPskWrites.delete(_e2eRecentPskWrites.keys().next().value);
-    _e2eWs({ type:'e2e_store_channel_key', channel:k, blob });
-    const dev = _e2eDev(); dev.gen[k] = g; _e2eDevSave();
-    _e2eStateSetChan(k, true, g);
+    const id = _e2ePskIds.get(key);
+    const current = () => E2E.keyReady && !_e2eBootStale(generation);
+    const unsaved = 'The key could not be saved on the server — nothing was changed. Try again.';
+    // DSE-4-3: the new generation goes above the key the server holds now, and the
+    // write is a compare-and-swap against that blob: two devices rotating at once get
+    // successive generations instead of one silently replacing the other.
+    let slotNow = await _e2eReadChanSlot(k, current);
+    for (let attempt = 0; ; attempt++) {
+      if (!current()) throw new Error('Unlock encryption and try again.');
+      if (!slotNow || attempt >= 4) throw new Error(unsaved);
+      const g = Math.max(_e2eKnownChanGen(k), slotNow.g) + 1;
+      const bytes = new TextEncoder().encode(JSON.stringify({k:keyB64,g,...(scope?{scope}:{})}));
+      let blob;
+      try { blob = await aesEncryptBlob(bytes,_e2eCtxChan(k)); }
+      finally { bytes.fill(0); }
+      if (!current()) throw new Error('Unlock encryption and try again.');
+      // Marks the server's echo of this write as ours (not "changed on another device").
+      _e2eRecentPskWrites.delete(k);
+      _e2eRecentPskWrites.set(k,{generation:g,id,scope,until:Date.now()+60_000});
+      if (_e2eRecentPskWrites.size > 64) _e2eRecentPskWrites.delete(_e2eRecentPskWrites.keys().next().value);
+      const req = crypto.randomUUID();
+      const reply = await _e2eReq({ type:'e2e_store_channel_key', channel:k, blob, expect:slotNow.expect, req },
+        'e2e_channel_key_stored', 6000, ev => ev.req === req, 1, current);
+      if (reply && typeof reply.conflict === 'string' && reply.ok !== true) {
+        slotNow = await _e2eChanSlotInfo(k, reply.conflict);
+        continue;
+      }
+      if (reply?.ok !== true) {
+        if (_e2eRecentPskWrites.get(k)?.generation === g) _e2eRecentPskWrites.delete(k);
+        throw new Error(unsaved);
+      }
+      if (!current()) throw new Error('Unlock encryption and try again.');
+      E2E.channelKeys[k] = key;
+      E2E._chanGen[k] = Math.max(E2E._chanGen[k] || 0, g);
+      E2E._chanKeyGen[k] = g;
+      delete E2E.chanRemoved[k];
+      const dev = _e2eDev(); if ((dev.gen[k] || 0) < g) { dev.gen[k] = g; _e2eDevSave(); }
+      if (opts.anchor !== false) _e2ePskSetAnchor(k, g, id);
+      _e2eStateSetChan(k, true, g, false, id);
+      return;
+    }
   };
   return _e2eXLock('psk:'+k,()=>scope?_e2eXLock('psk-scope:'+scope,persist):persist());
+}
+
+// What the server holds in a channel-key slot now: {blob, expect (its SHA-256 hex, ''
+// for none), g, id}, or null without an answer. An unreadable blob counts as generation 0.
+async function _e2eReadChanSlot(k, current) {
+  const req = crypto.randomUUID();
+  const reply = await _e2eReq({type:'e2e_load_channel_key',channel:k,req},'e2e_channel_key',6000,
+    ev => ev.req === req && _e2eK(ev.channel) === k, 1, current);
+  return reply ? _e2eChanSlotInfo(k, typeof reply.blob === 'string' ? reply.blob : '') : null;
+}
+async function _e2eChanSlotInfo(k, blob) {
+  let g = 0, id = null;
+  if (blob) {
+    try {
+      const rec = await _e2eDecodeChanBlob(blob, k);
+      try { g = rec.g; id = await _e2eRawKeyId(rec.raw); } finally { rec.raw.fill(0); }
+    } catch (_) {}
+  }
+  return { blob, expect: blob ? await _e2eSha256Hex(blob) : '', g, id };
+}
+async function _e2eRawKeyId(raw) {
+  return bytesToBase64(new Uint8Array(await crypto.subtle.digest('SHA-256', raw)));
+}
+// DSE-4-2/-3: the key id recorded for generation `g` of slot `k` (the authenticated
+// settings, or the key installed here), or null when none is known.
+function _e2eKnownChanId(k, g) {
+  const anchor = _e2ePskAnchors()[k];   // this device's own record comes first
+  if (anchor && anchor.g === g && anchor.i) return anchor.i;
+  const st = E2E.state?.ch?.[k];
+  if (st && (st.g | 0) === g && typeof st.i === 'string') return st.i;
+  const cur = E2E.channelKeys[k];
+  if (cur && E2E._chanKeyGen[k] === g && !E2E.chanRemoved[k]) return _e2ePskIds.get(cur) || null;
+  return null;
 }
 
 function _e2eAnnounceMissingPsk(slot) {
@@ -6015,7 +7572,10 @@ async function _e2eReadChannelInventory(current) {
   return null;
 }
 
-async function removeChannelKey(k, storedNames, scopedOff = false, stillPending = null) {
+// `keepOn` (/encrypt scope, M-1): the key leaves the slot but the chat stays marked
+// encrypted, so wherever no other key covers it, sending is held ("key missing"), never
+// sent in clear.
+async function removeChannelKey(k, storedNames, scopedOff = false, stillPending = null, keepOn = false) {
   const generation = E2E._lockGen;
   const current = () => !_e2eBootStale(generation) && (!stillPending || stillPending());
   const remove = async () => {
@@ -6034,13 +7594,15 @@ async function removeChannelKey(k, storedNames, scopedOff = false, stillPending 
     delete E2E.channelKeys[k];
     delete E2E._chanKeyGen[k];
     delete E2E.chanRemoved[k];
-    if (scopedOff || E2E.state?.ch[k]) _e2eStateSetChan(k, false, E2E.state?.ch[k]?.g,scopedOff);
+    if (keepOn) _e2eStateSetChan(k, true, E2E.state?.ch[k]?.g);
+    else if (scopedOff || E2E.state?.ch[k]) _e2eStateSetChan(k, false, E2E.state?.ch[k]?.g,scopedOff);
     if (E2E._serverHints) {
       E2E._serverHints.channels = E2E._serverHints.channels.filter(name => _e2eK(name) !== k);
       if (scopedOff) E2E._serverHints.disabledPsk = [...new Set([...(E2E._serverHints.disabledPsk || []),k])];
     }
     const hints = _e2eHints();
-    _e2eLsSet(_e2eHintKey(), {dm:hints.dm,ch:hints.ch.filter(name => _e2eK(name) !== k)});
+    if (keepOn) _e2eLsSet(_e2eHintKey(), {...(_e2eLsGet(_e2eHintKey()) || {}), ch:[...new Set([...hints.ch, k])]});
+    else _e2eLsSet(_e2eHintKey(), {dm:hints.dm,ch:hints.ch.filter(name => _e2eK(name) !== k)});
     return true;
   };
   return _e2eXLock('psk:'+k,remove);
@@ -6242,6 +7804,9 @@ function _e2eForgetSessionRuntime(k) {
 // Drop the confirmed-closed session from memory and every tab of this browser.
 async function _e2eDropSession(k) {
   const user = _e2eUser(), serverGeneration = E2E._serverLockGen;
+  // DSE-2-1: keep its spent offers for the closed-chat setting (_e2eStateSetDm).
+  _e2eSpentOnClose.set(k, _e2eSpentOffers(E2E.dmSessions[k], k, E2E_SPENT_CLOSED_MAX));
+  if (_e2eSpentOnClose.size > 64) _e2eSpentOnClose.delete(_e2eSpentOnClose.keys().next().value);
   _e2eForgetSessionRuntime(k);
   const remember = ep => {
     if (_e2eUser() !== user || E2E._serverLockGen !== serverGeneration) return;
@@ -6288,6 +7853,20 @@ function e2eConfirmsNewIdentities() {
   const own = _e2eLsGet(_e2eConfirmNewKey());
   return typeof own === 'boolean' ? own : _e2eLsGet('cryptirc_e2e_confirm_new') === true;
 }
+// The safety phrase for a first contact's identity keys [dh, sign], or null.
+async function _e2eFirstContactPhrase(keys) {
+  try {
+    const [theirDh, theirSign] = Array.isArray(keys) ? keys : [];
+    if (!E2E.identityKeys || !theirDh || !theirSign) return null;
+    const [myDh, mySign] = await _e2ePublicIdentity(E2E.identityKeys);
+    return await safetyPhraseV2(myDh, mySign, theirDh, theirSign);
+  } catch (_) { return null; }
+}
+function _e2eFirstContactLine(nick, phrase, fingerprint) {
+  const value = phrase ? `Safety phrase: ${phrase}` : `Their fingerprint: ${fingerprint}`;
+  return `🔐 Messages with ${nick} are now end-to-end encrypted. ${value} — to be sure no one is in between, ` +
+    `compare it with ${nick} by voice or in person (/encrypt verify ${nick}).`;
+}
 async function e2eConfirmNewIdentity(nick, fingerprint, opts = null) {
   const peerKey = opts?.peerKey || _e2eDmKey(nick, opts?.connId);
   // A chat that is not encrypted (opt-in) never takes on an identity.
@@ -6304,7 +7883,13 @@ async function e2eConfirmNewIdentity(nick, fingerprint, opts = null) {
       E2E._idUnsol.push(now);
     }
     const cid = opts?.connId || _e2eDmScope(peerKey)?.[1];
-    if (cid) try { sysMsg(cid, _dmTarget(_e2eDmNick(peerKey)), `🔐 Messages with ${nick} are now end-to-end encrypted.`, 'system'); } catch (_) {}
+    if (cid) {
+      // DSE-1-2 (owner's decision): trust on first use stays automatic, but the line says
+      // how to check it: anyone on the IRC path can answer for a nick, and only comparing
+      // the safety phrase (the same words on both sides) shows no one is in between.
+      const phrase = await _e2eFirstContactPhrase(opts?.keys);
+      try { sysMsg(cid, _dmTarget(_e2eDmNick(peerKey)), _e2eFirstContactLine(nick, phrase, fingerprint), 'system'); } catch (_) {}
+    }
     return true;
   }
   try {
@@ -6477,7 +8062,7 @@ function e2eCanReviewIncomingIdentity(connId,target,row) {
       !(age>=-60000&&age<E2E_HEADER_TTL_MS)||isIgnored(nick,row.prefix)||!e2eCanRecoverSignalHistory(nick)) return false;
   const key=_e2eDmKey(_e2eRecvName(nick,connId),connId);
   if(E2E.trustStore[key]?.fingerprint||E2E.state?.dm?.[key]?.on===0||_e2eSharedKeyConfigured(nick,connId)) return false;
-  try { return _e2eEnvelopeOk(JSON.parse(atob(row._dmHistoryWire.slice(E2E_DM_PREFIX.length)))); }
+  try { return _e2eEnvelopeOk(e2eDmEnvelopeOf(row._dmHistoryWire)); }
   catch (_) { return false; }
 }
 
@@ -6701,7 +8286,19 @@ async function e2eHandleEvent(ev) {
     case 'e2e_session_committed':
     case 'e2e_session_list':
     case 'e2e_plain_reply_checked':
+    case 'e2e_channel_key_stored':
+    case 'e2e_encrypt_request_result':
       _e2eResolveWaiter(ev);
+      break;
+
+    case 'e2e_device_status':
+    case 'e2e_device_secret':
+    case 'e2e_device_list':
+      _e2eResolveWaiter(ev);
+      break;
+    case 'e2e_device_revoked':
+      _e2eResolveWaiter(ev);
+      await _e2eOnDeviceRevoked(ev);
       break;
 
     case 'e2e_identity_moved':
@@ -6745,6 +8342,9 @@ async function e2eHandleEvent(ev) {
       _e2eSetupRow(ev.conn_id,nick,`🔐 ${nick} would like to send you an encrypted DM. Set up encryption, then ask them to try again. You can also run /encrypt unlock.`,'setup',ev.prefix);
       break;
     }
+    case 'e2e_encrypt_request': e2eOnEncryptRequest(ev); break;
+    case 'e2e_encrypt_request_done': e2eOnEncryptRequestDone(ev); break;
+    case 'e2e_peer_ready': e2eOnPeerReady(ev); break;
     case 'e2e_signal_suggestion': {
       const nick=String(ev.nick||'');
       if (!_e2eSetupNick(nick,true) || !networks.some(net=>net.config.id===ev.conn_id&&net.connected)) break;
@@ -6759,6 +8359,8 @@ async function e2eHandleEvent(ev) {
       const key = _e2eChatProbeKey(cid, _e2eDmKey(_e2eCanon(nick, cid) || _e2eK(nick), cid));
       const probe = _e2eChatProbes.get(key);
       if (probe?.unconfirmed) _e2eDropChatProbe(probe);
+      // Their CryptIRC did answer (late): no "doesn't use CryptIRC" hold for this chat (L-3).
+      _e2eNoCryptirc.delete(key);
       if (ev.type !== 'e2e_bundle_late') break;
       const submitted = _e2eUnansweredPlain.get(ev.req);
       if (submitted?.key === key) {
@@ -6768,6 +8370,7 @@ async function e2eHandleEvent(ev) {
       }
       break;
     }
+    case 'e2e_bundle_progress': _e2eSetupChunks(ev); break;
     case 'e2e_bundle_missing': {
       if (_e2eResolveChatProbe(ev)) break;
       const connId = String(ev.conn_id || '').toLowerCase();
@@ -6775,17 +8378,33 @@ async function e2eHandleEvent(ev) {
       if (!found || found[1].answered) break;
       const [k, pending] = found;
       if (ev.reason === 'peer-busy') _e2eNotePeerBusy(connId + '\n' + k);
+      // BUG5-B (P16): the IRC network refused the request before it reached them (offline,
+      // caller ID, registered-only), or their CryptIRC answered without keys ("setup": they
+      // were asked to turn it on): nothing was set up, so retrying right after that is fixed
+      // — e.g. the automatic retry when they press Turn on — is not a restart storm.
+      if (['peer-offline','peer-callerid','peer-regonly','peer-refused','peer-setup'].includes(ev.reason)) _e2eRestartRequested.delete(JSON.stringify([_e2eUser(),k]));
+      // They were asked to turn encryption on: their "turned on" names this request (ML-2).
+      if (ev.reason === 'peer-setup') _e2eNoteAsked(connId + '\n' + k, ev.req);
       if (pending.done) {
         pending.answered = Date.now();
         pending.done(ev.reason);
       } else {
         delete E2E._pendingOn[k];
         const nick = _e2eDmNick(k);
-        let notice=_e2eBundleFailure(nick,ev.reason,pending.restart&&!pending.reopen);
+        // Round 2: an "unknown CTCP" answer says they don't use CryptIRC. No answer at all from
+        // someone not known to use it: they may not, or their CryptIRC was too busy to answer.
+        // When the server saw their CryptIRC answer, the keys were only held up (L-3).
+        let reason = ev.reason;
+        if (reason === 'peer-no-cryptirc' || (reason === 'unconfirmed' && !_e2eKnownPeer(k))) {
+          _e2eNoteNoCryptirc(connId + '\n' + k, reason === 'peer-no-cryptirc');
+          if (reason === 'unconfirmed') reason = 'peer-no-answer';
+        }
+        if (reason === 'peer-setup') _e2eNoteHeldAnswer(connId + '\n' + k, 'peer-setup', 60000);
+        let notice=_e2eBundleFailure(nick,reason,pending.restart&&!pending.reopen);
         if(pending.restart&&!pending.reopen&&e2eTargetState(nick,{conn_id:pending.cid}).mode==='dm')
           notice+=' The existing Signal session stays active.';
         _e2eSys(pending.target, '🔐 ' + notice, pending.cid);
-        if (['unsupported','unconfirmed'].includes(ev.reason) && !E2E.trustStore[k]) {
+        if (['unsupported','unconfirmed','peer-no-cryptirc','peer-no-answer'].includes(reason) && !E2E.trustStore[k]) {
           _e2eSetupRow(pending.cid,pending.nick||nick,'You can send them a private note with setup instructions.','send');
         }
       }
@@ -6808,7 +8427,7 @@ async function e2eHandleEvent(ev) {
       const pend = E2E._pendingOn && E2E._pendingOn[k];
       if (pend && (ev.req !== pend.req || (pend.cid && String(ev.conn_id || '').toLowerCase() !== String(pend.cid).toLowerCase()))) break;
       const sentAt = pend ? (pend.sentAt || pend.t) : 0;
-      if (!pend || pend.answered || Date.now() - sentAt > E2E_BUNDLE_REPLY_MS) {
+      if (!pend || pend.answered || Date.now() - sentAt > Math.max(E2E_BUNDLE_REPLY_MS, E2E_BRIDGE_CLIENT_WAIT)) {
         console.warn('[E2E] ignoring an e2e_bundle nobody on this page asked for (or a late one):', nick);
         if (pend && !pend.answered) {
           delete E2E._pendingOn[k];
@@ -6857,15 +8476,24 @@ async function e2eHandleEvent(ev) {
         if (!pend.restart && !E2E.dmSessions[k]) {
           const fp0 = await computeIdentityFingerprint(bundle.identity_dh_key, bundle.identity_sign_key).catch(() => null);
           const twin = fp0 && _e2eIdentityTwin(k, fp0);
+          const renamed = _e2eHoldFor(k);
           if (twin && stillPending()) {
             if (!E2E.dmSessions[twin]) await _e2eLazyRestore(twin);
             if (stillPending() && E2E.dmSessions[twin] && !E2E.dmSessions[twin]._unusable &&
                 E2E.trustStore[twin]?.fingerprint === fp0 && !E2E.trustStore[twin].keyChanged) {
+              // (The finally below ends the request, so the link counts at once.)
               _e2eSetAlias(k, twin);
+              _e2eForgetHold(k);
               e2eSysMsg(nick, `🔐 ${nick} is ${_e2eDmNick(twin)} (same encryption identity): continuing your encrypted chat.`, pend.cid);
               pend.done?.('ready');
               break;
             }
+          }
+          // BUG5-B (P9): the automatic key request for the renamed contact of an encrypted chat
+          // got another identity: no new chat by itself (a typed /encrypt on still can).
+          if (renamed?.why === 'renamed' && pend.done && E2E.trustStore[renamed.from]?.fingerprint !== fp0) {
+            pend.done('renamed-other');
+            break;
           }
         }
         const { sharedSecret, ephemeralPub, usedOTPKId, identityAD, pq } = await x3dhInitiate(bundle);
@@ -6920,6 +8548,7 @@ async function e2eHandleEvent(ev) {
         const _hdrSig = new Uint8Array(await crypto.subtle.sign(
           { name:'ECDSA', hash:'SHA-256' }, E2E.identityKeys.signKeyPair.privateKey, await _x3dhHeaderSigData(x3dhHeader)));
         x3dhHeader.sender_sign_sig = bytesToBase64(_hdrSig);
+        await _e2eStampOffer(x3dhHeader);   // DSE-2-1: dated (see _e2eOfferTimeCheck)
         // L1: pass SPK pub (not identity key) as DHr seed. #2/#12: pin identity + AD.
         // r2: under the (browser-wide) ratchet lock, like every other session write.
         const session = await _withRatchetLock(k, async () => {
@@ -6950,7 +8579,7 @@ async function e2eHandleEvent(ev) {
             { x3dhHeader, theirSignPub: bundle.identity_sign_key, connId: _e2eDmScope(k)?.[1], stillPending: canStart,
               reuseConfirmed:!pend.restart,
               replaceRevision:pend.replacementRevision ?? (pend.restart ? repairRevision : undefined),
-              previous: predecessor });
+              previous: predecessor, spentFrom: previous });
         });
         if (!session) {
           if (pend.restart && stillPending() && _e2eRestartFrom(E2E.dmSessions[k]) !== pend.restartFrom) {
@@ -6959,8 +8588,12 @@ async function e2eHandleEvent(ev) {
           break;
         }
         if (stillPending() && session.x3dhPending?.ephemeral_pub === ephemeralPub) {
+          // 0.5.49: their CryptIRC reads f1 (said in its key answer, or the same server):
+          // this offer goes in the compact f1 form (see _e2eOfferReadsF1).
+          _e2eNoteOfferF1(k, ephemeralPub, ev.reads_f1 === true);
           if (pq) { session.pqxdh = 1; _e2eStateMarkPq(k, trust.pin); }
-          else _e2eWarnPqDowngrade(k, trust.pin, nick, pend.cid);
+          else _e2eWarnPqDowngrade(k, trust.pin, nick, pend.cid, trust.status === 'tofu');
+          if (usedOTPKId == null) _e2eNoteNoOneTimeKey(nick, pend.cid);
         }
         await _e2eSessFp(session);
         if (!stillPending()) break;
@@ -7008,6 +8641,7 @@ async function e2eHandleEvent(ev) {
       const wasBulk = E2E._bulkKeyLoad && E2E._bulkKeyLoad.has(k);
       if (E2E._bulkKeyLoad) E2E._bulkKeyLoad.delete(k);
       const hadKey = !!E2E.channelKeys[k];
+      const prevId = hadKey && !E2E.chanRemoved[k] ? _e2ePskIds.get(E2E.channelKeys[k]) || null : null;
       let rec = null, legacyUnreadable = false;
       try {
         rec = await _e2eDecodeChanBlob(ev.blob, k);
@@ -7037,6 +8671,17 @@ async function e2eHandleEvent(ev) {
             _e2eResolveWaiter({type:'e2e_channel_key_done',channel:ev.channel,ok:false,v2:true});
             break;
           }
+          // DSE-4-2/-3: a DIFFERENT key for a generation whose key is already recorded
+          // (two devices rotated at once, or the server swapping one key for another)
+          // never silently replaces it.
+          const recId = _e2ePskIds.get(key);
+          const pinnedId = rec.legacy ? null : _e2eKnownChanId(k, rec.g);
+          if (pinnedId && recId !== pinnedId) {
+            rec.raw.fill(0);
+            _e2eSys(ev.channel, `⚠️ E2E: the server sent a different key for ${_e2eDmNick(ev.channel)} with the same key generation as the key recorded here — ignored. If you changed the key on two devices at once, run /encrypt rotate on one of them.`);
+            _e2eResolveWaiter({type:'e2e_channel_key_done',channel:ev.channel,ok:false,v2:true});
+            break;
+          }
           if (rec.scope) _e2ePskScopes.set(key,rec.scope);
           E2E.channelKeys[k] = key;
           const inventory = _e2ePskInventoryChecks.get(k);
@@ -7059,13 +8704,23 @@ async function e2eHandleEvent(ev) {
           const dev = _e2eDev(); if ((dev.gen[k] || 0) < g) { dev.gen[k] = g; _e2eDevSave(); }
           if (E2E.state && E2E.keyReady) {
             const c = E2E.state.ch[k];
-            if (!c || !c.on || (c.g || 0) < g) _e2eStateSetChan(k, true, g);
+            if (!c || !c.on || (c.g || 0) < g || ((c.g | 0) === g && !c.i && !rec.legacy)) _e2eStateSetChan(k, true, g, false, rec.legacy ? null : recId);
           }
+          // DSE-4-2 (round 2): a key this device vouches for moves its record forward. Any
+          // other key reads normally but is held for sending until confirmed (e2eTargetState).
+          if (_e2ePskVouched(k, g, recId)) _e2ePskSetAnchor(k, g, recId);
           updateE2EIndicator(_e2eDmNick(ev.channel));
           // History may have replayed from logs as ciphertext before this key arrived.
           if (typeof redecryptChannelHistory === 'function') {
             try { await redecryptChannelHistory(ev.channel); }
             catch(e) { console.error('[E2E] history re-decrypt failed', e); }
+          }
+          // DSE-4-2: a REPLACED key is always announced (also on a reconnect's bulk
+          // load), unless it is this device's own write coming back.
+          const own = _e2eRecentPskWrites.get(k);
+          if (prevId && recId !== prevId && !rec.legacy && !(own && own.id === recId && own.until > Date.now())) {
+            const target = _e2eDmNick(ev.channel);
+            e2eSysMsg(target,`🔐 The shared key for ${target} was changed on another of your devices or tabs (key generation ${g}). Messages now use the new key.`,_e2eDmScope(ev.channel)?.[1]);
           }
           // Announce ONLY for a genuinely new key learned during a live session.
           if (!wasBulk && !hadKey && !rec.legacy) {
@@ -7310,7 +8965,7 @@ async function _e2eCatchUpSignalHistory(key,connId,target,lines,fingerprint,same
       if (!unread()) continue;
       let plaintext, nextLocal;
       try {
-        const envelope = JSON.parse(atob(line.text.slice(E2E_DM_PREFIX.length)));
+        const envelope = e2eDmEnvelopeOf(line.text);
         if (!_e2eEnvelopeOk(envelope) || envelope.x3dh_header) continue;
         const opts = {historyCurrent:unread,historyPast:!newer(line)};
         try { plaintext = await _ratchetDecryptInner(key,envelope,opts); }
@@ -7389,7 +9044,7 @@ function e2eStageSignalHistory(connId,target,lines,readable) {
       !E2E.identityReady || !(E2E.dmSessions[key] || _e2ePrefersSignal(key)) ||
       (!_e2ePrefersSignal(key) && _e2eSharedKeyConfigured(_e2eCanon(target,connId) || _e2eK(target),connId))) return;
   if (!liveOffer && !savedHeaders.length && !rows.some(line=>{
-    try { return !!JSON.parse(atob(line.text.slice(E2E_DM_PREFIX.length))).x3dh_header; } catch (_) { return false; }
+    try { return !!e2eDmEnvelopeOf(line.text)?.x3dh_header; } catch (_) { return false; }
   })) return;
   // A later history page can supply a missing setup fragment for the same message.
   const marker = JSON.stringify([last.id||last.text,liveOffer?.ephemeral_pub,archived ? session.startEph : null,...savedHeaders.map(l=>l.id||l.text)]);
@@ -7435,10 +9090,11 @@ async function _e2eRecoverRecentSignal(key,connId,target,expectedFingerprint = n
     let hdr;
     try {
       if (line.text.startsWith(E2E_HDR_PREFIX)) {
-        hdr = line.text.startsWith(E2E_HDR_FRAG) ? _e2eHdrFragment(line.from,line.text,connId,fragments) :
+        hdr = e2eIsFragText(line.text) ? _e2eFragEnvelope(e2eFragGroupOf(line.text),'hdr') :
+          line.text.startsWith(E2E_HDR_FRAG) ? _e2eHdrFragment(line.from,line.text,connId,fragments) :
           JSON.parse(atob(line.text.slice(E2E_HDR_PREFIX.length)));
       } else {
-        const envelope = JSON.parse(atob(line.text.slice(E2E_DM_PREFIX.length)));
+        const envelope = e2eDmEnvelopeOf(line.text);
         if (!_e2eEnvelopeOk(envelope)) continue;
         messages.push({line,envelope});
         hdr = envelope.x3dh_header;
@@ -7490,6 +9146,31 @@ async function _e2eRecoverRecentSignal(key,connId,target,expectedFingerprint = n
   return recovered;
 }
 
+// R2FX-E (FINAL-LIVE-R2 P2): an encrypted message from a contact this device has no session
+// with waits for that contact's key exchange offer. If the offer never completes (a line of
+// it was lost on the way, or never came), the message would wait without a word on either
+// side. After E2E_OFFER_MISSING_MS (longer while pieces are still arriving) without a
+// session, the chat shows the "needs a restart" help, and the contact is sent the fixed
+// "restart" help notice (the existing path, at most once per contact and problem in
+// E2E_FIX_NOTIFY_MS), which tells them to run /encrypt restart. Nothing else is sent, and
+// never anything in clear. Not while the offer waits for the user (an identity prompt).
+const E2E_OFFER_MISSING_MS = 45000;
+const _e2eOfferWatch = new Map();
+function _e2eWatchMissingOffer(k, from, cid, wait = E2E_OFFER_MISSING_MS, rearmed = false) {
+  if (!k || !cid || (_e2eOfferWatch.has(k) && !rearmed) || (!rearmed && _e2eOfferWatch.size >= 64)) return;
+  const generation = E2E._lockGen;
+  _e2eOfferWatch.set(k, setTimeout(() => {
+    _e2eOfferWatch.delete(k);
+    if (E2E._lockGen !== generation || !E2E.keyReady || !E2E.identityReady) return;
+    if (E2E.dmSessions[k] || !E2E._orphans?.[k]?.some(o => o.conn_id === cid)) return;
+    if (E2E._pendingIncomingX3DH?.[k] || E2E.trustStore[k]?.keyChanged || E2E.trustStore[k]?.pendingFingerprint) return;
+    // Pieces of an offer still arriving: give them a little longer (once).
+    const last = Math.max(0, ...Object.values(E2E._hdrFrags?.[k] || {}).map(e => e.last || e.t || 0));
+    if (!rearmed && Date.now() - last < 15000) { _e2eWatchMissingOffer(k, from, cid, 20000, true); return; }
+    e2eReportProblem({ cid, target: typeof _dmTarget === 'function' ? _dmTarget(from) : from, code: 'session' });
+  }, wait));
+}
+
 // H6: reassembly of fragmented headers ([e2ex3dh]~id~i~n~data). Caps: ≤8 fragments of
 // ≤600 chars, ≤4 KiB total, ≤4 open ids per sender, ≤64 senders, 120 s TTL; a fragment
 // index seen twice with different data poisons that id.
@@ -7519,6 +9200,7 @@ function _e2eHdrFragment(from, text, cid, fragments = E2E._hdrFrags) {
   if (e.bad || e.n !== n) { e.bad = true; return null; }
   if (e.parts[i - 1] !== null) { if (e.parts[i - 1] !== data) e.bad = true; return null; }
   e.parts[i - 1] = data;
+  e.last = now;
   if (e.parts.some(p => p === null)) return null;
   delete per[id];
   const whole = e.parts.join('');
@@ -7575,6 +9257,32 @@ function _e2eSharedKeyConfigured(k,cid,hinted = _e2eHints().ch) {
   return !!(E2E.channelKeys[k] || state?.on || hinted.includes(k) ||
     (E2E._serverHints?.channels?.includes(k) && !(state && !state.on)));
 }
+// DSE-7-1: does a shared key protect this channel? For the commands whose text IRC
+// shows in clear (TOPIC, KICK / PART / QUIT / AWAY reasons). Unsure counts as yes.
+function e2eChannelProtected(name, cid) {
+  if (!_e2eIsChan(_e2eK(name))) return false;
+  try { return !!_e2eSharedKeyConfigured(name,cid); } catch (_) { return true; }
+}
+// R2-J: does this connection have an encrypted private chat? Its partner sees an away
+// message in clear (RPL_AWAY, WHOIS). The names E2E knows for private chats (on this
+// connection or on every connection), each asked like a message to it. Unsure counts as yes.
+function e2eDmPartnersEncrypted(cid) {
+  try {
+    const scope = String(cid || '').toLowerCase();
+    const names = new Set([...Object.keys(E2E.dmSessions || {}), ...Object.keys(E2E.state?.dm || {}),
+      ..._e2eHints().dm, ...((E2E._serverHints && E2E._serverHints.peers) || [])]);
+    for (const k of names) {
+      if (!k || k === E2E_ACCT_KEY || k.startsWith('__') || _e2eIsChan(_e2eDmNick(k))) continue;
+      const m = _e2eDmScope(k);
+      if (m && m[1] !== scope) continue;
+      // Asking is always safe: a chat the server still lists as encrypted counts even when
+      // this page says off (the server would replace the away text for it anyway).
+      if (((E2E._serverHints && E2E._serverHints.peers) || []).includes(k)) return true;
+      if (e2eTargetState(m ? m[2] : k, { conn_id: cid }).mode !== 'none') return true;
+    }
+    return false;
+  } catch (_) { return true; }
+}
 function _e2ePrefersSignal(key) {
   return !!_e2eDmScope(key) && E2E.state?.dm[key]?.on === 1 && E2E.state.dm[key].signal === 1;
 }
@@ -7604,6 +9312,11 @@ function _e2eTargetStateOf(k, t, opts) {
     // device) than the key installed here — never encrypt with the replaced key.
     const kg = E2E._chanKeyGen[slot];
     if (kg !== undefined && stCh && Number.isInteger(stCh.g) && stCh.g > kg) return { mode:'blocked', reason:`The encryption key for ${t} was rotated on another device and the new key has not loaded here yet — message not sent; reload if this persists` };
+    if (opts?.conn_id) { _e2ePskCollisionWarn(slot, opts.conn_id); _e2ePskScopeSuggest(slot, opts.conn_id); }
+    // DSE-4-2 (round 2): reading works, but a key this device can't vouch for is held for
+    // sending until another member writes with it live, or the user chooses Send anyway.
+    if (!opts?.incoming && !opts?.receivedReaction && !e2ePskSendConfirmed(slot))
+      return { mode:'blocked', readiness:'psk-unconfirmed', pskUnconfirmed:slot, reason:_e2ePskHoldReason(t) };
     return { mode:'psk' };
   }
   const chOn = _e2eSharedKeyConfigured(k,opts?.conn_id,hints.ch);
@@ -7626,12 +9339,25 @@ function _e2eTargetStateOf(k, t, opts) {
   // Checking an ordinary nick for the first time does not turn the chat on.
   const receivingDuringDiscovery = opts?.incomingPlain && pend?.settled && !pend.answered &&
     !s && !stDm?.on && !tr?.fingerprint && !E2E.state?.trust?.[k]?.fp && !srvPeers.includes(k);
-  if (pend?.checking && !receiveOnPinnedSession) return {mode:'blocked',signalDisabled:enablingDisabled,reason:`Checking the saved Signal session with ${t} — message held. Try again when encryption is ready.`};
+  // R3-C: a short, local check (/encrypt on reading the saved session). `signalCheck` +
+  // readiness 'checking': a typed message waits in the composer and goes out by itself once
+  // the check confirms the session (app.js _showComposerEncryptionStatus, through the normal
+  // send path); a reaction or file link waits for it like for the settings check.
+  if (pend?.checking && !receiveOnPinnedSession) return {mode:'blocked',readiness:'checking',signalCheck:true,signalDisabled:enablingDisabled,reason:`Checking the saved Signal session with ${t} — message held. Try again when encryption is ready.`};
   if (pend && !receiveOnPinnedSession && !receivingDuringDiscovery && (pend.answered || Date.now() - pend.t < 120000)) {
+    // BUG5-B (P16): their keys arrived and the session is being saved (a few seconds): a
+    // typed message waits in the composer and goes out encrypted by itself when it is ready
+    // (R3-C's signal-check). Only an open identity question needs the user first.
+    if (pend.answered && !E2E._idAsk?.[k] && !pend.closing)
+      return { mode:'blocked', readiness:'checking', signalCheck:true, signalDisabled:enablingDisabled, reason:`Encryption with ${t} is being set up — your message is sent encrypted as soon as it is ready` };
     return { mode:'blocked', signalDisabled:enablingDisabled, reason: pend.answered ? `Encryption with ${t} is still being set up (confirm ${t}'s identity first) — message not sent` : `Encryption with ${t} is still being set up (waiting for ${t}'s key bundle) — message not sent; try again in a moment` };
   }
+  // The server's list may name this chat under its nick-only (pre-network) key, which no
+  // longer picks the key (_e2eDmKeyRaw): it can still only hold messages, never release them.
+  const nickOnly = isDM && _e2eDmScope(k)?.[2];
+  const srvListed = isDM && (srvPeers.includes(k) || (!!nickOnly && srvPeers.includes(nickOnly) && E2E.state?.dm?.[nickOnly]?.on !== 0));
   if (!E2E.keyReady) {
-    const dmOn = isDM && (hints.dm.includes(k) || srvPeers.includes(k));
+    const dmOn = isDM && (hints.dm.includes(k) || srvListed);
     if (chOn || dmOn) {
       if (keysLoading && E2E._krReceived) {
         return { mode:'blocked', readiness:'loading', reason:'E2E keys are still loading — try again in a moment' };
@@ -7658,7 +9384,7 @@ function _e2eTargetStateOf(k, t, opts) {
     return { mode:'none' };
   }
   if (chOn && !preferSignal) return { mode:'blocked', readiness:keysLoading?'loading':undefined,
-    reason:keysLoading?'E2E keys are still loading — try again in a moment':`Encryption is on for ${t} but its key is missing (the server did not return it) — re-add the key, or /encrypt off to send unencrypted` };
+    reason:keysLoading?'E2E keys are still loading — try again in a moment':`Encryption is on for ${t} but its key is missing on this connection (the server did not return it, or the key is tied to another connection) — add the key code here (/encrypt add), or /encrypt off to send unencrypted` };
   if (!isDM) return { mode:'none' };
   const repair = !opts?.incoming && E2E._sessionSyncRepair.has(k);
   if (stDm?.on===0 && (s || repair))
@@ -7689,7 +9415,7 @@ function _e2eTargetStateOf(k, t, opts) {
   }
   // r2 (NEW-2): a peer with a stored session on the server counts as "on" unless this
   // page's state explicitly turned it off.
-  const on = !!(stDm && stDm.on) || (srvPeers.includes(k) && !(stDm && !stDm.on));
+  const on = !!(stDm && stDm.on) || (srvListed && !(stDm && !stDm.on));
   if (s && s._unusable) return { mode:'blocked', reason:`E2E session with ${t} unusable (${s._unusable})` };
   if (tr && tr.keyChanged && on) return { mode:'blocked', reason:`${t}'s identity key CHANGED — verify it, then /encrypt accept ${t} (or /encrypt off ${t})` };
   if (preferSignal) return { mode:'blocked', reason:'Signal was selected for this chat. Open Encryption to start or retry the Signal session.' };
@@ -7714,26 +9440,97 @@ function _e2eBlock(reason, readiness) {
 
 // H6: bytes available for the PRIVMSG text so the RELAYED line still fits 512 bytes.
 // r2 (NEW-8): for the connection the line goes out on, not whatever window is active.
+// DSE-2-4: exactly the server's fit_outgoing_line accounting for its worst case (no floor:
+// a floor overstated the room for very long nick + target pairs).
+// R4: once the server knows the user@host IRC relays our lines with (e2eNoteSelfUserhost:
+// learned from our own JOIN / echo / CHGHOST / 396 / WHO, reset on reconnect), it is used
+// with the server's 10-byte margin instead of the 128-byte worst case. The server still
+// refuses (visibly, nothing sent) a line that would not fit; it never cuts ciphertext.
+const E2E_RELAY_MARGIN = 10;
+const E2E_UH_WORST = 128;
+E2E._selfUh = Object.create(null);
+function e2eNoteSelfUserhost(cid, len) {
+  if (!cid) return;
+  if (Number.isSafeInteger(len) && len > 0 && len <= 320) E2E._selfUh[cid] = len;
+  else delete E2E._selfUh[cid];
+}
 function _e2eWireBudget(target, cid) {
   let nick = '';
   try { if (typeof getNick === 'function' && cid) nick = String(getNick(cid) || ''); } catch (_) {}
   const nb = nick ? Math.max(_e2eUtf8len(nick), 9) : 30;
-  return Math.max(160, E2E_IRC_LINE_MAX - E2E_LINE_FIXED_OVERHEAD - nb - _e2eUtf8len(target));
+  const known = cid && E2E._selfUh[cid];
+  if (!known) return E2E_IRC_LINE_MAX - E2E_LINE_FIXED_OVERHEAD - nb - _e2eUtf8len(target);
+  // What each recipient receives: `:nick!user@host PRIVMSG target :text` ≤ 510 bytes.
+  return 510 - (1 + nb + 1 + known + E2E_RELAY_MARGIN + 1 + 7 + 1 + _e2eUtf8len(target) + 2);
 }
 function _e2eB64len(n) { return 4 * Math.ceil(n / 3); }
+// DSE-4-1 (wire v3): every piece of a message split over several lines carries
+// `s: [id, index, count]` — a random message id shared by its pieces, the piece's position
+// and the number of pieces — and the AEAD associated data binds them (Signal: the ratchet
+// header AD; shared key: the PSK AD). The receiver joins only pieces with the same
+// authenticated id, in order and complete (app.js _contCollect); a server that withholds,
+// reorders or mixes pieces of different messages gets them shown as separate pieces, never
+// as one message. A message that fits one line keeps the v2 wire (older CryptIRC reads it);
+// older clients cannot open v3 pieces.
+const E2E_PIECES_MAX = 999;
+const E2E_PIECE_ID_RE = /^[A-Za-z0-9+/]{12}$/;
+// R4FX-E: this version's piece ids end with E2E_PIECE_NEW_TAG (36 random bits before it),
+// which the AEAD authenticates with the piece: it tells the receiver this sender reads f1.
+// Older CryptIRC accept any 12-character id (E2E_PIECE_ID_RE), so they still read them.
+function _e2eNewPieceId() { return bytesToBase64(crypto.getRandomValues(new Uint8Array(6))).slice(0, 6) + E2E_PIECE_NEW_TAG; }
+function _e2ePieceOk(s) {
+  return Array.isArray(s) && s.length === 3 && typeof s[0] === 'string' && E2E_PIECE_ID_RE.test(s[0]) &&
+    Number.isSafeInteger(s[1]) && Number.isSafeInteger(s[2]) && s[2] >= 2 && s[2] <= E2E_PIECES_MAX && s[1] >= 0 && s[1] < s[2];
+}
+// The authenticated piece descriptor {id,i,n} of one v3 wire line (Signal or shared key), or
+// null. Parsing only: it means something solely for a row whose text was opened from this
+// exact wire (the AEAD then authenticated these fields together with the text).
+function e2ePieceOf(wire) {
+  if (typeof wire !== 'string' || wire.length > 8192) return null;
+  let body;
+  if (wire.startsWith(E2E_DM_PREFIX)) body = wire.slice(E2E_DM_PREFIX.length);
+  else if (wire.startsWith(E2E_CHAN_PREFIX)) body = wire.slice(E2E_CHAN_PREFIX.length);
+  else return null;
+  try {
+    const env = JSON.parse(atob(body));
+    if (wire.startsWith(E2E_CHAN_PREFIX) && env?.v !== 3) return null;
+    return _e2ePieceOk(env?.s) ? Object.freeze({id:env.s[0],i:env.s[1],n:env.s[2]}) : null;
+  } catch (_) { return null; }
+}
 // Exact wire length of one encrypted line for a plaintext of L bytes (p/n counters
-// assumed ≤ 6 digits). PSK lines carry the r2 binding fields (+65 JSON bytes).
-function _e2eWireLen(kind, L) {
-  if (kind === 'dm') return E2E_DM_PREFIX.length + _e2eB64len(131 + _e2eB64len(28 + L));
-  return E2E_CHAN_PREFIX.length + _e2eB64len(102 + _e2eB64len(L + 16));
+// assumed ≤ 6 digits, the PSK timestamp 10 digits). `digits` > 0: a v3 piece whose index
+// and count have at most that many digits (`,"s":["<12>",i,n]` = 23 + 2·digits JSON bytes).
+function _e2eWireLen(kind, L, digits = 0) {
+  const piece = digits ? 23 + 2 * digits : 0;
+  if (kind === 'dm') return E2E_DM_PREFIX.length + _e2eB64len(131 + piece + _e2eB64len(28 + L));
+  return E2E_CHAN_PREFIX.length + _e2eB64len(58 + piece + _e2eB64len(L + 16));
 }
-function _e2eMaxPlain(kind, budget) {
-  for (let L = 480; L >= 8; L--) if (_e2eWireLen(kind, L) <= budget) return L;
-  return 8;
+// The largest plaintext that fits one line of `budget` bytes: a piece of a split message
+// (v3, count ≤ 99 unless `digits` says otherwise), or with `single` a whole one-line message.
+// DSE-2-4: the budget counts the server's worst-case user@host (128 bytes). When not even a
+// short piece fits it (very long nick + target), pieces are sized for the RFC-length
+// user@host the server itself assumes until it learns ours: the server knows the real one
+// and refuses (visibly, nothing sent) a line that would not fit; it never cuts ciphertext.
+const E2E_MIN_PIECE = 24;
+const E2E_UH_TYPICAL_SAVING = (128 + 10) - (75 + 10);
+function _e2eMaxPlain(kind, budget, single = false, digits = 2) {
+  const fit = (room, d) => { for (let L = 480; L >= 1; L--) if (_e2eWireLen(kind, L, d) <= room) return L; return 0; };
+  // One decision for whole messages and pieces alike (a whole line never gets less room).
+  const room = fit(budget, 2) >= E2E_MIN_PIECE ? budget : budget + E2E_UH_TYPICAL_SAVING;
+  // Nothing fits even that (absurd name lengths): the server decides (it refuses, visibly).
+  return fit(room, single ? 0 : digits) || E2E_MIN_PIECE;
 }
-// Every piece of a split message but the last ends with this invisible character, so
-// current CryptIRC shows the pieces as ONE message (app.js _contJoinable) — a long link
-// split across lines stays one working link. Older clients show the pieces as before.
+// The pieces `text` is sent as: one v2 line when it fits, else v3 pieces.
+function _e2ePieces(text, kind, budget) {
+  if (_e2eUtf8len(text) <= _e2eMaxPlain(kind, budget, true)) return [text];
+  let pieces = _e2eSplit(text, _e2eMaxPlain(kind, budget));
+  if (pieces.length > 99) pieces = _e2eSplit(text, _e2eMaxPlain(kind, budget, false, 3));
+  if (pieces.length > E2E_PIECES_MAX) throw new Error('the message is too long — use a paste for long text');
+  return pieces;
+}
+// Every piece of a split message but the last ends with this invisible character. Since
+// DSE-4-1 it only marks the cut: the pieces are joined by their authenticated v3 piece
+// descriptor (app.js _contCollect), never by this marker.
 const E2E_CONTINUED = '\u2063';
 // Split plaintext into UTF-8-safe pieces of ≤ maxBytes (prefer a space near the end;
 // keep a CTCP ACTION wrapper on every piece). Each piece is encrypted separately, so
@@ -7759,6 +9556,491 @@ function _e2eSplit(text, maxBytes) {
   if (cur) out.push(cur);
   return out.map((p, i) => pre + p + (i < out.length - 1 ? E2E_CONTINUED : '') + suf);
 }
+// ─── R4: wire f1 — encrypt once, split the ciphertext ─────────────────────────
+// A message that does not fit one IRC line is encrypted ONCE (one Double Ratchet step for
+// Signal, one AES-GCM for a shared key) and the single, compact encoding of the result is
+// cut into fragments, each sent as its own IRC line:
+//
+//   <prefix>~f1.<id>.<i>.<n>.<chunk>
+//
+//   prefix  [e2edm2] (Signal), sd8~ (shared key) or [e2ex3dh] (X3DH/PQXDH offer)
+//   id      8 base64url characters, random per message
+//   i, n    fragment index (0-based) and count, decimal, 1 <= n <= 64
+//   chunk   base64url (no padding) of a slice of the binary message (below)
+//
+// The CryptIRC server joins the fragments of one message (same sender, conversation,
+// prefix, id and count; bounded per sender and connection, with a timeout) into ONE line
+// whose text is the fragments in index order separated by single spaces (a "group"), and
+// logs, pushes and forwards that one line. A group with every fragment opens as one
+// message; one with fragments missing is shown as an incomplete message, never partially.
+// The id and the count are bound into the AEAD associated data (Signal: the ratchet
+// header `f: [id, n]`; shared key: the PSK AD), and the concatenation order fixes the
+// ciphertext bytes, so a dropped, swapped, reordered, duplicated or foreign fragment makes
+// the message fail or stay incomplete.
+//
+// Binary message (version byte 1 first):
+//   Signal:     1, len(dh), dh (raw P-256 point), varint pn, varint n, nonce‖ciphertext‖tag
+//   shared key: 1, flags (bit 0: the key's scope is shared), nonce (12), varint t, ciphertext‖tag
+//   X3DH offer: 1, entry count, then per entry: len(key), key, type, value
+//               (type 0: base64 string as raw bytes, varint length first;
+//                type 1: non-negative safe integer as varint; type 2: JSON, varint length first)
+//   X3DH offer, compact (version byte 2; 0.5.49, see _e2eOfferPack): the offer's own fields
+//               in a fixed order, raw, the three P-256 keys in SEC1 compressed form
+// A message that fits one line keeps the older one-line wire (v2), which every CryptIRC reads.
+const E2E_FRAG_TAG = '~f1.';
+const E2E_FRAG_MAX = 64;
+const E2E_FRAG_WIRE_MAX = E2E_FRAG_MAX * 512;
+const E2E_FRAG_PREFIXES = Object.freeze({dm:'[e2edm2]', psk:'sd8~', hdr:'[e2ex3dh]'});
+const E2E_FRAG_RE = /^(\[e2edm2\]|sd8~|\[e2ex3dh\])~f1\.([A-Za-z0-9_-]{8})\.(0|[1-9][0-9]?)\.([1-9][0-9]?)\.([A-Za-z0-9_-]{1,500})$/;
+// Fixed part of a fragment line: prefix + "~f1." + id + ".ii.nn." (two digits assumed).
+function _e2eFragFrame(kind) { return E2E_FRAG_PREFIXES[kind].length + E2E_FRAG_TAG.length + 8 + 7; }
+function _e2eNewFragId() { return _e2eB64u(crypto.getRandomValues(new Uint8Array(6))); }
+function _e2eFragDescOk(f) {
+  return Array.isArray(f) && f.length === 2 && typeof f[0] === 'string' && /^[A-Za-z0-9_-]{8}$/.test(f[0]) &&
+    Number.isSafeInteger(f[1]) && f[1] >= 1 && f[1] <= E2E_FRAG_MAX;
+}
+// Is this text an f1 fragment group (or a lone fragment)? Prefix check only.
+function e2eIsFragText(text) {
+  return typeof text === 'string' && (text.startsWith('[e2edm2]~f1.') || text.startsWith('sd8~~f1.') || text.startsWith('[e2ex3dh]~f1.'));
+}
+// Parse a group: null when the text is not f1 at all; {kind, bad:true} when it is
+// malformed; else {kind, id, n, have, complete, bytes} (bytes = the binary message, only
+// when every fragment is there, in order, exactly once).
+function e2eFragGroupOf(text) {
+  if (!e2eIsFragText(text)) return null;
+  const kind = text.startsWith('[e2edm2]') ? 'dm' : text.startsWith('sd8~') ? 'psk' : 'hdr';
+  if (text.length > E2E_FRAG_WIRE_MAX) return {kind, bad:true};
+  const tokens = text.split(' ');
+  let id = null, n = 0, last = -1;
+  const chunks = [];
+  for (const token of tokens) {
+    const m = E2E_FRAG_RE.exec(token);
+    if (!m || E2E_FRAG_PREFIXES[kind] !== m[1]) return {kind, bad:true};
+    const i = +m[3], count = +m[4];
+    if (count > E2E_FRAG_MAX || i >= count || i <= last) return {kind, bad:true};
+    if (id === null) { id = m[2]; n = count; }
+    else if (id !== m[2] || n !== count) return {kind, bad:true};
+    last = i;
+    chunks[i] = m[5];
+  }
+  const have = tokens.length;
+  if (have !== n) return Object.freeze({kind, id, n, have, complete:false});
+  let bytes;
+  try { bytes = base64ToBytes(chunks.join('')); } catch (_) { return {kind, bad:true}; }
+  // R4FX-E (review R4-A 5): one text per message. Only the canonical encoding is accepted:
+  // the decoded bytes, cut again the way the sender cuts them (balanced, canonical
+  // base64url without padding), must give back exactly this text — the same rule as the
+  // CryptIRC server's joiner. A re-cut, re-padded or bit-flipped copy is malformed.
+  try { if (_e2eFragJoin(kind, bytes, id, n) !== text) return {kind, bad:true}; } catch (_) { return {kind, bad:true}; }
+  return Object.freeze({kind, id, n, have, complete:true, bytes});
+}
+function _e2eVarintPush(out, v) {
+  if (!Number.isSafeInteger(v) || v < 0) throw new Error('bad varint');
+  do { let b = v % 128; v = Math.floor(v / 128); if (v) b |= 128; out.push(b); } while (v);
+}
+function _e2eVarintRead(buf, pos) {
+  let v = 0, mul = 1;
+  for (let k = 0; k < 8; k++) {
+    if (pos.i >= buf.length) throw new Error('truncated');
+    const b = buf[pos.i++];
+    v += (b & 127) * mul;
+    // Minimal encoding only (R4FX-E): a padded varint (`80 00` for 0) is malformed.
+    if (!(b & 128)) { if (!Number.isSafeInteger(v) || (k > 0 && b === 0)) throw new Error('bad varint'); return v; }
+    mul *= 128;
+  }
+  throw new Error('bad varint');
+}
+function _e2eCanonB64(s) {
+  if (typeof s !== 'string' || !s || !/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+  try { const b = base64ToBytes(s); return bytesToBase64(b) === s ? b : null; } catch (_) { return null; }
+}
+// ─── 0.5.49: the compact offer (f1 binary version 2) ─────────────────────────
+// An X3DH/PQXDH offer as it is built (x3dhInitiate + _e2eStampOffer, and a deliberate
+// restart's restart_sig), packed with no field names and no JSON:
+//   2, flags, sender_ik(33), sender_sign_ik(33), ephemeral_pub(33), [varint used_otpk_id],
+//   varint spk_id, [varint pq_key_id, pq_ct(1088)], sender_sign_sig(64),
+//   [varint ts, ts_sig(64)], [restart_sig(64)]
+// flags: 1 used_otpk_id (an integer), 2 used_otpk_id: null, 4 post-quantum fields, 8 dated
+// (ts, ts_sig), 16 restart_sig. The three P-256 public keys travel compressed (SEC1:
+// 0x02/0x03 by the parity of y, then x); the receiver recomputes y and rebuilds the exact
+// 65-byte key the sender exported, so the very same base64 strings reach every check: the
+// offer signature (sender_sign_sig over _x3dhHeaderSigData), the date signature, the
+// restart signature, the PQXDH key schedule and the identity AD. Nothing is left out or
+// shortened: the same keys, the same ML-KEM-768 ciphertext, the same signatures. An offer
+// that is not exactly of this shape (another field, a key that is not a valid uncompressed
+// P-256 point, a signature of another length) is packed as version 1 instead, which every
+// CryptIRC that reads f1 reads. Only the canonical form decodes (_e2eFragEnvelope).
+const E2E_P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const E2E_P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+const E2E_OFFER_FIELDS = Object.freeze(['sender_ik','sender_sign_ik','ephemeral_pub','used_otpk_id','spk_id',
+  'pq_key_id','pq_ct','sender_sign_sig','ts','ts_sig','restart_sig']);
+function _e2eModPow(b, e, m) {
+  let r = 1n; b %= m;
+  while (e > 0n) { if (e & 1n) r = r * b % m; b = b * b % m; e >>= 1n; }
+  return r;
+}
+function _e2eBigOf(bytes) { let v = 0n; for (const b of bytes) v = (v << 8n) | BigInt(b); return v; }
+function _e2eBytesOf(v, len) { const out = new Uint8Array(len); for (let i = len - 1; i >= 0; i--) { out[i] = Number(v & 255n); v >>= 8n; } return out; }
+// y of the P-256 point with this x and y parity, or null (x is not on the curve).
+function _e2eP256Y(x, odd) {
+  const P = E2E_P256_P;
+  if (x >= P) return null;
+  const rhs = ((x * x % P) * x - 3n * x + E2E_P256_B) % P;
+  const r = (rhs + P) % P;
+  let y = _e2eModPow(r, (P + 1n) / 4n, P);
+  if (y * y % P !== r) return null;
+  if ((y & 1n) !== (odd ? 1n : 0n)) y = (P - y) % P;
+  return (y & 1n) === (odd ? 1n : 0n) ? y : null;
+}
+// 33-byte compressed form of a base64 uncompressed P-256 key, or null (not exactly one).
+function _e2eP256Compress(b64) {
+  const raw = _e2eCanonB64(b64);
+  if (!raw || raw.length !== 65 || raw[0] !== 4) return null;
+  const x = _e2eBigOf(raw.subarray(1, 33)), y = _e2eBigOf(raw.subarray(33));
+  if (_e2eP256Y(x, (y & 1n) === 1n) !== y) return null;   // on the curve, and y is that root
+  const out = new Uint8Array(33);
+  out[0] = (y & 1n) ? 3 : 2; out.set(raw.subarray(1, 33), 1);
+  return out;
+}
+// The base64 uncompressed key of a 33-byte compressed one, or null.
+function _e2eP256Expand(c) {
+  if (c.length !== 33 || (c[0] !== 2 && c[0] !== 3)) return null;
+  const x = _e2eBigOf(c.subarray(1));
+  const y = _e2eP256Y(x, c[0] === 3);
+  if (y === null) return null;
+  const raw = new Uint8Array(65);
+  raw[0] = 4; raw.set(c.subarray(1), 1); raw.set(_e2eBytesOf(y, 32), 33);
+  return bytesToBase64(raw);
+}
+// The compact (version 2) bytes of an offer, or null when it is not of that exact shape.
+function _e2eOfferPack(env) {
+  if (!env || typeof env !== 'object') return null;
+  const keys = Object.keys(env).filter(k => env[k] !== undefined);
+  if (keys.some(k => !E2E_OFFER_FIELDS.includes(k))) return null;
+  const has = k => env[k] !== undefined;
+  const raw = (k, len) => { const b = _e2eCanonB64(env[k]); return b && b.length === len ? b : null; };
+  const id = k => Number.isSafeInteger(env[k]) && env[k] >= 0;
+  const pq = has('pq_key_id') || has('pq_ct'), dated = has('ts') || has('ts_sig');
+  if (!id('spk_id') || (has('used_otpk_id') && env.used_otpk_id !== null && !id('used_otpk_id'))) return null;
+  if (pq && !(id('pq_key_id') && raw('pq_ct', E2E_MLKEM_CT_BYTES))) return null;
+  if (dated && !(id('ts') && raw('ts_sig', 64))) return null;
+  if (!raw('sender_sign_sig', 64) || (has('restart_sig') && !raw('restart_sig', 64))) return null;
+  const points = ['sender_ik', 'sender_sign_ik', 'ephemeral_pub'].map(k => _e2eP256Compress(env[k]));
+  if (points.some(p => !p)) return null;
+  const out = [2, (env.used_otpk_id === null ? 2 : has('used_otpk_id') ? 1 : 0) | (pq ? 4 : 0) | (dated ? 8 : 0) |
+    (has('restart_sig') ? 16 : 0)];
+  const bytes = arr => { for (const b of arr) out.push(b); };
+  for (const p of points) bytes(p);
+  if (id('used_otpk_id')) _e2eVarintPush(out, env.used_otpk_id);
+  _e2eVarintPush(out, env.spk_id);
+  if (pq) { _e2eVarintPush(out, env.pq_key_id); bytes(raw('pq_ct', E2E_MLKEM_CT_BYTES)); }
+  bytes(raw('sender_sign_sig', 64));
+  if (dated) { _e2eVarintPush(out, env.ts); bytes(raw('ts_sig', 64)); }
+  if (has('restart_sig')) bytes(raw('restart_sig', 64));
+  return new Uint8Array(out);
+}
+// The offer object of compact bytes (keys in the order the sender builds them), or null.
+function _e2eOfferUnpack(buf) {
+  if (buf.length < 2 || buf[0] !== 2 || buf[1] > 31) return null;
+  const flags = buf[1];
+  if ((flags & 3) === 3) return null;
+  const pos = {i:2};
+  const take = len => { if (pos.i + len > buf.length) throw new Error('truncated'); const b = buf.slice(pos.i, pos.i + len); pos.i += len; return b; };
+  try {
+    const out = {};
+    for (const k of ['sender_ik', 'sender_sign_ik', 'ephemeral_pub']) {
+      const key = _e2eP256Expand(take(33));
+      if (!key) return null;
+      out[k] = key;
+    }
+    if (flags & 1) out.used_otpk_id = _e2eVarintRead(buf, pos);
+    else if (flags & 2) out.used_otpk_id = null;
+    out.spk_id = _e2eVarintRead(buf, pos);
+    if (flags & 4) { out.pq_key_id = _e2eVarintRead(buf, pos); out.pq_ct = bytesToBase64(take(E2E_MLKEM_CT_BYTES)); }
+    out.sender_sign_sig = bytesToBase64(take(64));
+    if (flags & 8) { out.ts = _e2eVarintRead(buf, pos); out.ts_sig = bytesToBase64(take(64)); }
+    if (flags & 16) out.restart_sig = bytesToBase64(take(64));
+    return pos.i === buf.length ? out : null;
+  } catch (_) { return null; }
+}
+// Binary message ↔ the envelope object the rest of the engine uses. `version` (an offer
+// only): 2 compact, 1 the generic form; by default compact when the offer has its shape.
+function _e2eFragEncodeEnv(kind, env, version = 0) {
+  if (kind === 'hdr' && version !== 1) {
+    const packed = _e2eOfferPack(env);
+    if (packed || version === 2) { if (!packed) throw new Error('unencodable offer'); return packed; }
+  }
+  const out = [1];
+  const bytes = arr => { for (const b of arr) out.push(b); };
+  if (kind === 'dm') {
+    const dh = _e2eCanonB64(env.h.d), ct = _e2eCanonB64(env.c);
+    if (!dh || dh.length > 255 || !ct) throw new Error('unencodable Signal envelope');
+    out.push(dh.length); bytes(dh); _e2eVarintPush(out, env.h.p); _e2eVarintPush(out, env.h.n); bytes(ct);
+  } else if (kind === 'psk') {
+    const nonce = _e2eCanonB64(env.n), ct = _e2eCanonB64(env.c);
+    if (!nonce || nonce.length !== 12 || !ct) throw new Error('unencodable shared-key envelope');
+    out.push(env.a === 1 ? 1 : 0); bytes(nonce); _e2eVarintPush(out, env.t); bytes(ct);
+  } else {
+    // Like JSON: a key whose value is undefined (or a function/symbol) is left out (R4FX-E,
+    // review R4-A 6: it used to be written as an empty JSON value and made the offer undecodable).
+    const entries = Object.entries(env).filter(([, v]) => v !== undefined && typeof v !== 'function' && typeof v !== 'symbol');
+    if (entries.length > 64) throw new Error('unencodable offer');
+    out.push(entries.length);
+    const enc = new TextEncoder();
+    for (const [key, value] of entries) {
+      const k = enc.encode(key);
+      if (k.length > 64) throw new Error('unencodable offer');
+      out.push(k.length); bytes(k);
+      const raw = typeof value === 'string' && value.length >= 16 ? _e2eCanonB64(value) : null;
+      if (raw) { out.push(0); _e2eVarintPush(out, raw.length); bytes(raw); }
+      else if (Number.isSafeInteger(value) && value >= 0) { out.push(1); _e2eVarintPush(out, value); }
+      else { const j = enc.encode(JSON.stringify(value)); out.push(2); _e2eVarintPush(out, j.length); bytes(j); }
+    }
+  }
+  return new Uint8Array(out);
+}
+function _e2eFragDecodeEnv(kind, buf, id, n) {
+  if (kind === 'hdr' && buf instanceof Uint8Array && buf[0] === 2) return _e2eOfferUnpack(buf);
+  if (!(buf instanceof Uint8Array) || buf.length < 2 || buf[0] !== 1) return null;
+  const pos = {i:1};
+  try {
+    if (kind === 'dm') {
+      const dl = buf[pos.i++];
+      if (dl < 32 || dl > 133 || pos.i + dl > buf.length) return null;
+      const dh = buf.slice(pos.i, pos.i + dl); pos.i += dl;
+      const p = _e2eVarintRead(buf, pos), nn = _e2eVarintRead(buf, pos);
+      const ct = buf.slice(pos.i);
+      if (ct.length < 28) return null;
+      return {h:{d:bytesToBase64(dh),p,n:nn},f:[id,n],c:bytesToBase64(ct)};
+    }
+    if (kind === 'psk') {
+      const flags = buf[pos.i++];
+      if (flags > 1 || pos.i + 12 > buf.length) return null;
+      const nonce = buf.slice(pos.i, pos.i + 12); pos.i += 12;
+      const t = _e2eVarintRead(buf, pos);
+      const ct = buf.slice(pos.i);
+      if (ct.length < 16) return null;
+      return {v:4,n:bytesToBase64(nonce),c:bytesToBase64(ct),t,...(flags === 1 ? {a:1} : {}),f:[id,n]};
+    }
+    const count = buf[pos.i++];
+    if (count > 64) return null;
+    const dec = new TextDecoder('utf-8', {fatal:true});
+    const out = {};
+    for (let e = 0; e < count; e++) {
+      const kl = buf[pos.i++];
+      if (kl === undefined || pos.i + kl > buf.length) return null;
+      const key = dec.decode(buf.slice(pos.i, pos.i + kl)); pos.i += kl;
+      if (Object.hasOwn(out, key) || key === '__proto__') return null;
+      const type = buf[pos.i++];
+      if (type === 1) { out[key] = _e2eVarintRead(buf, pos); continue; }
+      if (type !== 0 && type !== 2) return null;
+      const len = _e2eVarintRead(buf, pos);
+      if (pos.i + len > buf.length) return null;
+      const raw = buf.slice(pos.i, pos.i + len); pos.i += len;
+      out[key] = type === 0 ? bytesToBase64(raw) : JSON.parse(dec.decode(raw));
+    }
+    return pos.i === buf.length ? out : null;
+  } catch (_) { return null; }
+}
+// The envelope of a complete group of `kind`, or null.
+function _e2eFragEnvelope(group, kind) {
+  if (!group || group.bad || !group.complete || group.kind !== kind) return null;
+  const env = _e2eFragDecodeEnv(kind, group.bytes, group.id, group.n);
+  // Canonical binary form only (R4FX-E): the envelope must encode back to the same bytes.
+  // (An offer in the form it came in: version 1 or the compact version 2.)
+  try { return env && _e2eCmpBytes(_e2eFragEncodeEnv(kind, env, group.bytes[0]), group.bytes) === 0 ? env : null; } catch (_) { return null; }
+}
+// Per-line budget: how many fragments a binary message of `len` bytes needs (null: more
+// than E2E_FRAG_MAX). Every line carries ≤ budget − frame base64url characters.
+function _e2eFragCount(kind, len, budget) {
+  const room = budget - _e2eFragFrame(kind);
+  if (room < 16) return null;
+  const n = Math.ceil(Math.ceil(len * 4 / 3) / room);
+  return n >= 1 && n <= E2E_FRAG_MAX ? n : null;
+}
+// The group text: the binary message cut into exactly `n` fragments (balanced).
+function _e2eFragJoin(kind, buf, id, n) {
+  const b64 = _e2eB64u(buf);
+  if (b64.length < n) throw new Error('message too short for its fragment count');
+  const per = Math.ceil(b64.length / n);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const chunk = b64.slice(i * per, (i + 1) * per);
+    if (!chunk) throw new Error('fragment count does not match the message');
+    out.push(`${E2E_FRAG_PREFIXES[kind]}${E2E_FRAG_TAG}${id}.${i}.${n}.${chunk}`);
+  }
+  return out.join(' ');
+}
+// Upper bound of the binary message for a plaintext of L bytes (varints at their widest).
+function _e2eFragMsgBound(kind, L) {
+  if (kind === 'dm') return 1 + 1 + 65 + 8 + 8 + 12 + L + 16;
+  return 1 + 1 + 12 + 8 + L + 16;
+}
+// How `text` goes out: {mode:'v2'} (one line, readable by every CryptIRC) or
+// {mode:'f1', id, n}. Throws when it needs more than E2E_FRAG_MAX lines.
+function _e2ePlan(text, kind, budget) {
+  const L = _e2eUtf8len(text);
+  if (L <= _e2eMaxPlain(kind, budget, true)) return {mode:'v2'};
+  const n = _e2eFragCount(kind, _e2eFragMsgBound(kind, L), budget);
+  if (!n) {
+    // R4FX-B (L2): say how much fits (E2E_FRAG_MAX lines on this network for this target).
+    const room = budget - _e2eFragFrame(kind);
+    const max = room < 16 ? 0 : Math.max(0, Math.floor(room * E2E_FRAG_MAX * 3 / 4) - _e2eFragMsgBound(kind, 0));
+    throw new Error(`the message is too long to send encrypted: ${L} bytes, and at most about ${max} bytes ` +
+      `(${E2E_FRAG_MAX} IRC lines) fit here. Your text is still in the input box: shorten it, or use a paste for long text`);
+  }
+  return Object.freeze({mode:'f1', id:_e2eNewFragId(), n});
+}
+// ─── R4FX-E (review R4-C M5): who reads long messages in the f1 format ───────────
+// CryptIRC 0.5.48 and older cannot read f1 (they show each fragment as an unreadable line).
+// This device learns, per Signal contact and per shared-key conversation member, which
+// format their CryptIRC uses for long messages — ONLY from their authenticated, fresh
+// messages (a Signal message that opened live; a shared-key message that passed the
+// durable live admission): an f1 message, or a v3 piece whose authenticated id carries the
+// "f1-capable" tag below, means a CryptIRC that reads f1; a v3 piece WITHOUT the tag (only
+// 0.5.48 and older send those) means an older one. The latest such evidence per person
+// wins, so a person who updates (or whose old device stops sending) is new again with
+// their next long message. Long messages to a contact, or into a shared-key conversation
+// with a member, whose latest evidence is "older" go out in the v3 piece format (each
+// piece authenticated with its [id, index, count], readable by 0.5.47/0.5.48, paced by the
+// server like every line); everything else uses f1.
+// Nothing unauthenticated counts: someone without the key/session cannot make two
+// up-to-date peers fall back (forged lines do not open; replays are refused before this);
+// and since this version tags its own v3 pieces, two up-to-date peers never teach each
+// other "older" — a tagged piece counts as new. A shared-key member's "older" evidence
+// expires after E2E_FMT_OLD_MS without another one (members leave).
+const E2E_PIECE_NEW_TAG = 'cIRCf1';
+function _e2ePieceTagged(id) { return typeof id === 'string' && id.length === 12 && id.endsWith(E2E_PIECE_NEW_TAG); }
+const E2E_FMT_PREFIX = 'peer-fmt:v1';
+const E2E_FMT_OLD_MS = 60 * 24 * 3600 * 1000;
+const E2E_FMT_MEMBERS_MAX = 256;
+const E2E_FMT_REFRESH_MS = 3600 * 1000;
+const _e2eFmtSeen = new Map();     // `${conv}\n${member}` → {n, o, w} (this page; bounded)
+const _e2eFmtHinted = new Set();   // `${conv}\n${hint}` shown on this page
+async function _e2eFmtConv(mode, cid, conv) {
+  const account = _e2eUser();
+  if (!account || !conv || (mode !== 'dm' && mode !== 'psk')) return null;
+  return _e2eSha256Hex(JSON.stringify(['peer-fmt', account, mode, _e2eK(cid || ''), conv]));
+}
+// The format evidence an authenticated live message carries: 'new', 'old' or null.
+function _e2eFmtOfEnvelope(env) {
+  if (!env || typeof env !== 'object') return null;
+  if (env.f !== undefined) return 'new';
+  const s = env.s;
+  if (Array.isArray(s) && s.length === 3) return _e2ePieceTagged(s[0]) ? 'new' : 'old';
+  return null;
+}
+// Record evidence `kind` for `member` of conversation (mode, cid, conv). Call ONLY after the
+// message authenticated and was accepted as fresh (live).
+async function _e2eFmtNote(mode, cid, conv, member, kind) {
+  if (kind !== 'new' && kind !== 'old') return;
+  try {
+    const c = await _e2eFmtConv(mode, cid, conv);
+    if (!c) return;
+    const m = mode === 'dm' ? 'peer' : await _e2eSha256Hex(JSON.stringify(['peer-fmt-member', _e2eK(member || '')]));
+    const memo = `${c}\n${m}`, now = Date.now(), had = _e2eFmtSeen.get(memo);
+    const latest = had ? (had.o > had.n ? 'old' : 'new') : null;
+    if (had && latest === kind && now - had.w < E2E_FMT_REFRESH_MS) return;
+    await _e2eIdbOp('readwrite', s => {
+      const k = [E2E_FMT_PREFIX, c, m];
+      const cur = s.get(k);
+      cur.onsuccess = () => {
+        const v = cur.result && typeof cur.result === 'object' ? cur.result : {n:0, o:0};
+        const next = {n:Number(v.n) || 0, o:Number(v.o) || 0};
+        // Strictly later than the other kind: the latest evidence wins (ties: new).
+        if (kind === 'new') next.n = Math.max(now, next.o + 1); else next.o = Math.max(now, next.n + 1);
+        s.put(next, k);
+        _e2eFmtSeen.delete(memo); _e2eFmtSeen.set(memo, {...next, w:now});
+        while (_e2eFmtSeen.size > 1024) _e2eFmtSeen.delete(_e2eFmtSeen.keys().next().value);
+        if (cur.result !== undefined) return;
+        // A new member: keep at most E2E_FMT_MEMBERS_MAX per conversation (least recent go).
+        const range = IDBKeyRange.bound([E2E_FMT_PREFIX, c, ''], [E2E_FMT_PREFIX, c, '￿']);
+        const all = s.openCursor(range), rows = [];
+        all.onsuccess = () => {
+          const r = all.result;
+          if (r) { if (r.key[2] !== m && r.key[2] !== '#hint') rows.push([Math.max(r.value?.n || 0, r.value?.o || 0), r.key]); r.continue(); return; }
+          rows.sort((a, b) => a[0] - b[0]);
+          for (const [, key] of rows.slice(0, Math.max(0, rows.length + 1 - E2E_FMT_MEMBERS_MAX))) s.delete(key);
+        };
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+  } catch (_) { /* Evidence is advisory: never block a message on it. */ }
+}
+function _e2eFmtNoteDm(k, cid, envelope) { void _e2eFmtNote('dm', cid, k, null, _e2eFmtOfEnvelope(envelope)); }
+function _e2eFmtIsSelf(sender, cid) {
+  try {
+    const me = typeof getNick === 'function' && cid ? getNick(cid) : '';
+    const cm = _e2eRecvCaseMap(cid);
+    return !!me && _e2eRecvFold(sender, cm) === _e2eRecvFold(me, cm);
+  } catch (_) { return false; }
+}
+// What this conversation reads: 'old' (some person's latest evidence is an older CryptIRC),
+// 'new' (every person seen sends f1-capable messages), or null (nothing known yet).
+async function _e2eFmtOf(mode, cid, conv) {
+  try {
+    const c = await _e2eFmtConv(mode, cid, conv);
+    if (!c) return null;
+    const now = Date.now();
+    const rows = await _e2eIdbOp('readonly', s => s.getAll(IDBKeyRange.bound([E2E_FMT_PREFIX, c, ''], [E2E_FMT_PREFIX, c, '￿'])),
+      E2E_DEVICE_KEY_TIMEOUT_MS);
+    let seen = false;
+    for (const v of rows || []) {
+      if (!v || typeof v !== 'object' || v.h !== undefined) continue;
+      const n = Number(v.n) || 0, o = Number(v.o) || 0;
+      if (!n && !o) continue;
+      if (o > n && (mode === 'dm' || now - o < E2E_FMT_OLD_MS)) return 'old';
+      if (n >= o) seen = true;
+    }
+    return seen ? 'new' : null;
+  } catch (_) { return null; }
+}
+// Show a one-time line per conversation and hint kind (on this device).
+async function _e2eFmtHintOnce(mode, cid, conv, hint) {
+  try {
+    const c = await _e2eFmtConv(mode, cid, conv);
+    if (!c || _e2eFmtHinted.has(`${c}\n${hint}`)) return false;
+    _e2eFmtHinted.add(`${c}\n${hint}`);
+    let first = false;
+    await _e2eIdbOp('readwrite', s => {
+      const k = [E2E_FMT_PREFIX, c, '#hint'];
+      const cur = s.get(k);
+      cur.onsuccess = () => {
+        const v = cur.result && typeof cur.result === 'object' ? cur.result : {h:''};
+        const h = String(v.h || '');
+        if (h.includes(hint)) return;
+        first = true;
+        s.put({h:h + hint}, k);
+      };
+    }, E2E_DEVICE_KEY_TIMEOUT_MS);
+    return first;
+  } catch (_) { return false; }
+}
+function _e2eFmtHintText(mode, target, hint) {
+  const chan = _e2eIsChan(target);
+  if (hint === 'o') return chan ?
+    `🔐 Someone in ${target} uses an older CryptIRC (0.5.48 or older), so long messages here go out in the older format they can read (more IRC lines, slower to send).` :
+    `🔐 ${target} uses an older CryptIRC (0.5.48 or older), so long messages to them go out in the older format they can read (more IRC lines, slower to send).`;
+  return chan ?
+    `🔐 Long encrypted messages now go out in a compact format. Members on CryptIRC 0.5.48 or older see them as unreadable lines, and their CryptIRC may say the shared key is wrong — it is not: ask them to update, never to turn encryption off. As soon as a member on 0.5.47 or 0.5.48 sends a long message here, CryptIRC uses the older format they can read (0.5.46 and older cannot read long encrypted messages at all).` :
+    `🔐 Long encrypted messages now go out in a compact format. If ${target} uses CryptIRC 0.5.48 or older, they see it as unreadable lines: ask them to update. As soon as they send a long message from 0.5.47 or 0.5.48, CryptIRC uses the older format they can read (0.5.46 and older cannot read long encrypted messages at all).`;
+}
+// The shown text for a group that is not complete or not well formed.
+function _e2eFragIncomplete(group) {
+  if (group.bad) return '🔐 [invalid encrypted message — ignored]';
+  return `🔐 Incomplete encrypted message (${group.have} of ${group.n} parts arrived). It cannot be opened; ask the sender to send it again.`;
+}
+// The Signal envelope of a wire line: one-line v2/v3 JSON or a complete f1 group; null otherwise.
+function e2eDmEnvelopeOf(text) {
+  if (typeof text !== 'string' || !text.startsWith(E2E_DM_PREFIX)) return null;
+  if (e2eIsFragText(text)) return _e2eFragEnvelope(e2eFragGroupOf(text), 'dm');
+  if (text.length > 8192) return null;
+  try {
+    const env = JSON.parse(atob(text.slice(E2E_DM_PREFIX.length)));
+    // An f1 descriptor comes only from fragments (it is what binds them).
+    return env && typeof env === 'object' && env.f !== undefined ? null : env;
+  } catch (_) { return null; }
+}
+
 // Encrypt every piece now (in order); return the FIRST wire line to the caller (which
 // sends it), and send the rest right after the caller's own send — on the connection
 // and with the verb the caller uses (r2 NEW-8: captured when the send started).
@@ -7767,9 +10049,12 @@ function _e2eSplit(text, maxBytes) {
 // handed back in it ({ target, cid, raw }) instead of being scheduled here.
 // r7 (codex-p3 app.js:13324): `meta` = what the pieces are encrypted with (recorded per
 // wire line, see e2eQueuedWireVerdict).
+// DSE-4-1: encFn(piece, s) — `s` is the v3 piece descriptor [id, index, count] of a split
+// message (one fresh random id per message), null for a message sent as one line.
 async function _e2eEmitPieces(target, pieces, encFn, cid, verb = 'PRIVMSG', defer = null, meta = null) {
   const wires = [];
-  for (const p of pieces) wires.push(await encFn(p));
+  const id = pieces.length > 1 ? _e2eNewPieceId() : null;
+  for (const [i, p] of pieces.entries()) wires.push(await encFn(p, id ? [id, i, pieces.length] : null));
   if (meta) _e2eNoteWires(wires, meta);
   if (wires.length > 1 && cid && Array.isArray(defer)) {
     for (const w of wires.slice(1)) defer.push({ target, cid, raw: `${verb} ${target} :${w}` });
@@ -7855,9 +10140,18 @@ function e2eQueuedWireVerdict(target, cid, text, heldMs, canRetry = false) {
   return 'send';
 }
 // H6: header → PRIVMSG lines that each fit the relayed 512-byte limit.
-function _e2eHeaderLines(hdr, target, cid) {
+function _e2eHeaderLines(hdr, target, cid, format = 'legacy') {
+  // R4: with an f1 message the offer goes as f1 fragments too (one group text: the
+  // server cuts and paces it); a one-line message keeps the legacy fragments, which
+  // CryptIRC 0.5.48 and older read.
+  if (format === 'f1') {
+    const buf = _e2eFragEncodeEnv('hdr', hdr);
+    const n = _e2eFragCount('hdr', buf.length, _e2eWireBudget(target, cid));
+    if (!n) throw new Error('X3DH header too large to fragment');
+    return [_e2eFragJoin('hdr', buf, _e2eNewFragId(), n)];
+  }
   const b64 = btoa(JSON.stringify(hdr));
-  const budget = _e2eWireBudget(target, cid);
+  const budget = Math.max(160, _e2eWireBudget(target, cid));
   const idb = crypto.getRandomValues(new Uint8Array(6));
   const id = Array.from(idb, b => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
   const frameLen = (E2E_HDR_FRAG + id + '~32~32~').length;
@@ -7868,17 +10162,41 @@ function _e2eHeaderLines(hdr, target, cid) {
   for (let i = 0; i < n; i++) lines.push(`${E2E_HDR_FRAG}${id}~${i + 1}~${n}~${b64.slice(i * per, (i + 1) * per)}`);
   return lines;
 }
-function _e2eMarkHeaderQueued(key,header) {
-  (E2E._hdrSent ||= Object.create(null))[key] = {ephemeral:header.ephemeral_pub,at:Date.now()};
+// 0.5.49: whether the contact's CryptIRC reads f1, as its key answer says: the server that
+// asked passes it on (`reads_f1` of e2e_bundle) when their CryptIRC put the f1 flag in its
+// CTCP answer to our request, which carries our own f1 flag (CryptIRC 0.5.47 and 0.5.48
+// ignore the flag in a request and never send one), or when they are on this same server.
+// It only chooses the form of this one offer (kept per chat with the offer's ephemeral key,
+// in memory): the compact f1 form instead of the legacy fragments, the same offer either
+// way. Not authenticated, and it need not be: a forged flag can only make the offer
+// unreadable to an older CryptIRC (which whoever can forge it can do anyway by dropping
+// lines), and a missing one only means the legacy form. It is never taken as evidence
+// for the long-message format (_e2eFmtOf, authenticated messages only).
+E2E._offerF1 = new Map();
+function _e2eNoteOfferF1(key, ephemeral, readsF1) {
+  if (!readsF1 || typeof ephemeral !== 'string') { E2E._offerF1.delete(key); return; }
+  E2E._offerF1.delete(key);
+  E2E._offerF1.set(key, ephemeral);
+  while (E2E._offerF1.size > 256) E2E._offerF1.delete(E2E._offerF1.keys().next().value);
 }
-function _e2eSendHeader(target, sess, cid) {
+function _e2eOfferReadsF1(key, session) {
+  const eph = session?.x3dhPending?.ephemeral_pub;
+  return !!eph && E2E._offerF1.get(key) === eph;
+}
+function _e2eMarkHeaderQueued(key,header,format = 'legacy') {
+  (E2E._hdrSent ||= Object.create(null))[key] = {ephemeral:header.ephemeral_pub,at:Date.now(),format};
+}
+function _e2eSendHeader(target, sess, cid, format = 'legacy') {
   const hdr = sess.x3dhPending;
   if (!hdr?.ephemeral_pub) return;
   const k = _e2eDmKey(_e2eCanon(target,cid) || target,cid);
   const last = E2E._hdrSent?.[k];
   // A sibling can install a new session for the same peer. It still needs to
   // transmit that session's offer even if this device sent the previous one.
-  if (last?.ephemeral === hdr.ephemeral_pub && Date.now() - last.at < 5 * 60 * 1000) return;
+  // R4: an offer sent only as f1 fragments is sent again in the legacy form before a
+  // one-line message (an older CryptIRC reads the one-line message, not f1).
+  if (last?.ephemeral === hdr.ephemeral_pub && Date.now() - last.at < 5 * 60 * 1000 &&
+      (last.format !== 'f1' || format === 'f1')) return;
   // Fast path: the server relays it to the peer's CryptIRC sessions (no IRC limits).
   const identityRevision = _e2eIdentityRevisions.get(E2E.identityKeys);
   if (!sess.connId) _e2eWs({ type:'e2e_relay_x3dh', target_nick: target, header: hdr, conn_id: cid || undefined,
@@ -7892,12 +10210,12 @@ function _e2eSendHeader(target, sess, cid) {
   // holds envelopes that arrive before their header, so a lost/late header recovers.
   if (!cid) return;
   let queued = true;
-  for (const line of _e2eHeaderLines(hdr, target, cid)) {
+  for (const line of _e2eHeaderLines(hdr, target, cid, format)) {
     const m = { type:'send', conn_id:cid, raw:`PRIVMSG ${target} :${line}`, e2e_identity_revision:identityRevision };
     if (typeof rateLimitedSend === 'function') rateLimitedSend(m);
     else if (wsend(m) === false) queued = false;
   }
-  if (queued) _e2eMarkHeaderQueued(k,hdr);
+  if (queued) { _e2eMarkHeaderQueued(k,hdr,format); _e2eSetupOffer(k,cid,target,format); }
 }
 
 function _e2eQueuedDmAAD(key,wire) {
@@ -7907,15 +10225,18 @@ function _e2eQueuedDmAAD(key,wire) {
 // Called under the peer's ratchet lock so the queue metadata describes the exact
 // session that produced the ciphertext, including if a new session was just adopted.
 const E2E_QUEUED_RETRIES = 2;
-async function _e2eEncryptDmWire(key,target,cid,plaintext,canRetry,canCommit = null, retries = 0) {
+async function _e2eEncryptDmWire(key,target,cid,plaintext,canRetry,canCommit = null, retries = 0, piece = null) {
   const session = E2E.dmSessions[key];
   const master = E2E.e2eEncKey, generation = E2E._lockGen;
   const trust = E2E.trustStore[key];
   const disputedFingerprint = trust?.keyChanged ? trust.pendingFingerprint : null;
   const meta = {mode:'dm',k:key,fp:_e2eSessFpCached(session) || null,ownFingerprint:E2E.state?.idfp,
     ownRevision:_e2eIdentityRevisions.get(E2E.identityKeys),startEph:session.startEph,
-    adoptedEpoch:_e2eAdoptedEpochs[key],requiresPin:!!canCommit,disputedFingerprint,retries};
-  const wire = E2E_DM_PREFIX + btoa(JSON.stringify(await _ratchetEncryptInner(key,plaintext,false,canCommit)));
+    adoptedEpoch:_e2eAdoptedEpochs[key],requiresPin:!!canCommit,disputedFingerprint,retries,piece};
+  const envelope = await _ratchetEncryptInner(key,plaintext,false,canCommit,piece);
+  // R4: an f1 message is one ratchet step, cut into its fragments (one group text).
+  const wire = piece?.f ? _e2eFragJoin('dm',_e2eFragEncodeEnv('dm',envelope),piece.f[0],piece.f[1]) :
+    E2E_DM_PREFIX + btoa(JSON.stringify(envelope));
   meta.committed = true;
   if (canRetry && master && meta.fp && !E2E.trustStore[key]?.keyChanged) {
     const data = new TextEncoder().encode(plaintext);
@@ -7950,18 +10271,27 @@ async function e2eRetryQueuedDm(target,cid,oldWire,meta,isQueued) {
     if (fingerprint !== meta.fp || !current()) return null;
     const data = await _e2eGcmDec(E2E.e2eEncKey,meta.sealed,_e2eQueuedDmAAD(key,oldWire));
     try {
-      if (!current() || data.byteLength > _e2eMaxPlain('dm',_e2eWireBudget(target,cid))) return null;
+      // A piece of a split message is re-sent as the same piece (same id, index, count).
+      // R4: an f1 message is encrypted again as a new f1 message (new id, current budget).
+      let piece = _e2ePieceOk(meta.piece) ? meta.piece : null;
+      if (meta.piece?.f) {
+        let plan = null;
+        try { plan = _e2ePlan(new TextDecoder().decode(data),'dm',_e2eWireBudget(target,cid)); } catch (_) { return null; }
+        piece = plan.mode === 'f1' ? {f:[plan.id,plan.n]} : null;
+      } else if (!current() || data.byteLength > _e2eMaxPlain('dm',_e2eWireBudget(target,cid),!piece,piece?.[2] > 99 ? 3 : 2)) return null;
+      if (!current()) return null;
       const header = session.x3dhPending;
+      if (header && !_e2eRetriedHeaders.has(header)) await _e2eRefreshOfferTime(session);
       const identityRevision = _e2eIdentityRevisions.get(E2E.identityKeys);
-      const headers = header && !_e2eRetriedHeaders.has(header) ? _e2eHeaderLines(header,target,cid) : [];
+      const headers = header && !_e2eRetriedHeaders.has(header) ? _e2eHeaderLines(header,target,cid,piece?.f ? 'f1' : 'legacy') : [];
       if (E2E.dmSessions[key] !== session) return null;
       const retries = (meta.retries || 0) + 1;
-      const wire = await _e2eEncryptDmWire(key,target,cid,new TextDecoder().decode(data),retries < E2E_QUEUED_RETRIES,current,retries);
+      const wire = await _e2eEncryptDmWire(key,target,cid,new TextDecoder().decode(data),retries < E2E_QUEUED_RETRIES,current,retries,piece);
       if (!current()) return null;
       return {wire,headers,identityRevision,isCurrent:current,markHeaderQueued:()=>{
         if (headers.length) {
           _e2eRetriedHeaders.add(header);
-          _e2eMarkHeaderQueued(key,header);
+          _e2eMarkHeaderQueued(key,header,piece?.f ? 'f1' : 'legacy');
         }
       }};
     } catch (error) {
@@ -8013,7 +10343,7 @@ async function e2eEncryptReaction(target, plaintext, connId, mode) {
   const canonical = _e2eCanon(target,connId) || _e2eK(target);
   if (mode === 'psk') return channelEncrypt(_e2ePskSlot(canonical,connId),plaintext,getNick(connId),true,connId);
   const key = _e2eDmKey(canonical,connId);
-  return E2E_REACTION_DM_PREFIX + btoa(JSON.stringify(await ratchetEncrypt(key,plaintext,true)));
+  return _e2eReactionWire(E2E_REACTION_DM_PREFIX, await ratchetEncrypt(key,plaintext,true));
 }
 
 // connId: the connection the caller sends on (r2 NEW-8 — the async senders, e.g. an
@@ -8024,9 +10354,6 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
   let cid = connId || null;
   if (!cid) { try { cid = (active && active.conn_id) || null; } catch (_) {} }
   const verb = opts && String(opts.verb || '').toUpperCase() === 'NOTICE' ? 'NOTICE' : 'PRIVMSG';
-  if (opts?.auto && opts.approval && !opts.approval.signalHeld &&
-      (!String(plaintext).startsWith('\x01') || String(plaintext).startsWith('\x01ACTION ')) &&
-      await _e2eTryPlainReply(target,cid,opts.approval)) return null;
   // r6: right after a reconnect, wait (≤ 8 s) for the E2E re-sync instead of refusing.
   if (E2E._resyncPending && E2E.keyReady) { _e2eKickResync(); await _e2eResyncWait(8000); }
   // r3 (codex-p3 HIGH e2e.js:2816): the E2E name this spelling resolves to on this
@@ -8057,7 +10384,7 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
     const state=e2eTargetState(target,{conn_id:cid});
     if (!pending.closing && state.mode==='blocked') opts?.approval?.holdSignal?.(cid,target);
     if (pending.checking || state.signalDisabled) {
-      return _e2eBlock(state.reason || 'Checking Signal encryption. Your message was held.');
+      return _e2eBlock(state.reason || 'Checking Signal encryption. Your message was held.', state.signalCheck ? 'signal-check' : undefined);
     }
   }
   if (isDM && E2E.keyReady) {
@@ -8072,6 +10399,11 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
       else await _withRatchetLock(k, async () => {});
       if (_e2eMovedPending(k)) await _e2eAdoptMoved(k);
     }
+    // A nick-only (pre-network) session the server lists and this page has not restored yet:
+    // restore it (it opens only if it is this account's own), and the lookup follows it.
+    const legacy = _e2eDmScope(k)?.[2];
+    if (legacy && !E2E.dmSessions[legacy] && E2E._serverHints?.peers.includes(legacy) && stDm?.on !== 0 &&
+        E2E.state?.dm?.[legacy]?.on !== 0) await _e2eLazyRestore(legacy);
   }
   if (isDM) k = _e2eDmKey(canonical, cid);
   if (isDM && E2E.dmSessions[k]) { try { await _e2eSessFp(E2E.dmSessions[k]); } catch (_) {} }   // r7: for the pin comparison
@@ -8128,7 +10460,7 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
     if (result === 'disconnected') return _e2eBlock('Not connected right now. Try again in a moment: nothing was sent.', 'offline');
     if (result === 'disabled-elsewhere') opts.approval?.holdSignal?.(cid,target);
     if ((result !== 'ready' && result !== 'missing') || _e2eBootStale(gen)) {
-      return _e2eBlock(_e2eBundleFailure(target, result));
+      return _e2eBlock(_e2eBundleFailure(target, result, false, result === 'renamed-other' ? _e2eDmNick(_e2eHoldFor(k)?.from || '') : ''));
     }
     st = e2eTargetState(target, { conn_id: cid });
     k = _e2eDmKey(canonical, cid);
@@ -8136,23 +10468,83 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
   }
   // A chat encrypted on purpose (/encrypt on) reads as not encrypted until its session is
   // set up, which only a typed message starts (opts.auto). Other senders (a file link, a
-  // line to several nicks, /notice) must not send it in clear meanwhile.
-  if (st.mode === 'none' && isDM && !opts?.auto && e2eExplicitPending(target, cid))
-    return _e2eBlock(`Encryption with ${target} is still being set up: send them a message in your chat with them first, then try again.`);
+  // line to several nicks, /notice) must not send it in clear meanwhile. A typed message
+  // that got here without a session never goes out in clear either (H-1: a chat turned off
+  // earlier and made explicit again is not set up automatically); a typed /ctcp still can.
+  const typedCtcp = String(plaintext).startsWith('\x01') && !String(plaintext).startsWith('\x01ACTION ');
+  // BUG5-B (P9): the renamed contact of an encrypted chat that has not proven it is them, or
+  // someone whose encrypted messages wait here for the key exchange: never in clear. The
+  // draft stays; the chat says why, with a one-click /encrypt on (How to fix).
+  const hold = st.mode === 'none' && isDM && (!opts?.auto || !typedCtcp) ? _e2eHoldFor(k) : null;
+  if (hold) {
+    e2eReportProblem({ cid, target, code: 'renamed' });
+    return _e2eBlock(_e2eBundleFailure(target, hold.why === 'renamed' ? 'renamed-unproven' : 'encrypted-sender', false, _e2eDmNick(hold.from || '')));
+  }
+  if (st.mode === 'none' && isDM && (!opts?.auto || !typedCtcp) && e2eExplicitPending(target, cid))
+    return _e2eBlock(opts?.auto ? _e2eBundleFailure(target, 'explicit-not-ready')
+      : `Encryption with ${target} is still being set up: send them a message in your chat with them first, then try again.`);
   if (st.mode === 'none') return null;
-  if (st.mode === 'blocked') return _e2eBlock(st.reason, st.discovery ? 'checking' : st.readiness);
+  if (st.mode === 'blocked') {
+    if (st.pskUnconfirmed) { (E2E._pskHeldSends ||= new Set()).add(st.pskUnconfirmed); if (E2E._pskHeldSends.size > 256) E2E._pskHeldSends.clear(); }
+    return _e2eBlock(st.reason, st.signalCheck ? 'signal-check' : st.discovery ? 'checking' : st.readiness);
+  }
   const budget = _e2eWireBudget(target, cid);
+  // R4: one line (v2) when it fits, else encrypted once and sent as f1 fragments.
+  let plan;
+  try { plan = _e2ePlan(String(plaintext), st.mode === 'psk' ? 'psk' : 'dm', budget); }
+  catch (e) {
+    // Too long for f1: a conversation known to include an older CryptIRC still gets v3 pieces.
+    if (!/too long/.test(e?.message || '')) return _e2eBlock(`Not sent: ${e.message}.`);
+    plan = {mode:'f1-too-long', error:e.message};
+  }
+  let pieces = [String(plaintext)], frag = null, readsF1 = null, sent = wire => wire;
+  if (plan.mode !== 'v2') {
+    // R4FX-E (M5): which long-message format this contact / shared-key conversation reads.
+    const fmtMode = st.mode === 'psk' ? 'psk' : 'dm', conv = st.mode === 'psk' ? _e2ePskSlot(canonical,cid) : k;
+    const mode = st.mode;
+    readsF1 = await _e2eFmtOf(fmtMode, cid, conv);
+    const now = e2eTargetState(target, { conn_id: cid });
+    if (now.mode !== mode || (mode === 'psk' && _e2ePskSlot(canonical,cid) !== conv) || (mode !== 'psk' && _e2eDmKey(canonical, cid) !== k))
+      return _e2eBlock('Encryption changed while preparing this message. Try sending it again.');
+    // The FIRST message of a new Signal session to a contact not known to read f1 also goes
+    // as v3 pieces: an older CryptIRC sets the session up only with a message it can open
+    // (the offer alone is held), so it must be able to read this one.
+    // (0.5.49: unless their key answer said their CryptIRC reads f1.)
+    const firstToUnknown = readsF1 !== 'new' && mode === 'dm' && !!E2E.dmSessions[k]?.x3dhPending &&
+      !_e2eOfferReadsF1(k, E2E.dmSessions[k]);
+    let older = readsF1 === 'old' || firstToUnknown;
+    if (older) {
+      // Older CryptIRC (0.5.47/0.5.48) read v3 pieces: each piece authenticated with its
+      // [id, index, count] (and tagged as from a CryptIRC that reads f1), paced by the server.
+      try { pieces = _e2ePieces(String(plaintext), fmtMode, budget); }
+      catch (e) {
+        if (readsF1 === 'old' || plan.mode !== 'f1') return _e2eBlock(`Not sent: ${e.message}.`);
+        older = false;
+      }
+    }
+    if (!older) {
+      if (plan.mode !== 'f1') return _e2eBlock(`Not sent: ${plan.error}.`);
+      frag = {f:[plan.id, plan.n]};
+    }
+    // Once the message is encrypted: a one-time line saying how long messages go out here.
+    const hint = readsF1 === 'old' ? 'o' : readsF1 === null && !older ? 'u' : null;
+    if (hint) sent = wire => {
+      if (typeof wire === 'string') void _e2eFmtHintOnce(fmtMode, cid, conv, hint).then(first => {
+        if (first) _e2eSys(target, _e2eFmtHintText(fmtMode, target, hint), cid);
+      });
+      return wire;
+    };
+  }
   if (st.mode === 'psk') {
     try {
       let me = null;
       try { if (typeof getNick === 'function' && cid) me = getNick(cid) || null; } catch (_) {}
-      const pieces = _e2eSplit(String(plaintext), _e2eMaxPlain('psk', budget));
       const slot = _e2ePskSlot(canonical,cid);
       const scope = _e2ePskConversation(canonical,me,canonical,cid,_e2ePskSendBinding(slot,cid,E2E.channelKeys[slot]));
       if (!scope) return _e2eBlock('Shared-key network scope is unavailable. Generate and share a new key code for this network.');
       const meta = {mode:'psk',k:slot,key:E2E.channelKeys[slot],gen:E2E._chanKeyGen[slot],
         scope};
-      return await _e2eEmitPieces(target,pieces,p=>channelEncrypt(slot,p,me,false,cid),cid,verb,opts?.defer,meta);
+      return sent(await _e2eEmitPieces(target,pieces,(p,piece)=>channelEncrypt(slot,p,me,false,cid,frag || piece),cid,verb,opts?.defer,meta));
     } catch(e) { console.error('[E2E] PSK encrypt failed:', e); return _e2eBlock('Encryption failed — message not sent'); }
   }
   // Signal-style DM encryption.
@@ -8160,18 +10552,26 @@ async function e2eEncryptOutgoing(target, plaintext, connId, opts) {
     if (_e2eLegacyPendingStart(E2E.dmSessions[k]) && !await _e2eRefreshLegacyRestart(target,k,cid)) {
       return _e2eBlock('The previous Signal session could not be refreshed. Your message was held. Try again when connected.');
     }
-    const pieces = _e2eSplit(String(plaintext), _e2eMaxPlain('dm', budget));
     const wire = await _withRatchetLock(k,async () => {
       if (!await _e2eReadyToSendInner(k)) throw new Error('Signal is syncing with another device. Try again shortly.');
       const session = E2E.dmSessions[k];
       if (!session) throw new Error('Signal session changed');
       await _e2eSessFp(session);
       if (E2E.dmSessions[k] !== session || e2eTargetState(target,{conn_id:cid}).mode !== 'dm') throw new Error('Signal session changed');
-      if (session.x3dhPending) _e2eSendHeader(target,session,cid);
-      return _e2eEmitPieces(target,pieces,p=>_e2eEncryptDmWire(k,target,cid,p,true),cid,verb,opts?.defer);
+      if (session.x3dhPending) {
+        await _e2eRefreshOfferTime(session);
+        if (E2E.dmSessions[k] !== session) throw new Error('Signal session changed');
+        // R4FX-E (M5): the offer goes as f1 only to a contact known to read f1; to anyone
+        // else (an older CryptIRC, or not known yet) in the legacy form every version reads,
+        // so even a long FIRST message sets the session up on an older CryptIRC.
+        // 0.5.49: also as (compact) f1 when their key answer said their CryptIRC reads f1,
+        // whatever the length of the message.
+        _e2eSendHeader(target,session,cid,(frag && readsF1 === 'new') || _e2eOfferReadsF1(k,session) ? 'f1' : 'legacy');
+      }
+      return _e2eEmitPieces(target,pieces,(p,piece)=>_e2eEncryptDmWire(k,target,cid,p,true,null,0,frag || piece),cid,verb,opts?.defer);
     });
     if (st.changed) _e2eSys(target, `⚠️ ${target} presented a DIFFERENT identity key (not accepted). This message was encrypted to the key you already trust. /encrypt accept ${target} or /encrypt reject ${target}`);
-    return wire;
+    return sent(wire);
   } catch(e) {
     console.error('[E2E] DM encrypt failed:', e);
     // #F4: a DM session EXISTS — the encrypt failed. Never fall back to cleartext.
@@ -8263,10 +10663,20 @@ function _e2eOtpkIdOk(id) {
 // A structurally valid DM envelope (anything else is dropped at once, without any
 // lookup or wait — codex-p3 MED e2e.js:2485). Compact {h:{d,p,n},c} and legacy
 // {header:{dh,pn,n},ciphertext} take the same ratchet-key and counter checks.
+// The ratchet header a received envelope is authenticated with (messageDecrypt AD). A v3
+// piece descriptor belongs to it (DSE-4-1): a changed, moved or removed one fails the tag.
+function _e2eEnvHeader(envelope) {
+  if (!envelope.h) return envelope.header;
+  return {dh:envelope.h.d,pn:envelope.h.p,n:envelope.h.n,...(envelope.s !== undefined ? {s:envelope.s} : {}),
+    ...(envelope.f !== undefined ? {f:envelope.f} : {})};
+}
 function _e2eEnvelopeOk(env) {
   if (!env || typeof env !== 'object' || Array.isArray(env)) return false;
+  if (env.s !== undefined && (!env.h || !_e2ePieceOk(env.s))) return false;
+  // R4: an f1 message (decoded from its fragments) carries {f:[id, count]}, never with s.
+  if (env.f !== undefined && (!env.h || env.s !== undefined || env.x3dh_header !== undefined || !_e2eFragDescOk(env.f))) return false;
   const c = env.h ? env.c : env.ciphertext;
-  if (typeof c !== 'string' || c.length < 24 || c.length > 8192) return false;
+  if (typeof c !== 'string' || c.length < 24 || c.length > (env.f !== undefined ? E2E_FRAG_WIRE_MAX : 8192)) return false;
   const h = env.h || env.header;
   if (!h || typeof h !== 'object' || Array.isArray(h)) return false;
   const dh = env.h ? h.d : h.dh, pn = env.h ? h.p : h.pn;
@@ -8319,7 +10729,9 @@ async function _e2eRecordAlternateStart(nick, alternate) {
   const retire = _e2eOtpkRetireList(installed);
   const hasId = _e2eOtpkIdOk(id);
   if (prior.includes(eph) && (!hasId || retire.includes(id))) return;
-  const updated = { ...installed, priorEstablishEphs: [...prior.filter(key => key !== eph), eph].slice(-32) };
+  const glare = Array.isArray(installed.glareEphs) ? installed.glareEphs : [];
+  const updated = { ...installed, priorEstablishEphs: [...prior.filter(key => key !== eph), eph].slice(-32),
+    glareEphs: [...glare.filter(key => key !== eph), eph].slice(-8) };
   if (hasId && !retire.includes(id)) _e2eSetOtpkRetire(updated,[...retire,id]);
   try {
     await saveSession(nick,updated);
@@ -8490,12 +10902,40 @@ const _e2eSkipHinted = new Map();   // peer key → session mark the "too many l
 // held: re-processing something held while locked }.
 // Result: { plaintext, encrypted, duplicate? } — duplicate: an exact repeat of a live
 // encrypted channel message already shown (drop it).
+// BUG5-B (P9): does `envelope` authenticate with chat `k`'s current keys? Nothing is
+// committed (the ratchet stays where it is); a forged line costs what any line costs there.
+async function _e2eTwinOpens(k, envelope) {
+  try {
+    await _withRatchetLock(k, () => _ratchetDecryptInner(k, envelope, { historySave: () => {} }));
+    return true;
+  } catch (_) { return false; }
+}
+// Lines from nicks without a chat that are tried against other chats' keys: at most
+// E2E_TWIN_LINES a minute, E2E_TWIN_TRIES chats each (the most recently set up).
+const E2E_TWIN_LINES = 12, E2E_TWIN_TRIES = 6, E2E_TWIN_GAP = 8;
+let _e2eTwinTried = [];
+function _e2eTwinBudget() {
+  const now = Date.now();
+  _e2eTwinTried = _e2eTwinTried.filter(t => now - t < 60000);
+  if (_e2eTwinTried.length >= E2E_TWIN_LINES) return false;
+  _e2eTwinTried.push(now);
+  return true;
+}
 async function e2eDecryptIncoming(from, target, text, opts = {}) {
   if (opts.reaction && !E2E.keyReady) return { plaintext:null, encrypted:false };
   const isDM = !_e2eIsChan(target);
   let fk = _e2eK(from);
   let me = '';
   try { if (typeof getNick === 'function') { const cid = opts.conn_id || (active && active.conn_id); if (cid) me = _e2eK(getNick(cid)); } } catch (_) {}
+
+  // R4: an f1 message whose fragments did not all arrive (or a malformed one) is never
+  // opened or shown in part: one row says so. X3DH offers are not shown at all.
+  if (!opts.reaction && e2eIsFragText(text)) {
+    const group = e2eFragGroupOf(text);
+    if (group.kind !== 'hdr' && (group.bad || !group.complete)) {
+      return { plaintext:_e2eFragIncomplete(group), encrypted:true, fragIncomplete:true };
+    }
+  }
 
   // Pre-shared key decryption — works for both channels and DMs
   if (text.startsWith(opts.reaction ? E2E_REACTION_PSK_PREFIX : E2E_CHAN_PREFIX)) {
@@ -8514,11 +10954,16 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
     const attempt = opts.pskAttempt ?? _e2eCapturePskAttempt(ingress);
     const pskCurrent = () => attempt.origin===ingress && attempt.current();
     if (!pskCurrent()) return stale();
-    const po = {reaction:!!opts.reaction,conn_id:cid,recipient:ingress.recipient,origin:ingress,attemptCurrent:pskCurrent};
+    // R4FX-E: the server log id and logged time of this live line (app.js `pskRow`) bind the
+    // proof minted for it to that logged row; they never look up a history record.
+    const po = {reaction:!!opts.reaction,conn_id:cid,recipient:ingress.recipient,origin:ingress,attemptCurrent:pskCurrent,
+      rowId:opts.pskRow?.id,rowTs:opts.pskRow?.ts};
     const generation = E2E._lockGen;
     const [name,targetSlot] = attempt.slots;
+    let opened = name;
     let r = await channelDecryptEx(name, text, from, po);
     if ((!r || r.authFailed || r.pending) && targetSlot && pskCurrent()) {
+      opened = targetSlot;
       r = await channelDecryptEx(targetSlot, text, from, po);
     }
     // A completed refusal contains no plaintext and stays a refusal across context changes.
@@ -8539,6 +10984,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (opts.reaction && (!r.verified || r.old)) return { plaintext:null, encrypted:false };
       if (r.pending || r.authFailed || !r.proof && !opts.reaction)
         return {plaintext:_e2ePskShown(r,from),encrypted:true,pskStatus:'needs-key'};
+      _e2ePskNoteLiveUse(opened, r, ingress, opts);
       return { plaintext:_e2ePskShown(r,from),encrypted:true,reactionReady:r.verified&&!r.old,pskStatus:'ready',pskProof:r.proof,pskCurrent:()=>pskCurrent()&&r.current(),pskOrigin:ingress };
     }
     if (opts.reaction) return { plaintext:null, encrypted:false };
@@ -8573,9 +11019,10 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
   // chat, as a remapped sender (it can never start or replace a session), and link the nick
   // only once the message authenticated (see _e2eSetAlias).
   let twinFrom = null;
-  if (isDM && !opts.reaction && !opts._noTwin && text.startsWith(dmPrefix) && !remapped && !_e2eHasOwnDmState(fk)) {
-    let dh = null;
-    try { dh = JSON.parse(atob(text.slice(dmPrefix.length)))?.h?.d; } catch (_) {}
+  if (isDM && !opts.reaction && !opts._noTwin && text.startsWith(dmPrefix) && !remapped && !_e2eHasOwnDmState(fk, true)) {
+    let dh = null, env0 = null;
+    try { env0 = e2eDmEnvelopeOf(text); dh = env0?.h?.d; } catch (_) {}
+    if (!_e2eEnvelopeOk(env0)) env0 = null;
     if (typeof dh === 'string' && dh) {
       const usable = other => other !== fk && _e2eSameScope(fk, other) && !_e2eAliasMap()[other] &&
         E2E.dmSessions[other] && !E2E.dmSessions[other]._unusable && !E2E.dmSessions[other].x3dhPending &&
@@ -8590,6 +11037,33 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
         const same = Object.keys(E2E.dmSessions).filter(other => usable(other) && host(E2E._senderPfx.get(other)) === host(opts.prefix));
         if (same.length === 1) twin = same[0];
       }
+      // BUG5-B (P9): after a key update (a new ratchet key) from a page that never saw this
+      // person write (a reload), neither of the above finds the chat. Try the chat this nick
+      // was renamed from (the IRC server said so), then — without that, e.g. the rename
+      // happened while this page was reloading — a few other chats on this network, within a
+      // small budget. A try only authenticates (nothing is changed); the line is then opened
+      // below like any remapped sender's (the AEAD binds both identities: it proves who wrote).
+      if (!twin) {
+        const ren = _e2eRenames.get(fk);
+        if (ren && Date.now() - ren.t < E2E_RENAME_HOLD_MS && ren.from !== fk && _e2eSameScope(fk, ren.from)) {
+          if (!E2E.dmSessions[ren.from]) { try { await _e2eLazyRestore(ren.from); } catch (_) {} }
+          if (env0 && usable(ren.from) && await _e2eTwinOpens(ren.from, env0)) twin = ren.from;
+        }
+      }
+      if (!twin && env0 && opts.live && !opts.held && !opts.recovering && _e2eTwinBudget()) {
+        // Only chats the line continues closely (a renamed contact's next message skips
+        // nothing or little): a forged line can't make every chat walk its chain (DSE-2-3).
+        const h = _e2eEnvHeader(env0);
+        const near = other => {
+          const st = E2E.dmSessions[other];
+          const gap = h.dh === st.DHr ? h.n - (st.Nr || 0) : (h.pn - (st.Nr || 0)) + h.n;
+          return Number.isSafeInteger(gap) && gap >= 0 && gap <= E2E_TWIN_GAP;
+        };
+        const others = Object.keys(E2E.dmSessions).filter(other => usable(other) && near(other)).slice(-E2E_TWIN_TRIES);
+        for (const other of others.reverse()) {
+          if (await _e2eTwinOpens(other, env0)) { twin = other; break; }
+        }
+      }
       if (twin) { twinFrom = fk; fk = twin; remapped = true; }
     }
   }
@@ -8597,7 +11071,8 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
   // X3DH header (sent before the first encrypted message): fragmented or single-line.
   if (!opts.reaction && isDM && text.startsWith(E2E_HDR_PREFIX)) {
     let hdr = null;
-    if (text.startsWith(E2E_HDR_FRAG)) hdr = _e2eHdrFragment(from, text, opts.conn_id);
+    if (e2eIsFragText(text)) hdr = _e2eFragEnvelope(e2eFragGroupOf(text), 'hdr');   // R4: an f1 offer
+    else if (text.startsWith(E2E_HDR_FRAG)) hdr = _e2eHdrFragment(from, text, opts.conn_id);
     else { try { hdr = JSON.parse(atob(text.slice(E2E_HDR_PREFIX.length))); } catch (e) { console.error('[E2E] x3dh header parse failed:', e); } }
     if (hdr && E2E.identityReady && E2E.identityKeys) await _e2eHandleHeader(from, hdr, 'irc', opts.conn_id);
     else if (hdr && !opts.held) _e2eHoldLocked({ kind: 'relay', from, header: hdr, conn_id:opts.conn_id, via:'irc', prefix:opts.prefix });
@@ -8606,7 +11081,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
 
   if (isDM && text.startsWith(dmPrefix)) {
     let envelope;
-    try { envelope = JSON.parse(atob(text.slice(dmPrefix.length))); } catch (_) { envelope = null; }
+    try { envelope = opts.reaction ? _e2eReactionEnvelope(text, dmPrefix) : e2eDmEnvelopeOf(text); } catch (_) { envelope = null; }
     const valid=_e2eEnvelopeOk(envelope);
     const messageId=valid && opts.resume ? _e2eResumeMessageId(envelope,opts.reaction) : null;
     if (!valid || (opts.resume && !messageId)) {
@@ -8639,8 +11114,9 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (!opts.held) _e2eHoldLocked({ kind: 'dm', from, target, text, conn_id: opts.conn_id, prefix:opts.prefix });
       // Not when this account keeps encryption off (and this chat is not encrypted on
       // purpose): no unlock prompt for someone who has encryption off.
-      const selfOff = !!_e2eDmPolicy() && !e2eDmOptedIn() &&
-        !_e2eDmExplicit(_e2eDmKey(_e2eCanon(from, opts.conn_id) || _e2eK(from), opts.conn_id));
+      const fromKey = _e2eDmKey(_e2eCanon(from, opts.conn_id) || _e2eK(from), opts.conn_id);
+      const selfOff = !!_e2eDmPolicy() && !e2eDmOptedIn() && !_e2eDmExplicit(fromKey) &&
+        !_e2eDmKeptEncrypted(fromKey, true, false);
       if (opts.live && !opts.held && !E2E.keyReady && !selfOff) {
         _e2eSetupRow(opts.conn_id,from,`🔐 ${from} sent an encrypted DM. Unlock encryption to read it. You can also run /encrypt unlock.`,'unlock',opts.prefix);
       }
@@ -8749,6 +11225,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
             if (existing.establishEph === x3dh.ephemeral_pub) _e2eForgetPendingHeader(fk,x3dh);
             const tr0 = E2E.trustStore[fk];
             if (tr0 && tr0.keyChanged) _e2eSys(from, `⚠️ ${from} recently presented a DIFFERENT identity key (not accepted). The message above was authenticated with the key you already trust. /encrypt accept ${from} or /encrypt reject ${from}`);
+            if (liveReceive) { _e2eNoteAuthHost(fk, opts.prefix); _e2eFmtNoteDm(fk, opts.conn_id, envelope); }   // DSE-2-2, R4FX-E
             return { plaintext:pt, encrypted:true, reactionReady:true };
           } catch (_) { /* not a continuing message — consider the header */ }
         }
@@ -8765,6 +11242,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
               expectedFingerprint:opts.expectedFingerprint,historySuccessor:opts.historySuccessor});
             if (!r.ok) return _e2eRefusedResult(fk,r,x3dh,envelope,from,opts);
             _e2eForgetPendingHeader(fk,x3dh);
+            if (liveReceive) { _e2eNoteAuthHost(fk, opts.prefix); _e2eFmtNoteDm(fk, opts.conn_id, envelope); }   // DSE-2-2, R4FX-E
             return { plaintext:r.pt, encrypted:true, reactionReady:true };
           }
         }
@@ -8778,6 +11256,7 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
         _e2eForgetPendingHeader(fk,x3dh);
         if (E2E._glareAlt) delete E2E._glareAlt[fk];
         updateE2EIndicator(from);
+        if (liveReceive) { _e2eNoteAuthHost(fk, opts.prefix); _e2eFmtNoteDm(fk, opts.conn_id, envelope); }   // DSE-2-2, R4FX-E
         return { plaintext:r.pt, encrypted:true, reactionReady:true };
       }
 
@@ -8790,7 +11269,10 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (!live) {
         // Header not here (yet): hold the envelope (≤20/peer, 10 min) and decrypt it as
         // soon as a header for this peer establishes a session.
+        // BUG5-B (P9): they write encrypted: nothing goes back to them in clear meanwhile.
+        if (liveReceive && !remapped) _e2eNoteEncSender(fk);
         const waiting = opts.recovering || _e2eHoldDm(fk,envelope,opts.conn_id);
+        if (waiting && liveReceive && !remapped) _e2eWatchMissingOffer(fk, from, opts.conn_id);
         return { plaintext:'🔐 [encrypted — waiting for the key exchange]', encrypted:true, historyPending:waiting };
       }
       // r8 (codex-p3 e2e.js:4043): the live session must belong to the identity pinned NOW
@@ -8829,6 +11311,11 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       if (twinFrom) {
         // Authenticated with that chat's keys: the same person. Say so (the IRC network
         // chose which nick delivered it).
+        // BUG5-B (P9): a key request of ours for that nick that nothing answered yet ends here
+        // (its typed message is then sent with this chat's keys); the hold on it is over.
+        const pendTwin = E2E._pendingOn?.[twinFrom];
+        if (pendTwin && !pendTwin.answered && !pendTwin.closing) { delete E2E._pendingOn[twinFrom]; pendTwin.done?.('ready'); }
+        _e2eForgetHold(twinFrom);
         _e2eSetAlias(twinFrom, fk);
         try {
           sysMsg(opts.conn_id, _dmTarget(from), `🔐 ${from} is using ${_e2eDmNick(fk)}'s encryption keys, so this chat continues your encrypted chat with ${_e2eDmNick(fk)}. Run /encrypt verify ${from} to check.`, 'system');
@@ -8836,6 +11323,10 @@ async function e2eDecryptIncoming(from, target, text, opts = {}) {
       }
       const tr = E2E.trustStore[fk];
       if (tr && tr.keyChanged) _e2eSys(from, `⚠️ ${from} recently presented a DIFFERENT identity key (not accepted). The message above was authenticated with the key you already trust. /encrypt accept ${from} or /encrypt reject ${from}`);
+      // A new authenticated message from them: they encrypt again, so the user's "send
+      // normally" (/encrypt peer-off) ends (C-NEW-1). Not for history replays.
+      if (liveReceive && !opts.resume && E2E.state?.dm?.[fk]?.po === 1) _e2eStateSetDm(fk, true);
+      if (liveReceive) { _e2eNoteAuthHost(fk, opts.prefix); _e2eFmtNoteDm(fk, opts.conn_id, envelope); }   // DSE-2-2, R4FX-E
       return { plaintext:pt, encrypted:true, reactionReady:true };
     } catch(e) {
       // A guessed match (another chat's keys) that does not open the line: handle it as the
@@ -9032,7 +11523,7 @@ async function _e2eOpenLiveReceipt(peer,from,envelope,opts,stillUnread=null) {
     let bytes;
     try {
       if (mk.length!==32) return;
-      bytes=await messageDecrypt(mk,base64ToBytes(envelope.c),{dh:h.d,pn:h.p,n:h.n},base64ToBytes(pair.ad));
+      bytes=await messageDecrypt(mk,base64ToBytes(envelope.c),_e2eEnvHeader(envelope),base64ToBytes(pair.ad));
       if (!fresh()) return;
       const [ownDh]=await _e2ePublicIdentity(E2E.identityKeys);
       if (_e2eCmpBytes(base64ToBytes(ownDh),base64ToBytes(pair.header.sender_ik))>0 && E2E.dmSessions[peer].startEph===pair.ours) {
@@ -9245,21 +11736,119 @@ function _e2eRefusedResult(fk,r,x3dh,envelope,from,opts) {
   }
   if (r.why === 'rejected') return { plaintext:'🔐 [encrypted message — identity not accepted]', encrypted:true };
   if (r.why === 'ratelimited') return { plaintext:'🔐 [encrypted message — too many re-handshakes, ignored]', encrypted:true };
+  if (r.why === 'replayed') {
+    _e2eForgetPendingHeader(fk,x3dh);
+    return { plaintext:`🔐 [ignored: an old Signal key exchange from ${from} was sent again. Your encrypted chat is unchanged]`, encrypted:true };
+  }
+  // DSE-2-1 (residual): dated key exchanges.
+  if (r.why === 'stale' || r.why === 'untimed' || r.why === 'future') {
+    _e2eForgetPendingHeader(fk,x3dh);
+    const what = r.why === 'stale' ? `an old Signal key exchange from ${from} (more than 30 days old) arrived`
+      : r.why === 'future' ? `a Signal key exchange from ${from} is dated in the future (check the clock on both devices)`
+      : `an old Signal key exchange from ${from} arrived in a format their CryptIRC no longer sends (an old open CryptIRC tab of theirs needs a reload)`;
+    return { plaintext:`🔐 [ignored: ${what}. Your encrypted chat is unchanged]`, encrypted:true };
+  }
   return { plaintext:'🔐 [encrypted message — key exchange refused (invalid header)]', encrypted:true };
 }
 
 // ─── /encrypt command ─────────────────────────────────────────────────────────
 
-// Retry while the socket is down (≤2 min). Allow time for the server's 25 s
-// IRC bridge lookup and for its reply to reach a briefly delayed browser.
-// The target stays blocked while discovery is pending.
-const E2E_BRIDGE_CLIENT_WAIT = 45000;
+// Retry while the socket is down (≤2 min). Allow time for the server's key request over
+// IRC (round 2: CTCP, paced for the IRC server's flood limits; at most 120 s) and for its
+// answer to reach a briefly delayed browser. The target stays blocked while it is pending.
+const E2E_BRIDGE_CLIENT_WAIT = 135000;
+// ─── 0.5.49: how far a chat's encryption setup is (app.js shows it, encSetupRender) ─────
+// One record per chat while its encryption is set up: the key request (its CTCP answer
+// arrives in pieces: e2e_bundle_progress says how many of how many), then the offer (the
+// key exchange) on its way to IRC with the first message (app.js reads the send queue and
+// the server's send lane for that). Display only: nothing here decides what is sent.
+const E2E_SETUP_RUNS_MAX = 32;
+const _e2eSetupRuns = new Map();   // dm key → run
+function _e2eSetupKick() { if (typeof encSetupKick === 'function') try { encSetupKick(); } catch (_) {} }
+// A key request `req` to `nick` went out for chat `k`; `withOffer`: a typed message waits for
+// it (the offer and that message follow at once).
+function _e2eSetupBegin(k, cid, nick, req, withOffer) {
+  if (!k || !cid || !req) return;
+  _e2eSetupRuns.delete(k);
+  _e2eSetupRuns.set(k, {k, cid, nick, req, withOffer:!!withOffer, started:Date.now(), have:0, count:0, chunkAt:[],
+    keysEnd:0, keysOk:false, offerAt:0, offerFormat:null});
+  while (_e2eSetupRuns.size > E2E_SETUP_RUNS_MAX) _e2eSetupRuns.delete(_e2eSetupRuns.keys().next().value);
+  _e2eSetupKick();
+}
+// e2e_bundle_progress: `have` of `count` pieces of the CTCP key answer to `req` arrived.
+function _e2eSetupChunks(ev) {
+  const cid = String(ev?.conn_id || '').toLowerCase();
+  for (const run of _e2eSetupRuns.values()) {
+    if (run.req !== ev.req || String(run.cid).toLowerCase() !== cid) continue;
+    const have = Number(ev.have), count = Number(ev.count);
+    if (!Number.isSafeInteger(have) || !Number.isSafeInteger(count) || count < 1 || count > 64 || have < 0 || have > count) return;
+    if (have > run.have) { run.have = have; run.chunkAt.push(Date.now()); if (run.chunkAt.length > 64) run.chunkAt.shift(); }
+    run.count = count;
+    _e2eSetupKick();
+    return;
+  }
+}
+// The offer of chat `k` was queued for IRC (with the first message, which follows it).
+function _e2eSetupOffer(k, cid, nick, format) {
+  let run = _e2eSetupRuns.get(k);
+  const now = Date.now();
+  // A typed message that waited for the keys continues its run, and so does a first message
+  // sent right after /encrypt on got the keys (within 10 s, before "Encrypted ✓" was shown).
+  // Otherwise (a chat set up earlier) its offer is a step of its own.
+  const continues = run && !run.offerAt && !run.finished &&
+    (run.withOffer ? !run.keysEnd || now - run.keysEnd < 10 * 60 * 1000 : !run.keysEnd || now - run.keysEnd < 10000);
+  if (!continues) {
+    run = {k, cid, nick, req:null, withOffer:true, started:now, have:0, count:0, chunkAt:[], keysEnd:0, keysOk:true, offerOnly:true};
+    _e2eSetupRuns.delete(k);
+    _e2eSetupRuns.set(k, run);
+  }
+  run.withOffer = true;
+  run.offerAt = now; run.offerFormat = format; run.cid = cid; run.nick = nick;
+  _e2eSetupKick();
+}
+// The setup record of the chat with `target` on `cid` for display: {run, phase} where phase
+// is 'keys' (waiting for their key answer), 'installing' (answer in, session being made),
+// 'wait-offer' (session made, the message is being encrypted), 'offer' (the offer is on its
+// way; app.js knows the lines), 'done' or 'failed'. null: nothing being set up.
+function e2eSetupRun(cid, target) {
+  if (!cid || !target || _e2eIsChan(target)) return null;
+  const k = _e2eDmKey(_e2eCanon(target, cid) || _e2eK(target), cid);
+  const run = _e2eSetupRuns.get(k);
+  if (!run || String(run.cid).toLowerCase() !== String(cid).toLowerCase()) return null;
+  const now = Date.now();
+  if (run.req && !run.keysEnd) {
+    const p = E2E._pendingOn?.[k];
+    if (p && p.req === run.req) return {run, phase: p.answered ? 'installing' : 'keys'};
+    // The request is over: keys in and a session made, or not (timeout, refusal, failure:
+    // the chat says why, as it always did).
+    run.keysEnd = now;
+    const s = E2E.dmSessions[k];
+    run.keysOk = !!s && !s._unusable && e2eTargetState(target, {conn_id:cid}).mode === 'dm';
+  }
+  if (run.req && !run.keysOk) return {run, phase:'failed'};
+  if (!run.withOffer) return {run, phase:'done'};
+  if (run.finished) return {run, phase:'done'};
+  if (!run.offerAt) {
+    // The typed message is encrypted right after the session is made: its offer follows
+    // within moments, or it is not coming (the send stopped for another reason).
+    return {run, phase: now - run.keysEnd < 5000 ? 'wait-offer' : 'done'};
+  }
+  return {run, phase:'offer'};
+}
+function e2eSetupForget(k) { _e2eSetupRuns.delete(k); }
+// app.js saw the offer and the first message leave (nothing of them left to send): this step
+// is over, whatever is sent in the chat afterwards.
+function e2eSetupFinished(run) { if (run) run.finished = Date.now(); }
 async function _e2eFetchBundleQueued(nick, k, cid) {
   const started = Date.now();
   for (;;) {
     const p = E2E._pendingOn && E2E._pendingOn[k];
     if (!p || p.t > started) return;                     // answered / cancelled / superseded
-    if (await _e2eWs({ type:'e2e_fetch_bundle', username:nick, conn_id: cid, req:p.req, wait_for_peer:true }, () => E2E._pendingOn[k] === p)) { p.sentAt = Date.now(); break; }
+    if (await _e2eWs({ type:'e2e_fetch_bundle', username:nick, conn_id: cid, req:p.req, wait_for_peer:true }, () => E2E._pendingOn[k] === p)) {
+      p.sentAt = Date.now();
+      _e2eSetupBegin(k, cid, nick, p.req, false);
+      break;
+    }
     if (E2E._pendingOn[k] !== p) return;
     if (Date.now() - started > 120000) {
       delete E2E._pendingOn[k];
@@ -9285,15 +11874,101 @@ async function _e2eFetchBundleQueued(nick, k, cid) {
 }
 
 const _e2eAutoBusy = new Map();
+// Round 2: each try sends the contact a CTCP, so a held answer is reused for a while: a client
+// that answered "unknown CTCP" is not asked again for 5 minutes, one that didn't answer at
+// all, or a CryptIRC user who keeps encryption off (they were asked; their "turned on"
+// clears it), for a minute. /encrypt on asks again at once.
+const _e2eNoCryptirc = new Map();
+function _e2eNoteHeldAnswer(key, reason, ms) {
+  if (_e2eNoCryptirc.size >= 128) _e2eNoCryptirc.delete(_e2eNoCryptirc.keys().next().value);
+  _e2eNoCryptirc.set(key, { until: Date.now() + ms, reason });
+}
+function _e2eNoteNoCryptirc(key, definite) { _e2eNoteHeldAnswer(key, definite ? 'peer-no-cryptirc' : 'peer-no-answer', definite ? 300000 : 60000); }
+function _e2eHeldAnswer(key) {
+  const held = _e2eNoCryptirc.get(key);
+  return held && held.until > Date.now() ? held.reason : null;
+}
+// A contact known to use CryptIRC: a pinned identity, a saved session, or a chat this
+// account's own settings know is encrypted.
+function _e2eKnownPeer(k) {
+  return !!(E2E.trustStore[k]?.fingerprint || E2E.state?.trust?.[k]?.fp || E2E.dmSessions?.[k] || E2E.state?.dm?.[k]?.on === 1) ||
+    (!E2E.state && _e2eHints().pd.includes(k));
+}
+// R2FX-D: a draft held only because the encryption settings were still loading (right
+// after a reconnect) is sent by itself once they have loaded, but only to a chat that is
+// plainly ordinary IRC: not encrypted on purpose, no pinned identity, no session (here, on
+// the server or another device), no key request running. Anything else waits for Send.
+// The send repeats every check; this only decides whether to start it.
+function e2ePlainOnceSettled(target, cid) {
+  try {
+    const settled = E2E.keyReady ? E2E._bootPhase === 'ready' && !E2E._resyncPending && !!E2E.state
+      : E2E._krReceived === true && E2E._serverHints?.hasIdentity === false;   // no encryption on the account
+    const t = String(target || '');
+    if (!settled || !cid || !t || t.includes(',') || _e2eIsChan(t) || !_e2eSetupNick(t, true) || !_e2eDmPolicy()) return false;
+    const canonical = _e2eCanon(t, cid);
+    if (!canonical || _e2eAliasesOf(t, cid).length) return false;
+    const k = _e2eDmKey(canonical, cid), legacy = _e2eDmScope(k)?.[2], hints = _e2eHints();
+    for (const key of legacy ? [k, legacy] : [k]) {
+      if (_e2eKnownPeer(key) || _e2eDmExplicit(key) || E2E._pendingOn?.[key] || E2E.trustStore[key] ||
+          E2E._serverHints?.peers?.includes(key) || hints.dm.includes(key) || hints.pd.includes(key) ||
+          hints.px.includes(key) || E2E._devIdx?.has?.(key) || _e2eHoldFor(key)) return false;
+    }
+    return e2eTargetState(t, { conn_id: cid }).mode === 'none';
+  } catch (_) { return false; }
+}
+// R3-C: may a message held while "/encrypt on" checked the saved Signal session be sent now?
+// Only when that check is over and the chat is ready to send ENCRYPTED: the account's settings
+// are loaded, no setup is running for this chat, the session is usable and bound to the
+// pinned identity, and the chat's state says 'dm'. It only decides whether to start the send
+// (app.js presses Send once for the user); the send itself repeats every check, and the held
+// draft can never leave in clear (app.js _heldSignalDraft).
+function e2eSignalOnceSettled(target, cid) {
+  try {
+    if (!E2E.keyReady || !E2E.identityReady || E2E._bootPhase !== 'ready' || E2E._resyncPending || !E2E.state) return false;
+    const t = String(target || '');
+    if (!cid || !t || t.includes(',') || _e2eIsChan(t) || !_e2eSetupNick(t, true)) return false;
+    const canonical = _e2eCanon(t, cid);
+    if (!canonical) return false;
+    const k = _e2eDmKey(canonical, cid);
+    if (E2E._pendingOn?.[k] || E2E.state.dm?.[k]?.on === 0) return false;
+    const s = E2E.dmSessions[k], tr = E2E.trustStore[k];
+    if (!s || s._unusable || !tr?.fingerprint || tr.keyChanged || _e2eSessPinMismatch(k, s) !== false) return false;
+    return e2eTargetState(t, { conn_id: cid }).mode === 'dm';
+  } catch (_) { return false; }
+}
+// With "Encrypt private messages" on, a new chat with someone on IRC says once that
+// CryptIRC won't look for encryption by itself (a key request is visible to people who don't
+// use CryptIRC, so it is only sent on request).
+function _e2eTellNoAutoProbe(cid, nick, key) {
+  if (!_e2eDmPolicy() || !e2eDmOptedIn()) return;
+  const store = 'cryptirc_e2e_noprobe_' + _e2eUser();
+  const told = Array.isArray(_e2eLsGet(store)) ? _e2eLsGet(store) : [];
+  if (told.includes(key)) return;
+  told.push(key);
+  _e2eLsSet(store, told.slice(-300));
+  sysMsg(cid, _dmTarget(nick), `🔓 CryptIRC doesn't look for other CryptIRC users by itself. Use /encrypt on ${nick} to encrypt this chat.`, 'system');
+}
 const _e2ePlainConnections = new Map();
 const _e2eChatProbes = new Map();
 const _E2E_CHAT_PROBE_MS = 15000;
-const _E2E_NO_BRIDGE_MS = 5 * 60 * 1000;
 const _E2E_FIRST_LOOKUP_WAIT = 8000;
 
 // Recent plaintext WebSocket submissions keyed by the timed-out lookup ID.
 const _e2eUnansweredPlain = new Map();
 const _E2E_LATE_REPLY_MS = 90000;
+// DSE-5-1 (owner's decision R1-01 stays: an unanswered first contact is sent as plain IRC):
+// say so in the chat, once per contact on this page, since most such contacts are ordinary
+// IRC users. Someone dropping the key request or reply also lands here.
+// Called by the send queue right after such a message was handed to the server.
+const _e2eTimeoutPlainTold = new Set();
+function e2eTellTimeoutPlain(key){
+  if(_e2eTimeoutPlainTold.has(key)) return;
+  if(_e2eTimeoutPlainTold.size>=256) _e2eTimeoutPlainTold.delete(_e2eTimeoutPlainTold.values().next().value);
+  _e2eTimeoutPlainTold.add(key);
+  const split=key.indexOf('\n'), netId=key.slice(0,split), nick=_e2eDmNick(key.slice(split+1));
+  const net=typeof networks!=='undefined'&&networks.find(n=>String(n.config.id).toLowerCase()===netId);
+  _e2eSys(_dmTarget(nick),`🔓 Sent without encryption: no encryption keys arrived from ${nick} within a few seconds, so CryptIRC treats ${nick} as an ordinary IRC user. If ${nick} uses CryptIRC, their keys were held up or blocked on the way: run /encrypt on ${nick} before sending anything private.`,net?net.config.id:netId);
+}
 function _e2eNoteUnansweredPlain(key,req){
   const at=Date.now();
   for(const [k,previous] of _e2eUnansweredPlain) if(at-previous.at>_E2E_LATE_REPLY_MS) _e2eUnansweredPlain.delete(k);
@@ -9331,10 +12006,6 @@ function _e2eResolveChatProbe(ev){
       return true;
     if(ev.reason==='peer-busy') _e2eNotePeerBusy(probe.key);
     if(ev.reason==='unconfirmed') probe.unconfirmed=true;
-    if(ev.reason==='peer-no-bridge') {
-      probe.noBridge=true;
-      probe.expires=Date.now()+_E2E_NO_BRIDGE_MS;
-    }
     clearTimeout(probe.timer);
     probe.finish(ev);
     probe.finish=null;
@@ -9362,8 +12033,6 @@ function e2ePrepareChatProbe(nick,cid,namedStatusQuery=false,reply=false){
       e2eTargetState(nick,{conn_id:cid,scopedPlainCheck:scoped,incoming:scoped&&!E2E.keyReady}).mode!=='none') return;
   if(!_e2ePlainConnections.has(netId)) _e2ePlainConnections.set(netId,{});
   const probe=_e2eMakeChatProbe(key,netId,_e2ePlainConnections.get(netId));
-  probe.reply=reply;
-  if(scoped&&(!E2E.keyReady||E2E._bootPhase!=='ready')) probe.deviceKey=_e2eIdbGetKey(probe.user);
   probe.req=_e2eBundleRequestId();
   probe.result=new Promise(resolve=>{probe.finish=resolve;});
   probe.timer=setTimeout(()=>_e2eDropChatProbe(probe),_E2E_FIRST_LOOKUP_WAIT);
@@ -9385,8 +12054,16 @@ function _e2eNotePeerBusy(key){
   if(_e2eAutoBusy.size>=128) _e2eAutoBusy.delete(_e2eAutoBusy.keys().next().value);
   _e2eAutoBusy.set(key,Date.now()+E2E_BRIDGE_RETRY_WINDOW);
 }
-function _e2eBundleFailure(nick, reason, restart = false) {
+function _e2eBundleFailure(nick, reason, restart = false, was = '') {
   const retry = `/encrypt ${restart ? 'restart' : 'on'} ${nick}`;
+  // BUG5-B (P15): the IRC server discarded the key request (the person blocks private messages).
+  if (reason === 'peer-callerid') return `${nick} only accepts private messages from people they have allowed (caller ID, user mode +g), so the IRC network discarded the encryption request. Nothing was sent unencrypted. Ask ${nick} to allow you (/quote ACCEPT <your nick> on their side), then retry ${retry}.`;
+  if (reason === 'peer-regonly') return `${nick} only accepts private messages from users logged in to a registered nick (user mode +R), so the IRC network discarded the encryption request. Nothing was sent unencrypted. Log in with the network's services (NickServ), then retry ${retry}.`;
+  if (reason === 'peer-refused') return `The IRC network refused private messages to ${nick}, so the encryption request didn't reach them. Nothing was sent unencrypted; retry ${retry} later.`;
+  // BUG5-B (P9): see _e2eHoldFor.
+  if (reason === 'renamed-unproven') return `${nick} was ${was || 'a contact'} a moment ago, whose chat with you is encrypted, but CryptIRC can't confirm yet that ${nick} is the same person, so your message was not sent. Your draft is still here. It can go out encrypted as soon as ${nick} proves it: their next encrypted message does, or run ${retry}. To send it unencrypted, use /encrypt off ${nick}.`;
+  if (reason === 'encrypted-sender') return `${nick} sent you encrypted messages that are waiting for the key exchange, so your message was not sent unencrypted. Your draft is still here. Run ${retry} to encrypt this chat, or use /encrypt off ${nick} to send it unencrypted.`;
+  if (reason === 'renamed-other') return `${nick} answered with another encryption identity than ${was || 'the contact they were renamed from'}, so CryptIRC did not continue your encrypted chat and your message was not sent. Your draft is still here. If ${nick} is someone else, check who they are before you run ${retry} to start a separate encrypted chat.`;
   if (reason === 'peer-offline') return `${nick} is offline.`;
   if (reason === 'identity-changed') return `The identity for ${nick} has changed. Open Encryption and verify this contact before sending.`;
   if (reason === 'unconfirmed' || reason === 'unconfirmed-known') return `The IRC network hasn't delivered a key reply from ${nick}. Check that they're connected, then retry ${retry}.`;
@@ -9398,8 +12075,13 @@ function _e2eBundleFailure(nick, reason, restart = false) {
   if (reason === 'settings-unavailable') return 'Could not confirm your account’s encryption settings. Try again when connected.';
   if (reason === 'rate-limited') return 'Pause a moment before trying encryption again.';
   if (reason === 'reconnecting') return 'Still connecting to the IRC network. Try again in a moment.';
-  if (reason === 'peer-busy') return `${nick}'s encryption is temporarily busy. Try again in a moment.`;
-  if (reason === 'peer-setup') return `${nick} needs to set up encryption. Send your message when they’re ready.`;
+  // Their CryptIRC answers a limited number of requests at a time and per requester.
+  if (reason === 'peer-busy') return `${nick}'s CryptIRC is busy with other encryption requests. Nothing is sent unencrypted; try again in a few minutes.`;
+  if (reason === 'peer-setup') return `${nick} uses CryptIRC but hasn't turned on encryption. They've been asked. Nothing is sent unencrypted meanwhile; to chat without encryption, use /encrypt off ${nick}.`;
+  if (reason === 'peer-no-cryptirc') return `${nick} doesn't seem to use CryptIRC, so this chat can't be encrypted. Nothing is sent unencrypted; to chat without encryption, use /encrypt off ${nick}.`;
+  if (reason === 'peer-no-answer') return `${nick} didn't answer the encryption request: they may not use CryptIRC, or their CryptIRC is busy. Nothing is sent unencrypted; try ${retry} again later, or use /encrypt off ${nick} to chat without encryption.`;
+  if (reason === 'explicit-not-ready') return `Encryption is on for this chat but isn't set up. Your draft is still here. Use /encrypt on ${nick} to set it up, or /encrypt off ${nick} to chat without encryption.`;
+  if (reason === 'peer-off') return `${nick}'s CryptIRC says they keep encryption off. Your chat stays encrypted until you choose, so your message was not sent. Your draft is still here.`;
   if (reason === 'unavailable') return `Encryption with ${nick} is unavailable right now. Ask them to check their encryption settings, then try again.`;
   if (reason === 'loading') return 'Wait for encryption to finish loading, then try your message again.';
   if (reason === 'approval-expired') return 'The encryption check is no longer current. Try sending your draft again.';
@@ -9438,6 +12120,138 @@ function e2eDmOptedIn() {
   const p = _e2eDmPolicy();
   return !p || p.enabled === true;
 }
+// C-NEW-1: the server's copy of the policy (dm_policy.json) is plain account metadata that
+// the server, anyone who can write its data folder, or anyone holding a session token can
+// change. It may make chats MORE encrypted, but it must never turn a chat this account's
+// own devices know is encrypted into plain text. That knowledge lives in the authenticated
+// E2E state (sealed with the E2E key, versioned, with a device copy against rollback):
+//   dm[k].on === 1  an encrypted session was set up for this chat (0: /encrypt off)
+//   dm[k].x  === 1  encrypted on purpose (/encrypt on)
+//   dm[k].po === 1  the user chose to send normally because the other person keeps
+//                   encryption off (/encrypt peer-off, offered in the pop-up); cleared when
+//                   they send an encrypted message again
+//   dm['*acct']     {off, t} the account owner turned automatic encryption off (1) or on
+//                   (0) on a device with encryption unlocked, at time t ('*' is never part
+//                   of an IRC nick)
+// "The other person keeps encryption off" never releases such a chat by itself: the claim
+// comes from the server or the nick holder and can't prove what they chose, so the user
+// decides (/encrypt peer-off <nick>, offered in the pop-up).
+// A page that can't read the state (locked after a reload) uses this device's hints.
+function _e2eAcctIntentKey() { return 'cryptirc_e2e_acct_off_' + _e2eUser(); }
+// Automatic encryption was turned off or on on THIS device while encryption was locked:
+// applied to the authenticated state at the next unlock (device storage, not something the
+// server sends). { off: 0|1, t }.
+function _e2eAcctIntent() {
+  const i = _e2eLsGet(_e2eAcctIntentKey());
+  return i && (i.off === 0 || i.off === 1) && Number.isFinite(i.t) ? i : null;
+}
+function _e2eAcctOffConfirmed() {
+  if (E2E.state) return E2E.state.dm?.[E2E_ACCT_KEY]?.off === 1;
+  const i = _e2eAcctIntent();
+  return i ? i.off === 1 : _e2eHints().ao === true;
+}
+function _e2eWriteAcct(off, t) {
+  _e2eStateOp('dm', E2E_ACCT_KEY, c => c?.off === off ? c : { off, t, n: ((c?.n) | 0) + 1 });
+}
+// Records the account owner's choice in the authenticated state (or, while locked, on this
+// device until the next unlock).
+function _e2eRecordAcctChoice(on) {
+  const off = on ? 0 : 1, t = Date.now();
+  if (E2E.state && E2E.keyReady) {
+    try { localStorage.removeItem(_e2eAcctIntentKey()); } catch (_) {}
+    _e2eWriteAcct(off, t);
+  } else _e2eLsSet(_e2eAcctIntentKey(), { off, t });
+  try { _e2eHintsRefresh(); } catch (_) {}
+}
+// With the state readable: a locked-time choice made on this device becomes authenticated
+// (unless a newer choice was recorded since, or the server shows the opposite now), and an
+// "off" record the server contradicts with "on" is corrected (that only encrypts more).
+function _e2eApplyAcctIntent(fromPolicyEvent = false) {
+  if (!E2E.state || !E2E.keyReady) return;
+  const p = _e2eDmPolicy();
+  if (!p) return;
+  const rec = E2E.state.dm?.[E2E_ACCT_KEY], i = _e2eAcctIntent();
+  if (i) {
+    try { localStorage.removeItem(_e2eAcctIntentKey()); } catch (_) {}
+    const newer = !rec || !(Number(rec.t) >= i.t);
+    if (newer && (i.off === 0 || p.enabled === false)) { _e2eWriteAcct(i.off, i.t); try { _e2eHintsRefresh(); } catch (_) {} return; }
+  }
+  // Only on a policy event just received: a state merge bringing the owner's newer "off"
+  // must not be reverted by this page's older copy of the policy.
+  if (fromPolicyEvent && p.enabled === true && rec?.off === 1) { _e2eWriteAcct(0, Date.now()); try { _e2eHintsRefresh(); } catch (_) {} }
+}
+// A page that can't read the authenticated settings (locked) relies on this device's last
+// record of the owner's choice: the hint `ao` ("the owner turned automatic encryption off")
+// or a locked-time "off". When the server now says encryption is on, that record may be
+// stale (the owner turned it back on elsewhere). Following "on" can only encrypt more, so
+// the stale "off" is dropped here: a later "off" from the server (possibly forged) then
+// holds this device's encrypted chats until it unlocks and reads the owner's real choice,
+// instead of releasing them. (A device that never hears the "on" cannot tell.)
+function _e2eLockedNoteOn() {
+  if (E2E.state) return;
+  const p = _e2eDmPolicy();
+  if (!p || p.enabled !== true) return;   // this page's own unsaved "off" keeps it false
+  const h = _e2eLsGet(_e2eHintKey());
+  if (h && typeof h === 'object' && h.ao === true) _e2eLsSet(_e2eHintKey(), { ...h, ao: false });
+  if (_e2eAcctIntent()?.off === 1) { try { localStorage.removeItem(_e2eAcctIntentKey()); } catch (_) {} }
+}
+// Encrypted on purpose, according to this account's own authenticated settings.
+function _e2eDmAuthExplicit(k) {
+  k = _e2eK(k);
+  if (!k || k === E2E_ACCT_KEY) return false;
+  if (E2E.state) {
+    const d = E2E.state.dm?.[k];
+    return !!d && d.on !== 0 && (d.signal === 1 || d.x === 1);
+  }
+  return _e2eHints().px.includes(k);
+}
+// The server's policy would send this chat in clear (selfOff: the account has automatic
+// encryption off; peerPlain: the other person keeps it off), but this account's own
+// authenticated settings (or its loaded session / pinned identity) say it is encrypted, and
+// only the owner's authenticated "off" releases it (for selfOff).
+function _e2eDmKeptEncrypted(k, selfOff, peerPlain) {
+  k = _e2eK(k);
+  if (!k || k === E2E_ACCT_KEY || !(selfOff || peerPlain)) return false;
+  if (E2E.state) {
+    const d = E2E.state.dm?.[k];
+    if (d?.on === 0) return false;
+    const encrypted = d?.on === 1 || !!E2E.dmSessions?.[k] || !!E2E.trustStore?.[k]?.fingerprint;
+    if (!encrypted) return false;
+    if (peerPlain && d?.po === 1) return false;
+    return !(selfOff && _e2eAcctOffConfirmed());
+  }
+  // Locked after a reload: this device's record of chats it knows are encrypted (hints
+  // written before this update have no `pd`: their `dm` list is the same thing).
+  const h = _e2eHints();
+  if (!(h.pdKnown ? h.pd : h.dm).includes(k)) return false;
+  return !(selfOff && _e2eAcctOffConfirmed());
+}
+// Says once per chat (per page) when the server's policy and this account's encrypted
+// settings disagree, so a silent downgrade attempt is visible.
+const _e2ePolicyMismatchWarned = new Set();
+function _e2eWarnPolicyMismatch() {
+  const p = _e2eDmPolicy();
+  if (!p || !E2E.state) return;
+  let shown = 0;
+  for (const [k, d] of Object.entries(E2E.state.dm || {})) {
+    if (shown >= 10) break;
+    if (k === E2E_ACCT_KEY || !d || d.on !== 1 || _e2ePolicyMismatchWarned.has(k)) continue;
+    const scope = _e2eDmScope(k);
+    if (!scope || _e2eDmListed(p.explicit, k) || _e2eDmAuthExplicit(k)) continue;
+    const selfOff = p.enabled !== true, peerPlain = _e2eDmPeerPlain(k);
+    if (!(selfOff || peerPlain) || !_e2eDmKeptEncrypted(k, selfOff, peerPlain)) continue;
+    _e2ePolicyMismatchWarned.add(k);
+    shown++;
+    const cid = scope[1], nick = scope[2];
+    const how = selfOff
+      ? `If you turned automatic encryption off, run /encrypt disable on a device where encryption is unlocked to confirm it, or /encrypt off ${nick} for this chat only.`
+      : `If ${nick} really turned encryption off, run /encrypt off ${nick} to send normally.`;
+    try {
+      const target = (typeof _dmTarget === 'function') ? _dmTarget(nick) : nick;
+      sysMsg(cid, target, `🔐 Your server's copy of your encryption settings says messages to ${nick} should be sent normally, but your own encrypted settings say this chat is encrypted, so it stays encrypted. ${how}`, 'system');
+    } catch (_) {}
+  }
+}
 // Whether a chat key or nick is in one of the policy's lists ("nick" and "@<network>:nick"
 // match each other).
 // "@<network>:nick" matches itself and a bare "nick" entry; a bare nick matches that nick
@@ -9451,21 +12265,30 @@ function _e2eDmListed(list, k) {
 function _e2eDmExplicit(k) {
   const p = _e2eDmPolicy();
   if (!p) return true;
-  if (E2E.state?.dm?.[_e2eK(k)]?.signal === 1) return true;
+  if (_e2eDmAuthExplicit(k)) return true;
   return _e2eDmListed(p.explicit, k);
 }
-// The other person keeps encryption off (learned from the server or their CryptIRC).
+// The other person keeps encryption off (learned from the server or their CryptIRC). A mark
+// the server learned from the IRC network expires (it is checked again on the next send).
 function _e2eDmPeerPlain(k) {
   const p = _e2eDmPolicy();
-  return !!p && _e2eDmListed(p.plain, k);
+  if (!p) return false;
+  const now = Date.now() / 1000 + (p.skew || 0), exp = p.plainExpires || {};
+  return _e2eDmListed(p.plain.filter(e => !(Number(exp[e]) > 0 && Number(exp[e]) <= now)), k);
 }
 // True for a private chat that is not encrypted: this account keeps encryption off, or the
 // other person does, and the chat was not encrypted on purpose. `k` is a chat key or nick.
+// The server's word is not enough for a chat this account's own encrypted settings know is
+// encrypted (C-NEW-1): that one stays encrypted until something authenticated releases it.
 function _e2eDmGated(k) {
   if (!_e2eDmPolicy()) return false;
   k = _e2eK(k);
   if (!k || _e2eIsChan(_e2eDmNick(k)) || _e2eDmExplicit(k)) return false;
-  return !e2eDmOptedIn() || _e2eDmPeerPlain(k);
+  // BUG5-B (P9): the renamed contact of an encrypted chat, or someone who writes encrypted.
+  if (_e2eHoldFor(k)) return false;
+  const selfOff = !e2eDmOptedIn(), peerPlain = _e2eDmPeerPlain(k) || (!!E2E.state && E2E.state.dm?.[k]?.po === 1);
+  if (!selfOff && !peerPlain) return false;
+  return !_e2eDmKeptEncrypted(k, selfOff, peerPlain);
 }
 // The same, for a target as written (resolves the network's other spellings). A DM shared
 // key keeps its own encryption.
@@ -9493,7 +12316,9 @@ function e2eExplicitPending(target, cid) {
   if (!t || t.includes(',') || _e2eIsChan(t) || _e2eAliasesOf(t, cid).length) return false;
   const canon = _e2eCanon(t, cid);
   if (canon === null) return false;
-  if (!_e2eDmExplicit(_e2eDmKey(canon, cid))) return false;
+  const k = _e2eDmKey(canon, cid);
+  // BUG5-B (P9): also a nick nothing may go to in clear yet (_e2eHoldFor).
+  if (!_e2eDmExplicit(k) && !_e2eHoldFor(k)) return false;
   try { return e2eTargetState(t, { conn_id: cid }).mode === 'none'; } catch (_) { return true; }
 }
 function e2eOnDmPolicy(ev) {
@@ -9501,7 +12326,16 @@ function e2eOnDmPolicy(ev) {
   const explicit = list(ev.explicit), plain = list(ev.plain);
   const enabled = ev.enabled === true ? true : ev.enabled === false ? false : null;
   const pending = E2E._dmPolicyPending;
-  E2E.dmPolicy = { user: _e2eUser(), enabled, asked: !!ev.asked, explicit, plain };
+  const plainExpires = {};
+  if (ev.plain_expires && typeof ev.plain_expires === 'object' && !Array.isArray(ev.plain_expires)) {
+    for (const [name, at] of Object.entries(ev.plain_expires)) {
+      const key = _e2eK(String(name));
+      if (key && plain.includes(key) && Number.isSafeInteger(at) && at > 0) plainExpires[key] = at;
+    }
+  }
+  // Expiry is judged on the server's clock (this device's may be off).
+  const skew = Number.isSafeInteger(ev.server_now) && ev.server_now > 0 ? ev.server_now - Date.now() / 1000 : 0;
+  E2E.dmPolicy = { user: _e2eUser(), enabled, asked: !!ev.asked, explicit, plain, plainExpires, skew };
   // A change this browser made: confirmed when the server's copy has it; if the connection
   // dropped before it was saved, send it again now.
   if (pending && pending.user === _e2eUser()) {
@@ -9521,6 +12355,9 @@ function e2eOnDmPolicy(ev) {
   try { updateE2EIndicator(_e2eStatusTarget()); } catch (_) {}
   try { if (document.getElementById('encrypt-overlay')?.classList.contains('show')) _e2eRefreshDmPolicyControl(); } catch (_) {}
   if (!E2E.dmPolicy.asked) _e2eScheduleDmPolicyQuestion();
+  _e2eApplyAcctIntent(true);
+  _e2eLockedNoteOn();
+  _e2eWarnPolicyMismatch();
 }
 function e2eSetDmPolicy(change) {
   const p = _e2eDmPolicy();
@@ -9601,6 +12438,28 @@ function _e2eSignalPeerPlain(cid, nick) {
   if (wsend({ type:'e2e_peer_plain_signal', conn_id: cid, nick }) === false) return;
   _e2eRememberPlainCooldown(_e2ePlainSignals, key, now);
 }
+// R2FX-D: their CryptIRC says they keep encryption off, in a chat this account encrypts on
+// purpose and has a session in (so its own sends never ask again). They are asked the way
+// /encrypt on asks: the explicit key request, which their CryptIRC answers "setup" and shows
+// as "<me> wants to encrypt this chat" with Turn on / Not now (one prompt per chat, capped
+// on their side). Nothing visible is sent, and only to a contact whose CryptIRC just wrote
+// to us. Once per chat per E2E_FIX_NOTIFY_MS.
+function _e2eAskToEncrypt(cid, nick, k) {
+  const s = E2E.dmSessions[k];
+  if (!s || s._unusable || E2E._pendingOn?.[k] || !_e2eSetupNick(nick, true)) return false;
+  if (!_wsReady() || !networks.some(net => net.config.id === cid && net.connected)) return false;
+  const key = `${cid}|${_e2eRecvFold(nick, _e2eCaseMap(cid))}|ask`;
+  const sent = _e2eLsGet(_e2eFixSentKey()) || {};
+  if (Date.now() - (sent[key] || 0) < E2E_FIX_NOTIFY_MS) return false;
+  const req = _e2eBundleRequestId();
+  if (wsend({ type:'e2e_fetch_bundle', username:nick, conn_id:cid, req, wait_for_peer:true }) === false) return false;
+  sent[key] = Date.now();
+  _e2eLsSet(_e2eFixSentKey(), _e2eFixPrune(sent, E2E_FIX_NOTIFY_MS));
+  // Their "turned on" names this request (ML-2).
+  _e2eNoteAsked(String(cid).toLowerCase() + '\n' + k, req);
+  sysMsg(cid, _dmTarget(nick), `🔐 Asked ${nick} to turn on encryption for this chat.`, 'system');
+  return true;
+}
 // The server or their CryptIRC says the other person keeps encryption off.
 function e2eOnPeerPlain(ev) {
   const cid = ev.conn_id, nick = String(ev.nick || '');
@@ -9632,12 +12491,18 @@ async function _e2eHandlePeerPlain(ev, cid, nick) {
       _e2eK(m.from || '') === own && nowSec - (Number(m.ts) || 0) < 120) || null;
   }
   const fail = () => { if (row) try { _setMsgSendState(row, 'failed'); } catch (_) {} };
-  if (ev.explicit || (_e2eDmPolicy() && _e2eDmExplicit(k))) { fail(); e2eReportProblem({ cid, target: dm, code: 'peer' }); return; }
+  if (ev.explicit || (_e2eDmPolicy() && _e2eDmExplicit(k))) {
+    fail();
+    e2eReportProblem({ cid, target: dm, code: 'peer' });
+    _e2eAskToEncrypt(cid, nick, k);
+    return;
+  }
   // A chat with a saved session or a known identity only drops to plain text when the
   // server shows that the nick's holder has the SAME identity (the nick alone proves
   // nothing: someone else may be using it). Otherwise you decide, with one click.
   const pin = E2E.trustStore[k]?.fingerprint, s = E2E.dmSessions[k];
-  if (ev.session || pin || s) {
+  // Also a chat this account's own settings know is encrypted (C-NEW-1): ask, never drop it.
+  if (ev.session || pin || s || E2E.state?.dm?.[k]?.on === 1) {
     // A locked device of this account can't compare identities (and sent nothing here):
     // the device that sent the message decides, with its own pop-up if needed.
     if (!E2E.keyReady && !row && !pin && !s) return;
@@ -9651,8 +12516,10 @@ async function _e2eHandlePeerPlain(ev, cid, nick) {
       if (lockGeneration !== E2E._lockGen) return;
       if (!same && (pin || s)) { fail(); e2eReportProblem({ cid, target: dm, code: 'impostor' }); return; }
     }
-    if (!same) { fail(); e2eReportProblem({ cid, target: dm, code: 'peer-off' }); return; }
-    e2eSetDmPolicy({ plain_add: [k] });
+    // Even the same person: the "keeps encryption off" claim comes from the server's copy
+    // of their setting, which proves nothing about their choice (C-NEW-1). The chat stays
+    // encrypted until the user chooses to send normally (/encrypt off, in the pop-up).
+    fail(); e2eReportProblem({ cid, target: dm, code: 'peer-off' }); return;
   }
   const key = cid + '|' + _e2eRecvFold(nick, _e2eCaseMap(cid));
   const now = Date.now();
@@ -9691,6 +12558,11 @@ function _e2eExplicitRemoves(k, e) { return _e2eDmScope(k) ? _e2eDmListed([e], k
 function e2eMarkDmExplicit(k, on) {
   if (!_e2eDmPolicy() || !k || _e2eIsChan(_e2eDmNick(_e2eK(k)))) return;
   const list = _e2eDmPolicy().explicit;
+  // Also in the authenticated state, so the server can't take it back (C-NEW-1). A chat
+  // that is turned off keeps its version (the reopen that follows bumps it and keeps `x`).
+  if (on && E2E.state && E2E.keyReady) {
+    _e2eStateOp('dm', _e2eK(k), c => c?.x === 1 ? c : c?.on === 0 ? { ...c, x: 1 } : { ...(c || {}), x: 1, n: ((c?.n) | 0) + 1 });
+  }
   if (on && !list.includes(_e2eK(k))) e2eSetDmPolicy({ explicit_add:[_e2eK(k)] });
   if (!on && list.some(e => _e2eExplicitRemoves(_e2eK(k), e))) e2eSetDmPolicy({ explicit_remove:[_e2eK(k)] });
 }
@@ -9699,6 +12571,9 @@ function e2eMarkDmExplicit(k, on) {
 async function e2eSetDmEncryption(on) {
   if (!_e2eDmPolicy()) return;
   e2eSetDmPolicy({ enabled: !!on, asked: true });
+  // The owner's own choice, recorded where the server can't change it (C-NEW-1): chats
+  // already encrypted go back to normal messages only on an authenticated "off".
+  _e2eRecordAcctChoice(!!on);
   if (on && !(E2E.keyReady && E2E.identityReady)) await e2ePromptDeviceUnlock();
 }
 
@@ -9730,9 +12605,9 @@ function _e2eShowDmPolicyQuestion() {
   overlay.id = 'e2e-dm-question';
   overlay.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="e2e-dmq-title">
     <div class="modal-title" id="e2e-dmq-title">🔐 Encrypt your private messages?</div>
-    <p class="e2e-dmq-text">CryptIRC can encrypt your private messages with Signal, so only you and the person you’re talking to can read them. You’ll set up a recovery code and unlock encryption on each device you use.</p>
+    <p class="e2e-dmq-text">CryptIRC can encrypt your private messages with Signal, so only you and the person you’re talking to can read them. With it on, other CryptIRC users can start encrypted chats with you, and chats with people on this CryptIRC server are encrypted automatically. You’ll set up a recovery code and unlock encryption on each device you use.</p>
     <p class="e2e-dmq-text">If you keep it off, private messages work like normal IRC, with nothing to set up. Chats you encrypted before go back to normal messages.</p>
-    <p class="e2e-dmq-text e2e-dmq-small">You can turn it on any time in Encryption settings, or for a single chat with <code>/encrypt on &lt;nick&gt;</code>.</p>
+    <p class="e2e-dmq-text e2e-dmq-small">To encrypt a chat with someone elsewhere on IRC, use <code>/encrypt on &lt;nick&gt;</code> in that chat. You can turn this on any time in Encryption settings.</p>
     <div class="modal-actions">
       <button type="button" class="btn-cancel" data-choice="off">Keep it off</button>
       <button type="button" class="btn-save" data-choice="on">Turn on encryption</button>
@@ -9768,7 +12643,7 @@ function _e2eRefreshDmPolicyControl() {
   }
   box.querySelector('input').checked = p.enabled === true;
   box.querySelector('.encrypt-dm-sub').textContent = p.enabled === true
-    ? 'On: private chats are encrypted with Signal when the other person has it too.'
+    ? 'On: other CryptIRC users can encrypt their chats with you (on this server, automatically). Use /encrypt on <nick> to encrypt a chat with someone elsewhere on IRC.'
     : 'Off: private messages are sent like normal IRC. Use /encrypt on <nick> to encrypt one chat.';
 }
 
@@ -9855,110 +12730,12 @@ function _e2eCanAllowPlain() {
 
 function _e2ePlainApprovalValid(approval,cid,target) {
   const k = _e2eDmKey(_e2eCanon(target,cid) || _e2eK(target),cid);
-  if(approval.reply) return _e2ePlainContextCurrent(approval)&&_e2ePlainReplyCurrent(approval,target,cid);
   return approval.conn_id === cid && approval.key === k && _e2ePlainAccountCurrent(approval) && _e2eCanAllowPlain() &&
     e2eTargetState(target,{conn_id:cid}).mode === 'none';
 }
 
-function _e2ePlainReplyCurrent(approval,target,cid) {
-  const canonical=_e2eCanon(target,cid);
-  return !!canonical&&approval.conn_id===cid&&_e2eDmKey(canonical,cid)===approval.key&&
-    approval.probe?.noBridge&&_e2eChatProbeCurrent(approval.probe)&&_e2ePlainProofCurrent(approval)&&
-    E2E._vaultUp&&!E2E._serverLocked&&E2E._lockReason!=='continuity'&&(approval.cold||(E2E.keyReady&&E2E._bootPhase==='ready'&&!!E2E.state))&&
-    !E2E.trustStore[approval.key]&&!E2E.state?.trust?.[approval.key]?.fp&&E2E.state?.dm?.[approval.key]?.on!==0&&
-    e2eTargetState(target,{conn_id:cid,scopedPlainCheck:true,incoming:approval.cold&&!E2E.keyReady}).mode==='none';
-}
-
-function _e2eColdStateAllowsReply(state,target,cid) {
-  if(!state) return true;
-  const fold=_e2eFoldWide(target);
-  const matches=slot=>{
-    const scope=_e2eDmScope(_e2eK(slot));
-    return (!scope||scope[1]===cid.toLowerCase())&&_e2eFoldWide(scope?.[2]||slot)===fold;
-  };
-  return !Object.entries(state.trust).some(([slot,pin])=>matches(slot)&&pin?.fp)&&
-    !Object.keys(state.dm).some(matches)&&
-    !Object.entries(state.ch).some(([slot,policy])=>matches(slot)&&policy?.on);
-}
-
-async function e2eCheckPlainReply(approval,target,cid,current) {
-  const socket=ws;
-  const allowed=()=>_wsReady()&&ws===socket&&current()&&_e2ePlainReplyCurrent(approval,target,cid);
-  if(!allowed()) return false;
-  const req=crypto.randomUUID();
-  const read=_e2eReq({type:'e2e_check_plain_reply',conn_id:cid,target:_e2eRealTarget(target),req,cold:approval.cold===true},
-    'e2e_plain_reply_checked',800,ev=>ev.req===req,0,allowed);
-  const [answer,device]=await Promise.all([read,approval.cold ?
-    (approval.probe.deviceKey||= _e2eIdbGetKey(approval.user)) : null]);
-  if(!allowed()||typeof answer?.settings!=='string') return false;
-  let pin;
-  if (approval.cold) {
-    try { pin = await _e2eReadKeyringPin(approval.user); } catch (_) { return false; }
-    if (!device?.k || !pin || typeof answer.keyring !== 'string' || pin.digest !== await _e2eSha256Hex(answer.keyring) ||
-        !await _e2eKeyringCheck(answer.keyring,device.k,approval.user) || !allowed()) return false;
-  }
-  const settings=answer.settings?await _e2eDecodeState(answer.settings,device?.k):null;
-  if(!allowed()||(answer.settings&&!settings)) return false;
-  let localBlob;
-  if(approval.cold){
-    const saved=_e2eDev();
-    localBlob=saved.st;
-    const local=localBlob?await _e2eDecodeState(localBlob,device.k):null;
-    const merged = _e2eMergeLoadedState(settings, local);
-    if(!allowed()||saved.st!==localBlob||(localBlob&&!local)||Math.max(local?.seq||0,settings?.seq||0)<saved.seq||
-        !_e2eStateFollows(pin.checkpoint, _e2eStateCheckpoint(merged))||
-        ![settings,local,E2E.state].every(state=>_e2eColdStateAllowsReply(state,target,cid))) return false;
-  }else if(settings&&_e2eMergeStateInto(E2E.state,settings)) _e2eApplyMergedState();
-  let revision=answer.settings?await _e2eSha256Hex(answer.settings):'';
-  if(approval.cold) revision+='.'+await _e2eSha256Hex(answer.keyring);
-  if(!allowed()||(approval.cold&&_e2eDev().st!==localBlob)) return false;
-  approval.checkedRevision=revision;
-  approval.checkedLocal=localBlob;
-  approval.checkedAt=performance.now();
-  approval.checkedSocket=socket;
-  return true;
-}
-
-function e2ePlainReplyRecentlyChecked(approval,target,cid) {
-  return typeof approval.checkedRevision==='string'&&approval.checkedSocket===ws&&performance.now()-approval.checkedAt<350&&
-    _e2ePlainReplyCurrent(approval,target,cid)&&(!approval.cold||_e2eDev().st===approval.checkedLocal);
-}
-
-function _e2ePlainReplyProbe(target,cid) {
-  if(!E2E._vaultUp||E2E._serverLocked||!_wsReady()||!_e2eSetupNick(target)) return null;
-  const canonical=_e2eCanon(target,cid);
-  if(!canonical) return null;
-  const peer=_e2eDmKey(canonical,cid);
-  const probe=_e2eChatProbes.get(_e2eChatProbeKey(cid,peer));
-  return _e2eChatProbeCurrent(probe)&&(probe.noBridge||(probe.reply&&probe.finish)) ? {peer,probe}:null;
-}
-
-function e2eCanCheckPlainReply(target,cid){ return !!_e2ePlainReplyProbe(target,cid); }
-
-async function _e2eTryPlainReply(target,cid,approval) {
-  if(approval.plain) return approval.plain.reply&&_e2ePlainApprovalValid(approval.plain,cid,target);
-  const candidate=_e2ePlainReplyProbe(target,cid);
-  if(!candidate) return false;
-  const {peer:key,probe}=candidate;
-  if(approval.composer) clearTimeout(approval.composer.feedback);
-  if(probe.finish){
-    let timer;
-    await Promise.race([probe.result,new Promise(resolve=>{timer=setTimeout(resolve,250);})]);
-    clearTimeout(timer);
-  }
-  if(!probe?.noBridge) return false;
-  const cold=!E2E.keyReady||E2E._bootPhase!=='ready'||!E2E.state;
-  const plain={reply:true,cold,conn_id:cid,key,user:_e2eUser(),keyReady:E2E.keyReady,generation:E2E._lockGen,
-    expires:probe.expires,connection:probe.connection,probe,view:approval.view,draftCurrent:approval.draftCurrent};
-  if(!_e2ePlainApprovalValid(plain,cid,target)) return false;
-  if(!await e2eCheckPlainReply(plain,target,cid,()=>_e2ePlainContextCurrent(plain))) return false;
-  approval.plain=plain;
-  return true;
-}
-
 async function e2eConfirmPlainTranslation(approval,target,cid,current,optOutKey=null) {
   if (!current()) return 'approval-expired';
-  if(approval?.reply) return await e2eCheckPlainReply(approval,target,cid,current)?null:'approval-expired';
   const slot=await e2eCheckOptOutSlot(target,cid,approval?.key||optOutKey,current,approval);
   if (!current()) return 'approval-expired';
   if (slot==='account-setup-changed') {
@@ -10016,7 +12793,13 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
     }
     if(approval?.composer && typeof _showComposerEncryptionStatus==='function')
       _showComposerEncryptionStatus(approval.composer,'peer-check');
-    const waitForPeer = !!(E2E.trustStore[k]?.fingerprint || E2E.state?.trust?.[k]?.fp);
+    // Round 2 (owner's decision): only a chat encrypted on purpose or a contact known to use
+    // CryptIRC (pinned identity, saved session) is asked for keys over IRC; the server sends
+    // nothing for any other chat ("unsupported": an ordinary IRC chat).
+    // BUG5-B (P9): also the renamed contact of an encrypted chat, or a nick that sent us
+    // encrypted lines (_e2eHoldFor): they use CryptIRC, and their answer can prove who they are.
+    const waitForPeer = _e2eKnownPeer(k) || (!!_e2eDmPolicy() && _e2eDmExplicit(k)) || !!_e2eHoldFor(k);
+    if (waitForPeer && _e2eHeldAnswer(cacheKey)) return _e2eHeldAnswer(cacheKey);
     const replyTimeout = waitForPeer ? E2E_BRIDGE_CLIENT_WAIT : _E2E_FIRST_LOOKUP_WAIT;
     const probe=waitForPeer?null:_e2eChatProbes.get(cacheKey);
     const usingProbe=_e2eChatProbeCurrent(probe);
@@ -10024,9 +12807,8 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
     if(E2E._pendingOn[k]!==pending||!_e2ePlainContextCurrent(plain)) return 'approval-expired';
     if(usingProbe&&!observed) return 'blocked';
     if((_e2eAutoBusy.get(cacheKey)||0)>Date.now()) return 'peer-busy';
-    const cachedPlain=['unconfirmed','peer-no-bridge'].includes(observed?.reason);
     const readyProbe=_e2eChatProbeCurrent(probe)&&
-      (observed?.type==='e2e_bundle'||cachedPlain||
+      (observed?.type==='e2e_bundle'||
         (probe===startedProbe&&['unsupported','peer-setup','peer-offline','unconfirmed-known'].includes(observed?.reason)));
     if(readyProbe){
       if(observed.type==='e2e_bundle'){
@@ -10036,13 +12818,14 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
         timer=setTimeout(expire,_E2E_FIRST_LOOKUP_WAIT);
         void e2eHandleEvent(observed).catch(()=>pending.done('blocked'));
       }else{
-        if(cachedPlain) plain.probe=probe;
-        else _e2eDropChatProbe(probe);
+        _e2eDropChatProbe(probe);
         pending.done(observed.reason);
       }
     }else{
       if(probe) _e2eDropChatProbe(probe);
       timer = setTimeout(expire, _E2E_FIRST_LOOKUP_WAIT);
+      // 0.5.49: the setup progress of this chat (shown after a moment, see app.js).
+      _e2eSetupBegin(k, cid, nick, pending.req, true);
       void _e2eWs({ type:'e2e_fetch_bundle', username:nick, conn_id:cid, req:pending.req, wait_for_peer:waitForPeer },
         () => E2E._pendingOn[k] === pending).then(ok => {
         // Our own connection was down: not a problem with the other person's encryption.
@@ -10062,31 +12845,43 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
         !_e2ePlainContextCurrent(plain))) return 'approval-expired';
     if (outcome === 'peer-offline' && E2E.trustStore[k]?.keyChanged) return 'identity-changed';
     const pin = E2E.trustStore[k];
-    // R1-01 (owner's decision): a contact that has encryption on (pinned here, or seen
-    // using CryptIRC encryption by the server: "unconfirmed-known") is never sent plaintext
-    // because their key reply was late. The draft is held and the user chooses: retry, or
-    // /encrypt off to send it unencrypted. A contact with no such sign is an ordinary IRC user.
-    if ((outcome === 'unconfirmed' && (waitForPeer || pin || E2E.state?.trust?.[k]?.fp)) || outcome === 'unconfirmed-known') {
+    // Only an explicit request waits for an answer (round 2), and an unanswered one never
+    // sends plaintext: the draft is held and the user chooses (/encrypt off to chat
+    // normally). A contact known to use CryptIRC was probably held up; anyone else most
+    // likely doesn't use CryptIRC.
+    if (['unconfirmed','unconfirmed-known','peer-no-cryptirc'].includes(outcome)) {
       if (!_e2ePlainContextCurrent(plain)) return 'approval-expired';
-      return pin?.keyChanged ? 'identity-changed' : 'unconfirmed-held';
+      if (pin?.keyChanged) return 'identity-changed';
+      // L-3: the server saw their CryptIRC answer (part of the keys, "busy", a request of
+      // theirs), or they are a known contact: the keys were held up, they do use CryptIRC.
+      if (outcome === 'unconfirmed-known' || (outcome !== 'peer-no-cryptirc' && _e2eKnownPeer(k))) return 'unconfirmed-held';
+      _e2eNoteNoCryptirc(cacheKey, outcome === 'peer-no-cryptirc');
+      return outcome === 'peer-no-cryptirc' ? 'peer-no-cryptirc' : 'peer-no-answer';
     }
-    // A completed IRC bridge timeout joins the existing plaintext outcomes.
+    // Their CryptIRC (or the server) says they keep encryption off, but this chat has a
+    // pinned identity or a session: a nick squatter can send that answer, so it never
+    // releases the chat to plaintext by itself. Ask first, like C-NEW-1's peer-off.
+    if (outcome === 'peer-setup' && _e2eKnownPeer(k) && !_e2eDmGated(k) && !(_e2eDmPolicy() && _e2eDmExplicit(k))) {
+      if (!_e2ePlainContextCurrent(plain)) return 'approval-expired';
+      e2eReportProblem({ cid, target: _dmTarget(nick), code: 'peer-off' });
+      return 'peer-off';
+    }
+    // CryptIRC didn't look (not encrypted on purpose, not a known contact): an ordinary chat.
+    if (outcome === 'unsupported') _e2eTellNoAutoProbe(cid, nick, cacheKey);
     // Socket failures and unavailable keys still require a fresh check.
-    if (['peer-setup','unsupported','peer-no-bridge','unconfirmed'].includes(outcome)) {
+    if (['peer-setup','unsupported'].includes(outcome)) {
       if (!canRelease()) return 'approval-expired';
       // The server recorded that they keep encryption off (e2e_dm_policy arrives first):
       // send normally, without unlocking or asking.
       if (outcome === 'peer-setup' && _e2eDmGated(k)) return 'missing';
       // A chat encrypted on purpose never falls back to plain text.
-      if (_e2eDmPolicy() && _e2eDmExplicit(k)) return outcome === 'peer-setup' ? 'peer-setup' : 'unavailable';
-      if (!_e2eCanAllowPlain()) return E2E.keyReady ? 'loading' : 'settings-locked';
-      if (!plain.probe && outcome==='unconfirmed'){
-        plain.probe=_e2eMakeChatProbe(cacheKey,netId,plain.connection);
-        plain.probe.req=pending.req;
-        plain.probe.unconfirmed=true;
-        plain.probe.result=Promise.resolve({type:'e2e_bundle_missing',reason:outcome});
+      if (_e2eDmPolicy() && _e2eDmExplicit(k)) {
+        if (outcome !== 'peer-setup') return 'unavailable';
+        _e2eNoteHeldAnswer(cacheKey, 'peer-setup', 60000);
+        return 'peer-setup';
       }
-      if (!plain.keyReady || outcome === 'unconfirmed') {
+      if (!_e2eCanAllowPlain()) return E2E.keyReady ? 'loading' : 'settings-locked';
+      if (!plain.keyReady) {
         // Recheck the server slot before releasing a timed-out draft. An
         // unconfigured account also needs proof that no sibling has enrolled.
         const saved=await _e2eRequestSession(k,true,canRelease);
@@ -10097,12 +12892,6 @@ async function _e2eAutoStart(nick, k, cid, approval = null, namedStatusQuery=fal
           return 'account-setup-changed';
         }
         if (saved.blob!=='') return 'approval-expired';
-      }
-      if (!plain.probe && outcome==='peer-no-bridge'){
-        plain.probe=_e2eMakeChatProbe(cacheKey,netId,plain.connection);
-        plain.probe.result=Promise.resolve({type:'e2e_bundle_missing',reason:outcome});
-        plain.probe.noBridge=true;
-        plain.probe.expires=Date.now()+_E2E_NO_BRIDGE_MS;
       }
       approval.plain = plain;
       return 'missing';
@@ -10126,7 +12915,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
   // query or channel supplies an implicit peer or shared-key slot.
   const serverWindow = viewTarget === 'status';
   if (serverWindow) {
-    if (['keygen','add','share','rotate','suggest-signal','use-signal','use-shared-key'].includes(sub)) {
+    if (['keygen','add','share','rotate','scope','send-anyway','suggest-signal','use-signal','use-shared-key'].includes(sub)) {
       e2eSysMsg(viewTarget,'Open the channel or private chat whose encryption you want to manage.',cid);
       return;
     }
@@ -10157,6 +12946,20 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     }
     return r.name;
   };
+  // DSE-4-5 (round 2): a new, rotated or imported key goes into this connection's own slot.
+  // Without a connection there is none, and the key would apply to every connection.
+  const newKeySlot = kn => {
+    const slot = _e2eScopedPskSlot(kn,cid);
+    if (slot !== _e2eK(kn)) return slot;
+    e2eSysMsg(target,'🔐 Open the channel or chat on its network first: a new key is tied to the connection it is added on.');
+    return null;
+  };
+  // The key from before keys were tied to one connection keeps working on the others.
+  const oldKeyNote = (kn,key) => {
+    const old = E2E.channelKeys[_e2eK(kn)];
+    if (!old || E2E.chanRemoved[_e2eK(kn)] || _e2ePskIds.get(old) === _e2ePskIds.get(key)) return;
+    e2eSysMsg(target,`🔐 The new key is used on this connection only. Your other connections still use the old key for ${target}, because it was not tied to one connection. To change that, open ${target} there and add the new key code (/encrypt add), or turn it off there (/encrypt off).`,cid);
+  };
 
   switch(sub) {
     case 'confirm-new': {
@@ -10173,7 +12976,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       if (!_e2eDmPolicy()) { e2eSysMsg(target, 'This server does not support changing encryption for all private messages.', cid); return; }
       await e2eSetDmEncryption(sub === 'enable');
       e2eSysMsg(target, sub === 'enable'
-        ? '🔐 Encryption is on for private messages. Chats are encrypted when the other person has encryption too.'
+        ? '🔐 Encryption is on for private messages: other CryptIRC users can encrypt their chats with you, and chats with people on this CryptIRC server are encrypted automatically. To encrypt a chat with someone elsewhere on IRC, use /encrypt on <nick>.'
         : '🔓 Encryption is off for private messages. They are sent like normal IRC. Use /encrypt on <nick> to encrypt one chat.', cid);
       return;
     }
@@ -10211,7 +13014,8 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       const slot = _e2ePskSlot(name,cid);
       const sharedKey = E2E.channelKeys[slot];
       const keyGeneration = E2E._chanKeyGen[slot];
-      if (!signal && (!sharedKey || e2eTargetState(dmTarget,{conn_id:cid}).mode==='psk')) {
+      const shared0 = e2eTargetState(dmTarget,{conn_id:cid});
+      if (!signal && (!sharedKey || shared0.mode==='psk' || shared0.pskUnconfirmed)) {
         e2eSysMsg(target,'🔐 The shared key is unavailable or already selected. Open Encryption to see the current options.',cid);
         return;
       }
@@ -10224,7 +13028,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
         e2eSysMsg(target,'🔐 The chat or its encryption state changed while confirming. Open Encryption in this DM and try again.',cid);
         return;
       }
-      _e2eStateOp('dm',key,c=>({on:1,n:((c?.n)|0)+1,...(c?.closedEpoch ? {closedEpoch:c.closedEpoch} : {}),...(signal?{signal:1}:{})}));
+      _e2eStateOp('dm',key,c=>({on:1,n:((c?.n)|0)+1,...(c?.closedEpoch ? {closedEpoch:c.closedEpoch} : {}),...(signal?{signal:1}:{}),...(c?.x===1?{x:1}:{}),...(c?.so?{so:c.so}:{})}));
       updateE2EIndicator(dmTarget);
       if (signal) {
         let receivedOffer = false;
@@ -10258,6 +13062,16 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
         e2eSysMsg(target,E2E._pendingOn[k].closing ? `🔐 Disabling encryption with ${nick}. Wait for confirmation before enabling it.` : `🔐 Encryption with ${nick} is already being set up.`,cid);
         return;
       }
+      // 0.5.49: with PM protection on, your CryptIRC answers key requests only from people it
+      // lets message you. Starting encryption with someone is talking to them: put them on the
+      // allow list, so their answer, their encrypted replies and later key requests (a restart)
+      // get through (the server also remembers that you asked them, e2e_bridge note_talked).
+      try {
+        if (typeof getPmSettings==='function' && getPmSettings(cid).enabled && !isPmAllowedFor(cid,nick)) {
+          addPmAllow(nick,cid);
+          e2eSysMsg(target,`🛡 ${nick} is now on your PM protection allow list, because you started encryption with them. To undo: /pmremove ${nick}`,cid);
+        }
+      } catch (_) {}
       // From the user's click, a send must wait even while the device is
       // checking an off setting. The token also lets /off cancel a slow read.
       const preflight = {t:Date.now(),nick,target,cid,checking:true,req:Symbol()};
@@ -10371,6 +13185,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
           migration.pending=request;
         }
         E2E._pendingOn[k]=request;
+        _e2eNoCryptirc.delete(String(cid || '').toLowerCase() + '\n' + k);
         updateE2EIndicator(target);
         e2eSysMsg(target,`🔐 Fetching key bundle for ${nick}… (messages to ${nick} are held back until encryption is set up)`,cid);
         _e2eFetchBundleQueued(nick, k, cid);
@@ -10387,12 +13202,14 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       if (!E2E.keyReady) await e2ePromptDeviceUnlock();
       if (!E2E.keyReady || _e2eBootStale(commandGen)) return;
       const kn = await keyName(target, 'Replace'); if (kn === null) return;
+      const slot = newKeySlot(kn); if (!slot) return;
       const { keyWords, keyB64, key } = await generateChannelKey();
       if (!E2E.keyReady) { e2eSysMsg(target, '🔐 E2E was locked meanwhile — nothing was changed'); return; }   // r5: locked during the key generation
       if (!_e2ePskNetworkName(cid)) _e2ePskScopes.set(key,crypto.randomUUID().replace(/-/g,''));
-      await storeChannelKey(_e2eScopedPskSlot(kn,cid),key,keyB64);
+      await storeChannelKey(slot,key,keyB64);
       const label = _e2eIsChan(target) ? 'Channel' : 'DM';
       e2eSysMsg(target,`🔐 ${label} key generated for ${target}.`);
+      oldKeyNote(kn,key);
       updateE2EIndicator(target);
       await _e2eShowSharedKey(_e2ePskShareText(key,keyWords));
       break;
@@ -10409,12 +13226,14 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       if (!E2E.keyReady) await e2ePromptDeviceUnlock();
       if (!E2E.keyReady || _e2eBootStale(commandGen)) return;
       const kn = await keyName(target, 'Replace'); if (kn === null) return;
+      const slot = newKeySlot(kn); if (!slot) return;
       try {
         const { key, keyB64 } = await importChannelKeyFromWords(words.join(' '));
         if (scope) _e2ePskScopes.set(key,scope);
         if (!E2E.keyReady) { e2eSysMsg(target, '🔐 E2E was locked meanwhile — nothing was changed'); return; }   // r5: locked during the key generation
-        await storeChannelKey(_e2eScopedPskSlot(kn,cid),key,keyB64);
+        await storeChannelKey(slot,key,keyB64);
         e2eSysMsg(target,`🔐 Key added — messages now encrypted`);
+        oldKeyNote(kn,key);
         updateE2EIndicator(target);
       } catch(e) { e2eSysMsg(target,`❌ ${e.message}`); }
       break;
@@ -10434,13 +13253,95 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     case 'rotate': {
       if (!E2E.keyReady) { e2eSysMsg(target,'🔐 E2E is locked on this device — /encrypt unlock first'); return; }
       const kn = await keyName(target, 'Replace'); if (kn === null) return;
+      const slot = newKeySlot(kn); if (!slot) return;
       const { keyWords, keyB64, key } = await generateChannelKey();
       if (!_e2ePskNetworkName(cid)) _e2ePskScopes.set(key,crypto.randomUUID().replace(/-/g,''));
       if (!E2E.keyReady) { e2eSysMsg(target, '🔐 E2E was locked meanwhile — nothing was changed'); return; }   // r5: locked during the key generation
-      await storeChannelKey(_e2eScopedPskSlot(kn,cid),key,keyB64);
+      await storeChannelKey(slot,key,keyB64);
       e2eSysMsg(target,`🔐 Key rotated for ${target}.`);
+      oldKeyNote(kn,key);
       updateE2EIndicator(target);
       await _e2eShowSharedKey(_e2ePskShareText(key,keyWords));
+      break;
+    }
+    case 'scope': {
+      // DSE-4-5 (round 2): tie a key from before keys were tied to their connection (one
+      // slot for all connections) to this connection. The same key moves into this
+      // connection's own slot: nothing changes in the messages, the other members read on.
+      if (!E2E.keyReady) await e2ePromptDeviceUnlock();
+      if (!E2E.keyReady || _e2eBootStale(commandGen)) return;
+      const t0 = args[1] || target;
+      const kn = await keyName(t0, 'Replace'); if (kn === null) return;
+      const slot = newKeySlot(kn); if (!slot) return;
+      const bare = _e2eK(kn), key = E2E.channelKeys[bare], own = E2E.channelKeys[slot];
+      if (own && !E2E.chanRemoved[slot] && !(key && _e2ePskIds.get(key) === _e2ePskIds.get(own))) {
+        e2eSysMsg(target,`🔐 The shared key for ${t0} is already tied to this connection. To use the same key on another connection too, show it here with /encrypt share and add it there with /encrypt add.`,cid);
+        return;
+      }
+      if (!key || E2E.chanRemoved[bare] || (!own && _e2ePskSlot(kn,cid) !== bare)) { e2eSysMsg(target,`No shared key for ${t0} on this connection.`,cid); return; }
+      const label = _e2ePskConnLabel(cid);
+      if (!await _e2eKeyCmdConfirm(`Tie the shared key for ${t0} to this connection${label ? ` (${label})` : ''}?\n\nYour other connections stop using it for ${t0}. They never send there unencrypted: messages to ${t0} wait there until you add its key code there too (/encrypt share shows it here, /encrypt add adds it there), or turn encryption off there (/encrypt off).`, 'Tie to this connection')) {
+        e2eSysMsg(target,`🔐 Cancelled — nothing was changed for ${t0}`,cid); return;
+      }
+      if (!E2E.keyReady || _e2eBootStale(commandGen) || E2E.channelKeys[bare] !== key) { e2eSysMsg(target,`🔐 The key changed meanwhile — nothing was changed for ${t0}`,cid); return; }
+      try {
+        if (!own) {
+          const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key));
+          let copy, keyB64;
+          try { copy = await crypto.subtle.importKey('raw', raw, { name:'AES-GCM' }, true, ['encrypt','decrypt']); keyB64 = bytesToBase64(raw); }
+          finally { raw.fill(0); }
+          const scope = _e2ePskScopes.get(key);
+          if (scope) _e2ePskScopes.set(copy,scope);
+          // Vouched for here only if the moved key was (DSE-4-2).
+          await storeChannelKey(slot,copy,keyB64,{anchor:e2ePskSendConfirmed(bare),except:bare});
+        }
+        const current = () => E2E.keyReady && !_e2eBootStale(commandGen);
+        const inventory = await _e2eReadChannelInventory(current);
+        const sameSocket = inventory ? () => current() && _wsReady() && ws===inventory.socket : null;
+        const channels = Array.isArray(inventory?.list?.channels) ? inventory.list.channels : [];
+        if (!inventory || !(await removeChannelKey(bare,channels,false,sameSocket,true))) {
+          e2eSysMsg(target,`🔐 ${t0} has its own copy of the key here now, but the key could not be removed from your other connections. Run /encrypt scope again.`,cid);
+          return;
+        }
+        e2eSysMsg(target,`🔐 The shared key for ${t0} is now tied to this connection${label ? ` (${label})` : ''}. The other members are not affected. On your other connections, messages to ${t0} wait until you add the key code there (/encrypt add), or turn encryption off there (/encrypt off).`,cid);
+        updateE2EIndicator(target);
+      } catch (e) { e2eSysMsg(target,`❌ ${e.message}`,cid); }
+      break;
+    }
+    case 'send-anyway': {
+      // DSE-4-2 (round 2): the user's one-time confirmation for a key that came only from the server.
+      if (!E2E.keyReady) { e2eSysMsg(target,'🔐 E2E is locked on this device — /encrypt unlock first',cid); return; }
+      const t0 = args[1] || target;
+      const canonical = _e2eCanon(t0,cid);
+      const slot = canonical === null ? null : _e2ePskSlot(canonical,cid);
+      if (!slot || !E2E.channelKeys[slot] || E2E.chanRemoved[slot]) { e2eSysMsg(target,`No shared key for ${t0} on this connection.`,cid); return; }
+      if (e2ePskSendConfirmed(slot)) { e2eSysMsg(target,`🔐 Messages to ${t0} are already sent with this key.`,cid); return; }
+      if (await e2ePskSendAnyway(t0,cid)) e2eSysMsg(target,`🔐 Messages to ${t0} are sent with this key from now on.`,cid);
+      else e2eSysMsg(target,`🔐 Nothing was changed: sending in ${t0} still waits.`,cid);
+      break;
+    }
+    case 'peer-off': {
+      // C-NEW-1: the user confirms that the other person keeps encryption off. Recorded in
+      // the authenticated settings (the server's word alone never releases an encrypted
+      // chat); cleared automatically when they send an encrypted message again.
+      const nick0 = args[1] || dmTarget;
+      if (!nick0 || _e2eIsChan(nick0)) { e2eSysMsg(target,'Usage: /encrypt peer-off <nick>',cid); return; }
+      if (!E2E.keyReady) await e2ePromptDeviceUnlock();
+      if (!E2E.keyReady || !E2E.state || _e2eBootStale(commandGen)) return;
+      const c0 = _e2eCanon(nick0,cid);
+      if (c0 === null) { e2eSysMsg(target,'🔐 Use the exact IRC nick to manage its encryption.',cid); return; }
+      const k = _e2eDmKey(c0,cid);
+      if (_e2eDmAuthExplicit(k) || (_e2eDmPolicy() && _e2eDmListed(_e2eDmPolicy().explicit,k))) {
+        e2eSysMsg(target,`🔐 This chat is encrypted on purpose. Use /encrypt off ${nick0} to stop encrypting it.`,cid);
+        return;
+      }
+      // Also for a chat known only by its session or pinned identity (no entry yet).
+      _e2eStateOp('dm',k,c=>c?.on===0 || c?.po===1 ? c : {...(c||{}),on:1,po:1,n:((c?.n)|0)+1});
+      // plain_confirmed: the user confirmed it (kept). The server stores a plain_add without
+      // it as learned (it expires): an old open tab's automatic marks are not permanent.
+      e2eSetDmPolicy({ plain_add:[k], plain_confirmed:true });
+      e2eSysMsg(target,`🔓 ${nick0} keeps encryption off, so your messages to ${nick0} are sent normally until they turn it back on.`,cid);
+      try { updateE2EIndicator(nick0); } catch (_) {}
       break;
     }
     case 'off': case 'stop': {
@@ -10454,8 +13355,11 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
           const k0 = _e2eDmKeyExact(c0,cid);
           explicitOff = k0;
           // Plain without the mark, and nothing on this device to close: off right away.
-          const plainUnmarked = !!_e2eDmPolicy() && E2E.state?.dm?.[_e2eK(k0)]?.signal !== 1 &&
-            (!e2eDmOptedIn() || _e2eDmPeerPlain(k0));
+          // Not for a chat this account's own encrypted settings keep encrypted (C-NEW-1):
+          // that needs encryption unlocked, like any other encrypted chat.
+          const selfOff0 = !e2eDmOptedIn(), peerPlain0 = _e2eDmPeerPlain(k0);
+          const plainUnmarked = !!_e2eDmPolicy() && !_e2eDmAuthExplicit(k0) && (selfOff0 || peerPlain0) &&
+            !_e2eDmKeptEncrypted(k0, selfOff0, peerPlain0);
           if (!E2E.keyReady && plainUnmarked) {
             e2eMarkDmExplicit(k0, false);
             e2eSysMsg(target, `🔓 Encryption is off for ${nick0}. Messages are sent normally.`, cid);
@@ -10552,6 +13456,10 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
           }
         }
         if (explicitOff) e2eMarkDmExplicit(explicitOff, false);
+        // BUG5-B (P16): their CryptIRC is no longer handed keys for this chat by our server
+        // (its re-enable asks this user: Turn on / Not now). Encrypting it on purpose again
+        // (/encrypt on, Turn on) takes it back.
+        if (explicitOff && !isChannel && E2E.keyReady) e2eSetDmPolicy({ off_add: [explicitOff] });
         e2eSysMsg(target, shared || session || pending ? '🔓 Encryption disabled for ' + nick : '🔓 No encryption active for ' + nick);
       } finally {
         if (closing && E2E._pendingOn?.[k]===closing) delete E2E._pendingOn[k];
@@ -10714,6 +13622,33 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
       updateE2EIndicator(nick);
       break;
     }
+    // DSE-3-2: the browsers that remember this account's encryption key.
+    case 'devices': {
+      const list = await e2eListRememberedDevices();
+      if (!list) { e2eSysMsg(target, '🔐 Could not load the list of remembered browsers.', cid); return; }
+      const own = await _e2eIdbGetKey(_e2eUser()).catch(() => null);
+      if (!list.length) { e2eSysMsg(target, '🔐 No browser remembers encrypted chats for this account.', cid); return; }
+      const when = t => t ? new Date(t * 1000).toISOString().slice(0, 10) : '?';
+      e2eSysMsg(target, ['🔐 Browsers that remember encrypted chats (forget one with /encrypt forget-device <id>, or all others with /encrypt forget-device all):',
+        ...list.map(d => `  ${String(d.id).slice(0, 8)}  ${d.label || 'Browser'} — saved ${when(d.created)}, last used ${when(d.last_seen)}${own?.dev === d.id ? '  (this browser)' : ''}`)].join('\n'), cid);
+      return;
+    }
+    case 'forget-device': {
+      const which = String(args[1] || '');
+      if (!which) { e2eSysMsg(target, 'Usage: /encrypt forget-device <id> | all   (see /encrypt devices)', cid); return; }
+      let id = null;
+      if (which.toLowerCase() !== 'all') {
+        const list = await e2eListRememberedDevices();
+        const hits = (list || []).filter(d => String(d.id).startsWith(which));
+        if (hits.length !== 1) { e2eSysMsg(target, hits.length ? '🔐 That id matches more than one browser: type more of it.' : '🔐 No remembered browser has that id (see /encrypt devices).', cid); return; }
+        id = hits[0].id;
+      }
+      const n = await e2eForgetRememberedDevices(id);
+      e2eSysMsg(target, n === null ? '🔐 Could not confirm the change. Run /encrypt devices to check.'
+        : id ? '🔐 That browser no longer remembers encrypted chats; it needs the recovery code again.'
+        : `🔐 ${n} other browser${n === 1 ? '' : 's'} no longer remember${n === 1 ? 's' : ''} encrypted chats. Also sign them out in Settings → Sessions if they may be in someone else's hands.`, cid);
+      return;
+    }
     case 'reset-identity': {
       if (!E2E.keyReady) { e2eSysMsg(target,'🔐 E2E is locked on this device — /encrypt unlock first'); return; }
       const ok = typeof confirm === 'function' && confirm('Create a NEW E2E identity? Every contact will see a key-change warning and existing sessions stop working.');
@@ -10764,6 +13699,7 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     case 'status': {
       const t = args[1] || target;
       const st = e2eTargetState(t, { conn_id:cid });
+      if (st.pskUnconfirmed) { e2eSysMsg(target, `🔐 ${t} — encrypted. Reading works. ${st.reason}`,cid); break; }
       if (st.mode === 'blocked') { e2eSysMsg(target, `⛔ ${t} — encryption ON but unavailable: ${st.reason}`,cid); break; }
       if (_e2eIsChan(t)) {
         e2eSysMsg(target, st.mode === 'psk' ? `🔐 ${t} — encrypted` : `🔓 ${t} — not encrypted`,cid);
@@ -10787,15 +13723,22 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
     default:
       e2eSysMsg(target,[
         '🔐 /encrypt commands:',
-        '  enable / disable — turn encryption for all private messages on or off',
+        '  enable / disable — accept encrypted private chats from other CryptIRC users (or not)',
         '  confirm-new on|off — confirm each new encrypted contact yourself (this device)',
-        '  on <nick>       — start E2E DM session',
+        '  on <nick>       — encrypt this private chat (asks their CryptIRC for keys)',
         '  restart [nick]  — set up a fresh Signal session while keeping encryption on',
         '  off [nick]      — end session or remove channel key',
         '  keygen          — generate channel key (in channel)',
         '  add <32 words> [scope:code]  — paste the complete shared-key code',
         '  share           — show current channel key as words',
         '  rotate          — rotate channel key',
+        '  scope           — tie an older shared key to this connection only',
+        '                    (new keys are tied to the connection they are added on; to use',
+        '                    one key on another connection too, add its code there: /encrypt add)',
+        '  send-anyway     — send with a shared key this device could not check yet',
+        '                    (a key from the server waits until a member writes with it; that',
+        '                    stops the server alone, not a removed member working with it:',
+        '                    for that, add the key code from a member or rotate the key)',
         '  verify <nick>   — show safety phrase',
         '  trust <nick>    — mark nick as verified (after verify)',
         '  accept <nick>   — accept a CHANGED identity key',
@@ -10804,6 +13747,8 @@ async function _e2eRunEncryptCommand(args, conn_id, target, viewTarget, migratio
         '  fingerprint     — show your key fingerprint',
         '  unlock          — enable E2E on this device (vault passphrase)',
         '  reset-identity  — create a new identity (contacts see a key change)',
+        '  devices         — list browsers that remember encrypted chats',
+        '  forget-device <id|all> — make a browser (or all others) forget the saved key',
       ].join('\n'));
   }
 }
@@ -10856,8 +13801,8 @@ function updateE2EIndicator(target) {
   const protectedChat = !!(activeTarget && activeTarget !== 'status' &&
     typeof _isE2eConversation === 'function' && _isE2eConversation(activeTarget, active.conn_id));
   if (banner) banner.hidden = E2E.keyReady || !protectedChat;
-  if (offer) offer.hidden = E2E.keyReady || protectedChat || !E2E._vaultUp || !E2E._offerRecoverySetup || !e2eDmOptedIn() ||
-    E2E._setupIgnoredUser === _e2eUser() || !!_e2eLsGet(_e2eSetupPreference());
+  if (offer) offer.hidden = E2E.keyReady || protectedChat || !E2E._vaultUp || !E2E._offerRecoverySetup ||
+    (!E2E._v2UpgradeRequired && (!e2eDmOptedIn() || E2E._setupIgnoredUser === _e2eUser() || !!_e2eLsGet(_e2eSetupPreference())));
   // Always update lock icon based on current active view
   const lock = document.getElementById('e2e-lock');
   if (lock && active) {
@@ -10871,8 +13816,10 @@ function updateE2EIndicator(target) {
     const waitingForReply = st.mode === 'dm' && E2E.dmSessions[_e2eDmKey(t,active.conn_id)]?.x3dhPending;
     lock.innerHTML = (encActive || blocked) ? lockedSvg : unlockedSvg;
     // H5: the icon reflects reality — accent = usable; red = E2E on but sends blocked.
-    lock.style.color = blocked ? 'var(--red, #e5484d)' : (encActive && !(trust && trust.keyChanged)) ? 'var(--accent)' : encActive ? 'var(--red, #e5484d)' : 'var(--text2)';
-    lock.title = blocked
+    lock.style.color = st.pskUnconfirmed ? 'var(--warn, #d4a017)' : blocked ? 'var(--red, #e5484d)' : (encActive && !(trust && trust.keyChanged)) ? 'var(--accent)' : encActive ? 'var(--red, #e5484d)' : 'var(--text2)';
+    lock.title = st.pskUnconfirmed
+      ? ('Encrypted (shared key). Reading works. ' + st.reason)
+      : blocked
       ? ('Encryption ON but unavailable — messages are blocked: ' + st.reason)
       : encActive
         ? (trust?.keyChanged ? 'KEY CHANGED (not accepted) — verify, then /encrypt accept' : st.mode === 'psk' ? 'Encrypted (shared key)' : waitingForReply ? 'Signal encryption ready to send — awaiting an encrypted reply' : trust?.verified ? 'E2E verified' : 'E2E encrypted (TOFU)')

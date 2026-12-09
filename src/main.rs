@@ -33,6 +33,9 @@ mod crypto;
 use crypto::{is_versioned_vault_blob, UserSecretSlot, VaultDomain, VaultWriteFormat};
 mod e2e;
 mod e2e_bridge;
+mod e2e_frag;
+mod outbox;
+mod e2e_devices;
 mod reactions;
 mod keepnick;
 mod email;
@@ -159,6 +162,9 @@ pub struct AppState {
     pub avatars:             Arc<avatar::AvatarStore>,
     /// Avatars of people on other CryptIRC servers (avatar/remote.rs): fetch cache, limits.
     pub avatar_remote:       Arc<avatar::remote::RemoteAvatars>,
+    /// R4FX-S: lanes and send tasks still running, and a shutdown that can no longer wait
+    /// for them (see outbox).
+    pub outbox:              Arc<outbox::Flags>,
 }
 
 /// #33: max simultaneous outbound link-preview fetches, process-wide.
@@ -352,6 +358,8 @@ impl AppState {
         // discarded — they can never be written now, they kept the deleted text in memory and
         // counted against the process-wide hold budget forever.
         crate::irc::discard_held_logs(&uname, None, None).await;
+        // R4FX-S: and the records of its messages that were not sent completely.
+        outbox::forget_user(&uname);
         let started = std::time::Instant::now();
         // Disconnect every IRC connection owned by this user FIRST, so no auto-
         // reconnecting task survives to keep a ghost session online as the deleted user.
@@ -647,10 +655,19 @@ pub enum ClientMessage {
     // sets it on the `disconnect` frames a client sends right after its own `lock_vault`
     // (app.js _lockVaultNow, every app.js version), so a vault lock is not recorded as the
     // user's explicit Disconnect. See mark_lock_burst.
-    Disconnect       { id: String, #[serde(default)] reason: Option<String>, #[serde(skip)] from_lock: bool },
+    // `reason_clear_ok` (DSE-7-1): the user confirmed sending the typed reason in clear
+    // although a shared-key channel this connection is in would show it.
+    Disconnect       { id: String, #[serde(default)] reason: Option<String>, #[serde(skip)] from_lock: bool,
+                       #[serde(default)] reason_clear_ok: bool },
     Send             { conn_id: String, raw: String, #[serde(default)] e2e_identity_revision: Option<String>,
                        #[serde(default)] e2e_plain_revision: Option<String>,
-                       #[serde(default)] e2e_lookup_timeout: Option<String> },
+                       #[serde(default)] e2e_lookup_timeout: Option<String>,
+                       // DSE-7-1: the user confirmed in CryptIRC that this TOPIC / AWAY / QUIT
+                       // text may go out in clear although a shared-key channel shows it.
+                       #[serde(default)] e2e_clear_ok: bool,
+                       // R4FX-S: the browser's id of the chat row this line belongs to: echoed in
+                       // `send_failed` so the browser finds the row (R4FX-B contract).
+                       #[serde(default)] client_id: Option<String> },
     ListChannels     { conn_id: String, request_id: String, pattern: String },
     JoinChannel      { conn_id: String, channel: String, key: Option<String> },
     PartChannel      { conn_id: String, channel: String },
@@ -706,11 +723,24 @@ pub enum ClientMessage {
     #[serde(rename = "e2e_set_dm_policy")]
     E2ESetDmPolicy { #[serde(default)] enabled: Option<bool>, #[serde(default)] asked: Option<bool>,
                      #[serde(default)] explicit_add: Vec<String>, #[serde(default)] explicit_remove: Vec<String>,
-                     #[serde(default)] plain_remove: Vec<String>, #[serde(default)] plain_add: Vec<String> },
+                     #[serde(default)] plain_remove: Vec<String>, #[serde(default)] plain_add: Vec<String>,
+                     /// The user confirmed the `plain_add` marks (/encrypt peer-off). Without it
+                     /// (an old open tab's automatic mark) they are stored as learned and expire.
+                     #[serde(default)] plain_confirmed: bool,
+                     /// BUG5-B (P16): chats the user turned off (/encrypt off).
+                     #[serde(default)] off_add: Vec<String> },
     // This account keeps encryption off for `nick`, who still has (or used) an encrypted
     // session: ask their CryptIRC to send normally.
     #[serde(rename = "e2e_peer_plain_signal")]
     E2EPeerPlainSignal { conn_id: String, nick: String },
+    // The answer to "<nick> wants to encrypt this chat" (Turn on / Not now).
+    #[serde(rename = "e2e_encrypt_request_answer")]
+    // `ignored`: this device didn't show the prompt (the sender is ignored or may not send
+    // private messages), so it doesn't count toward the prompt caps. `req`: echoed in the
+    // result, which says whether the requester could be told.
+    E2EEncryptRequestAnswer { conn_id: String, nick: String, accept: bool,
+        #[serde(default)] ignored: bool,
+        #[serde(default)] req: Option<String> },
     #[serde(rename = "e2e_store_session")]
     E2EStoreSession   { partner: String, blob: String,
                         // r2 (NEW-7): sending device id + "this save follows a send".
@@ -736,7 +766,9 @@ pub enum ClientMessage {
     #[serde(rename = "e2e_delete_session")]
     E2EDeleteSession  { partner: String, #[serde(default)] v: u32, #[serde(default)] req: Option<String> },
     #[serde(rename = "e2e_store_channel_key")]
-    E2EStoreChannelKey  { channel: String, blob: String },
+    // `expect` / `req` (DSE-4-3, optional): compare-and-swap against the blob the browser
+    // read (SHA-256 hex, "" = none); answered with `e2e_channel_key_stored`.
+    E2EStoreChannelKey  { channel: String, blob: String, #[serde(default)] expect: Option<String>, #[serde(default)] req: Option<String> },
     #[serde(rename = "e2e_load_channel_key")]
     E2ELoadChannelKey   { channel: String, #[serde(default)] req: Option<String> },
     #[serde(rename = "e2e_delete_channel_key")]
@@ -763,6 +795,21 @@ pub enum ClientMessage {
     E2ERewrapBlob { slot: String, name: String, expect: String, blob: String },
     #[serde(rename = "e2e_list_sessions")]
     E2EListSessions   {},
+    // DSE-3-2: browsers that remember the E2E key (e2e_devices.rs).
+    // r2: `legacy` = a browser re-saving a key from before the list existed (refused after
+    // "forget all others"). The reply carries the browser's secret (send_self only).
+    #[serde(rename = "e2e_device_register")]
+    E2EDeviceRegister { id: String, #[serde(default)] label: String, #[serde(default)] legacy: bool },
+    #[serde(rename = "e2e_device_check")]
+    E2EDeviceCheck    { id: String, #[serde(default)] legacy: bool, #[serde(default)] label: String },
+    #[serde(rename = "e2e_device_list")]
+    E2EDeviceList     {},
+    /// r2: the secret a remembered browser needs to open its saved key.
+    #[serde(rename = "e2e_device_secret")]
+    E2EDeviceSecret   { id: String },
+    /// id = one browser; none = every browser except `keep` (the one asking).
+    #[serde(rename = "e2e_device_revoke")]
+    E2EDeviceRevoke   { #[serde(default)] id: Option<String>, #[serde(default)] keep: Option<String> },
     // Appearance
     SaveAppearance    { settings: String },
     LoadAppearance    {},
@@ -841,6 +888,14 @@ pub enum ServerEvent {
     IrcMessage       { conn_id: String, from: String, target: String, text: String, ts: i64, kind: MessageKind, msg_id: u64, #[serde(skip_serializing_if = "Option::is_none")] prefix: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] replayed: bool },
     /// Echo of user's own sent message — for multi-device sync
     IrcEcho          { conn_id: String, from: String, target: String, text: String, ts: i64, kind: MessageKind, msg_id: u64 },
+    /// R4: the length of the user@host the IRC server relays our lines with on this
+    /// connection (0 = not known on this IRC session yet): the browser sizes encrypted
+    /// lines for it (10 bytes of margin) instead of the 128-byte worst case.
+    SelfUserhost     { conn_id: String, len: usize },
+    /// R4: the server is sending a long encrypted message's lines paced to the IRC
+    /// server's flood limits: `pending` lines left, about `eta_ms` until the last one.
+    /// The browser holds later lines for this connection until it is done (order).
+    IrcSendLane      { conn_id: String, pending: usize, eta_ms: u64 },
     /// Remote avatars: something changed for these nicks on this connection (an announce was
     /// learned or dropped, a picture arrived) — the app asks again (POST /api/avatar/lookup).
     AvatarHint       { conn_id: String, nicks: Vec<String> },
@@ -867,7 +922,11 @@ pub enum ServerEvent {
     IrcMonitorOffline{ conn_id: String, nick: String,  ts: i64 },
     IrcPart          { conn_id: String, nick: String,  channel: String, reason: String, ts: i64 },
     IrcQuit          { conn_id: String, nick: String,  reason: String,  ts: i64 },
-    IrcNick          { conn_id: String, old: String,   new: String,     ts: i64 },
+    /// `userhost`: the renamed user's user@host from the NICK source (DSE-2-2: the browser
+    /// lets an encrypted chat follow a nick change only when it matches the user@host the
+    /// contact's last authenticated message came from).
+    IrcNick          { conn_id: String, old: String,   new: String,     ts: i64,
+                       #[serde(default, skip_serializing_if = "String::is_empty")] userhost: String },
     IrcTopic         { conn_id: String, channel: String, topic: String, set_by: String, ts: i64 },
     IrcNames         { conn_id: String, channel: String, names: Vec<String> },
     IrcMode          { conn_id: String, target: String,  modes: String, ts: i64 },
@@ -896,8 +955,11 @@ pub enum ServerEvent {
     LagUpdate        { conn_id: String, ms: u64 },
     CtcpRequest      { conn_id: String, from: String, command: String, prefix: Option<String> },
     KeepNickUpdated  { conn_id: String, nick: Option<String>, imported: bool },
-    ReactionSupport  { conn_id: String, enabled: bool, dislike: bool, middle: bool, any: bool },
+    ReactionSupport  { conn_id: String, enabled: bool },
     ReactionAnchor   { conn_id: String, target: String, msg_id: u64, reference: String },
+    /// Many anchors of one history page in ONE event: one per row could overflow the
+    /// account's 128-event broadcast and make a busy socket miss the page itself.
+    ReactionAnchors  { conn_id: String, target: String, anchors: Vec<(u64, String)> },
     /// Recorded reactions for a conversation (oldest first; see logs::ReactionOp).
     ReactionLog      { conn_id: String, target: String, ops: Vec<logs::ReactionOp>, newest: i64 },
     ReactionResult   { request_id: String, error: Option<String> },
@@ -922,18 +984,47 @@ pub enum ServerEvent {
     E2EBundle        { username: String, bundle: FetchedBundle,
                        #[serde(default, skip_serializing_if = "Option::is_none")] conn_id: Option<String>,
                        #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<String>,
-                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] bridge: bool },
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] bridge: bool,
+                       /// 0.5.49: the contact's CryptIRC reads f1 (its CTCP key answer said so, or
+                       /// it is on this server): the browser sends its offer in the compact f1 form.
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] reads_f1: bool },
     #[serde(rename = "e2e_bundle_missing")]
     E2EBundleMissing { conn_id: String, req: String, reason: &'static str },
+    /// 0.5.49: `have` of the `count` pieces of the contact's CTCP key answer to request `req`
+    /// arrived (the browser shows how far encryption setup is).
+    #[serde(rename = "e2e_bundle_progress")]
+    E2EBundleProgress { conn_id: String, req: String, have: usize, count: usize },
     /// R1-01: a contact's key reply arrived after the request had timed out.
     #[serde(rename = "e2e_bundle_late")]
     E2EBundleLate { conn_id: String, nick: String, req: String, plaintext_sent: bool },
     #[serde(rename = "e2e_bridge_peer_known")]
     E2EBridgePeerKnown { conn_id: String, nick: String },
+    /// Round 2: a contact who uses CryptIRC wants to encrypt this chat, and this account keeps
+    /// encryption off for them. Shown once in that chat: Turn on / Not now.
+    #[serde(rename = "e2e_encrypt_request")]
+    E2EEncryptRequest { conn_id: String, nick: String },
+    /// The prompt was answered (on any device of the account).
+    #[serde(rename = "e2e_encrypt_request_done")]
+    E2EEncryptRequestDone { conn_id: String, nick: String },
+    /// The answer to this socket's Turn on / Not now: whether the requester was told
+    /// (false: their request had expired, been answered elsewhere, or the server restarted).
+    #[serde(rename = "e2e_encrypt_request_result")]
+    E2EEncryptRequestResult { conn_id: String, nick: String, accept: bool, notified: bool,
+        #[serde(skip_serializing_if = "Option::is_none")] req: Option<String> },
+    /// The contact asked earlier turned encryption on for this chat: try again now. `req`:
+    /// the request they answered, so only the page that sent it acts (the others only say so).
+    #[serde(rename = "e2e_peer_ready")]
+    E2EPeerReady { conn_id: String, nick: String,
+        #[serde(skip_serializing_if = "Option::is_none")] req: Option<String> },
     #[serde(rename = "e2e_help_sent")]
     E2EHelpSent { conn_id: String, nick: String, code: String, sent: bool },
     #[serde(rename = "e2e_dm_policy")]
-    E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String>, plain: Vec<String> },
+    E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String>, plain: Vec<String>,
+        /// When learned `plain` marks expire (Unix seconds); the browser stops honouring them then.
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        plain_expires: std::collections::BTreeMap<String, u64>,
+        /// The server's clock (Unix seconds), so the browser judges expiry on it.
+        server_now: u64 },
     // The other person in a private chat does not accept encryption: messages to them go out
     // normally. `unsent_wire`: an encrypted message the server did not send (the browser
     // resends it normally); `explicit`: this chat was encrypted on purpose, so nothing is
@@ -964,6 +1055,10 @@ pub enum ServerEvent {
     E2EPlainReplyChecked { req: String, settings: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] keyring: Option<String> },
     #[serde(rename = "e2e_channel_key")]
     E2EChannelKey    { channel: String, blob: String, #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<String> },
+    /// DSE-4-3: the answer to a compare-and-swap channel-key store. `conflict`: the blob
+    /// stored now ("" = none) when it was not the expected one (nothing written).
+    #[serde(rename = "e2e_channel_key_stored")]
+    E2EChannelKeyStored { channel: String, req: String, ok: bool, #[serde(skip_serializing_if = "Option::is_none")] conflict: Option<String> },
     #[serde(rename = "e2e_key_deleted")]
     E2EKeyDeleted { req: String, ok: bool },
     #[serde(rename = "e2e_channel_list")]
@@ -1006,8 +1101,40 @@ pub enum ServerEvent {
                        #[serde(skip_serializing_if = "Option::is_none")] floor_blob: Option<String> },
     IrcDeliveryWarning { conn_id: String, target: String, text: String,
                          #[serde(default, skip_serializing_if = "Option::is_none")] unsent_wire: Option<String> },
+    /// R4FX-S (REVIEW-R4-B R4-1): a message this server had accepted — logged and echoed as
+    /// `msg_id` (0: not known) — could not be sent completely (`sent` of `total` IRC lines went
+    /// out): the connection dropped, irc-core could not take a line, the nick/host grew, or
+    /// CryptIRC restarted. Show its row as not sent (Restore draft: `unsent_wire`, the wire the
+    /// browser sent, when this server still had it). `earlier`: a record of a failure another
+    /// browser of the account was already told about (sent on connect; mark the row only).
+    SendFailed       { conn_id: String, target: String,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] client_id: Option<String>,
+                       msg_id: u64, sent: usize, total: usize,
+                       /// "encrypted" | "plain"; `reason`: what happened (lower case, no period).
+                       kind: String, reason: String, text: String,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] unsent_wire: Option<String> },
     #[serde(rename = "e2e_session_list")]
     E2ESessionList   { partners: Vec<String> },
+    // DSE-3-2: reply to e2e_device_register / e2e_device_check (`error` = the registry
+    // could not be read: unknown, not revoked).
+    #[serde(rename = "e2e_device_status")]
+    E2EDeviceStatus  { id: String, ok: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] error: bool,
+                       // r2: reply to a register only; never logged, never broadcast.
+                       #[serde(default, skip_serializing_if = "Option::is_none")] secret: Option<String> },
+    /// r2: reply to e2e_device_secret. ok:false alone = revoked: the saved copy can never
+    /// open again. error = can't tell now (storage, vault locked, rate limit). unknown = not
+    /// listed but not revoked either (registry missing or from an older build/backup): the
+    /// browser keeps its copy and uses the recovery code this time.
+    #[serde(rename = "e2e_device_secret")]
+    E2EDeviceSecret  { id: String, ok: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] error: bool,
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] unknown: bool,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] secret: Option<String> },
+    #[serde(rename = "e2e_device_list")]
+    E2EDeviceList    { devices: Vec<e2e_devices::RememberedDevice> },
+    /// Sent to every session of the account: browsers whose saved key was revoked drop it.
+    #[serde(rename = "e2e_device_revoked")]
+    E2EDeviceRevoked { #[serde(default, skip_serializing_if = "Option::is_none")] id: Option<String>,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] keep: Option<String>, count: usize },
     Appearance       { settings: String },
     Preferences      { prefs: String },
     /// This user's current bot config (JSON) in response to LoadBotConfig.
@@ -1129,21 +1256,26 @@ impl Default for NetworkConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaslConfig { pub account: String, pub password: String }
 
+/// R4FX-S: see NetworkState::send_lane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendLaneState { pub pending: usize, pub eta_ms: u64 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkState {
     pub config:       NetworkConfig,
     pub connected:    bool,
     #[serde(default)]
     pub reactions:    bool,
-    #[serde(default)]
-    pub reaction_dislike: bool,
-    #[serde(default)]
-    pub reaction_middle: bool,
-    #[serde(default)]
-    pub reaction_any: bool,
     pub nick:         String,
     pub channels:     Vec<ChannelState>,
     pub lag_ms:       Option<u64>,
+    /// R4: see ServerEvent::SelfUserhost (0 = not known).
+    #[serde(default)]
+    pub userhost_len: usize,
+    /// R4FX-S: a long message still being sent on this network (ServerEvent::IrcSendLane),
+    /// for a browser that (re)loads meanwhile. Absent when nothing is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_lane: Option<SendLaneState>,
     pub has_cert:     bool,
     pub cert_fingerprint: Option<String>,
     /// r4 (codex P2 tui/src/main.rs:615 / agy P2 / w3-ops V3O-2, additive): the server's
@@ -1159,19 +1291,43 @@ pub struct NetworkState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelState { pub name: String, pub topic: String, pub names: Vec<String> }
 
+/// Collapse the ReactionAnchor events of one history answer into a single ReactionAnchors
+/// event (placed where the first anchor was; other events keep their order).
+fn batch_reaction_anchors(events: Vec<ServerEvent>) -> Vec<ServerEvent> {
+    let mut out: Vec<ServerEvent> = Vec::with_capacity(events.len().min(8));
+    let mut slot: Option<usize> = None;
+    for event in events {
+        match event {
+            ServerEvent::ReactionAnchor { conn_id, target, msg_id, reference } => {
+                if let Some(i) = slot {
+                    if let ServerEvent::ReactionAnchors { conn_id: c, target: t, anchors } = &mut out[i] {
+                        if *c == conn_id && *t == target { anchors.push((msg_id, reference)); continue; }
+                    }
+                }
+                slot = Some(out.len());
+                out.push(ServerEvent::ReactionAnchors { conn_id, target, anchors: vec![(msg_id, reference)] });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// History rows get the same Like/Heart anchors live rows get: re-adopt each served line's
 /// stored IRC msgid on the connection (so the server accepts the reaction) and hand the browser
 /// a ReactionAnchor for it. Without this, every message shown after a reload, reconnect or web
 /// restart offered only Reply. Channels and private chats only; nothing for the status view.
-async fn restore_reaction_anchors(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine]) -> Vec<ServerEvent> {
-    restore_reactions(state, username, conn_id, target, lines, None).await
+async fn restore_reaction_anchors(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine], newest: bool) -> Vec<ServerEvent> {
+    restore_reactions(state, username, conn_id, target, lines, None, newest).await
 }
 
 /// The anchors above, then the recorded reactions (logs.rs reaction log) on those messages,
 /// so every device shows the reactions given on any other device or while it was closed.
 /// `since` (a catch-up Sync) also includes recent reactions on messages loaded earlier.
+/// `newest`: these are the chat's newest messages (first page, catch-up), the ones reaction
+/// lines are matched to by quote; "load older" pages and search results are not (R2-B M1).
 async fn restore_reactions(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine],
-                           since: Option<i64>) -> Vec<ServerEvent> {
+                           since: Option<i64>, newest: bool) -> Vec<ServerEvent> {
     if (lines.is_empty() && since.is_none()) || target.eq_ignore_ascii_case("status") { return Vec::new(); }
     let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { return Vec::new() };
     if !reactions::available(&*conn.lock().await) { return Vec::new(); }
@@ -1180,13 +1336,9 @@ async fn restore_reactions(state: &AppState, username: &str, conn_id: &str, targ
     let mut references: std::collections::HashSet<String> = std::collections::HashSet::new();
     {
         let mut c = conn.lock().await;
-        for line in lines {
-            let Some((reference, encrypted)) = stored.get(&line.id) else { continue };
-            // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
-            if *encrypted || !matches!(line.kind.as_str(), "privmsg" | "action") { continue; }
-            reactions::remember(&mut c, target, reference, false);
-            references.insert(reference.clone());
-            if let Some(event) = reactions::anchor_event(conn_id, target, line.id, reference) { events.push(event); }
+        for (id, reference) in reactions::learn_history(&mut c, target, lines, &stored, newest) {
+            if let Some(event) = reactions::anchor_event(conn_id, target, id, &reference) { events.push(event); }
+            references.insert(reference);
         }
     }
     let mut ops: Vec<logs::ReactionOp> = state.logger.reaction_ops(username, conn_id, target).await.into_iter()
@@ -1242,6 +1394,48 @@ const MAX_NETWORKS_PER_USER: usize = 20;
 /// → config rewrite, SaveNotepad/Stats/Passwords → AES-GCM + file write), so an
 /// unthrottled flood degrades the shared runtime for all users.
 const WS_MAX_CMDS_PER_SEC: u32 = 40;
+const WS_CMD_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// #35: one socket's command budget, WS_MAX_CMDS_PER_SEC per WS_CMD_WINDOW.
+/// R2FX-E (FINAL-LIVE-R2 P2): a command over the budget used to be dropped without a word.
+/// A browser legitimately sends bursts of more than 40 (setting up a Signal session saves
+/// and reloads its state several times while view switches save preferences and sync
+/// history), so the first line of a key-exchange offer, or a session commit, sometimes
+/// vanished: the contact got pieces 2–10 and the first encrypted message never opened, and
+/// the sender was told nothing. A command over the budget now waits for the next window
+/// and then runs. The socket's later frames stay unread meanwhile, so a flood is still
+/// held to the same rate.
+struct WsCommandBudget { window_start: tokio::time::Instant, used: u32 }
+
+impl WsCommandBudget {
+    fn new(now: tokio::time::Instant) -> Self { WsCommandBudget { window_start: now, used: 0 } }
+    fn roll(&mut self, now: tokio::time::Instant) {
+        if now.duration_since(self.window_start) >= WS_CMD_WINDOW { self.window_start = now; self.used = 0; }
+    }
+    /// Charges a command costing `cost` to the current window. None: run it now. Some(at):
+    /// the window is full; wait until `at` and charge it again. A command costing more than
+    /// the whole budget runs alone in a fresh window.
+    fn charge(&mut self, now: tokio::time::Instant, cost: u32) -> Option<tokio::time::Instant> {
+        self.roll(now);
+        if self.used > 0 && self.used.saturating_add(cost) > WS_MAX_CMDS_PER_SEC {
+            return Some(self.window_start + WS_CMD_WINDOW);
+        }
+        self.used = self.used.saturating_add(cost);
+        None
+    }
+    /// Waits until the command fits the budget, then charges it. It always returns: the
+    /// command is handled, never dropped.
+    async fn admit(&mut self, cost: u32) {
+        while let Some(at) = self.charge(tokio::time::Instant::now(), cost) { tokio::time::sleep_until(at).await; }
+    }
+    /// A frame that is not a command (it did not parse) costs one unit as well; past the
+    /// budget it is dropped (there is nothing to handle). False: drop it.
+    fn note_bad_frame(&mut self, now: tokio::time::Instant) -> bool {
+        self.roll(now);
+        self.used = self.used.saturating_add(1);
+        self.used <= WS_MAX_CMDS_PER_SEC
+    }
+}
 
 /// Process-wide cap on concurrent 64-MiB Argon2id derivations (UnlockVault /
 /// ChangePassphrase). The per-user KDF rate limit bounds one account, but many
@@ -1566,13 +1760,16 @@ fn main() -> Result<()> {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         run(listener, data_dir, vault_write_format, addr).await
     });
-    drop(runtime);
+    // R4FX-S: bounded (a blocking task must not hold up the exit after a drained shutdown).
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     result
 }
 
 async fn run(listener: tokio::net::TcpListener, data_dir: String,
              vault_write_format: VaultWriteFormat, addr: SocketAddr) -> Result<()> {
     let upload_dir = format!("{}/uploads", data_dir);
+    // R4FX-S: messages a previous process could not send completely (reported on connect).
+    outbox::load(&data_dir);
     // trim a trailing slash so every `{base_url}/paste/…`, `{base_url}/s/…` and
     // email link concatenation can't produce a double slash (`https://host//paste/…`)
     // when a self-hoster sets CRYPTIRC_BASE_URL with a trailing "/".
@@ -1787,6 +1984,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         news_cache:       Arc::new(tokio::sync::Mutex::new(None)),
         avatars,
         avatar_remote,
+        outbox: Default::default(),
     };
 
     // irc-core daemon split: AppState.connections/conn_owners are pure in-memory
@@ -2030,6 +2228,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/guest/files/:id",       get(guest_files::download))
         .route("/ws",                    get(ws_handler));
 
+    let outbox_flags = state.outbox.clone();
     let bp = &state.base_path;
     let app = if bp.is_empty() || bp == "/" {
         // Base path is root — no nesting needed
@@ -2049,7 +2248,25 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
     info!("CryptIRC v{} listening on http://{}", env!("CARGO_PKG_VERSION"), addr);
     // ConnectInfo gives client_ip_mw the real TCP peer, so forwarding headers are only
     // believed when they come from a trusted proxy (#12).
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    // R4FX-S: SIGTERM (systemctl stop / restart, a deploy) or SIGINT: lines still queued to
+    // IRC (a long message on a lane, typed lines waiting their turn) are sent for at most
+    // outbox::DRAIN_WAIT, and whatever is left is reported as not sent (outbox), never lost
+    // silently. The listener keeps serving meanwhile.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let serve = std::future::IntoFuture::into_future(axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()));
+    tokio::pin!(serve);
+    tokio::select! {
+        served = &mut serve => served?,
+        _ = async { tokio::select! { _ = sigterm.recv() => {}, _ = sigint.recv() => {} } } => {
+            info!("stopping");
+            // Still serving while it drains (the browsers get the notices).
+            tokio::select! {
+                served = &mut serve => served?,
+                _ = outbox::shutdown(&outbox_flags, outbox::DRAIN_WAIT) => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4371,21 +4588,52 @@ async fn upload_auth(state: &AppState, headers: &HeaderMap) -> Result<String, (S
     Ok(user)
 }
 
+/// Is the chat a server-hosted upload is meant for end-to-end encrypted? Such files
+/// would be stored in clear under a public link. Fails closed when the account's
+/// encryption state can't be read. No chat (the Uploads view) or "status" → false.
+async fn upload_source_encrypted(store: &E2EStore, user: &str, conn_id: &str, target: &str) -> bool {
+    if target.is_empty() || target == "status" { return false; }
+    match store.protected_names(user).await {
+        Ok((channels, peers)) => match_e2e_target(target, conn_id, channels, peers).is_some(),
+        Err(_) => true,
+    }
+}
+
+const UPLOAD_NOW_ENCRYPTED: &str = "This chat is now end-to-end encrypted, so the file was not stored on the server";
+
+/// DSE-6-1: the init-time check alone lets an upload that started in a plain chat
+/// finish in clear after the chat turns encrypted. Every chunk and the finalize
+/// re-check the upload's recorded chat; when it is encrypted now, the staged bytes
+/// are dropped and the upload is marked failed. A resume after reconnect goes
+/// through the same routes.
+async fn upload_now_encrypted(store: &E2EStore, data_dir: &str, user: &str, id: &str) -> bool {
+    let Some(rec) = upload::get_record(data_dir, user, id).await else { return false };
+    if rec.status != upload::UploadStatus::Uploading
+        || !upload_source_encrypted(store, user, &rec.source_conn_id, &rec.source_target).await {
+        return false;
+    }
+    let _ = upload::error_chunked_upload(data_dir, user, id, UPLOAD_NOW_ENCRYPTED).await;
+    true
+}
+
+/// upload_now_encrypted for a route: tells every session and answers 403.
+async fn upload_refuse_if_now_encrypted(state: &AppState, user: &str, id: &str) -> Option<axum::response::Response> {
+    if !upload_now_encrypted(&state.e2e_store, &state.data_dir, user, id).await { return None; }
+    if let Some(rec) = upload::get_record(&state.data_dir, user, id).await {
+        state.send_to_user(user, ServerEvent::UploadUpdate { record: rec });
+    }
+    Some((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": UPLOAD_NOW_ENCRYPTED}))).into_response())
+}
+
 async fn route_upload_init(
     State(state): State<AppState>, headers: HeaderMap,
     Json(body): Json<ChunkedInitBody>,
 ) -> impl IntoResponse {
     let user = match upload_auth(&state, &headers).await { Ok(u) => u, Err(e) => return e.into_response() };
-    if !body.source_target.is_empty() && body.source_target != "status" {
-        let blocked = match state.e2e_store.protected_names(&user).await {
-            Ok((channels, peers)) => match_e2e_target(&body.source_target, &body.source_conn_id, channels, peers).is_some(),
-            Err(_) => true,
-        };
-        if blocked {
-            return (StatusCode::FORBIDDEN, Json(serde_json::json!({
-                "error": "Server-hosted files are unavailable in encrypted chats"
-            }))).into_response();
-        }
+    if upload_source_encrypted(&state.e2e_store, &user, &body.source_conn_id, &body.source_target).await {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({
+            "error": "Server-hosted files are unavailable in encrypted chats"
+        }))).into_response();
     }
     // #32: per-user rate limit on the chunked-upload entry point. Gating init bounds
     // how many new uploads (and thus finalize-time metadata strips) one account can
@@ -4480,6 +4728,7 @@ async fn route_upload_chunk(
     if !upload::chunk_target_exists(&state.data_dir, &user, &id).await {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Upload not initialized"}))).into_response();
     }
+    if let Some(refused) = upload_refuse_if_now_encrypted(&state, &user, &id).await { return refused; }
     // rust-http #10: one account may hold at most UPLOAD_CHUNK_MAX_PER_USER of the
     // UPLOAD_CHUNK_MAX_CONCURRENT global slots, so a single slow uploader can't
     // starve everyone else. 503 is retried by the frontend chunk-pump.
@@ -4539,6 +4788,7 @@ async fn route_upload_finalize(
     State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>,
 ) -> impl IntoResponse {
     let user = match upload_auth(&state, &headers).await { Ok(u) => u, Err(e) => return e.into_response() };
+    if let Some(refused) = upload_refuse_if_now_encrypted(&state, &user, &id).await { return refused; }
     match upload::finalize_chunked_upload(&state.data_dir, &state.upload_dir, &user, &id).await {
         Ok(rec) => {
             state.send_to_user(&user, ServerEvent::UploadUpdate { record: rec.clone() });
@@ -4592,6 +4842,66 @@ async fn route_upload_error(
     }
 }
 
+#[cfg(test)]
+mod upload_e2e_tests {
+    use super::*;
+
+    const NET_A: &str = "10000000-0000-4000-8000-00000000000a";
+
+    fn tmpdir() -> String {
+        let d = std::env::temp_dir().join(format!("cryptirc-upload-e2e-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.to_string_lossy().into_owned()
+    }
+
+    /// DSE-6-1: an upload started while its chat was plain is re-checked on every chunk
+    /// and at finalize. Once the chat is encrypted, the staged bytes are dropped and the
+    /// upload fails instead of landing in clear under a public link.
+    #[tokio::test]
+    async fn upload_stops_when_its_chat_turns_encrypted_mid_flight() {
+        let dir = tmpdir();
+        let up = format!("{dir}/uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        let store = e2e::E2EStore::new(&dir);
+        let stored = || std::fs::read_dir(&up).unwrap().flatten().filter(|e| e.path().is_file()).count();
+        let (chan, dm, plain, panel) = ("11111111-2222-4333-8444-000000000001", "11111111-2222-4333-8444-000000000002",
+            "11111111-2222-4333-8444-000000000003", "11111111-2222-4333-8444-000000000004");
+        for (id, target) in [(chan, "#enc"), (dm, "carol"), (plain, "#open"), (panel, "")] {
+            upload::init_chunked_upload(&dir, "alice", id, "a.txt", 10, NET_A, target).await.unwrap();
+            upload::append_chunk(&dir, "alice", id, 0, b"hello").await.unwrap();
+            // Still plain: nothing is refused.
+            assert!(!upload_now_encrypted(&store, &dir, "alice", id).await, "{target}");
+        }
+        // Mid-flight: the channel gets a shared key, the DM a session with encryption on.
+        store.store_channel_key("alice", "#enc", "e2e3.channel").await.unwrap();
+        store.store_session("alice", "carol", "e2e3.session").await.unwrap();
+        store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(true), ..Default::default() }).await.unwrap();
+        for id in [chan, dm] {
+            assert!(upload_now_encrypted(&store, &dir, "alice", id).await);
+            let rec = upload::get_record(&dir, "alice", id).await.unwrap();
+            assert_eq!(rec.status, upload::UploadStatus::Error);
+            assert_eq!(rec.error, UPLOAD_NOW_ENCRYPTED);
+            // The staged bytes are gone: neither another chunk nor a finalize can store them.
+            assert!(!upload::chunk_target_exists(&dir, "alice", id).await);
+            assert!(upload::append_chunk(&dir, "alice", id, 5, b"world").await.is_err());
+            assert!(upload::finalize_chunked_upload(&dir, &up, "alice", id).await.is_err());
+        }
+        assert_eq!(stored(), 0);
+        // A plain chat and an upload from the Uploads view (no chat) finish normally.
+        for id in [plain, panel] {
+            assert!(!upload_now_encrypted(&store, &dir, "alice", id).await);
+            upload::append_chunk(&dir, "alice", id, 5, b"world").await.unwrap();
+            assert!(!upload_now_encrypted(&store, &dir, "alice", id).await);
+            let done = upload::finalize_chunked_upload(&dir, &up, "alice", id).await.unwrap();
+            assert_eq!(done.status, upload::UploadStatus::Done);
+            // A finished upload is not re-judged (an idempotent finalize repeat).
+            assert!(!upload_now_encrypted(&store, &dir, "alice", id).await);
+        }
+        assert_eq!(stored(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 async fn route_e2e_get_bundle(
     Path(target_user): Path<String>,
     headers: HeaderMap,
@@ -4620,8 +4930,17 @@ async fn route_e2e_get_bundle(
     if !state.e2e_store.dm_policy(&safe).await.opted_in() {
         return (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response();
     }
-    match state.e2e_store.fetch_bundle(&safe, &caller).await {
-        Some(bundle) => (StatusCode::OK, Json(bundle)).into_response(),
+    // DSE-7-5: this route needs no conversation with the target, so its callers get the
+    // daily one-time-prekey budgets of the IRC bridge (per caller and for all HTTP callers
+    // together), and the target is told when its pool runs low, as on the other paths.
+    match state.e2e_store.fetch_bundle(&safe, &format!("{}{caller}", e2e::OTPK_HTTP_PREFIX)).await {
+        Some(bundle) => {
+            let remaining = state.e2e_store.otpk_count(&safe).await;
+            if remaining < 10 && otpk_low_should_notify(&safe) {
+                state.send_to_user(&safe, ServerEvent::E2EOTPKLow { remaining });
+            }
+            (StatusCode::OK, Json(bundle)).into_response()
+        }
         None         => (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response(),
     }
 }
@@ -6508,6 +6827,7 @@ fn canonicalize_cmd_ids(mut cmd: ClientMessage) -> ClientMessage {
         | ClientMessage::E2ESuggestSignal { conn_id, .. }
         | ClientMessage::E2ESendHelp { conn_id, .. }
         | ClientMessage::E2EPeerPlainSignal { conn_id, .. }
+        | ClientMessage::E2EEncryptRequestAnswer { conn_id, .. }
         | ClientMessage::GenerateCert { conn_id }
         | ClientMessage::DeleteCert { conn_id }
         | ClientMessage::GetCertInfo { conn_id }
@@ -6808,6 +7128,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     }).unwrap();
     session_still_valid!();
     if !ws_send_bounded(&mut sender, state_snapshot).await { abort_handshake!(None::<&str>); }
+    // Open "<nick> wants to encrypt this chat" prompts (at most 16), so a device that
+    // connects later (after the network list) shows them in their chats too.
+    for (conn_id, nick) in e2e_bridge::open_prompts(&username) {
+        let prompt = serde_json::to_string(&ServerEvent::E2EEncryptRequest { conn_id, nick }).unwrap();
+        if !ws_send_bounded(&mut sender, prompt).await { abort_handshake!(None::<&str>); }
+    }
+    // R4FX-S: messages that were not sent completely (a restart while they were going out,
+    // a dropped connection…) — this browser marks their rows "not sent" too.
+    for event in outbox::events_for_connect(&username) {
+        if !ws_send_bounded(&mut sender, serde_json::to_string(&event).unwrap()).await { abort_handshake!(None::<&str>); }
+    }
     // An already-unlocked vault lets the browser resume with its own cached keys.
     // The socket has not verified a passphrase and receives no migration material.
     session_still_valid!();
@@ -6940,11 +7271,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     // #5: token used to re-validate the session on each non-presence command.
     let session_token2 = session_token.clone();
     let mut recv_task = tokio::spawn(async move {
-        // #35: per-socket sliding-window command rate limiter. Commands above the
-        // budget within a 1-second window are dropped, capping the disk-I/O /
-        // broadcast fan-out a single flooding socket can impose on the runtime.
-        let mut window_start = tokio::time::Instant::now();
-        let mut cmds_in_window: u32 = 0;
+        // #35: per-socket command budget (WsCommandBudget): a command over the budget of
+        // its 1-second window waits for the next window (R2FX-E: it used to be dropped
+        // without a word, which lost a browser's key-exchange line or session save).
+        let mut budget = WsCommandBudget::new(tokio::time::Instant::now());
         // F5: per-socket throttle for the parse-error log line.
         let mut parse_log_window = tokio::time::Instant::now();
         let mut parse_logs_in_window: u32 = 0;
@@ -6952,6 +7282,8 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
         // r3 WW-2: inside a "lock burst" of this socket since… (see mark_lock_burst).
         let mut lock_burst: Option<tokio::time::Instant> = None;
         let mut preferences_basis = preferences::SocketBasis::default();
+        // R4FX-S: this socket's per-network send tasks (see ConnSender).
+        let mut conn_senders: std::collections::HashMap<String, ConnSender> = std::collections::HashMap::new();
         loop {
             // F3: bounded wait for the next frame (see WS_IDLE_READ_TIMEOUT). Any frame
             // counts — the Pong to our 30 s Ping included — so only a dead link or a
@@ -7017,11 +7349,6 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                         }
                         // #35: throttle command dispatch (Idle/Active above are cheap
                         // presence toggles and are intentionally exempt).
-                        let now = tokio::time::Instant::now();
-                        if now.duration_since(window_start) >= std::time::Duration::from_secs(1) {
-                            window_start = now;
-                            cmds_in_window = 0;
-                        }
                         // F9: a multi-target PRIVMSG/NOTICE costs one budget unit per
                         // target (it logs + echoes once per target).
                         let cost = match &cmd {
@@ -7029,11 +7356,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                             ClientMessage::Send { raw, .. } => send_target_count(&strip_crlf(raw)).min(MAX_SEND_TARGETS + 1) as u32,
                             _ => 1,
                         };
-                        cmds_in_window = cmds_in_window.saturating_add(cost);
-                        if cmds_in_window > WS_MAX_CMDS_PER_SEC {
-                            // Over budget — drop silently to shed the flood.
-                            continue;
-                        }
+                        // Over budget: this socket waits (its later frames stay unread meanwhile,
+                        // so a flooding client is slowed down, never served faster), and the
+                        // command still runs. Nothing a browser sends is ever lost here.
+                        budget.admit(cost).await;
                         // r3 WW-2: tag the disconnects of a manual vault lock.
                         let cmd = mark_lock_burst(cmd, &mut lock_burst, tokio::time::Instant::now());
                         // S6/F4: the 64 KiB cap still applies to every command except
@@ -7046,6 +7372,13 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                                 text.len() / 1024, WS_MAX_MSG_BYTES / 1024) });
                         } else if e2e_send_blocked(&state2, &user2, &socket_tx2, &cmd, legacy_web).await {
                             // The client has been told why the encrypted target was blocked.
+                        } else if let Some(sender) = conn_sender_for(&mut conn_senders, &cmd, &state2, &user2, &socket_tx2, legacy_web, supports_history_sync) {
+                            // R4FX-S (REVIEW-R4-C M2): a chat line or reaction for one of this
+                            // account's networks waits for its turn (the IRC server's flood
+                            // allowance, a long message still going out) in that network's own
+                            // send task, in order — never here, so this socket's other commands
+                            // (other networks, history, vault lock …) go on meanwhile.
+                            sender.submit(cmd, &state2, &user2, &socket_tx2);
                         } else {
                             handle_command(cmd, &user2, &state2, &socket_tx2, CommandSource::WebSocket {
                                 outdated_browser: legacy_web, supports_history_sync, preferences_basis: &mut preferences_basis,
@@ -7066,12 +7399,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                         // included); and count bad frames against the same per-socket
                         // budget as commands, with the log line itself throttled.
                         let now = tokio::time::Instant::now();
-                        if now.duration_since(window_start) >= std::time::Duration::from_secs(1) {
-                            window_start = now;
-                            cmds_in_window = 0;
-                        }
-                        cmds_in_window = cmds_in_window.saturating_add(1);
-                        if cmds_in_window > WS_MAX_CMDS_PER_SEC { continue; }
+                        if !budget.note_bad_frame(now) { continue; }
                         if now.duration_since(parse_log_window) >= std::time::Duration::from_secs(60) {
                             if parse_logs_suppressed > 0 {
                                 info!("[WS] {} more parse error(s) for {} suppressed", parse_logs_suppressed, user2);
@@ -7118,6 +7446,93 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     // Both tasks are finished (or aborted and dropped) here, so this socket's bulk
     // receiver is gone; drop the user's bulk sender once no socket holds one.
     user_bulk_prune(&username);
+}
+
+/// R4FX-S (REVIEW-R4-C M2): one socket's send task for one network. Chat lines and reactions
+/// wait in it for their turn (irc::pace_wait: the IRC server's flood allowance, and every long
+/// message queued before them on the lane), in the order the browser sent them, without
+/// holding up the socket's read loop. Its commands are handled exactly as inline ones were.
+struct ConnSender {
+    tx: tokio::sync::mpsc::Sender<(ClientMessage, outbox::Waiting)>,
+    /// Commands submitted and not finished yet.
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Commands one network's send task holds at most; past it a command is refused, visibly.
+const CONN_SENDER_QUEUE: usize = 128;
+/// Send tasks one socket may have (one per network of the account).
+const CONN_SENDERS_PER_SOCKET: usize = 64;
+
+/// The send task for `cmd` (a Send or React on one of the account's live networks), started
+/// on first use; None = handle it inline.
+fn conn_sender_for<'a>(senders: &'a mut std::collections::HashMap<String, ConnSender>, cmd: &ClientMessage, state: &AppState, username: &str,
+                       socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool)
+    -> Option<&'a ConnSender> {
+    let conn_id = match cmd {
+        ClientMessage::Send { conn_id, .. } | ClientMessage::React { conn_id, .. } => conn_id,
+        _ => return None,
+    };
+    if !senders.contains_key(conn_id) {
+        if senders.len() >= CONN_SENDERS_PER_SOCKET || !state.owns_conn(username, conn_id) { return None; }
+        senders.insert(conn_id.clone(), ConnSender::spawn(state.clone(), username.to_owned(), socket_tx.clone(), outdated_browser, supports_history_sync));
+    }
+    senders.get(conn_id)
+}
+
+impl ConnSender {
+    fn spawn(state: AppState, username: String, socket_tx: tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(ClientMessage, outbox::Waiting)>(CONN_SENDER_QUEUE);
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = pending.clone();
+        tokio::spawn(async move {
+            // Only Send / React come here; neither uses the socket's preference basis.
+            let mut basis = preferences::SocketBasis::default();
+            while let Some((cmd, waiting)) = rx.recv().await {
+                handle_command(cmd, &username, &state, &socket_tx, CommandSource::WebSocket {
+                    outdated_browser, supports_history_sync, preferences_basis: &mut basis,
+                }).await;
+                drop(waiting);
+                done.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        });
+        ConnSender { tx, pending }
+    }
+
+    /// Queue `cmd`. A typing notice behind lines still waiting is dropped (it is optional and
+    /// would only arrive late); a full queue refuses the command visibly.
+    fn submit(&self, cmd: ClientMessage, state: &AppState, username: &str, socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>) {
+        use std::sync::atomic::Ordering;
+        if let ClientMessage::Send { raw, .. } = &cmd {
+            if OutgoingLine::parse(&strip_crlf(raw)).verb == "TAGMSG" && self.pending.load(Ordering::Acquire) > 0 { return; }
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if let Err(error) = self.tx.try_send((cmd, outbox::Waiting::new(&state.outbox))) {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            let (cmd, _) = match error {
+                tokio::sync::mpsc::error::TrySendError::Full(item) | tokio::sync::mpsc::error::TrySendError::Closed(item) => item,
+            };
+            warn!("[WS] a network's send queue is full for {}: command refused", username);
+            let event = match cmd {
+                ClientMessage::Send { conn_id, raw, client_id, .. } => {
+                    let line = strip_crlf(&raw);
+                    let out = OutgoingLine::parse(&line);
+                    match (out.verb.as_str(), out.params.as_slice()) {
+                        ("PRIVMSG" | "NOTICE", [target, text, ..]) => ServerEvent::SendFailed { conn_id, target: target.to_string(), client_id,
+                            msg_id: 0, sent: 0, total: 1,
+                            kind: if crate::reactions::encrypted_wire(text) { "encrypted" } else { "plain" }.into(),
+                            reason: "too many messages are waiting to be sent on this network".into(),
+                            unsent_wire: Some(text.to_string()), text: "Too many messages are waiting to be sent on this network. This one was not sent; try again in a moment.".into() },
+                        ("TAGMSG", _) => return,
+                        _ => ServerEvent::Error { message: "Too many commands are waiting to be sent on this network. The command was not sent.".into() },
+                    }
+                }
+                ClientMessage::React { request_id, .. } =>
+                    ServerEvent::ReactionResult { request_id, error: Some("Too many reactions are waiting to be sent. Try again in a moment.".into()) },
+                _ => return,
+            };
+            let _ = socket_tx.try_send(event);
+        }
+    }
 }
 
 /// r5 (codex P1 main.rs:4991): write one handshake frame with the same bound as
@@ -7181,6 +7596,13 @@ async fn e2e_vault_unlocked_event(state: &AppState, username: &str, proven: bool
     let e2e_pepper = if proven && v2_keyring && !storage_unavailable {
         state.crypto.derive_e2e_kek_pepper(username).await.ok().map(b64)
     } else { None };
+    // DSE-3-1: a re-keyed vault keeps its old legacy E2E keys only while the browser's
+    // migration may still need them (an old keyring, or a pre-upgrade blob).
+    if matches!(keyring, Ok(Some((ref blob, _))) if blob.starts_with("e2k3."))
+        && state.crypto.has_saved_e2e_legacy_keys(username).await
+        && state.e2e_store.needs_legacy_key(username).await.ok() == Some(false) {
+        state.crypto.forget_e2e_legacy_keys(username).await;
+    }
     ServerEvent::VaultUnlocked {
         e2e_enc_key: String::new(), e2e_legacy_key: legacy, e2e_pepper,
         e2e_migrated: migrated.unwrap_or(true), e2e_storage_unavailable: storage_unavailable, vault_verified: proven,
@@ -7365,6 +7787,32 @@ fn e2e_signal_envelope_ok(env: &serde_json::Map<String, serde_json::Value>) -> b
     let dh_ok = header.get(dh).and_then(serde_json::Value::as_str).is_some_and(|d| (40..=200).contains(&d.len()));
     ciphertext_ok && dh_ok && e2e_wire_counter(header.get("n")) && e2e_wire_counter(header.get(pn))
         && env.get("x3dh_header").is_none_or(serde_json::Value::is_object)
+        // R4: an f1 descriptor exists only in fragments (it is what binds them).
+        && env.get("f").is_none()
+        && env.get("s").is_none_or(|_| env.contains_key("h") && e2e_wire_piece_ok(env.get("s")))
+}
+
+/// DSE-4-1: the v3 piece descriptor `[id, index, count]` of one line of a split encrypted
+/// message (the browser's `_e2ePieceOk`): a 12-character base64 id, 0 <= index < count,
+/// 2 <= count <= 999.
+fn e2e_wire_piece_ok(value: Option<&serde_json::Value>) -> bool {
+    let Some([id, index, count]) = value.and_then(serde_json::Value::as_array).map(Vec::as_slice) else { return false };
+    let id_ok = id.as_str().is_some_and(|id| id.len() == 12
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'));
+    match (index.as_u64(), count.as_u64()) {
+        (Some(i), Some(n)) => id_ok && (2..=999).contains(&n) && i < n,
+        _ => false,
+    }
+}
+
+/// The browser's `e2e_set_dm_policy` as a policy change. Only "keeps encryption off" marks
+/// the user confirmed (`plain_confirmed`: /encrypt peer-off) are kept for good. An
+/// unconfirmed `plain_add` (a tab still open from before 0.5.47 adds them automatically) is
+/// stored as learned and expires like a mark the server learned.
+#[allow(clippy::too_many_arguments)]
+fn browser_dm_policy_change(enabled: Option<bool>, asked: Option<bool>, explicit_add: Vec<String>, explicit_remove: Vec<String>,
+                            plain_remove: Vec<String>, plain_add: Vec<String>, plain_confirmed: bool, off_add: Vec<String>) -> e2e::DmPolicyChange {
+    e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add, plain_learned: !plain_confirmed, off_add }
 }
 
 /// A single-line X3DH offer: a JSON object naming the sender identity and ephemeral key.
@@ -7393,13 +7841,18 @@ fn e2e_x3dh_fragment_ok(rest: &str) -> bool {
 /// treated as ordinary text and checked like it. Signal setup lines additionally
 /// hold the identity permit at their IRC handoff.
 fn e2e_wire_structure_ok(text: &str) -> bool {
+    // R4: an f1 message: a complete group of fragments with a well-formed binary message.
+    if e2e_frag::is_frag_text(text) { return e2e_frag::group_structure_ok(text); }
     if text.len() > E2E_WIRE_MAX { return false; }
     if let Some(rest) = text.strip_prefix("sd8~") {
         let Some(env) = e2e_wire_json(rest) else { return false };
-        let version_ok = match env.get("v") {
-            None => true,
-            Some(v) => v.as_u64() == Some(2) && e2e_wire_counter(env.get("t"))
-                && env.get("a").is_none_or(|a| a.as_u64() == Some(1)),
+        // v3 (DSE-4-1): a piece of a split message, with its `s` piece descriptor.
+        let version_ok = match env.get("v").and_then(serde_json::Value::as_u64) {
+            None => env.get("v").is_none() && env.get("s").is_none(),
+            Some(v @ (2 | 3)) => e2e_wire_counter(env.get("t"))
+                && env.get("a").is_none_or(|a| a.as_u64() == Some(1))
+                && if v == 3 { e2e_wire_piece_ok(env.get("s")) } else { env.get("s").is_none() },
+            Some(_) => false,
         };
         return version_ok && e2e_wire_bytes(env.get("n"), 12, 12) && e2e_wire_bytes(env.get("c"), 16, E2E_WIRE_MAX);
     }
@@ -7526,7 +7979,9 @@ pub(crate) fn dm_peer_key(conn_id: &str, nick: &str) -> String {
 }
 
 pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
-    ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain }
+    let plain_expires = policy.plain_expires();
+    let server_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain, plain_expires, server_now }
 }
 
 /// Records that `peer` (on `conn_id`) does not accept encryption from `username`, unless the
@@ -7534,6 +7989,16 @@ pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
 /// was encrypted on purpose.
 pub(crate) async fn note_peer_plain(state: &AppState, username: &str, conn_id: &str, peer: &str, unsent_wire: Option<String>,
     identity: Option<(String, String)>) -> bool {
+    note_peer_plain_from(state, username, conn_id, peer, unsent_wire, identity, false).await
+}
+
+/// `network_notice`: the fixed IRC notice, which anyone holding the nick can send. A real
+/// CryptIRC peer only sends it while it still has an encrypted session with this account,
+/// so for a chat with no session (first contact) it proves nothing and records nothing:
+/// otherwise whoever squats a contact's nick could leave a "send to them in clear" mark
+/// behind for the real person (C-NEW-1, remote path).
+async fn note_peer_plain_from(state: &AppState, username: &str, conn_id: &str, peer: &str, unsent_wire: Option<String>,
+    identity: Option<(String, String)>, network_notice: bool) -> bool {
     let key = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
     // Unreadable: treated as encrypted on purpose (nothing is marked, the browser asks).
     let explicit = state.e2e_store.dm_policy_checked(username).await.map_or(true, |policy| policy.explicit_for(&key));
@@ -7541,6 +8006,10 @@ pub(crate) async fn note_peer_plain(state: &AppState, username: &str, conn_id: &
     // session: that needs the browser to confirm it is the same person (the nick alone
     // proves nothing), so a nick squatter can't turn a verified chat into plain text.
     let session = state.e2e_store.session_peers(username).await.map_or(true, |peers| e2e::DmPolicy::listed(&peers, &key));
+    if network_notice && !explicit && !session {
+        tracing::debug!("[E2E] ignored a \"keeps encryption off\" notice for a chat with no encrypted session");
+        return false;
+    }
     if !explicit && !session { add_peer_plain(state, username, &key).await; }
     state.send_to_user(username, ServerEvent::E2EPeerPlain { conn_id: conn_id.to_string(), nick: peer.to_string(), unsent_wire, explicit, identity, session });
     explicit
@@ -7666,7 +8135,7 @@ pub(crate) fn irc_peer_signal(state: &AppState, username: &str, conn_id: &str, p
     let (state, username, conn_id, peer) = (state.clone(), username.to_string(), conn_id.to_string(), peer.to_string());
     if plain {
         if recent() { return; }
-        tokio::spawn(async move { note_peer_plain(&state, &username, &conn_id, &peer, None, None).await; });
+        tokio::spawn(async move { note_peer_plain_from(&state, &username, &conn_id, &peer, None, None, true).await; });
     } else {
         tokio::spawn(async move {
             let marked = format!("@{}:{}", conn_id.to_lowercase(), peer.to_lowercase());
@@ -7752,6 +8221,132 @@ fn e2e_blocked_notice(conn_id: &str, bare: String, outdated_browser: bool) -> Se
         msg_id: 0,
         prefix: None,
     }
+}
+
+/// DSE-7-1: commands whose free text IRC shows in clear inside a channel. A TOPIC is
+/// stored and shown to every joiner; KICK / PART reasons are broadcast to the channel;
+/// QUIT / AWAY / SETNAME text reaches every channel the connection is in (QUIT,
+/// away-notify, setname); an away message also reaches everyone who messages you
+/// (RPL_AWAY, WHOIS), so the partners of encrypted private chats too.
+/// These are not chat lines (the encrypted client never encrypts them), so the
+/// protected-target guard above never saw them: the same policy the AI command filter
+/// (bots.rs `ai_command_e2e_verdict`) applies, for every sender.
+#[derive(Debug, PartialEq)]
+enum ClearTextLine {
+    /// TOPIC / KICK / PART with text, shown in `targets`. `without_text` is the same
+    /// command without its free text (None for TOPIC: the text is the command).
+    Channel { verb: String, targets: String, without_text: Option<String> },
+    /// QUIT / AWAY / SETNAME with text, shown in the channels this connection has joined
+    /// (AWAY also to its encrypted private chats). `without_text` is None for SETNAME:
+    /// a real name has no neutral form, so it is refused instead.
+    Joined { verb: String, without_text: Option<String> },
+}
+
+/// Split an outgoing line into the [`ClearTextLine`] it is, or None (no free text, or
+/// another command). Parameters after the fixed ones count as text even without a
+/// `:` (a lenient server reads them as the reason).
+fn e2e_clear_text_line(raw: &str) -> Option<ClearTextLine> {
+    let out = OutgoingLine::parse(raw);
+    let p = &out.params;
+    let text_after = |n: usize| p.iter().skip(n).any(|t| !t.trim().is_empty());
+    match out.verb.as_str() {
+        "TOPIC" if p.len() >= 2 && text_after(1) =>
+            Some(ClearTextLine::Channel { verb: out.verb.clone(), targets: p[0].to_string(), without_text: None }),
+        "KICK" if p.len() >= 3 && text_after(2) => Some(ClearTextLine::Channel { verb: out.verb.clone(),
+            targets: p[0].to_string(), without_text: Some(format!("KICK {} {}", p[0], p[1])) }),
+        "PART" if p.len() >= 2 && text_after(1) => Some(ClearTextLine::Channel { verb: out.verb.clone(),
+            targets: p[0].to_string(), without_text: Some(format!("PART {}", p[0])) }),
+        "QUIT" if text_after(0) => Some(ClearTextLine::Joined { verb: out.verb.clone(), without_text: Some("QUIT".into()) }),
+        // Still away, with a neutral message instead of the typed one.
+        "AWAY" if text_after(0) && !(p.len() == 1 && p[0] == "Away") => Some(ClearTextLine::Joined { verb: out.verb.clone(), without_text: Some("AWAY :Away".into()) }),
+        "SETNAME" if text_after(0) => Some(ClearTextLine::Joined { verb: out.verb.clone(), without_text: None }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ClearTextOutcome {
+    /// Send the line as it is (no protected channel, or the user confirmed in CryptIRC).
+    Send,
+    /// Send `line` (the text removed); `shown_in` is the protected channel it would reach.
+    Rewrite { line: String, shown_in: String },
+    /// A topic for this protected channel (or a real name shown in it): not sent.
+    Refuse(String),
+    /// An away message the partners of this connection's encrypted private chats would
+    /// see in clear: send `line` (the neutral form) instead.
+    RewriteForPrivateChats { line: String },
+}
+
+/// Decide a [`ClearTextLine`] against the account's shared-key channels. `joined`: the
+/// channels this connection is in (for QUIT / AWAY / SETNAME). `confirmed`: the user
+/// accepted the clear text in CryptIRC (never for MCP). Unreadable protection fails closed.
+async fn e2e_clear_text_check(store: &e2e::E2EStore, username: &str, conn_id: &str, line: &ClearTextLine,
+                              joined: &[String], confirmed: bool) -> ClearTextOutcome {
+    if confirmed { return ClearTextOutcome::Send; }
+    let (targets, without_text) = match line {
+        ClearTextLine::Channel { targets, without_text, .. } => (targets.clone(), without_text),
+        ClearTextLine::Joined { without_text, .. } => (joined.join(","), without_text),
+    };
+    let hit = if targets.is_empty() { None } else {
+        match store.protected_channel_names(username).await {
+            Ok(channels) => match_e2e_target(&targets, conn_id, channels, Vec::new()),
+            Err(_) => Some(targets.split(',').next().unwrap_or("status").to_string()),
+        }
+    };
+    if let Some(name) = hit {
+        return match without_text {
+            None => ClearTextOutcome::Refuse(name),
+            Some(l) => ClearTextOutcome::Rewrite { line: l.clone(), shown_in: name },
+        };
+    }
+    // An away message is also shown to everyone who messages you: the partners of this
+    // connection's encrypted private chats (the protected_names peers: Signal sessions
+    // the account's policy encrypts, unscoped or scoped to this connection).
+    if let ClearTextLine::Joined { verb, without_text: Some(l) } = line {
+        if verb == "AWAY" {
+            let encrypted_chat = match store.protected_names(username).await {
+                Ok((_, peers)) => peers.iter().filter(|p| !p.starts_with("__")).any(|p| match scoped_psk_name(p) {
+                    Some((scope, _)) => scope.eq_ignore_ascii_case(conn_id),
+                    None => true,
+                }),
+                Err(_) => true,
+            };
+            if encrypted_chat { return ClearTextOutcome::RewriteForPrivateChats { line: l.clone() }; }
+        }
+    }
+    ClearTextOutcome::Send
+}
+
+fn e2e_clear_text_notice(conn_id: &str, verb: &str, shown_in: String, refused: bool) -> ServerEvent {
+    let shown = if is_plausible_target(&shown_in) { shown_in } else { "status".to_string() };
+    let what = match verb { "TOPIC" => "topic", "AWAY" => "away message", "QUIT" => "quit message", _ => "reason" };
+    let text = if refused && verb == "SETNAME" {
+        format!("🔒 Real name not changed: {shown} is end-to-end encrypted, and your real name would be visible there in clear. Change it from CryptIRC to confirm.")
+    } else if refused {
+        format!("🔒 Topic for {shown} not set: {shown} is end-to-end encrypted, and a topic is visible to everyone on IRC in clear. Set it from CryptIRC to confirm.")
+    } else {
+        format!("🔒 The {what} was not sent: {shown} is end-to-end encrypted, and it would be visible there in clear.")
+    };
+    ServerEvent::IrcMessage {
+        replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: shown, text,
+        ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
+    }
+}
+
+/// The away message was replaced because encrypted private chats would show it.
+fn e2e_private_chats_away_notice(conn_id: &str) -> ServerEvent {
+    ServerEvent::IrcMessage {
+        replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(),
+        text: "🔒 The away message was not sent: people in your encrypted private chats would see it unencrypted. You are away as “Away”. Set it from CryptIRC to confirm.".into(),
+        ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
+    }
+}
+
+/// The display names of the channels a connection has joined.
+async fn joined_channel_names(state: &AppState, conn_id: &str) -> Vec<String> {
+    let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { return Vec::new() };
+    let c = conn.lock().await;
+    c.channels.values().map(|ch| ch.name.clone()).collect()
 }
 
 use e2e::PSK_OFF_PREFIX;
@@ -7886,6 +8481,22 @@ fn legacy_psk_off_is_limited_to_its_scoped_irc_network() {
     assert!(match_e2e_target("#test", first, keys, vec![]).is_some());
 }
 
+// Round 2 (DSE-4-5): new keys and `/encrypt scope` leave only the connection's own slot.
+// The guard then protects that channel on that connection and nowhere else; while both
+// slots exist (during /encrypt scope) it protects everywhere, as before.
+#[test]
+fn a_psk_tied_to_one_connection_protects_only_that_connection() {
+    let first = "10000000-0000-4000-8000-000000000001";
+    let second = "10000000-0000-4000-8000-000000000002";
+    let tied = vec![format!("@{first}:#test")];
+    assert!(match_e2e_target("#test", first, tied.clone(), vec![]).is_some());
+    assert!(match_e2e_target("#TEST", first, tied.clone(), vec![]).is_some());
+    assert_eq!(match_e2e_target("#test", second, tied, vec![]), None);
+    let moving = vec!["#test".to_string(), format!("@{first}:#test")];
+    assert!(match_e2e_target("#test", first, moving.clone(), vec![]).is_some());
+    assert!(match_e2e_target("#test", second, moving, vec![]).is_some());
+}
+
 // Apply edits under the same lock as joins, parts, connects, and network removal.
 async fn edit_network(
     state: &AppState,
@@ -7980,6 +8591,9 @@ async fn save_preferences(state: &AppState, username: &str, stored: preferences:
     write_vault_user_file(&state.crypto, username, slot, &path, &disk).await
         .map_err(|e| format!("Prefs save failed: {e}"))?;
     let _ = tokio::fs::remove_file(path.with_extension("json")).await;
+    // PM protection as just saved, for key requests that arrive while the vault is locked
+    // (e2e_bridge::pm_copies).
+    state.notifier.note_synced_pm(username, notifications::pm_prefs_from_synced(&merged.fields)).await;
     if let Some((s, _)) = socket { merged.acknowledge(s); }
     send_bulk_to_user(username, ServerEvent::Preferences { prefs });
     Ok(merged.fields)
@@ -8023,6 +8637,8 @@ async fn handle_command(
         ClientMessage::Idle {} | ClientMessage::Active {} => {}
 
         ClientMessage::UnlockVault { passphrase } => {
+            // DSE-3-5: the passphrase (and every copy below) is wiped when dropped.
+            let passphrase = zeroize::Zeroizing::new(passphrase);
             // #13: rate-limit the KDF path per user so an authenticated client cannot
             // spam UnlockVault over one or many WebSockets to saturate worker threads
             // and exhaust RAM (each unlock pins a thread on Argon2 + allocates 64 MiB).
@@ -8058,7 +8674,7 @@ async fn handle_command(
                 // live derivations.
                 let crypto = state.crypto.clone();
                 let uname  = username.to_string();
-                let pass   = passphrase.clone();
+                let pass   = passphrase.clone();   // Zeroizing<String>
                 match run_vault_kdf(kdf_sem(), move || {
                     tokio::runtime::Handle::current().block_on(crypto.unlock_since(&uname, &pass, lock_epoch))
                 }).await {
@@ -8099,6 +8715,8 @@ async fn handle_command(
             send(ServerEvent::VaultLocked {});
         }
         ClientMessage::ChangePassphrase { old, new } => {
+            // DSE-3-5: both passphrases are wiped when dropped.
+            let (old, new) = (zeroize::Zeroizing::new(old), zeroize::Zeroizing::new(new));
             // #13: rate-limit — change_passphrase runs Argon2id TWICE plus a full
             // log-tree re-encrypt, so it is even more expensive than unlock.
             // r4 C1-4: see UnlockVault — a lock requested after this change wins.
@@ -8224,7 +8842,15 @@ async fn handle_command(
         ClientMessage::React { conn_id, target, request_id, reaction } => {
             if !reactions::valid_request_id(&request_id) { return; }
             let result = if state.auth.check_reaction_rate_limit(username).is_ok() {
-                reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await
+                // R4: a reaction is a chat line too (flood allowance, see irc::pace_wait), waited
+                // for in the connection's send task (ConnSender), never the WebSocket read loop.
+                let conn = state.connections.get(&conn_id).map(|c| c.clone());
+                let turn = match &conn { Some(conn) => crate::irc::pace_wait(state, conn, 160).await.ok_or(()), None => Err(()) };
+                match turn {
+                    Ok(_turn) => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await,
+                    Err(()) if conn.is_none() => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await,
+                    Err(()) => Err("CryptIRC is restarting. The reaction was not sent."),
+                }
             } else {
                 Err("Too many reactions. Try again in a minute.")
             };
@@ -8240,6 +8866,10 @@ async fn handle_command(
         }
         ClientMessage::RemoveNetwork { id } => {
             if !state.owns_network(username, &id).await { return; }
+            // DSE-3-1: never interleave with the one-time vault re-key (it holds this gate
+            // exclusively while it rewrites the account's files): a config deleted meanwhile
+            // would be put back by the re-key's rename. Taken first, before any config lock.
+            let _rekey_gate = state.crypto.network_config_guard(username).await;
             state.avatars.forget_session(&id);
             // #20: resolve the reason before any await elsewhere.
             let reason = match state.get_network_config(&id, username).await {
@@ -8365,8 +8995,21 @@ async fn handle_command(
                 }
             }
         }
-        ClientMessage::Disconnect { id, reason: user_reason, from_lock } => {
+        ClientMessage::Disconnect { id, reason: user_reason, from_lock, reason_clear_ok } => {
             if !state.owns_network(username, &id).await { return; }
+            // DSE-7-1: a typed reason is shown in clear in every channel this connection
+            // is in; for a shared-key channel only when the user confirmed it in CryptIRC.
+            let user_reason = match user_reason {
+                Some(r) if !reason_clear_ok && !strip_crlf(&r).trim().is_empty() => {
+                    let joined = joined_channel_names(&state, &id).await;
+                    let line = ClearTextLine::Joined { verb: "QUIT".into(), without_text: Some("QUIT".into()) };
+                    match e2e_clear_text_check(&state.e2e_store, username, &id, &line, &joined, false).await {
+                        ClearTextOutcome::Send => Some(r),
+                        _ => None,
+                    }
+                }
+                other => other,
+            };
             // A reason supplied by `/quit <msg>` wins; blank/absent falls back to the
             // network's configured Quit Message (else the default advert), so a bare
             // /quit and the Disconnect button behave identically. strip_crlf on the
@@ -8421,7 +9064,9 @@ async fn handle_command(
             }
         }
 
-        ClientMessage::Send { conn_id, raw, e2e_identity_revision, e2e_plain_revision, e2e_lookup_timeout } => {
+        ClientMessage::Send { conn_id, raw, e2e_identity_revision, e2e_plain_revision, e2e_lookup_timeout, e2e_clear_ok, client_id } => {
+            // R4FX-S: only a plausible row id is echoed back (`c` + base64url, short).
+            let client_id = client_id.filter(|id| (2..=40).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
             if !state.owns_conn(username, &conn_id) {
                 if report_command_errors {
                     send_self(ServerEvent::Error { message: "This network is offline.".into() });
@@ -8463,12 +9108,74 @@ async fn handle_command(
                     send_self(ServerEvent::Error { message: "MCP cannot send end-to-end encrypted messages. Send from CryptIRC.".into() });
                     return;
                 }
+                // DSE-7-1: topic / kick / part / quit / away text that a shared-key channel
+                // would show in clear. MCP cannot confirm it.
+                let safe = match e2e_clear_text_line(&safe) {
+                    None => safe,
+                    Some(line) => {
+                        let joined = if matches!(line, ClearTextLine::Joined { .. }) { joined_channel_names(&state, &conn_id).await } else { Vec::new() };
+                        let verb = match &line { ClearTextLine::Channel { verb, .. } | ClearTextLine::Joined { verb, .. } => verb.clone() };
+                        match e2e_clear_text_check(&state.e2e_store, username, &conn_id, &line, &joined,
+                                                   e2e_clear_ok && !report_command_errors).await {
+                            ClearTextOutcome::Send => safe,
+                            ClearTextOutcome::Rewrite { line, shown_in } => {
+                                if !report_command_errors { send_self(e2e_clear_text_notice(&conn_id, &verb, shown_in, false)); }
+                                line
+                            }
+                            ClearTextOutcome::RewriteForPrivateChats { line } => {
+                                if !report_command_errors { send_self(e2e_private_chats_away_notice(&conn_id)); }
+                                line
+                            }
+                            ClearTextOutcome::Refuse(name) => {
+                                if report_command_errors {
+                                    let message = if verb == "SETNAME" {
+                                        "This connection is in a channel protected by end-to-end encryption: the real name would be sent in clear. Change it from CryptIRC."
+                                    } else {
+                                        "This channel is protected by end-to-end encryption: its topic would be sent in clear. Set it from CryptIRC."
+                                    };
+                                    send_self(ServerEvent::Error { message: message.into() });
+                                } else { send_self(e2e_clear_text_notice(&conn_id, &verb, name, true)); }
+                                return;
+                            }
+                        }
+                    }
+                };
                 // Chat lines allowed to a protected conversation without the target check
                 // carry no user-supplied client tags.
                 let safe = if e2e_chat_line(&safe).is_some() && e2e_guarded_targets(&safe, report_command_errors).is_none() {
                     strip_client_tags(&safe)
                 } else { safe };
                 let out = OutgoingLine::parse(&safe);
+                // R4: every chat line takes the connection's flood allowance into account (the
+                // IRC server's fake lag / receive queue; see irc::pace_wait). A typing notice
+                // that would have to wait is dropped instead (it is optional and must never
+                // delay the message behind it).
+                // R4FX-S (REVIEW-R4-C M2): this wait runs in the connection's own send task
+                // (ConnSender), never in the WebSocket read loop, and never lets a line pass a
+                // long message still being sent. The turn is kept until the line is handed over.
+                let _turn = if matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE") && !crate::e2e_frag::is_frag_text(out.params.get(1).copied().unwrap_or("")) {
+                    match crate::irc::pace_wait(state, &conn, safe.len()).await {
+                        Some(turn) => Some(turn),
+                        None => {
+                            // CryptIRC is stopping and could not send it in time.
+                            if report_command_errors {
+                                send_self(ServerEvent::Error { message: "CryptIRC is restarting. The message was not sent.".into() });
+                            } else if let [target, text, ..] = out.params.as_slice() {
+                                let encrypted = crate::reactions::encrypted_wire(text);
+                                outbox::report_failed(state, username, outbox::Failed {
+                                    conn_id: conn_id.clone(), target: target.to_string(), client_id: client_id.clone(), msg_id: 0, sent: 0, total: 1,
+                                    kind: if encrypted { "encrypted" } else { "plain" }, reason: "CryptIRC restarted before it could be sent".into(),
+                                    text: "CryptIRC restarted before this message could be sent. It was not sent; send it again.".into(),
+                                    unsent_wire: Some(text.to_string()) });
+                            }
+                            return;
+                        }
+                    }
+                } else if out.verb == "TAGMSG" {
+                    let busy = { let c = conn.lock().await; c.frag.lane.running || !c.e2e_bridge.pacer.wait_user(std::time::Instant::now(), safe.len()).is_zero() };
+                    if busy { return; }
+                    None
+                } else { None };
                 let plain_permit = if let Some(revision) = e2e_plain_revision.as_deref() {
                     let [target, body] = out.params.as_slice() else { return; };
                     if !matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE") || !e2e_bridge::valid_nick(target)
@@ -8600,7 +9307,11 @@ async fn handle_command(
                 // PRIVMSG/NOTICE text split into pieces that reach the recipients whole, a
                 // line IRC cannot carry refused (nothing sent). Each line that went out is
                 // logged and echoed below as its own message, never more than the wire got.
-                let mut wire = match crate::irc::fit_outgoing_line(&safe, &nick, &self_userhost) {
+                // R4: lines are checked against the user@host the IRC server relays our lines
+                // with on this session (what the browsers size encrypted lines for), else the
+                // one learned for the spoof guard, else the worst case.
+                let fit_userhost = if c.frag.relay_userhost.is_empty() { self_userhost.clone() } else { c.frag.relay_userhost.clone() };
+                let mut wire = match crate::irc::fit_outgoing_line(&safe, &nick, &fit_userhost) {
                     Ok(w) => w,
                     Err(why) => { drop(c); send_self(ServerEvent::Error { message: why }); return; }
                 };
@@ -8641,9 +9352,37 @@ async fn handle_command(
                 let deferred_join_part = !live && matches!(out.verb.as_str(), "JOIN" | "PART");
                 let mut handed_off = live || deferred_join_part;
                 let mut signal_labelled = false;
-                if handed_off {
+                // R4: an f1 message (a group of fragments) goes out paced, line by line, on the
+                // connection's lane (irc::lane_send); it is logged and echoed once, as the group.
+                let frag_group = live && matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE")
+                    && out.params.get(1).is_some_and(|text| crate::e2e_frag::is_frag_text(text));
+                // A long plain line cut into several (at most 4) goes the same paced way.
+                let split_plain = live && !frag_group && wire.len() > 1 && matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE");
+                let mut lane_serial = None;
+                if frag_group || split_plain {
+                    let kind = if frag_group { crate::e2e_frag::LaneKind::Encrypted } else { crate::e2e_frag::LaneKind::Plain };
+                    match crate::irc::lane_send(&mut c, &out.params[0], &wire, out.params.get(1).copied().unwrap_or(""), kind, client_id.clone()) {
+                        Ok(serial) => lane_serial = Some(serial),
+                        Err(why) => {
+                            // REVIEW-R4-B R4-4: the lane is full: refused before anything is
+                            // logged or echoed.
+                            drop(c);
+                            send_self(ServerEvent::Error { message: why });
+                            return;
+                        }
+                    }
+                    if let Some((req, target, _)) = timeout_send { e2e_bridge::note_timeout_plaintext_sent(&mut c, target, req); }
+                } else if handed_off {
                     for (index, line) in wire.iter().enumerate() {
                         let parsed = OutgoingLine::parse(line);
+                        // A /me typed in exactly the reaction wording stays the line the user wrote
+                        // in their own view (noted before its IRC echo can arrive).
+                        if parsed.verb == "PRIVMSG" {
+                            if let (Some(targets), Some(body)) = (parsed.params.first(), parsed.params.get(1)
+                                .and_then(|text| text.strip_prefix("\u{1}ACTION ")).and_then(|body| body.strip_suffix('\u{1}'))) {
+                                for target in targets.split(',') { reactions::note_typed(&mut c, target, body); }
+                            }
+                        }
                         let signal = live && c.echo_message_enabled && c.reactions.labeled_response && parsed.verb == "PRIVMSG"
                             && parsed.params.first().is_some_and(|target| e2e_bridge::valid_nick(target))
                             && parsed.params.get(1).is_some_and(|text| text.starts_with("[e2edm2]"));
@@ -8665,6 +9404,10 @@ async fn handle_command(
                             c.send_raw(&format!("{line}\r\n")).await
                         };
                         if result.is_err() { handed_off = false; break; }
+                        // R4: every line counted toward the IRC server's flood allowance (send_raw).
+                        if index + 1 == wire.len() && matches!(parsed.verb.as_str(), "PRIVMSG" | "NOTICE") {
+                            crate::irc::report_pace(state, username, &conn_id, &c, line.len() + 2);
+                        }
                         if index == 0 {
                             if let Some((req, target, _)) = timeout_send {
                                 e2e_bridge::note_timeout_plaintext_sent(&mut c, target, req);
@@ -8686,8 +9429,12 @@ async fn handle_command(
                     }
                 } else if connected && out.verb == "PRIVMSG" && out.params.len() >= 2 {
                     for target in out.params[0].split(',').filter(|target| e2e_bridge::valid_nick(target)) {
-                        c.note_plain_send(target);
+                        c.note_plain_send(target, &out.params[1]);
                     }
+                }
+                // BUG5-B (P16): nicks the user allowed with caller-ID ACCEPT.
+                if connected && out.verb == "ACCEPT" && !out.params.is_empty() {
+                    e2e_bridge::note_accept_command(&mut c, &out.params[0]);
                 }
                 drop(c);
                 // (Not for TAGMSG typing indicators: one per keystroke burst would flood
@@ -8716,9 +9463,13 @@ async fn handle_command(
                 }
                 // Broadcast PRIVMSG/NOTICE to all user sessions so other devices see them —
                 // ONLY when the line actually went to IRC (see F2 above).
+                // R4FX-S: the log id of a message on the lane (reported if it fails).
+                let mut lane_msg_id = 0u64;
                 if !is_tagmsg && connected {
                     // r4 C1-9: one log line + echo per line that went out (see `wire`).
-                    for out in wire.iter().map(|l| OutgoingLine::parse(l)) {
+                    // R4: an f1 message once, as its group.
+                    let logged = if frag_group { vec![safe.clone()] } else { wire.clone() };
+                    for out in logged.iter().map(|l| OutgoingLine::parse(l)) {
                     let is_privmsg = out.verb == "PRIVMSG";
                     let is_notice_out = out.verb == "NOTICE";
                     if signal_labelled && is_privmsg && out.params.get(1).is_some_and(|text| text.starts_with("[e2edm2]")) {
@@ -8752,6 +9503,7 @@ async fn handle_command(
                                     MessageKind::Notice => "notice",
                                     MessageKind::Action => "action",
                                 }).await;
+                                if lane_msg_id == 0 { lane_msg_id = msg_id; }
                                 // Server-side bot triggers on the owner's OWN line.
                                 // irc.rs can never see these (our own PRIVMSG is either
                                 // echo-suppressed or never echoed at all), so without
@@ -8783,7 +9535,18 @@ async fn handle_command(
                                     msg_id,
                                 });
                                 if is_privmsg {
-                                    let reference = reactions::own_local(&mut *conn.lock().await, &display_target, &clean, msg_id);
+                                    let mut c = conn.lock().await;
+                                    let reference = reactions::own_local(&mut c, &display_target, &clean, msg_id);
+                                    // Without echo-message no msgid ever comes back: browsers react to
+                                    // our line by its text reference, and reaction lines quoting it
+                                    // are matched to that.
+                                    if !c.echo_message_enabled && !reactions::encrypted_wire(&clean) && reactions::anchorable_wire(&clean) {
+                                        let kind = if matches!(kind, MessageKind::Action) { "action" } else { "privmsg" };
+                                        let text_ref = reactions::text_reference(&c.casemapping.fold(&nick), kind, &clean);
+                                        reactions::remember(&mut c, &display_target, &text_ref, false,
+                                            Some(reactions::Said { from: &nick, text: &clean, ts, id: msg_id }));
+                                    }
+                                    drop(c);
                                     if let Some(r) = reference {
                                         if let Some(event) = reactions::anchor_event(&conn_id, &display_target, msg_id, &r) {
                                             state.send_to_user(username, event);
@@ -8796,6 +9559,12 @@ async fn handle_command(
                         }
                     }
                     } // for out in wire
+                }
+                // R4FX-S: a long message on the lane goes out once it is on record (logged and
+                // echoed), so a failure can always name its row (REVIEW-R4-B R4-1).
+                if let Some(serial) = lane_serial {
+                    let mut c = conn.lock().await;
+                    crate::irc::lane_ready(state, username, &conn_id, &conn, &mut c, serial, lane_msg_id);
                 }
                 // Persist JOIN/PART in auto_join (with channel key if provided)
                 let is_join = out.verb == "JOIN";
@@ -8972,9 +9741,9 @@ async fn handle_command(
                 state.logger.read_logs_view(username, &conn_id, &target, lim, view).await.unwrap_or_default()
             };
             // Inbox previews (limit 1) carry no anchors: they must not crowd the open chat's.
-            let anchors = if lim >= 20 { restore_reaction_anchors(state, username, &conn_id, &target, &lines).await } else { Vec::new() };
+            let anchors = if lim >= 20 { restore_reaction_anchors(state, username, &conn_id, &target, &lines, before.is_none()).await } else { Vec::new() };
             send(ServerEvent::LogLines { conn_id, target, lines });
-            for event in anchors { send(event); }
+            for event in batch_reaction_anchors(anchors) { send(event); }
         }
         ClientMessage::SearchLogs { conn_id, target, query, limit } => {
             if !state.owns_network(username, &conn_id).await { return; }
@@ -8983,9 +9752,9 @@ async fn handle_command(
             // search_logs additionally enforces a min query length + scan ceiling.
             let lim = limit.unwrap_or(500).clamp(1, 1000);
             let lines = state.logger.search_logs(username, &conn_id, &target, &query, lim).await.unwrap_or_default();
-            let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines).await;
+            let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines, false).await;
             send(ServerEvent::SearchResults { conn_id, target, query, lines });
-            for event in anchors { send(event); }
+            for event in batch_reaction_anchors(anchors) { send(event); }
         }
         ClientMessage::Sync { conn_id, target, after_id, status_view, reactions_after } => {
             if !state.owns_network(username, &conn_id).await { return; }
@@ -8995,9 +9764,9 @@ async fn handle_command(
             // it loaded before (given on another device, or while this one was asleep).
             let since = reactions_after.filter(|after| state.logger.reactions_newer_than(&conn_id, &target, *after))
                 .map(|after| (after + 1).max(chrono::Utc::now().timestamp_millis() - 7 * 86_400_000));
-            let anchors = restore_reactions(state, username, &conn_id, &target, &lines, since).await;
+            let anchors = restore_reactions(state, username, &conn_id, &target, &lines, since, true).await;
             send(ServerEvent::SyncLines { conn_id, target, lines });
-            for event in anchors { send(event); }
+            for event in batch_reaction_anchors(anchors) { send(event); }
         }
         ClientMessage::GetState {} => {
             send(ServerEvent::State {
@@ -9248,6 +10017,43 @@ async fn handle_command(
             drop(c);
             send_self(ServerEvent::E2EHelpSent { conn_id, nick, code, sent });
         }
+        ClientMessage::E2EEncryptRequestAnswer { conn_id, nick, accept, ignored, req } => {
+            if !state.owns_conn(username, &conn_id) || !e2e_bridge::valid_nick(&nick) { return; }
+            let req = req.filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+            // L-1: the answering page always learns whether the requester was told.
+            let result = |notified: bool| ServerEvent::E2EEncryptRequestResult { conn_id: conn_id.clone(), nick: nick.clone(), accept, notified, req: req.clone() };
+            if state.auth.check_user_create_rate_limit(username, "e2e_encrypt_answer").is_err() { send_self(result(false)); return; }
+            let Some(conn) = state.connections.get(&conn_id).map(|c| c.clone()) else { send_self(result(false)); return };
+            let folded = conn.lock().await.casemapping.fold(&nick);
+            let prompt = e2e_bridge::take_prompt(username, &conn_id, &folded, accept, ignored);
+            // Every device of the account closes the prompt.
+            state.send_to_user(username, ServerEvent::E2EEncryptRequestDone { conn_id: conn_id.clone(), nick: nick.clone() });
+            let (true, Some(prompt)) = (accept, prompt) else { send_self(result(false)); return };
+            // The chat is encrypted on purpose from now on (the browser records it in its
+            // authenticated settings too). Saved before the requester is told, so their next
+            // key request is answered with keys.
+            let change = e2e::DmPolicyChange { enabled: None, asked: None, explicit_add: vec![dm_peer_key(&conn_id, &prompt.nick)],
+                explicit_remove: Vec::new(), plain_add: Vec::new(), plain_remove: Vec::new(), plain_learned: false, off_add: Vec::new() };
+            match state.e2e_store.update_dm_policy(username, change).await {
+                Ok(policy) => state.send_to_user(username, dm_policy_event(policy)),
+                Err(_) => {
+                    send_self(ServerEvent::Error { message: "Could not save your encryption setting. Try again.".into() });
+                    send_self(result(false));
+                    return;
+                }
+            }
+            let notified = match prompt.notify {
+                e2e_bridge::PromptNotify::Ctcp { id } => e2e_bridge::send_ready(conn, &prompt.nick, &id).await,
+                e2e_bridge::PromptNotify::Local { username: requester, conn_id: requester_conn, nick: contact, req: asked } => {
+                    let owned = state.owns_conn(&requester, &requester_conn);
+                    if owned {
+                        state.send_to_user(&requester, ServerEvent::E2EPeerReady { conn_id: requester_conn, nick: contact, req: Some(asked) });
+                    }
+                    owned
+                }
+            };
+            send_self(result(notified));
+        }
         ClientMessage::E2EPeerPlainSignal { conn_id, nick } => {
             if !state.owns_conn(username, &conn_id) || !e2e_bridge::valid_nick(&nick) { return; }
             if state.auth.check_user_create_rate_limit(username, "e2e_plain_signal").is_err() { return; }
@@ -9276,15 +10082,16 @@ async fn handle_command(
                 }
             }
         }
-        ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add } => {
-            if explicit_add.len() + explicit_remove.len() + plain_remove.len() + plain_add.len() > 64 {
+        ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add, plain_confirmed, off_add } => {
+            if explicit_add.len() + explicit_remove.len() + plain_remove.len() + plain_add.len() + off_add.len() > 64 {
                 send_self(ServerEvent::Error { message: "Too many encryption changes at once. Try again.".into() });
                 return;
             }
             let turned_on = enabled == Some(true) && !state.e2e_store.dm_policy(username).await.opted_in();
-            let change = e2e::DmPolicyChange { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add };
+            let change = browser_dm_policy_change(enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add, plain_confirmed, off_add);
             let changed = change.enabled.is_some() || change.asked.is_some() || !change.plain_add.is_empty()
-                || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty() || !change.plain_remove.is_empty();
+                || !change.explicit_add.is_empty() || !change.explicit_remove.is_empty() || !change.plain_remove.is_empty()
+                || !change.off_add.is_empty();
             let policy = if changed {
                 match state.e2e_store.update_dm_policy(username, change).await {
                     Ok(policy) => policy,
@@ -9398,6 +10205,19 @@ async fn handle_command(
                         if state.e2e_store.dm_policy(username).await.peer_plain(&key) {
                             send_self(dm_policy_event(state.e2e_store.dm_policy(username).await));
                         }
+                        // Asked on purpose (an encrypted chat, or a known contact): offer them
+                        // to turn encryption on for this chat (round 2), like a contact on
+                        // another CryptIRC server is offered over IRC.
+                        if wait_for_peer && req.is_some() && resolved != username {
+                            if let Some(peer) = state.connections.get(&peer_conn).map(|c| c.clone()) {
+                                let folded = { let c = peer.lock().await; (c.connected && c.registered).then(|| c.casemapping.fold(&caller_nick)) };
+                                if let Some(folded) = folded.filter(|_| state.owns_conn(&resolved, &peer_conn) && e2e_bridge::valid_nick(&caller_nick)) {
+                                    e2e_bridge::record_prompt(&state, &resolved, &peer_conn, &caller_nick, folded, &format!("local:{username}"),
+                                        e2e_bridge::PromptNotify::Local { username: username.to_owned(), conn_id: cid.to_owned(), nick: nick.clone(),
+                                            req: req.clone().unwrap_or_default() });
+                                }
+                            }
+                        }
                     }
                 }
                 let action = if needs_setup { "e2e_setup_probe" } else { "e2e_bundle" };
@@ -9411,7 +10231,8 @@ async fn handle_command(
                 }
                 let bundle = if needs_setup { None } else { state.e2e_store.fetch_bundle(&resolved, username).await };
                 if let Some(bundle) = bundle {
-                    send_self(ServerEvent::E2EBundle { username: nick.clone(), bundle, conn_id, req, bridge: false });
+                    // (A contact on this server: this server joins f1 fragments for them.)
+                    send_self(ServerEvent::E2EBundle { username: nick.clone(), bundle, conn_id, req, bridge: false, reads_f1: true });
                     // Check if the target user's prekeys are running low and notify them.
                     // #58: debounce so a fetch flood can't spam the victim's channel.
                     let remaining = state.e2e_store.otpk_count(&resolved).await;
@@ -9660,27 +10481,37 @@ async fn handle_command(
         }
 
         // ── E2E: channel pre-shared keys ──────────────────────────────────────
-        ClientMessage::E2EStoreChannelKey { channel, blob } => {
+        ClientMessage::E2EStoreChannelKey { channel, blob, expect, req } => {
             if channel.starts_with(PSK_OFF_PREFIX) { return; }
+            let req = req.filter(|r| !r.is_empty() && r.len() <= 64);
+            let reply = |ok: bool, conflict: Option<String>| if let Some(req) = req.clone() {
+                send_self(ServerEvent::E2EChannelKeyStored { channel: channel.clone(), req, ok, conflict });
+            };
             // #14: channel-key blobs are only producible by an unlocked vault — reject writes
             // while locked, and reject empty/oversized blobs (self-DoS/corruption).
             if !state.crypto.is_unlocked(username).await {
-                send(ServerEvent::Error { message: "Vault must be unlocked to store E2E channel key".into() }); return;
+                send(ServerEvent::Error { message: "Vault must be unlocked to store E2E channel key".into() }); reply(false, None); return;
             }
             if blob.is_empty() || blob.len() > WS_MAX_MSG_BYTES {
-                send(ServerEvent::Error { message: "E2E channel key blob rejected (empty or too large)".into() }); return;
+                send(ServerEvent::Error { message: "E2E channel key blob rejected (empty or too large)".into() }); reply(false, None); return;
             }
             // C1: no legacy-format writes after migration (stale app.js). r3: checked
             // atomically with the write (permit held until it is done).
             let Some(_permit) = state.e2e_store.write_permit(username, e2e_blob_version(&blob)).await else {
-                send_self(ServerEvent::Error { message: "E2E: this app version is out of date — reload the page".into() }); return;
+                send_self(ServerEvent::Error { message: "E2E: this app version is out of date — reload the page".into() }); reply(false, None); return;
             };
             // #13/#36: one canonical, injective sanitizer lives in e2e::safe_channel
             // (applied inside store_channel_key). Pass the raw channel through and echo
             // the same name so client, disk stem, and other devices never diverge;
             // non-canonical names are rejected as an Err below.
-            match state.e2e_store.store_channel_key(username, &channel, &blob).await {
-                Ok(_)  => {
+            let stored = match expect.as_deref() {
+                Some(expected) => state.e2e_store.store_channel_key_cas(username, &channel, &blob, expected).await,
+                None => state.e2e_store.store_channel_key(username, &channel, &blob).await.map(|_| None),
+            };
+            match stored {
+                Ok(Some(current)) => reply(false, Some(current)),
+                Ok(None) => {
+                    reply(true, None);
                     // The key is saved, so other devices still load it. A stale opt-out left
                     // behind would leave a re-added legacy key off on that network, or let a
                     // later removal of a scoped key skip the legacy key: report it, never
@@ -9694,7 +10525,7 @@ async fn handle_command(
                         channel, blob, req: None,
                     });
                 }
-                Err(e) => send(ServerEvent::Error { message: format!("E2E store channel key: {}", e) }),
+                Err(e) => { reply(false, None); send(ServerEvent::Error { message: format!("E2E store channel key: {}", e) }) }
             }
         }
         ClientMessage::E2ELoadChannelKey { channel, req } => {
@@ -9863,6 +10694,11 @@ async fn handle_command(
                 }
             };
             if let Some((target_user, recipient_conn)) = target_user {
+                // DSE-7-6: a per-recipient budget too, so many accounts cannot multiply the
+                // per-caller rate into one victim's browser. The relay is only the fast
+                // path: the sender also sends the header inline over IRC with its first
+                // message, so a relay over this budget is dropped without breaking setup.
+                if !relay_delivery_allowed(&state.auth, &target_user) { return; }
                 // F17: no INFO log of who relays to whom.
                 tracing::debug!("[E2E] relaying x3dh header");
                 state.send_to_user(&target_user, ServerEvent::E2EX3DHHeader {
@@ -9880,6 +10716,61 @@ async fn handle_command(
             }
         }
         // ── C1: client-held keyring ───────────────────────────────────────────
+        ClientMessage::E2EDeviceRegister { id, label, legacy } => {
+            // Only a browser holding the E2E key chooses to remember it (vault open).
+            if !state.crypto.is_unlocked(username).await || state.auth.check_remember_secret_rate_limit(username).is_err() {
+                send_self(ServerEvent::E2EDeviceStatus { id, ok: false, error: true, secret: None }); return;
+            }
+            let reg = e2e_devices::DeviceRegistry::new(&state.data_dir);
+            match reg.register_secret(username, &id, &label, legacy).await {
+                Ok(secret) => send_self(ServerEvent::E2EDeviceStatus { id, ok: secret.is_some(), error: false,
+                                                                     secret: secret.map(|s| s.to_string()) }),
+                Err(e) => { warn!("[E2E] remembered-browser registry for {}: {}", username, e);
+                            send_self(ServerEvent::E2EDeviceStatus { id, ok: false, error: true, secret: None }); }
+            }
+        }
+        ClientMessage::E2EDeviceCheck { id, legacy, label } => {
+            // Kept for older cached clients. A pre-list key registers itself only under the
+            // rules of e2e_device_register (vault open, the account's budget), and without a
+            // secret (L-2); a listed id is answered without spending the budget.
+            let unlocked = legacy && state.crypto.is_unlocked(username).await;
+            let reg = e2e_devices::DeviceRegistry::new(&state.data_dir);
+            let may_register = || unlocked && state.auth.check_remember_secret_rate_limit(username).is_ok();
+            match reg.check(username, &id, legacy, &label, may_register).await {
+                Ok(answer) => send_self(ServerEvent::E2EDeviceStatus { id, ok: answer == e2e_devices::CheckAnswer::Listed,
+                                                                     error: answer == e2e_devices::CheckAnswer::Unavailable, secret: None }),
+                Err(e) => { warn!("[E2E] remembered-browser registry for {}: {}", username, e);
+                            send_self(ServerEvent::E2EDeviceStatus { id, ok: false, error: true, secret: None }); }
+            }
+        }
+        ClientMessage::E2EDeviceSecret { id } => {
+            // r2 (DSE-3-2): released only to this session (send_self) of the same account
+            // (the registry is per account), for a listed id, with the vault unlocked (the
+            // condition under which a browser auto-opens today), and rate limited.
+            let unlocked = state.crypto.is_unlocked(username).await;
+            let within = unlocked && state.auth.check_remember_secret_rate_limit(username).is_ok();
+            let ev = match e2e_devices::DeviceRegistry::new(&state.data_dir).release(username, &id, unlocked, within).await {
+                e2e_devices::Release::Secret(s) => ServerEvent::E2EDeviceSecret { id, ok: true, error: false, unknown: false, secret: Some(s.to_string()) },
+                e2e_devices::Release::NotListed => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: false, secret: None },
+                e2e_devices::Release::Unknown => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: true, secret: None },
+                e2e_devices::Release::Unavailable => ServerEvent::E2EDeviceSecret { id, ok: false, error: true, unknown: false, secret: None },
+            };
+            send_self(ev);
+        }
+        ClientMessage::E2EDeviceList {} => {
+            match e2e_devices::DeviceRegistry::new(&state.data_dir).list(username).await {
+                Ok(devices) => send_self(ServerEvent::E2EDeviceList { devices }),
+                Err(_) => send_self(ServerEvent::Error { message: "E2E: could not read the list of remembered browsers".into() }),
+            }
+        }
+        ClientMessage::E2EDeviceRevoke { id, keep } => {
+            // No vault needed: forgetting only ever takes access away (a browser whose own
+            // key was removed by a vault lock reports it while the vault is locked).
+            match e2e_devices::DeviceRegistry::new(&state.data_dir).revoke(username, id.as_deref(), keep.as_deref()).await {
+                Ok(count) => send(ServerEvent::E2EDeviceRevoked { id, keep, count }),
+                Err(_) => send_self(ServerEvent::Error { message: "E2E: could not update the list of remembered browsers".into() }),
+            }
+        }
         ClientMessage::E2ELoadKeyring {} => {
             let Ok(keyring) = state.e2e_store.read_keyring(username).await else {
                 send_self(ServerEvent::Error { message: "Could not read your encryption keyring. Reconnect after storage is available again.".into() });
@@ -10268,6 +11159,8 @@ async fn handle_command(
             // authenticated user could spam it at the 40/s socket limit for a global-
             // resource DoS. 10/60s is transparent for the rare, deliberate clear action.
             if state.auth.check_user_create_rate_limit(username, "cleardata").is_err() { return; }
+            // DSE-3-1: wait for a running vault re-key (see RemoveNetwork).
+            let _rekey_gate = state.crypto.network_config_guard(username).await;
             info!("Clearing all data for user: {}", username);
             crate::irc::discard_held_logs(username, None, None).await;
             if let Err(error) = reactions::clear_receipts(state, username).await { warn!(%error, "could not clear reaction confirmations"); }
@@ -10602,7 +11495,7 @@ impl AppState {
             let conn = if self.owns_conn(username, &cfg.id) {
                 self.connections.get(&cfg.id).map(|c| c.clone())
             } else { None };
-            let (connected, nick, channels, lag_ms, (reactions, reaction_dislike, reaction_middle, reaction_any)) = if let Some(conn) = conn {
+            let (connected, nick, channels, lag_ms, reactions, userhost_len, send_lane) = if let Some(conn) = conn {
                 let c   = conn.lock().await;
                 // The channel's display spelling (as the server announced it), not the
                 // map key: that is a case FOLD (#92), which for `#Foo[Bar]` is
@@ -10612,8 +11505,9 @@ impl AppState {
                 let chs = c.channels.values().map(|cs| ChannelState {
                     name: cs.name.clone(), topic: cs.topic.clone(), names: cs.names.clone()
                 }).collect();
-                (c.connected, c.nick.clone(), chs, c.lag_ms, reactions::support(&c))
-            } else { (false, cfg.nick.clone(), vec![], None, (false, false, false, false)) };
+                let uh = if c.connected && c.registered { c.frag.relay_userhost.len() } else { 0 };
+                (c.connected, c.nick.clone(), chs, c.lag_ms, reactions::support(&c), uh, crate::irc::lane_state(&c))
+            } else { (false, cfg.nick.clone(), vec![], None, false, 0, None) };
 
             // Include cert info (r4 C2-3: not another account's, see above)
             let has_cert = !held_by_other && self.certs.exists(&cfg.id).await;
@@ -10623,7 +11517,7 @@ impl AppState {
 
             let casemapping = crate::irc::known_casemapping(&cfg.id).map(|m| m.token().to_string());
             let network_name = if connected { e2e::network_name(&cfg.id) } else { None };
-            out.push(NetworkState { config: cfg, connected, reactions, reaction_dislike, reaction_middle, reaction_any, nick, channels, lag_ms, has_cert, cert_fingerprint, casemapping, network_name });
+            out.push(NetworkState { config: cfg, connected, reactions, nick, channels, lag_ms, userhost_len, send_lane, has_cert, cert_fingerprint, casemapping, network_name });
         }
         out
     }
@@ -10775,6 +11669,9 @@ impl AppState {
         // the get_network_config that produced `cfg` and this save can't corrupt the at-rest
         // credentials. encrypt_cred_field never double-encrypts an already-"enc:" blob and never
         // overwrites an on-disk "enc:" value with plaintext while the vault is locked.
+        // DSE-3-1: a save while the vault is locked copies the stored "enc:" values; the
+        // one-time vault re-key must not interleave with that read-modify-write.
+        let _rekey_gate = self.crypto.network_config_guard(username).await;
         let unlocked  = self.crypto.is_unlocked(username).await;
         if require_vault && !unlocked {
             anyhow::bail!("Unlock the vault in CryptIRC first.");
@@ -11141,6 +12038,12 @@ fn harden_vault_user_files(data_dir: &std::path::Path) {
     }
 }
 
+/// DSE-7-6: whether one more relayed X3DH header may be delivered to `target_user`
+/// (10 per 60 s per recipient, from all senders together).
+fn relay_delivery_allowed(auth: &auth::AuthManager, target_user: &str) -> bool {
+    auth.check_ws_kdf_rate_limit(target_user, "e2e_relay_in").is_ok()
+}
+
 /// #58: debounce unsolicited `E2EOTPKLow` pushes to a target. A third party fetching a
 /// victim's bundle drains an OTPK and would otherwise fire one E2EOTPKLow per fetch into
 /// the victim's broadcast channel; rate-limit those to at most one per minute per target.
@@ -11361,10 +12264,10 @@ const LOCK_BURST_WINDOW: std::time::Duration = std::time::Duration::from_secs(10
 fn mark_lock_burst(cmd: ClientMessage, lock_burst: &mut Option<tokio::time::Instant>, now: tokio::time::Instant) -> ClientMessage {
     match cmd {
         ClientMessage::LockVault {} => { *lock_burst = Some(now); ClientMessage::LockVault {} }
-        ClientMessage::Disconnect { id, reason, .. }
+        ClientMessage::Disconnect { id, reason, reason_clear_ok, .. }
             if lock_burst.map_or(false, |t| now.saturating_duration_since(t) <= LOCK_BURST_WINDOW) =>
         {
-            ClientMessage::Disconnect { id, reason, from_lock: true }
+            ClientMessage::Disconnect { id, reason, from_lock: true, reason_clear_ok }
         }
         other => { *lock_burst = None; other }
     }
@@ -12145,7 +13048,7 @@ mod ws_fix_tests {
         assert!(!is_noncanonical_network_id("status"));
         let cmd = canonicalize_cmd_ids(ClientMessage::Connect { id: up.into() });
         assert!(matches!(cmd, ClientMessage::Connect { ref id } if id == "13dac991-6798-4923-9421-e6a174f9a8ef"));
-        let cmd = canonicalize_cmd_ids(ClientMessage::Send { conn_id: up.into(), raw: "x".into(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None });
+        let cmd = canonicalize_cmd_ids(ClientMessage::Send { conn_id: up.into(), raw: "x".into(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None, e2e_clear_ok: false, client_id: None });
         assert!(matches!(cmd, ClientMessage::Send { ref conn_id, .. } if conn_id == "13dac991-6798-4923-9421-e6a174f9a8ef"));
     }
 
@@ -12274,16 +13177,17 @@ mod ws_fix_tests {
     fn large_frames_only_for_self_capped_saves() {
         assert!(cmd_allows_large_frame(&ClientMessage::SaveStats { data: String::new() }));
         assert!(cmd_allows_large_frame(&ClientMessage::SavePreferences { prefs: String::new(), base: None }));
-        assert!(!cmd_allows_large_frame(&ClientMessage::Send { conn_id: String::new(), raw: String::new(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None }));
+        assert!(!cmd_allows_large_frame(&ClientMessage::Send { conn_id: String::new(), raw: String::new(), e2e_identity_revision: None, e2e_plain_revision: None, e2e_lookup_timeout: None, e2e_clear_ok: false, client_id: None }));
         assert!(!cmd_allows_large_frame(&ClientMessage::E2EStoreIdentity { blob: String::new(), expect: None }));
         // The transport cap must carry the largest handler cap even fully quote-escaped.
         assert!(WS_MAX_FRAME_BYTES >= 2 * 2_000_000);
     }
 
     #[tokio::test]
-    async fn vault_bridge_default_keeps_legacy_user_file_writes_legacy() {
+    async fn vault_bridge_preserve_keeps_legacy_user_file_writes_legacy() {
         let dir = std::env::temp_dir().join(format!("cryptirc-vault-bridge-{}", Uuid::new_v4()));
-        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap()
+            .with_vault_write_format(VaultWriteFormat::Preserve);
         let user = "fixture";
         crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
         for slot in [UserSecretSlot::Preferences, UserSecretSlot::Notepad,
@@ -12296,8 +13200,31 @@ mod ws_fix_tests {
             assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), historical);
             write_vault_user_file(&crypto, user, slot, &path, b"bridge data").await.unwrap();
             let stored = tokio::fs::read_to_string(&path).await.unwrap();
-            assert!(!stored.starts_with("vault:"), "default save changed the {} format", slot.filename());
+            assert!(!stored.starts_with("vault:"), "a preserve save changed the {} format", slot.filename());
             assert_eq!(crypto.decrypt(user, &stored).await.unwrap(), b"bridge data");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// R2-J (DSE-3-6): with no setting, a save writes the slot-bound v1 record (a legacy
+    /// record is read as before and replaced by v1 on its next save).
+    #[tokio::test]
+    async fn vault_default_saves_user_files_as_v1() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-vault-default-{}", Uuid::new_v4()));
+        let crypto = crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        let user = "fixture";
+        crypto.unlock(user, "disposable fixture passphrase").await.unwrap();
+        for slot in [UserSecretSlot::Preferences, UserSecretSlot::Notepad,
+                     UserSecretSlot::Passwords, UserSecretSlot::Stats] {
+            let path = dir.join(slot.filename());
+            tokio::fs::write(&path, crypto.encrypt(user, b"old data").await.unwrap()).await.unwrap();
+            assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                             UserSecretLoad::Plain(text) if text == "old data"));
+            write_vault_user_file(&crypto, user, slot, &path, b"new data").await.unwrap();
+            let stored = tokio::fs::read_to_string(&path).await.unwrap();
+            assert!(stored.starts_with("vault:v1:"), "default save of {} is v1", slot.filename());
+            assert!(matches!(read_vault_user_file(&crypto, user, slot, &path).await,
+                             UserSecretLoad::Plain(text) if text == "new data"));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -12440,7 +13367,7 @@ mod disconnect_reason_tests {
         let m: ClientMessage =
             serde_json::from_str(r#"{"type":"disconnect","id":"abc"}"#).unwrap();
         match m {
-            ClientMessage::Disconnect { id, reason, from_lock } => {
+            ClientMessage::Disconnect { id, reason, from_lock, .. } => {
                 assert_eq!(id, "abc");
                 assert_eq!(reason, None, "absent reason must default to None, not error");
                 assert!(!from_lock);
@@ -12455,7 +13382,7 @@ mod disconnect_reason_tests {
             serde_json::from_str(r#"{"type":"disconnect","id":"abc","reason":"see you tomorrow"}"#)
                 .unwrap();
         match m {
-            ClientMessage::Disconnect { id, reason, from_lock } => {
+            ClientMessage::Disconnect { id, reason, from_lock, .. } => {
                 assert_eq!(id, "abc");
                 assert_eq!(reason.as_deref(), Some("see you tomorrow"));
                 assert!(!from_lock);
@@ -12476,7 +13403,7 @@ mod disconnect_reason_tests {
     /// socket) are tagged; anything else ends the burst, so a later Disconnect is explicit.
     #[test]
     fn lock_burst_tags_only_the_lock_disconnects() {
-        let dc = |id: &str| ClientMessage::Disconnect { id: id.into(), reason: None, from_lock: false };
+        let dc = |id: &str| ClientMessage::Disconnect { id: id.into(), reason: None, from_lock: false, reason_clear_ok: false };
         let tagged = |m: &ClientMessage| matches!(m, ClientMessage::Disconnect { from_lock: true, .. });
         let mut burst = None;
         let t0 = tokio::time::Instant::now();
@@ -13777,6 +14704,38 @@ mod e2e_send_policy_tests {
         assert!(strict_send_refused(true, &format!("CNOTICE alice #chan :{wire}"), false));
     }
 
+    // R2-I: an old open tab (before 0.5.47) still adds "keeps encryption off" marks by itself.
+    // Only marks the browser says the user confirmed are kept; the others expire like marks
+    // the server learned.
+    #[tokio::test]
+    async fn only_user_confirmed_plain_marks_from_the_browser_are_kept() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        let change = |json: &str| match serde_json::from_str::<ClientMessage>(json).unwrap() {
+            ClientMessage::E2ESetDmPolicy { enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add, plain_confirmed, off_add } =>
+                browser_dm_policy_change(enabled, asked, explicit_add, explicit_remove, plain_remove, plain_add, plain_confirmed, off_add),
+            _ => unreachable!(),
+        };
+        let old_tab = change(r#"{"type":"e2e_set_dm_policy","plain_add":["dave"]}"#);
+        assert!(old_tab.plain_learned);
+        let p = store.update_dm_policy("alice", old_tab).await.unwrap();
+        assert!(p.peer_plain("dave"));
+        assert!(p.plain_learned.get("dave").is_some_and(|at| *at > 0), "stored as learned");
+        assert!(p.plain_expires().contains_key("dave"), "and expires");
+        let confirmed = change(r#"{"type":"e2e_set_dm_policy","plain_add":["erin"],"plain_confirmed":true}"#);
+        assert!(!confirmed.plain_learned);
+        let p = store.update_dm_policy("alice", confirmed).await.unwrap();
+        assert_eq!(p.plain_learned.get("erin"), Some(&0));
+        assert!(!p.plain_expires().contains_key("erin"));
+        // An old tab cannot turn a confirmed mark into an expiring one, and a confirmation
+        // makes a learned mark permanent.
+        let p = store.update_dm_policy("alice", change(r#"{"type":"e2e_set_dm_policy","plain_add":["erin"]}"#)).await.unwrap();
+        assert_eq!(p.plain_learned.get("erin"), Some(&0));
+        let p = store.update_dm_policy("alice", change(r#"{"type":"e2e_set_dm_policy","plain_add":["dave"],"plain_confirmed":true}"#)).await.unwrap();
+        assert_eq!(p.plain_learned.get("dave"), Some(&0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn cprivmsg_cnotice_squery_to_protected_targets_are_refused() {
         let dir = tmpdir();
@@ -13809,6 +14768,105 @@ mod e2e_send_policy_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// DSE-7-1: topic text and kick / part / quit / away reasons are refused or removed
+    /// for a shared-key channel unless the user confirmed them in CryptIRC; bare
+    /// commands and unprotected channels are untouched.
+    #[tokio::test]
+    async fn clear_text_commands_never_reach_a_shared_key_channel_unconfirmed() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        store.store_channel_key("alice", "#enc", "e2e3.channel").await.unwrap();
+        let check = |raw: &'static str, joined: Vec<String>, confirmed: bool| {
+            let store = &store;
+            async move {
+                let line = e2e_clear_text_line(raw).unwrap_or_else(|| panic!("{raw} carries text"));
+                e2e_clear_text_check(store, "alice", NET_A, &line, &joined, confirmed).await
+            }
+        };
+        assert_eq!(check("TOPIC #enc :meeting moved to 123 Fake St", vec![], false).await, ClearTextOutcome::Refuse("#enc".into()));
+        assert_eq!(check("@label=1 TOPIC #ENC :secret", vec![], false).await, ClearTextOutcome::Refuse("#ENC".into()));
+        assert_eq!(check("TOPIC #enc secret words", vec![], false).await, ClearTextOutcome::Refuse("#enc".into()));
+        assert_eq!(check("KICK #enc bob :spam from account X", vec![], false).await,
+            ClearTextOutcome::Rewrite { line: "KICK #enc bob".into(), shown_in: "#enc".into() });
+        assert_eq!(check("PART #open,#enc :off to the safe house", vec![], false).await,
+            ClearTextOutcome::Rewrite { line: "PART #open,#enc".into(), shown_in: "#enc".into() });
+        let joined = vec!["#open".to_string(), "#Enc".to_string()];
+        assert_eq!(check("QUIT :gone to X", joined.clone(), false).await,
+            ClearTextOutcome::Rewrite { line: "QUIT".into(), shown_in: "#Enc".into() });
+        assert_eq!(check("AWAY :at the clinic", joined.clone(), false).await,
+            ClearTextOutcome::Rewrite { line: "AWAY :Away".into(), shown_in: "#Enc".into() });
+        // R2-J: a real name is shown in every channel of the connection (setname, WHOIS)
+        // and has no neutral form: refused unless confirmed.
+        assert_eq!(check("SETNAME :Jane Doe, 123 Fake St", joined.clone(), false).await, ClearTextOutcome::Refuse("#Enc".into()));
+        assert_eq!(check("@label=2 setname Jane Doe", joined.clone(), false).await, ClearTextOutcome::Refuse("#Enc".into()));
+        assert_eq!(check("SETNAME :Jane", joined.clone(), true).await, ClearTextOutcome::Send);
+        assert_eq!(check("SETNAME :Jane", vec!["#open".to_string()], false).await, ClearTextOutcome::Send);
+        assert_eq!(check("SETNAME :Jane", vec![], false).await, ClearTextOutcome::Send);
+        // Confirmed in CryptIRC, an unprotected channel, or not in a protected channel: as typed.
+        assert_eq!(check("TOPIC #enc :welcome", vec![], true).await, ClearTextOutcome::Send);
+        assert_eq!(check("AWAY :brb", joined.clone(), true).await, ClearTextOutcome::Send);
+        assert_eq!(check("TOPIC #open :welcome", vec![], false).await, ClearTextOutcome::Send);
+        assert_eq!(check("KICK #open bob :spam", vec![], false).await, ClearTextOutcome::Send);
+        assert_eq!(check("QUIT :bye", vec!["#open".to_string()], false).await, ClearTextOutcome::Send);
+        assert_eq!(check("AWAY :brb", vec![], false).await, ClearTextOutcome::Send);
+        // A key scoped to another connection does not protect this one.
+        store.store_channel_key("alice", &scoped(NET_B, "#other"), "e2e3.channel").await.unwrap();
+        assert_eq!(check("TOPIC #other :x", vec![], false).await, ClearTextOutcome::Send);
+        // Text-free forms are not clear-text lines at all.
+        for raw in ["TOPIC #enc", "TOPIC #enc :", "KICK #enc bob", "KICK #enc bob :", "PART #enc", "QUIT", "QUIT :", "AWAY", "AWAY :", "AWAY :Away", "SETNAME", "SETNAME :", "NAMES #enc"] {
+            assert_eq!(e2e_clear_text_line(raw), None, "{raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R2-J: an away message is shown to everyone who messages you (RPL_AWAY, WHOIS), so
+    /// with an encrypted private chat on the connection it follows the shared-key channel
+    /// rule: the neutral "Away" unless confirmed in CryptIRC. Other connections, plain
+    /// private chats and the other commands are untouched.
+    #[tokio::test]
+    async fn away_text_never_reaches_encrypted_private_chat_partners_unconfirmed() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        let check = |raw: &'static str, conn: &'static str, confirmed: bool| {
+            let store = &store;
+            async move {
+                let line = e2e_clear_text_line(raw).unwrap_or_else(|| panic!("{raw} carries text"));
+                e2e_clear_text_check(store, "alice", conn, &line, &[], confirmed).await
+            }
+        };
+        // No encrypted chat at all: as typed.
+        assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
+        // A saved session the account's policy does not encrypt (private-message
+        // encryption off by default) is not an encrypted chat.
+        store.store_session("alice", "carol", "e2e3.session").await.unwrap();
+        assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
+        // Encrypted on purpose: the partner would see the away text in clear.
+        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        assert_eq!(check("AWAY :at the clinic", NET_A, false).await,
+            ClearTextOutcome::RewriteForPrivateChats { line: "AWAY :Away".into() });
+        assert_eq!(check("AWAY at the clinic", NET_B, false).await,
+            ClearTextOutcome::RewriteForPrivateChats { line: "AWAY :Away".into() }, "an unscoped chat counts on every connection");
+        assert_eq!(check("AWAY :at the clinic", NET_A, true).await, ClearTextOutcome::Send);
+        // QUIT / SETNAME are shown in channels only; a private chat does not see them.
+        assert_eq!(check("QUIT :bye", NET_A, false).await, ClearTextOutcome::Send);
+        assert_eq!(check("SETNAME :Jane", NET_A, false).await, ClearTextOutcome::Send);
+        // A chat scoped to one connection protects only that connection.
+        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_remove: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
+        let dave = format!("@{NET_B}:dave");
+        store.store_session("alice", &dave, "e2e3.session").await.unwrap();
+        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_add: vec![dave.clone()], ..Default::default() }).await.unwrap();
+        assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
+        assert_eq!(check("AWAY :at the clinic", NET_B, false).await,
+            ClearTextOutcome::RewriteForPrivateChats { line: "AWAY :Away".into() });
+        // A shared-key channel in the joined list still names the channel.
+        store.store_channel_key("alice", "#enc", "e2e3.channel").await.unwrap();
+        let line = e2e_clear_text_line("AWAY :brb").unwrap();
+        assert_eq!(e2e_clear_text_check(&store, "alice", NET_B, &line, &["#enc".to_string()], false).await,
+            ClearTextOutcome::Rewrite { line: "AWAY :Away".into(), shown_in: "#enc".into() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn guard_fixture_wire(prefix: &str, envelope: serde_json::Value) -> String {
         use base64::{engine::general_purpose::STANDARD, Engine};
         format!("{prefix}{}", STANDARD.encode(serde_json::to_vec(&envelope).unwrap()))
@@ -13820,6 +14878,40 @@ mod e2e_send_policy_tests {
             "v": 2, "t": 1700000000000u64,
             "n": STANDARD.encode([0u8; 12]), "c": STANDARD.encode([0u8; 24])
         }))
+    }
+
+    #[test]
+    fn split_message_v3_wires_pass_the_structure_check() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde_json::{json, Value};
+        // DSE-4-1: the pieces of a split message carry `s: [id, index, count]` (PSK `v: 3`).
+        let psk = |v: u64, s: Value| {
+            let mut env = json!({"v": v, "t": 1700000000u64, "n": STANDARD.encode([0u8; 12]), "c": STANDARD.encode([0u8; 24])});
+            if !s.is_null() { env["s"] = s; }
+            guard_fixture_wire("sd8~", env)
+        };
+        let signal = |s: Value| {
+            let mut env = json!({"h": {"d": STANDARD.encode([0u8; 65]), "p": 0, "n": 7}, "c": STANDARD.encode([0u8; 40])});
+            if !s.is_null() { env["s"] = s; }
+            guard_fixture_wire("[e2edm2]", env)
+        };
+        for good in [json!(["AAAAAAAAAAAA", 0, 2]), json!(["abc+/0123456", 998, 999])] {
+            assert!(e2e_wire_structure_ok(&psk(3, good.clone())), "{good}");
+            assert!(e2e_wire_structure_ok(&signal(good.clone())), "{good}");
+            assert_eq!(guarded(&format!("PRIVMSG bob :{}", psk(3, good.clone())), false), None);
+            assert_eq!(guarded(&format!("PRIVMSG bob :{}", signal(good)), false), None);
+        }
+        assert!(e2e_wire_structure_ok(&psk(2, Value::Null)), "one-line messages keep v2");
+        assert!(e2e_wire_structure_ok(&signal(Value::Null)));
+        assert!(!e2e_wire_structure_ok(&psk(3, Value::Null)), "a v3 piece names its message");
+        assert!(!e2e_wire_structure_ok(&psk(2, json!(["AAAAAAAAAAAA", 0, 2]))), "v2 has no piece descriptor");
+        assert!(!e2e_wire_structure_ok(&psk(4, json!(["AAAAAAAAAAAA", 0, 2]))));
+        for bad in [json!(["AAAAAAAAAAAA", 2, 2]), json!(["AAAAAAAAAAAA", 0, 1]), json!(["AAAAAAAAAAA", 0, 2]),
+                    json!(["AAAAAAAAAAAA", 0, 1000]), json!(["AAAAAAAAAAAA", -1, 2]), json!(["AAAAAAAAAAA=", 0, 2]),
+                    json!(["AAAAAAAAAAAA", 0]), json!("AAAAAAAAAAAA"), json!(["AAAAAAAAAAAA", 0.5, 2])] {
+            assert!(!e2e_wire_structure_ok(&psk(3, bad.clone())), "{bad}");
+            assert!(!e2e_wire_structure_ok(&signal(bad.clone())), "{bad}");
+        }
     }
 
     #[test]
@@ -14307,5 +15399,116 @@ mod e2e_send_policy_tests {
         assert!(lock_for_irc_handoff(&conn, false).await.is_some());
         assert!(start.elapsed() >= IRC_HANDOFF_LOCK_WAIT * 4);
         release.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod dse_c_tests {
+    use super::*;
+
+    /// DSE-7-6: relayed X3DH headers have a per-RECIPIENT budget as well, so ten accounts
+    /// (each inside its own per-caller budget) cannot deliver more than the budget to one
+    /// victim; other recipients keep theirs.
+    #[test]
+    fn relayed_headers_have_a_per_recipient_budget() {
+        let d = std::env::temp_dir().join(format!("cryptirc-dse-c-relay-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let auth = auth::AuthManager::new(&d.to_string_lossy()).unwrap();
+        let delivered = (0..30).filter(|_| relay_delivery_allowed(&auth, "victim")).count();
+        assert_eq!(delivered, 10, "at most ten relayed headers a minute reach one recipient");
+        assert!(relay_delivery_allowed(&auth, "someone-else"), "another recipient has its own budget");
+        assert!(auth.check_ws_kdf_rate_limit("victim", "e2e_relay").is_ok(), "the caller-side bucket is separate");
+        let src = include_str!("main.rs");
+        let relay = &src[src.find(concat!("ClientMessage::E2ERelay", "X3DH { target_nick, header")).unwrap()..];
+        let gate = relay.find(concat!("relay_delivery_", "allowed(&state.auth, &target_user)")).expect("the relay checks the recipient budget");
+        let deliver = relay.find("ServerEvent::E2EX3DHHeader {").unwrap();
+        assert!(gate < deliver, "checked before the header is delivered");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// DSE-7-5: GET /e2e/bundle/:username uses the HTTP requester class (daily one-time
+    /// prekey budgets) and tells the target when its pool runs low.
+    #[test]
+    fn http_bundle_route_has_daily_budgets_and_low_pool_notice() {
+        let src = include_str!("main.rs");
+        let route = &src[src.find(concat!("async fn route_e2e_get_", "bundle(")).unwrap()..];
+        let route = &route[..route.find("\n}\n").unwrap()];
+        assert!(route.contains("fetch_bundle(&safe, &format!(\"{}{caller}\", e2e::OTPK_HTTP_PREFIX))"));
+        assert!(route.contains("ServerEvent::E2EOTPKLow { remaining }") && route.contains("otpk_low_should_notify(&safe)"));
+    }
+}
+
+#[cfg(test)]
+mod reaction_anchor_batch_tests {
+    use super::*;
+    #[test]
+    fn a_history_page_sends_its_anchors_as_one_event() {
+        let a = |id: u64| ServerEvent::ReactionAnchor { conn_id: "c".into(), target: "#t".into(), msg_id: id, reference: format!("ref{id}") };
+        let other = ServerEvent::Error { message: "x".into() };
+        let out = batch_reaction_anchors((1..=300).map(a).chain(std::iter::once(other)).collect());
+        assert_eq!(out.len(), 2, "300 anchors + 1 other event -> 2 events");
+        match &out[0] {
+            ServerEvent::ReactionAnchors { anchors, .. } => { assert_eq!(anchors.len(), 300); assert_eq!(anchors[0], (1, "ref1".to_string())); }
+            e => panic!("unexpected {e:?}"),
+        }
+        assert!(matches!(out[1], ServerEvent::Error { .. }));
+        let json = serde_json::to_string(&out[0]).unwrap();
+        assert!(json.starts_with("{\"type\":\"reaction_anchors\""), "{json}");
+        assert!(batch_reaction_anchors(Vec::new()).is_empty());
+    }
+}
+
+/// R2FX-E (FINAL-LIVE-R2 P2): the per-socket command budget never drops a command.
+#[cfg(test)]
+mod r2fx_e_ws_budget_tests {
+    use super::*;
+    use tokio::time::{Duration, Instant};
+
+    /// A burst like the one measured live (a Signal setup's state saves, view switches and
+    /// then the ten offer lines: 41 commands within 0.9 s on one socket): every command is
+    /// handled, in order, and no window handles more than WS_MAX_CMDS_PER_SEC. Before the
+    /// fix the 41st (the first line of the offer) and later ones were dropped silently.
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_over_the_budget_waits_and_nothing_is_dropped() {
+        let start = Instant::now();
+        let mut budget = WsCommandBudget::new(start);
+        let mut handled = Vec::new();
+        for i in 0..100u32 {
+            budget.admit(1).await;
+            handled.push((i, Instant::now().duration_since(start)));
+        }
+        assert_eq!(handled.iter().map(|(i, _)| *i).collect::<Vec<_>>(), (0..100).collect::<Vec<_>>(), "all handled, in order");
+        for second in 0..3 {
+            let in_window = handled.iter().filter(|(_, at)| *at >= Duration::from_secs(second) && *at < Duration::from_secs(second + 1)).count();
+            assert!(in_window <= WS_MAX_CMDS_PER_SEC as usize, "window {second}: {in_window}");
+        }
+        assert!(handled[40].1 >= WS_CMD_WINDOW, "the 41st waited for the next window");
+        assert!(handled[99].1 >= 2 * WS_CMD_WINDOW, "a flood is still held to the same rate");
+        // A multi-target Send costs one unit per target; one costing more than what is left
+        // waits, and one costing more than the whole budget still runs (alone).
+        let mut budget = WsCommandBudget::new(Instant::now());
+        budget.admit(30).await;
+        let before = Instant::now();
+        budget.admit(21).await;
+        assert!(Instant::now().duration_since(before) > Duration::ZERO);
+        let mut budget = WsCommandBudget::new(Instant::now());
+        budget.admit(WS_MAX_CMDS_PER_SEC + 5).await;
+        // Frames that do not parse are not commands: still counted, and dropped past the budget.
+        let mut budget = WsCommandBudget::new(Instant::now());
+        let now = Instant::now();
+        let kept = (0..50).filter(|_| budget.note_bad_frame(now)).count();
+        assert_eq!(kept, WS_MAX_CMDS_PER_SEC as usize);
+    }
+
+    /// The socket loop waits on the budget for every command and has no other way to skip
+    /// one between the budget and handle_command (the old code `continue`d there).
+    #[test]
+    fn the_socket_loop_admits_every_command() {
+        let src = include_str!("main.rs");
+        let from = src.find(concat!("let cost = match ", "&cmd {")).expect("the cost of a command");
+        let to = from + src[from..].find(concat!("handle_command(cmd, ", "&user2")).expect("handle_command");
+        let between = &src[from..to];
+        assert!(between.contains(concat!("budget.admit(", "cost).await;")), "the loop waits on the budget");
+        assert!(!between.contains("continue"), "no command is skipped between the budget and handle_command");
     }
 }

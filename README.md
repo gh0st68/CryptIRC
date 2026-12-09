@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.46-00b894?style=flat-square" alt="Version 0.5.46"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.49-00b894?style=flat-square" alt="Version 0.5.49"></a>
   <a href="#post-quantum-encrypted-private-messages"><img src="https://img.shields.io/badge/E2E-post--quantum%20PQXDH-6c5ce7?style=flat-square" alt="Post-quantum end-to-end encryption (PQXDH)"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
@@ -41,7 +41,7 @@ CryptIRC keeps your IRC networks connected on your server while you move between
 <td width="50%" valign="top">✍️ <strong>Signed, not swappable</strong><br>Your identity key signs the post-quantum prekey, and the first message's signed header covers the post-quantum data. If a server strips it from a contact who had it, you're warned.</td>
 </tr>
 <tr>
-<td width="50%" valign="top">🌐 <strong>Works across servers</strong><br>Key bundles travel over IRC between CryptIRC servers on networks running the <code>cryptirc-e2e</code> module 1.2 or later (TwistedNET does). Older apps fall back to classic X3DH.</td>
+<td width="50%" valign="top">🌐 <strong>Works across servers</strong><br>Key bundles travel between CryptIRC servers as hidden CTCP messages on any IRC network, with no server module, once you run <code>/encrypt on &lt;nick&gt;</code>. Nobody is probed by itself.</td>
 <td width="50%" valign="top">🔍 <strong>Audited</strong><br>Released after a full security audit of CryptIRC's encryption, server and IRC core, with every fix tested on a private IRC testnet.</td>
 </tr>
 </table>
@@ -347,17 +347,21 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 | **IRC connection security** | TLS and SASL PLAIN/EXTERNAL support, with client certificate management and a guard against sending SASL PLAIN over an unencrypted connection. |
 | **Account controls** | Vault locking, configurable auto-lock, session revocation, PM blocking, and administrative account controls. |
 
+**Long encrypted messages (v0.5.49).** An encrypted message that does not fit one IRC line is encrypted once and its ciphertext is split over as few lines as fit (wire format "f1": `<prefix>~f1.<id>.<index>.<count>.<base64url>`; the message id and the number of lines are sealed into the encryption, so a missing, swapped or foreign line makes the message fail or show as incomplete, never in part). The CryptIRC server joins the lines back into one message and sizes them for the `user@host` the IRC server shows for you once it has learned it. The chat lines you send (long or short, encrypted or not, reactions, key exchange) go at the pace the IRC server allows (byte-based fake lag on UnrealIRCd, Bahamut and any server CryptIRC does not recognise; line-based on ircd-ratbox, Solanum, InspIRCd and Ergo), so quick or long messages no longer cause flood disconnects. On byte-paced networks a long message takes about a minute per 3000 characters; it shows "sending… k of n parts" meanwhile, and only later lines on the same network wait for it. One encrypted message is at most 64 IRC lines (about 12–20 KB of text, depending on nick, channel name and address length). CryptIRC 0.5.48 and older cannot read these long messages: each IRC line shows as an invalid encrypted message (in a shared-key channel as a message that could not be opened), never as text; one-line messages work with every version, and long messages from older versions are still read.
+
 The server handles ordinary IRC traffic and unlocks the storage vault, so run CryptIRC on a server you trust. Encrypted storage does **not** make ordinary IRC traffic end-to-end encrypted or make the server unable to read unlocked data. AI providers, GIF services, and link previews are optional external integrations.
 
 Encryption for private messages is off until you turn it on. A private chat is encrypted automatically when both people have it on (new contacts are trusted on first use, like Signal; you are warned if an identity changes, and `/encrypt confirm-new on` asks you first on that device). If either person keeps it off, the chat is ordinary IRC in both directions. On the first login after upgrading to v0.5.43, each account is asked once whether to encrypt its private messages; closing the question counts as no. While it is off, private messages work like ordinary IRC with nothing to set up, and peers send to you unencrypted. Turn it on later with the **Encrypt private messages** switch in the encryption panel or `/encrypt enable`, or encrypt a single conversation with `/encrypt on <nick>`, which stays encrypted either way. Turning it off keeps saved sessions, and turning it on again resumes them.
 
-When an encryption problem comes up between you and someone else, CryptIRC shows a pop-up with plain next steps for both of you, with the exact commands (Run and Copy for yours). When the other person has to act, they automatically get a short notice with their command. The chat keeps a **How to fix** button next to the problem.
+When an encryption problem comes up between you and someone else, CryptIRC shows a pop-up with plain next steps for both of you, with the exact commands (Run and Copy for yours). When the other person has to act, they automatically get a short notice with their command. If they keep encryption off in a chat you encrypt on purpose, their CryptIRC shows them a **Turn on / Not now** prompt instead; no notice is sent for that. The chat keeps a **How to fix** button next to the problem.
 
 Use `/encrypt unlock` or **Unlock encrypted chats** in the encryption panel to set up E2E. Save the generated recovery code. You’ll need it on another device or after clearing browser data. The client sends only the wrapped E2E keyring to the server. Changing your vault passphrase leaves the recovery code valid. Existing E2E accounts are prompted to upgrade and keep their existing identities and conversation keys.
 
 The web client still trusts the code served by your CryptIRC host. Upgrading replaces the old storage key, and previously exposed identity keys or channel keys require their own rotation.
 
 Encrypted chats send text over IRC. File uploads and server-hosted pastes are unavailable there because those features store the original content on the host.
+
+Shared channel keys are tied to the connection they are created, rotated or added on. To use one key on another connection too, show it with `/encrypt share` and add it there with `/encrypt add`. Keys from earlier versions keep working on all your connections until you tie them with `/encrypt scope`; after that, the channel on your other connections holds your messages (never sends them unencrypted) until you add the key there too. A browser that gets a channel key only from the server (a new or cleared browser) reads the channel right away but holds your messages until another member writes with that key, or until you choose **Send anyway** (`/encrypt send-anyway`). Messages from your own nicks, on any of your connections, never count. This stops a server from making a new browser send with an old key that a removed member still knows. It cannot stop a removed member who works together with the server: for that, add the key code you get from a member (`/encrypt add`), or rotate the key (`/encrypt rotate`).
 
 ## Commands and shortcuts
 
@@ -484,6 +488,8 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 | `/encrypt off` | Disable E2E for current DM |
 | `/encrypt add #channel` | Set a channel encryption key |
 | `/encrypt rotate` | Rotate your E2E keys |
+| `/encrypt scope` | Tie an older channel key to this connection only |
+| `/encrypt send-anyway` | Send with a channel key this browser could not check yet |
 
 **Tools:**
 

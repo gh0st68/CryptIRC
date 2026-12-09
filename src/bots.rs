@@ -2341,6 +2341,10 @@ const PACER_MIN_GAP_MS: i64 = 1000;
 /// for minutes. Enforcement (its own bounded queue, one worker) and AI actions (<= 8 per run,
 /// <= 3 runs per account) are not droppable but do count towards the cap.
 const PACER_QUEUE_CAP: usize = 20;
+/// R4FX-S: the longest a bot line waits for the connection's flood model (behind a long
+/// message being sent, or the user typing); then a reply is dropped (useless that late) and
+/// enforcement / AI actions go anyway.
+const BOT_PACE_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Admit one more waiter on a pacer unless it is droppable and `cap` are already waiting.
 /// On success the waiter is counted; the caller must `pacer_leave` when done.
@@ -2386,12 +2390,34 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = bool>
     if wait > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
     }
+    // R4FX-S (REVIEW-R4-C L3): a bot reply is an automatic line: it also waits for the
+    // connection's flood model, in the gaps the user's own lines (and long messages) leave
+    // (e2e_bridge::Pacer, PaceClass::Bulk), so a bot never adds lag the model does not know.
+    let stop = std::time::Instant::now() + BOT_PACE_WAIT_MAX;
+    loop {
+        let wait = {
+            let c = conn.lock().await;
+            if !(c.connected && c.registered) { break; }
+            c.pace_wait_for(crate::e2e_bridge::PaceClass::Bulk, std::time::Instant::now(), line.len())
+        };
+        if wait.is_zero() { break; }
+        if std::time::Instant::now() >= stop {
+            // A reply that late is dropped; enforcement and AI actions go anyway.
+            if droppable { return Paced::Dropped; }
+            break;
+        }
+        tokio::time::sleep(wait.min(crate::irc::PACE_POLL)).await;
+    }
     // Drained to half: the next overflow is logged again.
     if gate.waiting.load(Ordering::Acquire) <= PACER_QUEUE_CAP / 2 { gate.overflowing.store(false, Ordering::Release); }
     if !ok_to_send().await { return Paced::Refused; }
-    if let Err(e) = conn.lock().await.send_raw(line).await {
-        tracing::warn!("bot: send failed on {}: {}", conn_id, e);
-        return Paced::Failed;
+    {
+        let mut c = conn.lock().await;
+        if let Err(e) = c.send_raw(line).await {
+            tracing::warn!("bot: send failed on {}: {}", conn_id, e);
+            return Paced::Failed;
+        }
+        c.e2e_bridge.pacer.mark_paced(std::time::Instant::now());
     }
     *last = chrono::Utc::now().timestamp_millis();
     Paced::Sent
@@ -2499,6 +2525,24 @@ fn ai_dm_gate_ok(username: &str, conn_id: &str, sender: &str) -> bool {
     if !window_admit(ai_dm_gate(), &k, now, AI_DM_WINDOW_MS, AI_DM_MAX, LIMITER_MAX_KEYS, false) { return false; }
     if !cooldown_ok(username, "ai") { return false; }
     window_admit(ai_dm_gate(), &k, now, AI_DM_WINDOW_MS, AI_DM_MAX, LIMITER_MAX_KEYS, true)
+}
+
+/// The AI query for a private message: an optional leading trigger is stripped;
+/// otherwise the whole message is the query (people expect to just talk to the bot
+/// in a DM). DSE-7-4: never E2E wire. A peer's first encrypted message arrives
+/// before the browser has saved the session, so `e2e_refuse_bot_output` cannot see
+/// it yet; the wire prefix itself must keep the ciphertext away from the provider.
+fn ai_pm_query(text: &str, trigger: &str) -> Option<String> {
+    let trig = if trigger.trim().is_empty() { "!ai" } else { trigger.trim() };
+    let query = text.strip_prefix(trig).map(|r| r.trim()).unwrap_or(text).trim();
+    if query.is_empty() || ai_e2e_wire(text.trim_start()) || ai_e2e_wire(query) { return None; }
+    Some(query.to_string())
+}
+
+/// E2E wire text (Signal DM, X3DH setup, shared-key channel), or any other `[e2e…]`
+/// frame. Broad on purpose: a false positive only costs one AI reply.
+fn ai_e2e_wire(text: &str) -> bool {
+    crate::e2e_wire_text(text) || text.starts_with("[e2e")
 }
 
 /// Audit B1: text CryptIRC's own bots post (AI errors/notices, refusals) — never answered
@@ -3768,11 +3812,7 @@ pub fn maybe_ai_pm(
     // Audit B1: never answer what looks like a bot's own status line (another CryptIRC AI's
     // error or notice), so two AI bots don't keep each other going on those.
     if looks_like_bot_output(text) { return; }
-    // In PM, an optional leading trigger is stripped; otherwise the whole message is
-    // the query (people expect to just talk to the bot in a DM).
-    let trig = if cfg.ai.trigger.trim().is_empty() { "!ai".to_string() } else { cfg.ai.trigger.trim().to_string() };
-    let query = text.strip_prefix(&trig).map(|r| r.trim()).unwrap_or(text).trim().to_string();
-    if query.is_empty() { return; }
+    let Some(query) = ai_pm_query(text, &cfg.ai.trigger) else { return };
     // Audit B1: at most AI_DM_MAX replies per sender per AI_DM_WINDOW_MS (then silence), on
     // top of the shared AI cooldown.
     if !ai_dm_gate_ok(username, conn_id, from_nick) { return; }
@@ -4430,6 +4470,21 @@ pub fn run_private_query(state: &AppState, username: &str, bot: &str, query: &st
 mod ai_agent_tests {
     use super::*;
 
+    /// DSE-7-4: encrypted wire is never an AI query, with or without the trigger.
+    #[test]
+    fn ai_pm_never_forwards_e2e_wire() {
+        for wire in ["[e2edm2]eyJoIjp7fSwiYyI6IkFBQUEifQ==", "[e2ex3dh]AAAA~BBBB", "[e2ex3dh]~ab~1~2~AAAA",
+                     "sd8~eyJ2IjoxfQ==", "[e2edm3]future", "  [e2edm2]eyJ9"] {
+            assert_eq!(ai_pm_query(wire, ""), None, "{wire}");
+            assert_eq!(ai_pm_query(&format!("!ai {wire}"), "!ai"), None, "{wire}");
+            assert_eq!(ai_pm_query(&format!("?ask {wire}"), "?ask"), None, "{wire}");
+        }
+        assert_eq!(ai_pm_query("what is rust?", ""), Some("what is rust?".into()));
+        assert_eq!(ai_pm_query("!ai what is rust?", ""), Some("what is rust?".into()));
+        assert_eq!(ai_pm_query("?ask hi", "?ask"), Some("hi".into()));
+        assert_eq!(ai_pm_query("!ai   ", ""), None);
+    }
+
     /// AI replies are written for a chat window; IRC is one plain line. Real output
     /// from Perplexity's `sonar` motivated every case here.
     #[test]
@@ -5042,13 +5097,13 @@ mod ai_agent_tests {
         // Not tracked here (a channel this connection isn't in): unknown → refused.
         assert_eq!(snap.is_member("#elsewhere", "bob"), None);
         // Building the snapshot: prefixes and !user@host stripped, both folds applied.
-        let raw_names = ["@+Bob", "%carol!c@h", "~[Dan]"];
+        let raw_names = ["@+Bob", "%carol!c@h", "~[Erin]"];
         let nick_cm = cryptirc::ircproto::CaseMapping::Rfc1459;
         let folded: HashSet<String> = raw_names.iter().map(|n| {
             let s = cryptirc::ircproto::strip_pfx(n);
             nick_cm.fold(s.split('!').next().unwrap_or(s))
         }).collect();
-        assert!(folded.contains("bob") && folded.contains("carol") && folded.contains("{dan}"));
+        assert!(folded.contains("bob") && folded.contains("carol") && folded.contains("{erin}"));
     }
 
     /// r4 SEC-HOOK-3: with E2E state, an AI-issued NICK runs only for a nick the owner's own
@@ -5279,7 +5334,7 @@ mod r8_srv_a_bot_tests {
         Arc::new(Mutex::new(IrcConnection {
             conn_id: id.into(), nick: "me".into(), connected: true, lag_ms: None,
             channels: HashMap::new(), ipc_out: Arc::new(Mutex::new(ipc)), message_tags: false, e2e_bridge: Default::default(), reactions: Default::default(), recent_encrypted_targets: Default::default(), recent_plain_targets: Default::default(),
-            signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(),
+            signal_deliveries: Default::default(), signal_reply_batches: Default::default(), signal_expiry_running: false, keepnick_retry: Default::default(), frag: Default::default(),
             self_userhost: String::new(), registered: true, list_request: None, echo_message_enabled: false,
             names_buf: HashMap::new(), who_pending: HashSet::new(), who_away: HashMap::new(),
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),

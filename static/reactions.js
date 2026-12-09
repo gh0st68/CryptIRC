@@ -14,7 +14,7 @@ const reactionReference = value => typeof value === 'string' && /^[A-Za-z0-9_+.\
 const reactionConnection = id => networks.find(network => network.config.id === id);
 const reactionEnabled = id => reactionConnection(id)?.reactions === true;
 // Exactly one emoji (with its skin tone, ZWJ sequence, flag or keycap), nothing else: the same
-// rule as the IRC server module and the web server (is_single_emoji).
+// rule as the web server (is_single_emoji).
 function reactionEmojiValid(value) {
   if (typeof value !== 'string' || !value || new TextEncoder().encode(value).length > 32) return false;
   const chars = [...value];
@@ -40,17 +40,29 @@ function reactionEmojiValid(value) {
   return emoji === 1;
 }
 const isReactionEmoji = emoji => CHAT_REACTIONS.has(emoji) || reactionEmojiValid(emoji);
+// Emoji whose plain character shows as text unless U+FE0F follows ("❤" vs "❤️"): one
+// reaction either way, kept in the emoji form (the same table as src/reactions.rs
+// canonical_emoji). Skin tones already make the emoji form ("☝🏽").
+const TEXT_DEFAULT_EMOJI = new Set([...'\u203C\u2049\u2600\u2618\u261D\u2620\u2639\u263A\u2665\u267B\u26A0\u2708\u270C\u270D\u2714\u2744\u2763\u2764']);
+function canonicalReactionEmoji(emoji) {
+  if (typeof emoji !== 'string') return emoji;
+  const chars = [...emoji];
+  let out = '';
+  chars.forEach((ch,i) => {
+    out += ch;
+    const next = chars[i+1]?.codePointAt(0) ?? 0;
+    if (TEXT_DEFAULT_EMOJI.has(ch) && next !== 0xFE0F && !(next >= 0x1F3FB && next <= 0x1F3FF)) out += '\uFE0F';
+  });
+  return out !== emoji && reactionEmojiValid(out) ? out : emoji;
+}
 // At most this many different emoji on one message (like Discord's 20).
 const REACTION_KINDS_MAX = 20;
-// 👎 and 🖕 only where the IRC server's reactions module accepts them (it says so with a capability).
-const GATED_REACTIONS = new Map([['👎', 'reaction_dislike'], ['🖕', 'reaction_middle']]);
-// Any other emoji (the picker): in encrypted chats (the server relays only ciphertext), or where
-// the IRC server's module accepts any single emoji (cryptirc.com/reactions-any).
-const reactionAllows = (id, emoji, encrypted = false) => {
-  if (GATED_REACTIONS.has(emoji)) return reactionConnection(id)?.[GATED_REACTIONS.get(emoji)] === true;
-  if (CHAT_REACTIONS.has(emoji)) return true;
-  return reactionEmojiValid(emoji) && (encrypted || reactionConnection(id)?.reaction_any === true);
-};
+// Longest message text sent with a plaintext reaction (characters): more than any IRC line holds.
+const REACTION_TEXT_MAX = 1024;
+// Every emoji the picker offers, on every network: a plaintext reaction is a readable line
+// ("* gh0st hearted bob's "pizza""), an encrypted one ciphertext, so no IRC server module
+// has a say in which emoji are allowed.
+const reactionAllows = (id, emoji, encrypted = false) => isReactionEmoji(emoji);
 // A reaction's name: the original set's labels, or the picker data's names once loaded.
 const reactionLabel = emoji => CHAT_REACTIONS.get(emoji) || emojiPickerName(emoji) || emoji;
 const reactionFold = (id, target) => _chanKeyFold(id)(target);
@@ -241,11 +253,11 @@ async function hasEchoedSignalMessage(peer,session) {
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i], wire = row._dmHistoryWire;
     if (!row.encrypted || !row.id || !row.from || reactionFold(connId,row.from) !== self ||
-        typeof wire !== 'string' || !wire.startsWith(E2E_DM_PREFIX) || wire.length > 8192) continue;
+        typeof wire !== 'string' || !wire.startsWith(E2E_DM_PREFIX) || wire.length > E2E_FRAG_WIRE_MAX) continue;
     const anchor = reactionAnchors.get(reactionAnchorKey(connId,row.id));
     if (!anchor || reactionFold(connId,anchor.target) !== folded) continue;
     try {
-      const env = JSON.parse(atob(wire.slice(E2E_DM_PREFIX.length)));
+      const env = e2eDmEnvelopeOf(wire);
       if (_e2eEnvelopeOk(env) && env.h?.d === session.DHs.pub && env.h.n < session.Ns &&
           _e2eOwnDigestMatches(peer,session,{dh:env.h.d,n:env.h.n},await _e2eSentDigest(env))) return true;
     } catch (_) { /* An unrecognized history row cannot confirm this chain. */ }
@@ -270,25 +282,11 @@ function clearEncryptedChatReactions() {
   refreshReactionHistoryRows();
 }
 
-function reactionSupport(connId, enabled, dislike = false, middle = false, any = false) {
+// Reactions are on while the network is connected (the server's reaction_support).
+function reactionSupport(connId, enabled) {
   const network = reactionConnection(connId);
-  if (network) {
-    network.reactions = enabled;
-    network.reaction_dislike = enabled && dislike;
-    network.reaction_middle = enabled && middle;
-    network.reaction_any = enabled && any;
-  }
+  if (network) network.reactions = enabled;
   if (!enabled) resetChatReactions(connId);
-  else {
-    for (const [id,pending] of pendingChatReactions) {
-      if (pending.connId===connId && !reactionAllows(connId,pending.emoji,pending.encrypted)) pendingChatReactions.delete(id);
-    }
-    for (const [key,state] of chatReactions) {
-      if (state.connId!==connId) continue;
-      const removed = [...state.entries.keys()].filter(emoji=>!reactionAllows(connId,emoji,state.encrypted) && state.entries.delete(emoji)).length;
-      if (removed && !state.entries.size) chatReactions.delete(key);
-    }
-  }
   refreshReactionRows(connId);
 }
 
@@ -425,6 +423,7 @@ function refreshCommittedReaction(cache,connId,target,msgId,reference,encrypted)
 }
 
 function applyChatReaction(connId, target, reference, emoji, remove, sender, own, encrypted, order = 0, publicationCurrent = null) {
+  emoji = canonicalReactionEmoji(emoji);
   if (!reactionEnabled(connId) || !reactionAllows(connId,emoji,encrypted) ||
       !(encrypted ? encryptedReactionReference(reference) : reactionReference(reference))) return;
   const key = reactionKey(connId,target,reference,encrypted);
@@ -477,9 +476,12 @@ function applyChatReaction(connId, target, reference, emoji, remove, sender, own
 function reactionEntryMap(entries) {
   const result = new Map();
   for (const entry of Array.isArray(entries) ? entries : []) {
-    if (!Array.isArray(entry) || !isReactionEmoji(entry[0]) || !Array.isArray(entry[1]) || result.size >= REACTION_KINDS_MAX) continue;
+    if (!Array.isArray(entry) || !isReactionEmoji(entry[0]) || !Array.isArray(entry[1])) continue;
+    const emoji = canonicalReactionEmoji(entry[0]);
+    if (!result.has(emoji) && result.size >= REACTION_KINDS_MAX) continue;
     const actors = entry[1].filter(actor=>Array.isArray(actor) && typeof actor[0] === 'string' && typeof actor[1] === 'string');
-    if (actors.length) result.set(entry[0],new Map(actors.slice(0,65)));
+    // Saved before "❤" and "❤️" were one reaction: merged.
+    if (actors.length) result.set(emoji,new Map([...(result.get(emoji) || []),...actors.slice(0,65)].slice(0,65)));
   }
   return result;
 }
@@ -587,7 +589,12 @@ async function receiveSealedReaction(ev) {
       const [id, p] = pending;
       pendingChatReactions.delete(id);
       if (p.generation === generation) applyChatReaction(p.connId,p.target,p.reference,p.emoji,p.remove,ev.from,true,true,receipt?.expires_at || 0);
+      return;
     }
+    // BUG5-A: made on another device of this account. Open it here too, or this browser
+    // never shows it and a tap on that message would add the emoji again instead of taking
+    // it back.
+    receiveOwnSealedReaction(ev,target,receipt,generation,account,socket);
     return;
   }
   let wire;
@@ -638,12 +645,56 @@ async function receiveSealedReaction(ev) {
   });
 }
 
+// An encrypted reaction this account made on another of its devices (the echo every device of
+// the account gets). A Signal one was sealed with our own sending chain (e2eReadOwnReactionEcho
+// opens it with the keys the sending device's session update crossed); a shared-key one opens
+// with the shared key, as the sender's own line ('echo': we are the sender, the chat is the
+// recipient). Shown as our own reaction, in the order IRC confirmed it (the receipt).
+function receiveOwnSealedReaction(ev,target,receipt,generation,account,socket) {
+  if (!/^[A-Za-z0-9_-]{12,900}$/.test(ev.body) || ev.body.length % 4 === 1) return;
+  let wire;
+  try { wire=atob(ev.body.replace(/-/g,'+').replace(/_/g,'/')); } catch (_) { return; }
+  const current = () => E2E.keyReady && E2E._lockGen === generation && ws === socket &&
+    currentUser === account && reactionEnabled(ev.conn_id);
+  _e2eEnqueue(ev.conn_id,ev.target,async()=>{
+    if (!current()) return;
+    const mode = reactionMode(ev.conn_id,ev.target,true);
+    let plaintext, publicationCurrent = () => current() && reactionMode(ev.conn_id,ev.target,true) === mode;
+    try {
+      if (mode === 'dm' && wire.startsWith(E2E_REACTION_DM_PREFIX) && typeof e2eReadOwnReactionEcho === 'function') {
+        plaintext = await e2eReadOwnReactionEcho(ev.conn_id,ev.target,ev.from,wire);
+      } else if (mode === 'psk' && wire.startsWith(E2E_REACTION_PSK_PREFIX)) {
+        const pskIngress = _e2eCapturePskIngress(ev.conn_id,ev.target,ev.from,wire,'echo');
+        const result = await e2eDecryptIncoming(ev.from,ev.target,wire,{conn_id:ev.conn_id,live:true,prefix:ev.prefix,kind:'Privmsg',
+          reaction:true,pskIngress,pskAttempt:_e2eCapturePskAttempt(pskIngress)});
+        if (result?.encrypted && !result.duplicate) {
+          plaintext = result.plaintext;
+          const pskCurrent = result.pskCurrent;
+          publicationCurrent = () => current() && reactionMode(ev.conn_id,ev.target,true) === mode && !!pskCurrent?.();
+        }
+      }
+      if (typeof plaintext !== 'string' || !publicationCurrent()) return;
+      await loadReactionHistory(true)?.ready;
+      if (!publicationCurrent()) return;
+      const data = JSON.parse(plaintext);
+      const emoji = data?.emoji === -1 ? (reactionEmojiValid(data.e) ? data.e : null) :
+        Number.isInteger(data?.emoji) && data.emoji >= 0 ? CHAT_REACTION_EMOJI[data.emoji] : null;
+      if (data?.v !== 1 || !encryptedReactionReference(data.ref) || !emoji ||
+          (data.remove !== 0 && data.remove !== 1) || !getBuf(ev.conn_id,target).some(m=>m.reactionRef === data.ref ||
+            storedReaction(ev.conn_id,target,m.id,true)?.reference === data.ref)) return;
+      applyChatReaction(ev.conn_id,target,data.ref,emoji,data.remove===1,ev.from,true,true,
+        Number.isSafeInteger(receipt?.expires_at) ? receipt.expires_at : 0,publicationCurrent);
+    } catch (_) { /* An echo this device cannot open stays unshown, as before. */ }
+  });
+}
+
 function reactionMode(connId, target, receivedReaction=false) {
   return typeof e2eTargetState === 'function' ? e2eTargetState(target,{conn_id:connId,receivedReaction}).mode : 'blocked';
 }
 
 const reactionModeWaits = new Set();
-async function sendChatReaction(connId, target, reference, emoji, remove, encrypted, msgId, text = '') {
+async function sendChatReaction(connId, target, reference, emoji, remove, encrypted, msgId, text = '', author = '') {
+  emoji = canonicalReactionEmoji(emoji);
   if (target==='status' || !reactionEnabled(connId) || !reactionAllows(connId,emoji,encrypted) || !reactionReference(reference)) return;
   if (!Number.isSafeInteger(msgId) || msgId <= 0) { showToast('Wait for the original message to finish sending.'); return; }
   if (!_wsReady()) { showToast('Connect to IRC to react.'); return; }
@@ -693,12 +744,20 @@ async function sendChatReaction(connId, target, reference, emoji, remove, encryp
     return true;
   };
   let queued = false, journaled = false;
-  // The message text lets the server tell people without reactions in words ("liked …").
-  let reaction = {kind:'plain',reference,emoji,remove,...(!remove && typeof text === 'string' && text ? {text:text.slice(0,500)} : {})};
+  // A plaintext reaction is sent as a readable line that quotes the message and names its
+  // author ("* gh0st hearted bob's "pizza tonight?""); every CryptIRC shows it as a chip.
+  // The whole text (cut, if ever, between characters, never inside one), so the server quotes
+  // the same excerpt every other CryptIRC computes from the message it received.
+  let reaction = {kind:'plain',reference,emoji,remove,text:Array.from(String(text || '')).slice(0,REACTION_TEXT_MAX).join(''),
+    author:String(author || '')};
   try {
     if (!stillCurrent()) return;
     if (encrypted) {
-      if (mode !== 'dm' && mode !== 'psk') { showToast('Unlock encrypted chat to react.'); return; }
+      if (mode !== 'dm' && mode !== 'psk') {
+        // DSE-4-2: a shared key held for sending says why.
+        const held = typeof e2eTargetState === 'function' ? e2eTargetState(target,{conn_id:connId}) : null;
+        showToast(held?.pskUnconfirmed ? 'Reaction not sent. ' + held.reason : 'Unlock encrypted chat to react.'); return;
+      }
       if (!encryptedReactionReference(reference)) return;
       const index = CHAT_REACTION_EMOJI.indexOf(emoji);
       const wire = await e2eEncryptReaction(wireTarget,JSON.stringify({v:1,ref:reference,emoji:index,...(index < 0 ? {e:emoji} : {}),remove:remove?1:0}),connId,mode);
@@ -722,7 +781,14 @@ async function sendChatReaction(connId, target, reference, emoji, remove, encryp
     if (!journaled) showToast('Device storage is unavailable. This reaction may be lost when you close the app.');
     queued = wsend({type:'react',conn_id:connId,target:wireTarget,request_id,reaction});
     if (!queued) { showToast('Connect to IRC to react.'); return; }
-    setTimeout(()=>{ if (pendingChatReactions.has(request_id)) showToast('Waiting for IRC to confirm this reaction.'); },15000);
+    // R4FX-B (M2): behind a long message on this network the reaction waits its turn (the
+    // IRC server's flood limit); say so instead of looking stuck.
+    setTimeout(()=>{
+      if (!pendingChatReactions.has(request_id)) return;
+      showToast(typeof _sendLaneBusy === 'function' && _sendLaneBusy(connId) ?
+        'Waiting for IRC to confirm this reaction: a long message on this network is still being sent, and the reaction goes out after it.' :
+        'Waiting for IRC to confirm this reaction.');
+    },15000);
     setTimeout(()=>pendingChatReactions.delete(request_id),60000);
   } catch (error) {
     if (stillCurrent()) showToast(typeof E2EReactionWait !== 'undefined' && error instanceof E2EReactionWait ? error.message : 'Could not send this reaction.');
@@ -1115,6 +1181,7 @@ function messageReactionFor(row) {
 }
 
 function reactToMessage(row,emoji) {
+  emoji = canonicalReactionEmoji(emoji);
   const reaction = messageReactionFor(row);
   if (!reaction) return;
   const {connId,target,reference,encrypted,counts} = reaction;
@@ -1123,7 +1190,7 @@ function reactToMessage(row,emoji) {
   if (!encrypted && isTextReactionRef(reference) && !reactionAnchors.has(reactionAnchorKey(connId,message.id)))
     rememberReactionAnchor({conn_id:connId,target,msg_id:message.id,reference});
   void sendChatReaction(connId,target,reference,emoji,counts?.get(emoji)?.has('')===true,encrypted,message.id,
-    encrypted ? '' : String(message.text || ''));
+    encrypted ? '' : String(message.text || ''),encrypted ? '' : String(message.from || ''));
 }
 
 
@@ -1682,9 +1749,6 @@ async function openReactionPicker({mode,row = null,keyboard = false,handoff = fa
   // and starts on React once.
   const target = row && messageReactionFor(row);
   const canReact = !!target;
-  // Where the IRC server accepts only its fixed reactions, React once lists just those.
-  const anyHere = !!target && reactionAllows(target.connId,'😀',target.encrypted);
-  const allowedHere = emoji => mode !== 'react' || anyHere || reactionAllows(target.connId,emoji,target.encrypted);
   if (mode === 'react' && !canReact) return;
   if (canReact) mode = 'react';   // the switch starts on React once, from the menu and from Edit alike
   el.innerHTML = `<div class="rp-backdrop"></div><div class="rp-sheet">
@@ -1726,7 +1790,7 @@ async function openReactionPicker({mode,row = null,keyboard = false,handoff = fa
   el.querySelector('.rp-backdrop').onclick = () => closeReactionPicker(true);
   el.querySelector('.rp-close').onclick = () => closeReactionPicker(true);
   const choose = emoji => {
-    if (!isReactionEmoji(emoji) || !allowedHere(emoji)) return;
+    if (!isReactionEmoji(emoji)) return;
     closeReactionPicker(false);
     if (mode === 'doubletap') {
       setDoubleTapEmoji(emoji);
@@ -1749,17 +1813,6 @@ async function openReactionPicker({mode,row = null,keyboard = false,handoff = fa
     toneButton.textContent = emojiWithTone('✋',tone);
     const query = search.value.trim().toLowerCase();
     const shown = (e,t) => t ? emojiWithTone(e,tone) : e;
-    const fixedOnly = mode === 'react' && !anyHere;
-    toneButton.hidden = fixedOnly;
-    if (fixedOnly) {
-      const words = query.split(/\s+/).filter(Boolean);
-      const hits = CHAT_REACTION_EMOJI.filter(allowedHere)
-        .filter(e => !words.length || e === query || words.every(w => `${reactionLabel(e)} ${CHAT_MESSAGE_REACTIONS.get(e) || ''}`.toLowerCase().includes(w)));
-      tabs.hidden = true;
-      body.innerHTML = `<section data-group="here"><h3>Reactions this IRC server accepts</h3>${hits.length ?
-        `<div class="rp-grid">${hits.map(e => pickerButton(e,reactionLabel(e))).join('')}</div>` : '<div class="rp-empty">No emoji found</div>'}</section>`;
-      return;
-    }
     if (query) {
       const words = query.split(/\s+/);
       const hits = data.emoji.filter(([e,name]) => e === query || words.every(w => name.includes(w))).slice(0,240);

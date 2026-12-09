@@ -304,7 +304,7 @@ test('source: history mode is not an admission exemption without a local capabil
   const decrypt = body(e2eSource, 'channelDecryptEx');
   assert.doesNotMatch(decrypt, /const live = !!opts\.live && !opts\.history;/, 'history:true alone must not skip admission');
   assert.match(decrypt, /_e2ePskTrusted\(/, 'plaintext without admission requires a validated local capability');
-  assert.match(decrypt, /await _e2ePskAdmitLive\(id,env\.t,liveCurrent\)/);
+  assert.match(decrypt, /await _e2ePskAdmitLive\(id,env\.t,liveCurrent,quotas\)/);
   assert.doesNotMatch(decrypt, /opts\.self\b/);
   const incoming = body(e2eSource, 'e2eDecryptIncoming');
   const psk = incoming.slice(incoming.indexOf('// Pre-shared key decryption'), incoming.indexOf('// r4 (agy-flash F3-3'));
@@ -438,6 +438,204 @@ test('F2: fetched log rows need admission; after a reload a seen row is withheld
   assert.equal(again.state, 'duplicate');
   assert.equal(again.ref, null);
   assert.equal(again.receipts, 0);
+});
+
+// P8 (test matrix, restart-rollback-live): a shared-key channel line this device had shown
+// (and the user's own send) vanished from history after the next reload or server restart:
+// every re-display of the SAME logged row was refused as "already received", and after an
+// hour as "old". This device's durable history record (log id + exact wire) reopens it; a
+// copy under another log id is still a duplicate / old.
+test('P8: the same logged row reopens after reloads (also past the hour); a copy under another log id stays refused', async () => {
+  await setup();
+  const histCount = `_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound([E2E_PSK_HIST_PREFIX],[E2E_PSK_HIST_PREFIX,[]])))`;
+  const r = await run(`(async()=>{
+    const wire = await seal('p8 channel line after the web restart');
+    const line = logLine(wire);
+    const base = await ${histCount};
+    const [first] = await fetchLogs([line]);
+    // The user's own send: local proof, then the server echo stamps its log id.
+    const own = await sealLocal('p8 own channel line');
+    const ownId = line.id + 1;
+    // The server echo stamps the send's log id and logged time (first stamp binds the proof).
+    const ownProof = e2ePskLocalProof(own);
+    if (typeof e2ePskStampProof === 'function') e2ePskStampProof(ownProof, ownId, line.ts);
+    if (typeof _pskRememberHistory === 'function') _pskRememberHistory(ownProof, ownId, line.ts);
+    const stop = Date.now() + 3000;
+    while (Date.now() < stop) { try { if (await ${histCount} >= base + 2) break; } catch (_) { break; } await new Promise(r=>setTimeout(r,50)); }
+    window.__carry = {user:currentUser,raw:Array.from(window.__raw),wire,id:line.id,ts:line.ts,own,ownId};
+    return {first:first.text,state:first._pskHistoryState,carry:window.__carry};
+  })()`);
+  assert.equal(r.first, 'p8 channel line after the web restart');
+  assert.equal(r.state, 'ready');
+  const reopen = async (hoursLater) => {
+    await navigate();
+    await setup();
+    return run(`(async()=>{
+      const carry = ${JSON.stringify(r.carry)};
+      window.currentUser = carry.user; window.__raw = new Uint8Array(carry.raw); await installKey();
+      const real = Date.now; Date.now = () => real() + ${hoursLater} * 3600e3;
+      try {
+        const before = await receipts();
+        // R4FX-E (review R4-A 1): the original FIRST, then the copy under another log id — the
+        // original's proof is neither lent to the copy nor allowed to record it.
+        const [same] = await fetchLogs([logLine(carry.wire,'alice',{id:carry.id,ts:carry.ts})]);
+        const [copy] = await fetchLogs([logLine(carry.wire,'alice',{ts:carry.ts})]);
+        const [mine] = await fetchLogs([logLine(carry.own,'bob',{id:carry.ownId,ts:carry.ts})]);
+        return {same:same.text,sameState:same._pskHistoryState,mine:mine.text,mineState:mine._pskHistoryState,
+          copy:copy.text,copyState:copy._pskHistoryState,receipts:(await receipts())-before};
+      } finally { Date.now = real; }
+    })()`);
+  };
+  for (const hours of [0, 0, 3]) {
+    const again = await reopen(hours);
+    assert.equal(again.same, 'p8 channel line after the web restart', `the same logged row reopens after a reload (+${hours} h)`);
+    assert.equal(again.sameState, 'ready');
+    assert.equal(again.mine, 'p8 own channel line', `the user's own logged send reopens after a reload (+${hours} h)`);
+    assert.equal(again.mineState, 'ready');
+    assert.doesNotMatch(again.copy, /p8 channel line/, 'the same ciphertext under another log id is not shown automatically');
+    assert.equal(again.copyState, hours ? 'old' : 'duplicate');
+    assert.equal(again.receipts, 0, 'reopening a remembered row consumes no receipt');
+  }
+});
+
+test('P8 source: published rows with a log id and stamped own sends are remembered; lookup only for fetched history', () => {
+  assert.match(body(appSource, '_pskCheckPublication'), /_pskRememberHistory\(meta\.proof,row\.id,row\.ts\)/);
+  const echo = appSource.slice(appSource.indexOf("case 'irc_echo':"), appSource.indexOf('if(idx>=0){', appSource.indexOf("case 'irc_echo':")));
+  assert.match(echo, /_pskSendParts\.get\([^)]*\)\?\.find\(p=>p\.wire===ev\.text\)/);
+  assert.match(echo, /e2ePskStampProof\(part\.proof,ev\.msg_id,ev\.ts\)\) _pskRememberHistory\(part\.proof,ev\.msg_id,ev\.ts\)/);
+  assert.match(body(appSource, '_pskOpen'), /logId:line\.id,logTs:line\.ts/);
+  const decrypt = body(e2eSource, 'channelDecryptEx');
+  assert.match(decrypt, /if \(!reaction && logged && opts\.logId !== undefined\)/);
+  const incoming = body(e2eSource, 'e2eDecryptIncoming');
+  assert.doesNotMatch(incoming, /logId/, 'network traffic never carries a history log id (lookup)');
+  assert.match(incoming, /rowId:opts\.pskRow\?\.id,rowTs:opts\.pskRow\?\.ts/, 'a live line binds its own logged row only');
+  assert.equal([...appSource.matchAll(/logId:/g)].length, 1, 'only the history opener passes a log id');
+  const remember = body(e2eSource, 'e2ePskRememberHistory');
+  assert.match(remember, /e2ePskProofPublished\(token\)/, 'only a published local/admitted proof is remembered');
+  assert.match(remember, /_e2ePskIds\.get\(key\) !== b\.keyId/, 'only for the current key');
+  assert.match(remember, /row\.id !== msgId \|\| row\.ts !== ts/, 'only for the row the proof was minted for');
+});
+
+// REVIEW R4-A 1 (the reviewer's trace): a copy of an admitted line that the server logged under
+// a NEW log id (an IRC replay) is processed in a later page session AFTER the original reopened
+// from its record. Before R4FX-E the original's proof was lent to the copy and recorded it, so
+// the copy then reopened alone on every reload (no receipt, any age).
+test('R4FX-E 1: a replay copy under a new log id never gets its own durable record (copy fetched after the original)', async () => {
+  await setup();
+  const histCount = `_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound([E2E_PSK_HIST_PREFIX],[E2E_PSK_HIST_PREFIX,[]])))`;
+  const r = await run(`(async()=>{
+    const wire = await seal('replayed shared-key line');
+    const X = logLine(wire);
+    const before = await ${histCount};
+    const [first] = await fetchLogs([X]);
+    const stop = Date.now()+3000;
+    while (Date.now()<stop && await ${histCount} < before+1) await new Promise(r=>setTimeout(r,50));
+    window.__carry = {user:currentUser,raw:Array.from(window.__raw),wire,X,Y:logLine(wire,'alice',{id:X.id+500,ts:X.ts+7200})};
+    return {first:first.text,carry:window.__carry};
+  })()`);
+  assert.equal(r.first, 'replayed shared-key line');
+  // Session 2: the original reopens from its record, then the copy Y is fetched after it.
+  await navigate(); await setup();
+  const s2 = await run(`(async()=>{
+    const c=${JSON.stringify(r.carry)};
+    window.currentUser=c.user; window.__raw=new Uint8Array(c.raw); await installKey();
+    const before = await ${histCount};
+    const [x] = await fetchLogs([c.X]);
+    const [y] = await fetchLogs([c.Y]);
+    await new Promise(r=>setTimeout(r,800));
+    return {x:x.text,xState:x._pskHistoryState,y:y.text,yState:y._pskHistoryState,records:(await ${histCount})-before};
+  })()`);
+  assert.equal(s2.x, 'replayed shared-key line', 'the original reopens from its record');
+  assert.equal(s2.xState, 'ready');
+  assert.equal(s2.records, 0, 'no record is written for the copy');
+  assert.doesNotMatch(s2.y, /replayed shared-key line/, 'the copy is not shown through the original\'s proof');
+  assert.equal(s2.yState, 'duplicate');
+  for (const hours of [0, 5]) {
+    await navigate(); await setup();
+    const again = await run(`(async()=>{
+      const c=${JSON.stringify(r.carry)};
+      window.currentUser=c.user; window.__raw=new Uint8Array(c.raw); await installKey();
+      const real=Date.now; Date.now=()=>real()+${hours}*3600e3;
+      try {
+        const before=await receipts();
+        const [y]=await fetchLogs([c.Y]);   // the replay copy ALONE, fetched first
+        return {text:y.text,state:y._pskHistoryState,receipts:(await receipts())-before};
+      } finally { Date.now=real; }
+    })()`);
+    assert.doesNotMatch(again.text, /replayed shared-key line/, `the copy alone stays withheld (+${hours} h)`);
+    assert.equal(again.state, hours ? 'old' : 'duplicate');
+    assert.equal(again.receipts, 0);
+  }
+});
+
+// REVIEW R4-A 3: the record binds the logged time, and the first record needs it close to the
+// authenticated time. A server re-serving the same log id with a new time gets no reopen.
+test('R4FX-E 3: the record binds the logged time; a moved time or a far-off first logged time does not reopen', async () => {
+  await setup();
+  const histCount = `_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound([E2E_PSK_HIST_PREFIX],[E2E_PSK_HIST_PREFIX,[]])))`;
+  const r = await run(`(async()=>{
+    const good = await seal('logged at its own time'), far = await seal('logged an hour off');
+    const G = logLine(good), F = logLine(far,'alice',{ts:Math.floor(Date.now()/1000)+50*60});
+    const before = await ${histCount};
+    const [g] = await fetchLogs([G]);
+    const [f] = await fetchLogs([F]);
+    const stop=Date.now()+3000; while(Date.now()<stop && await ${histCount} < before+1) await new Promise(r=>setTimeout(r,50));
+    await new Promise(r=>setTimeout(r,500));
+    window.__carry={user:currentUser,raw:Array.from(window.__raw),G,F};
+    return {g:g._pskHistoryState,f:f._pskHistoryState,records:(await ${histCount})-before,carry:window.__carry};
+  })()`);
+  assert.equal(r.g, 'ready'); assert.equal(r.f, 'ready', 'shown once (it is within the hour)');
+  assert.equal(r.records, 1, 'only the row logged near its authenticated time is recorded');
+  await navigate(); await setup();
+  const again = await run(`(async()=>{
+    const c=${JSON.stringify(r.carry)};
+    window.currentUser=c.user; window.__raw=new Uint8Array(c.raw); await installKey();
+    const [moved] = await fetchLogs([{...c.G,ts:c.G.ts+3*3600}]);   // same log id, time moved
+    const [g] = await fetchLogs([c.G]);
+    const [f] = await fetchLogs([c.F]);
+    return {moved:moved._pskHistoryState,g:g._pskHistoryState,f:f._pskHistoryState};
+  })()`);
+  assert.equal(again.moved, 'duplicate', 'the same log id with another logged time is not the recorded row');
+  assert.equal(again.g, 'ready', 'the recorded row (id + time) reopens');
+  assert.equal(again.f, 'duplicate', 'a row first logged far from its authenticated time was not recorded');
+});
+
+// REVIEW R4-A 4: per-conversation and per-key quotas for the records (like the receipts),
+// evicting the writer's own oldest first, ordered by a counter (not the wall clock).
+test('R4FX-E 4: history records have per-conversation quotas; a flood evicts only its own; order survives a clock step back', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    Object.assign(E2E_PSK_HIST_LIMITS,{global:1e9,key:100,scope:3});
+    const hist = ()=>_e2eIdbOp('readonly',s=>s.count(IDBKeyRange.bound([E2E_PSK_HIST_PREFIX],[E2E_PSK_HIST_PREFIX,[]])));
+    const settle = async()=>{ let last=-1; for(let i=0;i<60;i++){ const n=await hist(); if(n===last) break; last=n; await new Promise(r=>setTimeout(r,80)); } };
+    const carol = [];
+    for (const t of ['carol one','carol two']) { const L = logLine(await seal(t,'carol'),'carol'); await fetchLogs([L]); carol.push(L); }
+    await settle();
+    // alice floods her own conversation scope; the wall clock steps back meanwhile.
+    const alice = [], real = Date.now;
+    try {
+      for (let i = 0; i < 6; i++) {
+        const L = logLine(await seal('alice '+i,'alice'),'alice');
+        Date.now = ()=>real()-i*60e3;
+        await fetchLogs([L]); await settle();
+        alice.push(L);
+      }
+    } finally { Date.now = real; }
+    window.__carry={user:currentUser,raw:Array.from(window.__raw),carol,alice};
+    return {carry:window.__carry};
+  })()`);
+  await navigate(); await setup();
+  const again = await run(`(async()=>{
+    const c=${JSON.stringify(r.carry)};
+    window.currentUser=c.user; window.__raw=new Uint8Array(c.raw); await installKey();
+    const out={carol:[],alice:[]};
+    for (const L of c.carol) out.carol.push((await fetchLogs([L]))[0]._pskHistoryState);
+    for (const L of c.alice) out.alice.push((await fetchLogs([L]))[0]._pskHistoryState);
+    return out;
+  })()`);
+  assert.deepEqual(again.carol, ['ready','ready'], "another sender's records survive a flood in alice's scope");
+  assert.deepEqual(again.alice, ['duplicate','duplicate','duplicate','ready','ready','ready'],
+    'alice keeps her newest 3 (by insertion order, although the clock stepped back)');
 });
 
 test('F2: key-deferred rows keep pending provenance and pass timestamp + durable admission after unlock', async () => {

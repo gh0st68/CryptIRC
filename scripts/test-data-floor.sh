@@ -49,4 +49,31 @@ else
     echo "FAIL FIFO preflight returned $rc (expected 3)"
     failed=1
 fi
+
+# 0.5.31 floor: the vault records (users/<name>/*.enc: preferences.enc, notepad.enc, passwords.enc,
+# stats.enc, ai_keys.enc; certs/<id>/key.enc) count as changed user data, whatever changed them: a
+# conversion to v1, and also an ordinary save (an open browser saves stats.enc every 30 s), which
+# only ever withholds an automatic rollback. The plain files in users/ (the login record
+# users/<name>.json, appearance.json, reaction-receipts.json, …) are not fingerprinted.
+snapdir="$fixture/snapdata"
+mkdir -p "$snapdir/users/alice" "$snapdir/certs/c1"
+printf 'a' > "$snapdir/users/alice/preferences.enc"; printf 's' > "$snapdir/users/alice/stats.enc"
+printf 'k' > "$snapdir/certs/c1/key.enc"
+printf '{}' > "$snapdir/users/alice.json"; printf '{}' > "$snapdir/users/alice/appearance.json"
+printf '[]' > "$snapdir/users/alice/reaction-receipts.json"
+snap0=$(_user_data_snapshot "$snapdir")
+printf '{"login":1}' > "$snapdir/users/alice.json"; printf '{"x":1}' > "$snapdir/users/alice/appearance.json"
+printf '[1]' > "$snapdir/users/alice/reaction-receipts.json"
+[[ -z $(_user_data_changed "$snap0" "$snapdir") ]]
+echo 'ok a login record or a plain per-user .json file changing is not a data change'
+printf 'stats-saved' > "$snapdir/users/alice/stats.enc"
+[[ $(_user_data_changed "$snap0" "$snapdir") == users ]]
+echo 'ok a stats.enc save counts (an open browser withholds the automatic rollback: the safe side)'
+snap1=$(_user_data_snapshot "$snapdir"); printf 'vault:v1:record' > "$snapdir/users/alice/preferences.enc"
+[[ $(_user_data_changed "$snap1" "$snapdir") == users ]]
+snap2=$(_user_data_snapshot "$snapdir"); printf 'v1-key' > "$snapdir/certs/c1/key.enc"
+[[ $(_user_data_changed "$snap2" "$snapdir") == certs ]]
+echo 'ok re-sealed vault records and certificate keys withhold an automatic rollback'
+_floor_crossed 0.5.30 0.5.47 && ! _floor_crossed 0.5.31 0.5.47 && ! _floor_crossed 0.5.46 0.5.47
+echo 'ok the floor is 0.5.31'
 exit "$failed"

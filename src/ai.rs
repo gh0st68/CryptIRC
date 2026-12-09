@@ -597,7 +597,7 @@ mod r2_srv_a_ai_tests {
         for u in ["http://127.0.0.1:11434/v1", "http://[::1]:8080/v1", "http://localhost:11434/v1",
                   "http://LOCALHOST./v1", "http://0x7f.1/v1", "http://2130706433/v1", "http://10.0.0.5/v1",
                   "http://169.254.169.254/latest", "http://[::ffff:127.0.0.1]/v1", "http://192.168.1.5:11434/v1",
-                  "http://100.96.133.84:9005/v1", "http://ollama:11434/v1", "http://box.local/v1", "http://svc.internal/v1"] {
+                  "http://100.64.0.10:9005/v1", "http://ollama:11434/v1", "http://box.local/v1", "http://svc.internal/v1"] {
             let e = err(u).await;
             assert!(e.contains("private, local or internal"), "{} -> {:?}", u, e);
         }

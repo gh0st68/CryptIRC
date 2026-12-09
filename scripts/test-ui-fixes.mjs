@@ -769,6 +769,201 @@ await load();
  ok('Device lock: the service worker hears the unlock',r.all.at(-1)?.type==='device_lock'&&r.all.at(-1)?.locked===false&&r.flagCleared,r);
 }
 
+// ── 0.5.49: encryption setup progress ("🔐 Setting up encryption… ~N s", a bar, then
+// "Encrypted ✓"), driven by the key answer's pieces and the send queue / server lane.
+await load();
+{
+ const r=await ev(`(async()=>{
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const box=document.getElementById('e2e-setup-progress'), text=document.getElementById('e2e-setup-progress-text');
+  const bar=document.getElementById('e2e-setup-bar'), live=document.getElementById('e2e-setup-progress-live');
+  let everShown=false;
+  new MutationObserver(()=>{ if(box.classList.contains('show')) everShown=true; }).observe(box,{attributes:true});
+  const snap=()=>({shown:box.classList.contains('show'),text:text.textContent,now:+bar.getAttribute('aria-valuenow'),
+    valuetext:bar.getAttribute('aria-valuetext'),live:live.textContent,done:box.classList.contains('done')});
+  setActive('preview','bob');
+  const k=_e2eDmKey(_e2eCanon('bob','preview')||_e2eK('bob'),'preview');
+  E2E._pendingOn||=Object.create(null);
+  const out={};
+  // A: a fast setup that fails within a moment never shows (no flash).
+  E2E._pendingOn[k]={req:'r1',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','bob','r1',true);
+  out.a0=snap();
+  await wait(300); delete E2E._pendingOn[k];
+  await wait(1800);
+  out.a1={...snap(),everShown};
+  // B: a slow one shows after ~1.5 s, counts the key answer's pieces, and vanishes at once on failure.
+  E2E._pendingOn[k]={req:'r2',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','bob','r2',true);
+  await wait(1000); out.b0=snap();
+  await wait(800); out.b1=snap();
+  handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'r2',have:1,count:6});
+  await wait(600);
+  handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'r2',have:2,count:6});
+  handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'other',have:5,count:6});
+  await wait(300); out.b2=snap();
+  delete E2E._pendingOn[k];
+  await wait(400); out.b3=snap();
+  // C: keys in, the offer and the first message on the server's lane, then "Encrypted ✓".
+  const savedState=e2eTargetState, savedVerdict=e2eQueuedWireVerdict;
+  e2eTargetState=(t,o)=>t==='bob'?{mode:'dm'}:savedState(t,o);
+  e2eQueuedWireVerdict=()=>'send';   // (this fixture has no keys: the queued lines just leave)
+  E2E.dmSessions[k]={};
+  E2E._pendingOn[k]={req:'r3',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','bob','r3',true);
+  await wait(1700); out.c0=snap();
+  for(let i=1;i<=6;i++){ handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'r3',have:i,count:6}); await wait(120); }
+  out.c1=snap();
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:5,eta_ms:8000});
+  delete E2E._pendingOn[k];
+  await wait(300); out.c2=snap();
+  _e2eSetupOffer(k,'preview','bob','f1');
+  rateLimitedSend({type:'send',conn_id:'preview',raw:'PRIVMSG bob :[e2ex3dh]~f1.AAAAAAAA.0.2.QUJD [e2ex3dh]~f1.AAAAAAAA.1.2.REVG'});
+  rateLimitedSend({type:'send',conn_id:'preview',raw:'PRIVMSG bob :[e2edm2]eyJ4IjoxfQ=='});
+  await wait(400); out.c3=snap();
+  // D: phone width, while it shows.
+  document.documentElement.style.width='';
+  const rect=box.getBoundingClientRect();
+  out.d={right:rect.right,width:rect.width,barW:bar.getBoundingClientRect().width};
+  // E: the composer's own "Checking…" line steps aside while this one shows.
+  const status=document.getElementById('composer-encryption-status');
+  status.classList.add('show'); status.dataset.phase='peer-check';
+  out.e={composerClipped:getComputedStyle(status).position==='absolute'};
+  status.classList.remove('show'); delete status.dataset.phase;
+  // F: another chat hides it; back again shows it.
+  setActive('preview','#dev'); await wait(300); out.f0=snap();
+  setActive('preview','bob'); await wait(300); out.f1=snap();
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:2,eta_ms:3000});
+  await wait(300); out.c4=snap();
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  // The queued offer group and message leave; the server sends the group's lines on its lane
+  // and reports the end (until then the page holds the connection, see _setSendLane).
+  await wait(600); out.c45=snap();
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  await wait(1200); out.c5=snap();
+  await wait(3200); out.c6=snap();
+  out.left=_rateQueue.length; out.sent=frames_.filter(f=>f.type==='send'&&/^PRIVMSG bob :/.test(f.raw)).length;
+  e2eTargetState=savedState; e2eQueuedWireVerdict=savedVerdict; delete E2E.dmSessions[k];
+  return out;
+ })()`);
+ ok('Setup progress: hidden at first, and a setup that ends within 1.5 s never shows',!r.a0.shown&&!r.a1.shown&&!r.a1.everShown,r);
+ ok('Setup progress: not shown before 1.5 s, shown after',!r.b0.shown&&r.b1.shown&&r.b1.text==='🔐 Setting up encryption…',r);
+ ok('Setup progress: the live region announces the start, in words',r.b1.live==='Setting up encryption with bob.',r);
+ ok('Setup progress: pieces of the key answer fill the bar and give a time',/^🔐 Setting up encryption… ~\d+ s$/.test(r.b2.text)&&r.b2.now>=10&&r.b2.now<50&&/2 of 6 parts/.test(r.b2.valuetext),r.b2);
+ ok('Setup progress: a failed key request hides it at once',!r.b3.shown&&r.b3.text==='',r.b3);
+ ok('Setup progress: all pieces in = half the bar (the offer is the other half)',r.c1.shown&&r.c1.now>=45&&r.c1.now<=50,r.c1);
+ ok('Setup progress: the offer on the lane gives the time left from the server (eta_ms)',/~(\d+) s$/.test(r.c3.text)&&+r.c3.text.match(/~(\d+) s$/)[1]>=8&&r.c3.now>=50&&r.c3.now<100&&/sending the key exchange/.test(r.c3.valuetext),r.c3);
+ ok('Setup progress: fits a phone-width composer (no overflow, bar full width)',r.d.right<=1440&&r.d.barW>0,r.d);
+ ok('Setup progress: replaces the composer\'s "Checking…" line while shown',r.e.composerClipped,r.e);
+ ok('Setup progress: only in its own chat',!r.f0.shown&&r.f1.shown,{f0:r.f0,f1:r.f1});
+ ok('Setup progress: the bar never goes back',r.c4.now>=r.c3.now,{c3:r.c3,c4:r.c4});
+ ok('Setup progress: "Encrypted ✓" once the offer and the message are out',r.c5.shown&&r.c5.text==='🔐 Encrypted ✓'&&r.c5.done&&r.c5.now===100&&/set up/.test(r.c5.live)&&r.sent===2&&r.left===0,{c5:r.c5,sent:r.sent,left:r.left});
+ ok('Setup progress: not "Encrypted" while the server still sends the offer',r.c45.shown&&!r.c45.done,r.c45);
+ ok('Setup progress: then it goes away',!r.c6.shown,r.c6);
+}
+// Phone width: the line wraps, the bar stays inside the composer.
+{
+ await send('Emulation.setDeviceMetricsOverride',{width:360,height:740,deviceScaleFactor:2,mobile:true});
+ await sleep(300);
+ const r=await ev(`(async()=>{
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  setActive('preview','carol');
+  const k=_e2eDmKey(_e2eCanon('carol','preview')||_e2eK('carol'),'preview');
+  E2E._pendingOn||=Object.create(null);
+  E2E._pendingOn[k]={req:'m1',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','carol','m1',true);
+  await wait(1700);
+  handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'m1',have:1,count:7});
+  await wait(500);
+  handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'m1',have:2,count:7});
+  await wait(300);
+  const box=document.getElementById('e2e-setup-progress'), bar=document.getElementById('e2e-setup-bar');
+  const out={shown:box.classList.contains('show'),right:box.getBoundingClientRect().right,barRight:bar.getBoundingClientRect().right,
+    barW:bar.getBoundingClientRect().width,scroll:document.documentElement.scrollWidth,vw:innerWidth,
+    text:document.getElementById('e2e-setup-progress-text').textContent};
+  delete E2E._pendingOn[k];
+  await wait(400);
+  out.after=box.classList.contains('show');
+  return out;
+ })()`);
+ ok('Setup progress (phone): shown, inside the screen, no sideways scroll',r.shown&&r.right<=r.vw&&r.barRight<=r.vw&&r.barW>200&&r.scroll<=r.vw&&/~\d+ s/.test(r.text)&&!r.after,r);
+ await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+}
+
+// /encrypt on, then the first message right away: the offer's step carries on, no gap.
+{
+ const r=await ev(`(async()=>{
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const box=document.getElementById('e2e-setup-progress'), text=document.getElementById('e2e-setup-progress-text');
+  const snap=()=>({shown:box.classList.contains('show'),text:text.textContent,done:box.classList.contains('done'),
+    live:document.getElementById('e2e-setup-progress-live').textContent});
+  setActive('preview','dave');
+  const k=_e2eDmKey(_e2eCanon('dave','preview')||_e2eK('dave'),'preview');
+  const savedState=e2eTargetState, savedVerdict=e2eQueuedWireVerdict;
+  e2eTargetState=(t,o)=>t==='dave'?{mode:'dm'}:savedState(t,o);
+  e2eQueuedWireVerdict=()=>'send';
+  E2E.dmSessions[k]={};
+  E2E._pendingOn||=Object.create(null);
+  E2E._pendingOn[k]={req:'g1',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','dave','g1',false);
+  const out={};
+  await wait(1700); out.s0=snap();
+  delete E2E._pendingOn[k];
+  await wait(400); out.s1=snap();
+  let gap=false;
+  const watch=setInterval(()=>{ if(!box.classList.contains('show')) gap=true; },50);
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:3,eta_ms:6000});
+  _e2eSetupOffer(k,'preview','dave','f1');
+  rateLimitedSend({type:'send',conn_id:'preview',raw:'PRIVMSG dave :[e2ex3dh]~f1.BBBBBBBB.0.2.QUJD [e2ex3dh]~f1.BBBBBBBB.1.2.REVG'});
+  await wait(400); out.s2=snap();
+  clearInterval(watch); out.gap=gap;
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  await wait(600);
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  await wait(1200); out.s3=snap();
+  e2eTargetState=savedState; e2eQueuedWireVerdict=savedVerdict; delete E2E.dmSessions[k];
+  return out;
+ })()`);
+ ok('Setup progress: /encrypt on shows the key step, then "Encrypted ✓"',r.s0.shown&&!r.s0.done&&r.s1.shown&&r.s1.done,r);
+ ok('Setup progress: the first message\'s offer right after carries on without a gap, announced again',
+  !r.gap&&r.s2.shown&&/^🔐 Setting up encryption… ~\d+ s$/.test(r.s2.text)&&r.s2.live==='Setting up encryption with dave.'&&r.s3.done,r);
+}
+
+// /encrypt on, and the first message sent the moment the keys are in: one step, the bar goes on.
+{
+ const r=await ev(`(async()=>{
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const box=document.getElementById('e2e-setup-progress'), bar=document.getElementById('e2e-setup-bar');
+  setActive('preview','erin');
+  const k=_e2eDmKey(_e2eCanon('erin','preview')||_e2eK('erin'),'preview');
+  const savedState=e2eTargetState, savedVerdict=e2eQueuedWireVerdict;
+  e2eTargetState=(t,o)=>t==='erin'?{mode:'dm'}:savedState(t,o);
+  e2eQueuedWireVerdict=()=>'send';
+  E2E.dmSessions[k]={};
+  E2E._pendingOn||=Object.create(null);
+  E2E._pendingOn[k]={req:'h1',t:Date.now(),cid:'preview'};
+  _e2eSetupBegin(k,'preview','erin','h1',false);
+  await wait(1700);
+  for(let i=1;i<=4;i++){ handleEvent({type:'e2e_bundle_progress',conn_id:'preview',req:'h1',have:i,count:4}); await wait(150); }
+  const seen=[]; let done=false;
+  const watch=setInterval(()=>{ seen.push(+bar.getAttribute('aria-valuenow')); if(box.classList.contains('done')) done=true; },40);
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:4,eta_ms:8000});
+  delete E2E._pendingOn[k];
+  _e2eSetupOffer(k,'preview','erin','f1');
+  rateLimitedSend({type:'send',conn_id:'preview',raw:'PRIVMSG erin :[e2ex3dh]~f1.CCCCCCCC.0.2.QUJD [e2ex3dh]~f1.CCCCCCCC.1.2.REVG'});
+  await wait(1500);
+  clearInterval(watch);
+  const out={seen,doneBetween:done,shown:box.classList.contains('show')};
+  handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  await wait(600); handleEvent({type:'irc_send_lane',conn_id:'preview',pending:0,eta_ms:0});
+  await wait(1200); out.end=box.classList.contains('done');
+  e2eTargetState=savedState; e2eQueuedWireVerdict=savedVerdict; delete E2E.dmSessions[k];
+  return out;
+ })()`);
+ ok('Setup progress: a first message sent as the keys arrive continues the same step (bar never goes back)',
+  r.shown&&!r.doneBetween&&r.seen.every((v,i)=>!i||v>=r.seen[i-1])&&r.end,r);
+}
+
 ok('no runtime exceptions',errors.length===0,errors.map(e=>e.exception?.description||e.text));
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass)};
 console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;

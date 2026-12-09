@@ -2,7 +2,9 @@
 """Run three prebuilt CryptIRC web binaries sequentially on disposable storage.
 
 Run in a loopback-only network namespace. Requires Python websockets (>=15).
-Arguments: LEGACY_WEB BRIDGE_WEB ORIGINAL_TYPED_WEB
+Arguments: LEGACY_WEB BRIDGE_WEB ORIGINAL_TYPED_WEB [V1_DEFAULT_WEB]
+BRIDGE_WEB runs with CRYPTIRC_VAULT_WRITE_FORMAT=preserve (a 0.5.31 - 0.5.46 build, or a later
+one). V1_DEFAULT_WEB (optional) is a build whose default converts legacy records to v1 at unlock.
 """
 import asyncio
 import json
@@ -70,7 +72,7 @@ def assert_format(snap, typed):
             assert (content.startswith(b'vault:v1:') if typed else not content.startswith(b'vault:')), (name, typed)
 
 
-async def stage(binary, data, label, conn_id, previous=None, write=None, typed=False, mode=None):
+async def stage(binary, data, label, conn_id, previous=None, write=None, typed=False, mode=None, converts=False):
     listen = port()
     base = f'http://127.0.0.1:{listen}/cryptirc'
     env = {k: v for k, v in os.environ.items() if not k.startswith('CRYPTIRC_')}
@@ -123,8 +125,15 @@ async def stage(binary, data, label, conn_id, previous=None, write=None, typed=F
                     assert sorted((await event(ws, 'ai_keys_set'))['providers']) == sorted(PROVIDERS[:previous + 1])
                     await send(ws, 'get_cert_info', conn_id=conn_id)
                     assert (await event(ws, 'cert_info'))['cert_pem'].encode() == old['cert.pem']
-                    assert snapshot(data, conn_id) == old, f'{label} changed storage on read'
-                    print(f'{label}: loaded all five user stores and cert metadata; six ciphertexts and PEM unchanged', flush=True)
+                    now = snapshot(data, conn_id)
+                    if converts:
+                        # The v1 default re-seals legacy records once, at the unlock.
+                        assert_format(now, True)
+                        assert now['cert.pem'] == old['cert.pem'], f'{label} changed the certificate'
+                        print(f'{label}: loaded all five user stores and cert metadata; records converted to v1 at unlock', flush=True)
+                    else:
+                        assert now == old, f'{label} changed storage on read'
+                        print(f'{label}: loaded all five user stores and cert metadata; six ciphertexts and PEM unchanged', flush=True)
                 if write is not None:
                     await send(ws, 'save_preferences', prefs=json.dumps({'bridgeFixture': write}))
                     await event(ws, 'preferences', lambda m: json.loads(m['prefs']).get('bridgeFixture') == write)
@@ -155,7 +164,7 @@ async def stage(binary, data, label, conn_id, previous=None, write=None, typed=F
 
 
 async def main():
-    legacy, bridge, typed = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    legacy, bridge, typed, *current = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix='vault-bridge-') as tmp:
         data = Path(tmp) / 'disposable-data'
         refused = subprocess.run([bridge], env=dict(os.environ, CRYPTIRC_DATA=str(data),
@@ -168,10 +177,10 @@ async def main():
         (data / 'admin_settings.json').write_text('{"captcha_enabled": false}')
         try:
             cid = await stage(legacy, data, 'legacy', None, write=0)
-            await stage(bridge, data, 'bridge-default', cid, previous=0, write=1)
+            await stage(bridge, data, 'bridge-preserve', cid, previous=0, write=1, mode='preserve')
             await stage(legacy, data, 'legacy-rollback', cid, previous=1)
             await stage(typed, data, 'typed', cid, previous=1, write=2, typed=True)
-            await stage(bridge, data, 'bridge-rollback', cid, previous=2, write=3, typed=True)
+            await stage(bridge, data, 'bridge-rollback', cid, previous=2, write=3, typed=True, mode='preserve')
             await stage(typed, data, 'typed-return', cid, previous=3)
             # Start the explicit v1 stage from an entirely legacy fixture too.
             opt_in = Path(tmp) / 'opt-in-data'
@@ -180,6 +189,17 @@ async def main():
             other = await stage(legacy, opt_in, 'legacy-for-opt-in', None, write=0)
             await stage(bridge, opt_in, 'bridge-v1-opt-in', other, previous=0, write=1, typed=True, mode='v1')
             await stage(typed, opt_in, 'typed-reads-opt-in', other, previous=1)
+            if current:
+                # The v1 default: legacy records converted at the first unlock; the bridge (the
+                # rollback floor) reads and keeps them v1; the current build reads them again.
+                (current,) = current
+                fresh = Path(tmp) / 'v1-default-data'
+                fresh.mkdir(mode=0o700)
+                (fresh / 'admin_settings.json').write_text('{"captcha_enabled": false}')
+                third = await stage(legacy, fresh, 'legacy-for-v1-default', None, write=0)
+                await stage(current, fresh, 'v1-default', third, previous=0, write=1, typed=True, converts=True)
+                await stage(bridge, fresh, 'bridge-reads-v1-default', third, previous=1, write=2, typed=True, mode='preserve')
+                await stage(current, fresh, 'v1-default-return', third, previous=2)
         except BaseException:
             for log in sorted(data.parent.glob('*.web.log')):
                 print(f'{log.name}:\n{log.read_text()}', file=sys.stderr)
