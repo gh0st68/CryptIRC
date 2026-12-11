@@ -42,7 +42,11 @@ function fakeServer() {
   };
 }
 
-async function device(server, master, { state = null } = {}) {
+// `upgraded`: the page knows the account's storage as being in the final format (what
+// _e2eBoot sets on every current account), so the records it stores say that a device of
+// this account stored them (FBL group I: `v`), which is what lets another device continue
+// to a rotated key without a hold.
+async function device(server, master, { state = null, upgraded = false } = {}) {
   const store = new Map();
   const notices = [];
   const localStorage = {
@@ -67,6 +71,7 @@ async function device(server, master, { state = null } = {}) {
   context.__master = master;
   context.__state = state || { v:1, seq:1, idfp:'', trust:{}, dm:{}, ch:{} };
   self.run('E2E.e2eEncKey = __master; E2E.keyReady = true; E2E.state = __state; E2E._bootPhase = "ready";');
+  if (upgraded) self.run('E2E._migrated = true; E2E._fullyUpgraded = true;');
   server.devices.push(self);
   return self;
 }
@@ -84,7 +89,7 @@ async function decodeSlot(d, blob, slot = SLOT) {
 // ── DSE-4-3 ──────────────────────────────────────────────────────────────────────────
 test('DSE-4-3: two devices rotating at once get successive generations, both end on the winner', async () => {
   const server = fakeServer(), master = await masterKey();
-  const laptop = await device(server, master), phone = await device(server, master);
+  const laptop = await device(server, master, { upgraded:true }), phone = await device(server, master, { upgraded:true });
   await rotate(laptop);
   await settle();
   assert.deepEqual(installed(phone), installed(laptop), 'both start on the same key');
@@ -151,17 +156,19 @@ test('DSE-4-2: the continuity checkpoint refuses settings that roll a channel ge
 
 test('DSE-4-2: a newer key replacing the one in use is announced, also on a reconnect load', async () => {
   const server = fakeServer(), master = await masterKey();
-  const d = await device(server, master), other = await device(fakeServer(), master);
+  const d = await device(server, master, { upgraded:true }), other = await device(fakeServer(), master, { upgraded:true });
   await rotate(d);
   await settle();
-  // Another device's later rotation (generation 2) arrives as part of a bulk reload.
+  // Another device's later rotation (generation 2) arrives as part of a bulk reload. (Its
+  // record says that a device of this account stored it, as storeChannelKey writes it.)
   const blob = await other.run(`(async () => { const { keyB64 } = await generateChannelKey();
-    return aesEncryptBlob(new TextEncoder().encode(JSON.stringify({ k:keyB64, g:2 })), _e2eCtxChan(${JSON.stringify(SLOT)})); })()`);
+    const v = await _e2ePskSealOwn(${JSON.stringify(SLOT)}, await _e2eRawKeyId(base64ToBytes(keyB64)), 2);
+    return aesEncryptBlob(new TextEncoder().encode(JSON.stringify({ k:keyB64, g:2, v })), _e2eCtxChan(${JSON.stringify(SLOT)})); })()`);
   d.run(`E2E._bulkKeyLoad = new Set([${JSON.stringify(SLOT)}])`);
   d.notices.length = 0;
   await d.run('e2eHandleEvent(__ev)', { type:'e2e_channel_key', channel:SLOT, blob });
   assert.equal(installed(d)[0], 2);
-  assert.ok(d.notices.some(n => /changed on another of your devices or tabs \(key generation 2\)/.test(n)));
+  assert.ok(d.notices.some(n => /changed on another of your devices or tabs \(key generation 2\)\. Messages now use the new key\./.test(n)));
   // The same key coming back is silent.
   d.notices.length = 0;
   d.run(`E2E._bulkKeyLoad = new Set([${JSON.stringify(SLOT)}])`);

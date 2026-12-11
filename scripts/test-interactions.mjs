@@ -1013,6 +1013,10 @@ const heldDraft=await ev(`(async()=>{
  const unlocked=e2eTargetState(target,{conn_id:cid}).mode==='none'&&
    (await handleInput(input.value))==='keep'&&input.value===edited&&!sent.length;
  const privateEdit=_histLocal.has(edited)&&!translations.includes(edited);
+ // FBL-6-5: the draft of an encrypted chat is stored sealed under the account's E2E key (never in
+ // clear), so the fixture needs one; put back before this block returns.
+ const hadSealKey=E2E.e2eEncKey;
+ E2E.e2eEncKey=hadSealKey||await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
  const save=async()=>{
   await _saveReloadDraft(active,input.value);
   _reloadDraft=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft'));
@@ -1059,8 +1063,10 @@ const heldDraft=await ev(`(async()=>{
  _reloadDraft=JSON.parse(record);
  _restoreReloadDraft(cid,target);
  for(let i=0;_reloadDraft&&i<20;i++) await new Promise(resolve=>setTimeout(resolve,10));
+ const sealedDraft=!/Corrected Signal draft/.test(record)&&typeof JSON.parse(record).s==='string';
+ E2E.e2eEncKey=hadSealKey;
  input.focus();input.select();
- return {hold,locked,unlocked,privateEdit,reloaded,scope,differentAccount,commandsHeld,aliasMatch,aliasRelease,crossView,originalDestination};
+ return {hold,locked,unlocked,privateEdit,reloaded,scope,differentAccount,commandsHeld,aliasMatch,aliasRelease,crossView,originalDestination,sealedDraft};
 })()`);
 await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
 await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
@@ -1091,6 +1097,7 @@ const freshDraft=await ev(`(async()=>{
 ok('a Signal draft held after a sibling disables it stays held after lock, unlock and edits',heldDraft.hold&&heldDraft.locked&&heldDraft.unlocked);
 ok('an edited held Signal draft stays out of synced input history and translation',heldDraft.privateEdit);
 ok('an update reload restores the hold only to the same account, network and peer',heldDraft.reloaded&&heldDraft.scope&&heldDraft.differentAccount);
+ok('the held draft is kept for the reload sealed, not in clear (FBL-6-5)',heldDraft.sealedDraft);
 ok('editing a held DM into an action, chat command or multi-target message keeps the draft local',heldDraft.commandsHeld);
 ok('case changes in IRC nicks with punctuation preserve and release the original hold',heldDraft.aliasMatch&&heldDraft.aliasRelease);
 ok('switching views cannot send or save a held draft to another chat',heldDraft.crossView&&heldDraft.originalDestination);
@@ -2649,14 +2656,17 @@ const pair=await ev(`(async()=>{
   const resent={gone:!getBuf(cid,dm).includes(row),calls:JSON.stringify(resends),state:row.sendState,
    asked:getBuf(cid,dm).some(m=>m.e2eFixCode==='peer-off')};
   document.getElementById('e2e-fix-dialog')?.remove();
-  // First contact: resent normally, once, with a short note.
+  // First contact: later messages go out normally (a short note says so). The encrypted
+  // message itself is NOT sent again in clear by the page (FBL-9-1 / FBL-9-9: the server
+  // names the line and the nick): it is marked not sent, and the user sends it again.
   pol({plain:['pairnew']});resends.length=0;
   const dmNew=_dmTarget('pairnew'),rowNew={ts:Date.now()/1000|0,from:getNick(cid),text:'hello new',kind:'privmsg',encrypted:true};
   getBuf(cid,dmNew).push(rowNew);window._sentMsgs.push({t:Date.now(),conn:cid,target:dmNew,text:'[e2edm2]WIRE0',row:rowNew});
   e2eOnPeerPlain({conn_id:cid,nick:'pairnew',unsent_wire:'[e2edm2]WIRE0',explicit:false});
   await new Promise(r=>setTimeout(r,20));
-  const resentNew={gone:!getBuf(cid,dmNew).includes(rowNew),calls:JSON.stringify(resends),
-   info:getBuf(cid,dmNew).some(m=>m.text==='pairnew keeps encryption off, so your messages to pairnew are sent normally.')};
+  const resentNew={gone:!getBuf(cid,dmNew).includes(rowNew),calls:JSON.stringify(resends),state:rowNew.sendState,
+   info:getBuf(cid,dmNew).some(m=>m.text==='pairnew keeps encryption off, so your messages to pairnew are sent normally.'),
+   how:getBuf(cid,dmNew).some(m=>String(m.text||'').includes('was encrypted, so it was not sent')&&String(m.text||'').includes('Restore draft'))};
   // Encrypted on purpose: marked not sent and explained, never resent in the clear.
   const row2={ts:Date.now()/1000|0,from:getNick(cid),text:'secret',kind:'privmsg',encrypted:true};
   getBuf(cid,dm).push(row2);window._sentMsgs.push({t:Date.now(),conn:cid,target:dm,text:'[e2edm2]WIRE2',row:row2});
@@ -2716,8 +2726,8 @@ const pair=await ev(`(async()=>{
 ok('a private chat encrypts only when both accept it: "they keep it off" makes a first contact ordinary IRC, encrypting on purpose overrides',
  pair.bothOn==='blocked'&&pair.theyOffNew==='none'&&pair.onPurpose==='blocked');
 ok('"they keep it off" from the server alone does not make a chat with encrypted history plain (C-NEW-1)',pair.theyOff==='blocked');
-ok('an encrypted message the server could not deliver (they keep encryption off) is resent normally, once, with a short note (first contact)',
- pair.resentNew.gone&&pair.resentNew.calls==='[["PRIVMSG","pairnew","hello new"]]'&&pair.resentNew.info);
+ok('an encrypted message the server could not deliver (they keep encryption off) is marked not sent and explained, never resent in clear by itself (first contact too)',
+ !pair.resentNew.gone&&pair.resentNew.calls==='[]'&&pair.resentNew.state==='failed'&&pair.resentNew.info&&pair.resentNew.how);
 ok('in a chat with encrypted history it is held and the user is asked, never resent in the clear by itself',
  !pair.resent.gone&&pair.resent.calls==='[]'&&pair.resent.state==='failed'&&pair.resent.asked);
 ok('in a chat encrypted on purpose it is marked not sent and explained, never resent in the clear',

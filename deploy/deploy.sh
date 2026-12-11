@@ -3323,6 +3323,8 @@ if not (any(c.isupper() for c in pw) and any(c.islower() for c in pw)
                 then ok "${NEW_USER} is now an admin"
                 else warn "Created the user, but couldn't set admin. Nothing in the app can grant it — run:  sudo CRYPTIRC_DATA=$DATA_DIR bash makeadmin.sh -- ${NEW_USER}"
                 fi
+                echo -e "  ${DIM}At the first sign-in, CryptIRC asks ${NEW_USER} to choose a vault passphrase. It protects saved"
+                echo -e "  networks, passwords and logs, and it can't be recovered or reset, so keep it somewhere safe.${NC}"
                 break
             fi
             warn "Couldn't create the user:"

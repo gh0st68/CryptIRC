@@ -56,10 +56,12 @@ test('first contact shows the same safety phrase on both sides, with the command
     const line = f.notices.find(n => n.text.includes('now end-to-end encrypted'));
     assert.ok(line, 'the "now encrypted" line is shown');
     assert.equal(line.cid, NET);
-    const phrase = /Safety phrase: ((?:\S+ ){11}\S+) —/.exec(line.text)?.[1];
-    assert.ok(phrase, `the line carries the 12-word safety phrase: ${line.text}`);
+    // FBL-1-1: the phrase is 26 words now, one half of 13 from each identity (the 12-word
+    // phrase was one joint hash, which a man in the middle could match with about 2^48 tries).
+    const phrase = /Safety phrase: ((?:\S+ ){25}\S+) —/.exec(line.text)?.[1];
+    assert.ok(phrase, `the line carries the 26-word safety phrase: ${line.text}`);
     assert.ok(line.text.includes(`/encrypt verify ${peerNick}`), 'and the command to verify it');
-    assert.equal(phrase, await f.context.safetyPhraseV2(...me.pub, ...peer.pub));
+    assert.equal(phrase, await f.context.safetyPhraseV3(...me.pub, ...peer.pub));
     seen.push(phrase);
   }
   assert.equal(seen[0], seen[1], 'both people see the same words, so comparing them detects a man in the middle');
@@ -74,32 +76,38 @@ test('first contact without the own identity at hand still shows the fingerprint
   assert.ok(line.text.includes(`Their fingerprint: ${fp}`) && line.text.includes('/encrypt verify bob'), line.text);
 });
 
-// DSE-1-1 + DSE-5-2 + DSE-8-3
-test('a first session without post-quantum protection is told on first contact, never blocked', () => {
+// DSE-1-1 + DSE-5-2 + DSE-8-3, changed by FBL-1-3: the notice used to show only on the very
+// first pin (or for a contact already marked pq:1) and stayed quiet on every later classic
+// setup, which is the silent downgrade the Fable audit found. It now shows for EVERY
+// session set up without post-quantum protection, and a contact known to support it is not
+// set up classic without the user's choice (scripts/test-e2e-fbl-C.mjs has those flows).
+test('every session set up without post-quantum protection says so', () => {
   const f = fixture({withMlkem:true});
   f.context.E2E.state = {trust:{[key('bob')]:{fp:'pin', ver:false, n:1}}, dm:{}, ch:{}};
-  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, true);
+  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, 'peer');
   assert.equal(f.notices.length, 1);
-  assert.match(f.notices[0].text, /new encrypted chat with bob was set up without post-quantum protection/);
+  assert.match(f.notices[0].text, /session with bob was set up without post-quantum protection/);
   assert.match(f.notices[0].text, /\/encrypt restart bob/);
   f.notices.length = 0;
-  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, false);
-  assert.equal(f.notices.length, 0, 'a later classic session of a contact that never had PQ stays quiet');
-  f.context.E2E.state.trust[key('bob')].pq = 1;
-  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, false);
-  assert.match(f.notices[0]?.text || '', /although bob had it before/, 'the existing later-session warning stays');
+  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, 'peer');
+  assert.equal(f.notices.length, 1, 'a later classic session is told again (it used to stay quiet)');
+  f.notices.length = 0;
+  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, 'chosen');
+  assert.match(f.notices[0]?.text || '', /as you chose/, 'a setup the user accepted without it is still marked');
 });
 
-test('a page that cannot do post-quantum itself does not claim it asked for it', () => {
+test('a page that cannot do post-quantum itself says that, and does not blame the contact', () => {
   const f = fixture({withMlkem:false});
   f.context.E2E.state = {trust:{[key('bob')]:{fp:'pin', ver:false, n:1}}, dm:{}, ch:{}};
-  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, true);
-  assert.equal(f.notices.length, 0);
+  f.context._e2eWarnPqDowngrade(key('bob'), 'pin', 'bob', NET, 'local');
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0].text, /this device could not load it/);
+  assert.ok(!/bob's keys came without it/.test(f.notices[0].text));
 });
 
-test('both the initiator and the responder pass first contact to the post-quantum notice', () => {
-  assert.ok(engine.includes("else _e2eWarnPqDowngrade(nk, trust.pin, _e2eDmNick(nk), opts.connId, trust.status === 'tofu');"), 'responder');
-  assert.ok(engine.includes("else _e2eWarnPqDowngrade(k, trust.pin, nick, pend.cid, trust.status === 'tofu');"), 'initiator');
+test('both the initiator and the responder report every classic setup', () => {
+  assert.ok(engine.includes("else _e2eWarnPqDowngrade(nk, trust.pin, _e2eDmNick(nk), opts.connId, classicWhy);"), 'responder');
+  assert.ok(engine.includes("else { _e2eWarnPqDowngrade(k, trust.pin, nick, pend.cid, classicWhy); E2E._classicOk.delete(k); }"), 'initiator');
 });
 
 // DSE-5-1

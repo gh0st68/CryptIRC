@@ -105,20 +105,20 @@ main('prev', async () => {
     if (ok) { check(name, true); return {ok, cutOff: false}; }
     note('view rows: ' + q((await shownRows(to, conv, t.start)).map(r => ({len: r.text.length, whole: r.text.includes(t.text)}))) +
       ' last lines ' + q((await to.page.evaluate(`getBuf(${q(to.id)},${q(conv)}).slice(-3).map(m=>String(m.text).slice(0,100))`))));
-    if (from !== o) { check(name, false); return {ok, cutOff: false}; }
     const tr = pieceTrace(from, to, target, conv, mark);
     // The recipient's rows since the message: which pieces it opened (missing, repeated, out of
     // order) and what else landed between them — what the join (app.js _contCollect) saw.
     const rows = await to.page.evaluate(`(()=>{const rows=getBuf(${q(to.id)},${q(conv)}).slice(${mark.rows});
-      const idx=[],other=[];let n=0;rows.forEach((m,k)=>{const w=m._dmHistoryWire||m._pskHistoryWire;const p=w&&typeof e2ePieceOf==='function'?e2ePieceOf(w):null;
+      const idx=[],other=[],at=[];let n=0;rows.forEach((m,k)=>{const w=m._dmHistoryWire||m._pskHistoryWire;const p=w&&typeof e2ePieceOf==='function'?e2ePieceOf(w):null;
         if(p)n=Math.max(n,p.n);
-        if(p&&m.encrypted&&(m._dmHistoryState||m._pskHistoryState)==='ready')idx.push(p.i);
+        if(p&&m.encrypted&&(m._dmHistoryState||m._pskHistoryState)==='ready'){idx.push(p.i);at.push([k,p.i,m.kind]);}
         else other.push([k,m.kind,String(m.from||''),m.encrypted?'enc':'',(m._dmHistoryState||m._pskHistoryState||''),String(m.text).slice(0,50)]);});
       const seen=new Set(),dup=[],order=[];idx.forEach((i,k)=>{if(seen.has(i))dup.push(i);seen.add(i);if(k&&i!==idx[k-1]+1)order.push([idx[k-1],i]);});
       const miss=[];for(let i=0;i<n;i++)if(!seen.has(i))miss.push(i);
-      return {pieces:n,opened:idx.length,missing:miss.slice(0,20),repeated:dup.slice(0,20),breaks:order.slice(0,20),other:other.slice(0,12)};})()`);
-    note(`${name.replace(/: one whole row.*/, '')}: ${rows.pieces} pieces; the previous release sent ${tr.sent} lines, ` +
+      return {pieces:n,opened:idx.length,missing:miss.slice(0,20),repeated:dup.slice(0,20),breaks:order.slice(0,20),other:other.slice(0,12),at:at.slice(0,40)};})()`);
+    note(`${name.replace(/: one whole row.*/, '')}: ${rows.pieces} pieces; the ${from === o ? 'previous release' : 'build under test'} sent ${tr.sent} lines, ` +
       `echoed ${tr.echoed}, the recipient's server got ${tr.received}${tr.why.length ? '; ' + q(tr.why.slice(0, 3)) : ''}; recipient rows ${q(rows)}`);
+    if (from !== o) { check(name, false); return {ok, cutOff: false}; }
     const cut = rows.pieces > 0 && tr.received < rows.pieces && (tr.why.length > 0 || tr.sent < rows.pieces);
     if (!cut) { check(name, false); await ensureConnected(o); return {ok, cutOff: false}; }
     check(`${label}: this release opened every piece its IRC connection got from the previous release (${rows.opened} of ${tr.received}, none repeated)`,

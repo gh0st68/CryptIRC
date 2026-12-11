@@ -20,12 +20,16 @@ import {main, check, note, skip, waitFor, settles, pause, q, stamp, IRC_PORT, IR
 main('blocked', async () => {
   // Debug logs: every NOTICE that reaches alice's CryptIRC (irc.rs logs sender and target, never
   // the text), and bob's CryptIRC's decision on each CTCP key request (e2e_bridge).
-  const A = await installation('a', {env: {RUST_LOG: 'warn,cryptirc::irc=debug'}});
-  const B = await installation('b', {env: {RUST_LOG: 'warn,cryptirc::e2e_bridge=debug'}});
+  const A = await installation('a', {env: {RUST_LOG: 'warn,cryptirc::irc=debug,cryptirc::e2e_bridge=debug'}});
+  const B = await installation('b', {env: {RUST_LOG: 'warn,cryptirc::e2e_bridge=debug,cryptirc::irc=debug'}});
   const plainLog = l => l.replace(/\x1b\[[0-9;]*m/g, '');
   const noticesAtAlice = [], bobKeyLog = [];
   A.web.hooks.push(l => { const m = / NOTICE: from=(\S+) target=(\S+)/.exec(plainLog(l)); if (m) noticesAtAlice.push({from: m[1], target: m[2]}); });
-  B.web.hooks.push(l => { if (/CTCP key request/.test(l)) bobKeyLog.push(plainLog(l)); });
+  B.web.hooks.push(l => { if (/CTCP (key request|ready|status)/.test(l)) bobKeyLog.push(plainLog(l)); });
+  // (Diagnostics: every NOTICE that reaches bob's CryptIRC, sender and target only.)
+  const noticesAtBob = [], aliceBridgeLog = [];
+  A.web.hooks.push(l => { if (/e2e_bridge/.test(l)) aliceBridgeLog.push(plainLog(l).slice(0, 300)); });
+  B.web.hooks.push(l => { const m = / NOTICE: from=(\S+) target=(\S+)/.exec(plainLog(l)); if (m) noticesAtBob.push({from: m[1], target: m[2], t: Date.now()}); });
   const alice = await account(A, 'ba' + stamp, true, IRC_PORT);
   const bob = await account(B, 'bb' + stamp, true, IRC_PORT_B);
   const probe = await rawClient('bp' + stamp, {port: IRC_PORT_B});
@@ -197,6 +201,12 @@ main('blocked', async () => {
       await pause(1500);
     } else {
       note('bob web log ' + q(bobKeyLog.slice(-10)));
+      note('alice web log ' + q(aliceBridgeLog.slice(-10)));
+      note('NOTICEs from alice at bob\'s CryptIRC ' + q(noticesAtBob.filter(n => n.from.toLowerCase() === alice.nick.toLowerCase()).slice(-8)));
+      note('bob events ' + q(bob.obs.events.filter(e => /^e2e_(peer_ready|bundle|encrypt_request)/.test(e.type))
+        .map(e => e.type + ' ' + String(e.reason || e.req || e.nick || e.username || '')).slice(-12)));
+      note('bob state ' + q(await bob.page.evaluate(`(()=>{const k=${dmKey(bob, alice.nick)};return {pend:E2E._pendingOn?.[k]?Object.keys(E2E._pendingOn[k]):null,
+        asked:[..._e2eAskedReqs.entries()],ready:[..._e2ePeerReadyAt.entries()],sess:!!E2E.dmSessions[k],st:E2E.state?.dm?.[k]||null,onPurpose:_e2eDmOnPurpose(k)}})()`).catch(e => String(e))));
       await diag(bob, alice.nick); await diag(alice, bob.nick);
     }
   }

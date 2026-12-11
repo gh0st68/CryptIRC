@@ -294,7 +294,7 @@ try {
     E2E.dmSessions[fk] = {...s,RK:ck,connId:'lab',startEph:'e'.repeat(44),recent:{}};
     const env = n => '[e2edm2]'+btoa(JSON.stringify({h:{d:'d'.repeat(44),p:0,n},c:'c'.repeat(32)}));
     const lines = [];
-    for (const n of [9000,9001,9002]) lines.push((await e2eDecryptIncoming('alice','bob',env(n),{conn_id:'lab',live:true,kind:'Privmsg'})).plaintext);
+    for (const n of [9000,9001,9002,9003]) lines.push((await e2eDecryptIncoming('alice','bob',env(n),{conn_id:'lab',live:true,kind:'Privmsg'})).plaintext);
     delete E2E.dmSessions[fk];
     return {nr:s.Nr,buffered:Object.keys(s.skipped).length,cap:E2E_MAX_SKIP,newest:!!s.skipped['alice/'+'d'.repeat(44)+'/1499'],
       oldestGone:!s.skipped['alice/'+'d'.repeat(44)+'/0'],untouched:t.Nr===1500,tooMany,lines};
@@ -304,8 +304,14 @@ try {
   assert(skip.newest && skip.oldestGone,'the newest skipped keys are kept');
   assert.equal(skip.untouched,true);
   assert.equal(skip.tooMany,'E2ETooManySkipped');
-  assert.match(skip.lines[0],/Too many messages from alice were lost.*\/encrypt restart alice/);
-  for (const line of skip.lines.slice(1)) {
+  // FB2-2-6: such a line is not authenticated: the first two in a row say what is known and
+  // advise nothing; the third gives the restart hint once, then the short line.
+  for (const line of skip.lines.slice(0,2)) {
+    assert.match(line,/may not be from alice/);
+    assert.doesNotMatch(line,/\/encrypt restart|Restart Signal Session/);
+  }
+  assert.match(skip.lines[2],/Too many messages from alice were lost.*\/encrypt restart alice/);
+  for (const line of skip.lines.slice(3)) {
     assert.match(line,/out of step: \/encrypt restart alice/);
     assert.doesNotMatch(line,/decryption failed|Too many/);
   }

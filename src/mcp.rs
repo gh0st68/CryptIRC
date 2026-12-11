@@ -453,6 +453,12 @@ async fn dispatch_events(state: &AppState, user: &str, command: ClientMessage) -
     Ok(events)
 }
 
+/// One MCP tool call, as the RPC endpoint runs it (tests only).
+#[cfg(test)]
+pub(crate) async fn call_for_test(state: &AppState, user: &str, name: &str, args: &Value) -> Result<Value, String> {
+    call(state, user, name, args).await
+}
+
 async fn call(state: &AppState, user: &str, name: &str, args: &Value) -> ToolResult {
     if !args.is_null() && !args.is_object() {
         return Err("Tool arguments must be an object.".into());
@@ -556,9 +562,12 @@ async fn send(state: &AppState, user: &str, args: &Value) -> ToolResult {
 }
 
 async fn check_message_target(state: &AppState, user: &str, conn_id: &str, target: &str) -> Result<(), String> {
+    // FBL-7: MCP cannot encrypt, so it is held to everything the server knows is encrypted
+    // (a renamed contact's new nick, a chat encrypted on purpose without a session yet,
+    // what the browser reported), not only to the saved sessions the policy file encrypts.
     let (channels, peers) = state
         .e2e_store
-        .protected_names(user)
+        .guard_names(user)
         .await
         .map_err(|_| "CryptIRC could not verify the conversation's encryption settings.")?;
     if match_e2e_target(target, conn_id, channels, peers).is_some() {
@@ -749,6 +758,11 @@ async fn manage_network(state: &AppState, user: &str, args: &Value) -> ToolResul
             // concurrent add elsewhere (more than one new id) leaves the id out
             // rather than guessing.
             let network = network_patch(&NetworkConfig::default(), &args["settings"])?;
+            // FBL-7-4: a perform command is sent by irc-core at every connect, past the
+            // check MCP's own sends take.
+            crate::plain_guard::mcp_perform_check(&state.e2e_store, user, &network).await?;
+            // FB2-7-3: a real name shown in an end-to-end encrypted channel it joins.
+            crate::plain_guard::mcp_realname_check(state, user, None, &network).await?;
             let before: std::collections::HashSet<String> =
                 state.load_user_configs(user).await.into_iter().map(|n| n.id).collect();
             dispatch(state, user, ClientMessage::AddNetwork { network }).await?;
@@ -767,6 +781,20 @@ async fn manage_network(state: &AppState, user: &str, args: &Value) -> ToolResul
         "update" => {
             if !state.crypto.is_unlocked(user).await {
                 return Err(VAULT_LOCKED.into());
+            }
+            // FBL-7-4: checked before saving (a perform command still sealed in the vault
+            // was not written by this call and is checked when the network is dialled).
+            if args["settings"].get("perform_commands").is_some() {
+                let existing = state.get_network_config(&id, user).await.ok_or("Unknown network.")?;
+                let patched = network_patch(&existing, &args["settings"])?;
+                crate::plain_guard::mcp_perform_check(&state.e2e_store, user, &patched).await?;
+            }
+            // FB2-7-3: the real name is sent at every connect, past the check a SETNAME
+            // from MCP takes.
+            if args["settings"].get("realname").is_some() {
+                let existing = state.get_network_config(&id, user).await.ok_or("Unknown network.")?;
+                let patched = network_patch(&existing, &args["settings"])?;
+                crate::plain_guard::mcp_realname_check(state, user, Some(&existing), &patched).await?;
             }
             crate::edit_network(
                 state,

@@ -357,7 +357,7 @@ export async function resume(acct, page = acct.page, timeout = 90000) {
       await login(page, acct.nick, password, waitFor, {encryption: null}).catch(() => {});
     } else if (s.vault) {
       did.vault = true;
-      await page.evaluate(`document.getElementById('vault-pass').value=${q(vault)};doUnlock()`);
+      await page.evaluate(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${q(vault)};doUnlock()`);
       await pause(1500);
     } else if (s.shown && s.ws && s.vaultUp && s.kr && !s.e2e && acct.code) {
       if (!s.prompt) await page.evaluate('void e2ePromptDeviceUnlock()').catch(() => {});
@@ -444,7 +444,9 @@ export async function rawClient(nick, {port = IRC_PORT, errmsg = false, onLine =
 export const said = (client, from, target, at = 0) => client.lines.slice(at)
   .filter(l => l.toLowerCase().startsWith(`:${from.toLowerCase()}!`) && l.split(' ')[1] === 'PRIVMSG' && l.split(' ')[2].toLowerCase() === target.toLowerCase())
   .map(l => l.slice(l.indexOf(' :', l.indexOf(' PRIVMSG ')) + 2));
-export const leaked = t => /\u0001|CRYPTIRC [0-9]|CTCP CRYPTIRC|ERRMSG|^e2r1p?:|\[e2e|^\+?OK |e2edm|e2epsk/i.test(String(t));
+// (The key-exchange CTCP is "CRYPTIRC <version> <letter> …"; a notice that names a release,
+// "CryptIRC 0.5.48 or older", is not wire text.)
+export const leaked = t => /\u0001|CRYPTIRC [0-9]+ [a-z]( |$)|CTCP CRYPTIRC|ERRMSG|^e2r1p?:|\[e2e|^\+?OK |e2edm|e2epsk/i.test(String(t));
 
 export async function dump() {
   for (const acct of accounts) {

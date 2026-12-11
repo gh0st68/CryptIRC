@@ -22,6 +22,10 @@ test('a replayed offer of an earlier session is refused even during a simultaneo
   assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('a')}' }, true)`), true, 'an older session\'s offer stays spent');
   assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('b')}' }, true)`), false, 'the recorded alternate may be read');
   assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('b')}' }, false)`), true, 'only with allowAlternate');
+  // FBL-11-2: not while this page still holds that side session (it reads the rest of the
+  // flight itself; rebuilding it from the offer re-opened lines it had already shown).
   run(`E2E._glareAlt = { [__k]: { establishEph: '${eph('d')}' } }; __s.priorEstablishEphs.push('${eph('d')}');`);
-  assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('d')}' }, true)`), false, 'the alternate held in memory may be read');
+  assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('d')}' }, true)`), true, 'the alternate held in memory is not built again');
+  run(`E2E._glareAlt = { [__k]: { establishEph: '${eph('b')}' } };`);
+  assert.equal(run(`_e2eOfferSpent(__k, __s, { ephemeral_pub: '${eph('b')}' }, true)`), true, 'also when it is recorded in glareEphs');
 });

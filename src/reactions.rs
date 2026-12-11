@@ -1318,7 +1318,7 @@ mod receipt_tests {
     use super::*;
 
     fn log_line(id: u64, from: &str, text: &str) -> crate::LogLine {
-        crate::LogLine { id, ts: id as i64, from: from.into(), text: text.into(), kind: "privmsg".into(), irc_recipient: None, irc_network: None }
+        crate::LogLine { id, ts: id as i64, from: from.into(), text: text.into(), kind: "privmsg".into(), irc_recipient: None, irc_network: None, bot: false }
     }
 
     /// R2-B M1: a "load older" page or search results (hundreds of old lines) never push the
@@ -1537,6 +1537,7 @@ pub(crate) async fn send(
     request_id: String,
     reaction: ReactionSend,
     outdated_browser: bool,
+    from: crate::plain_guard::SendFrom,
 ) -> Result<(), &'static str> {
     const REFUSED: &str = "Reaction could not be sent.";
     if !state.owns_conn(username, conn_id)
@@ -1571,10 +1572,13 @@ pub(crate) async fn send(
     // Without an identity permit (which already holds the account's slot lock), read
     // the protected names under that lock and keep it through the IRC handoff, so a
     // concurrent protection change is ordered before or after this reaction.
+    // FB2-7-4: a client that is not a CryptIRC page cannot encrypt; it is held to every
+    // conversation the server knows is encrypted (`guard_names`), like its `send` lines.
     let (_protection_permit, (channels, peers)) = if _identity_permit.is_some() {
-        (None, state.e2e_store.protected_names(username).await.map_err(|_| REFUSED)?)
+        (None, crate::plain_guard::names_for(&state.e2e_store, username, from).await.map_err(|_| REFUSED)?)
     } else {
-        let (guard, channels, peers) = state.e2e_store.protected_names_permit(username).await.map_err(|_| REFUSED)?;
+        let (guard, channels, peers) = if from.cannot_encrypt() { state.e2e_store.guard_names_permit(username).await }
+            else { state.e2e_store.protected_names_permit(username).await }.map_err(|_| REFUSED)?;
         (Some(guard), (channels, peers))
     };
     let protected = crate::match_e2e_target(target, conn_id, channels, peers).is_some();

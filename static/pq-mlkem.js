@@ -1,10 +1,21 @@
 // ML-KEM-768 (FIPS 203) for CryptIRC's PQXDH key agreement.
-// Vendored, unmodified library code bundled into one classic script (no network, no eval):
+// One classic script (no network, no eval), bundled with esbuild (--format=iife). What is inside,
+// by the module markers esbuild left in the code ("// node_modules/..."):
 //   @noble/post-quantum 0.7.1 (MIT, Paul Miller) — sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q==
+//     utils.js, _crystals.js, ml-kem.js
 //   @noble/hashes 2.4.0 (MIT, Paul Miller) — sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==
-// Registry signatures and provenance attestations verified with `npm audit signatures`;
-// bundled with esbuild (--format=iife). Checked against OpenSSL's ML-KEM-768 in both
-// directions (encapsulate here / decapsulate there and back). Exposes globalThis.CryptIRCMLKEM.
+//     _u64.js, utils.js, sha3.js
+//   @noble/curves (MIT, Paul Miller) — version and tarball hash were NOT recorded when this bundle was made
+//     utils.js (the option checker) and abstract/fft.js (the number-theoretic transform), which
+//     @noble/post-quantum imports as a dependency. Record the version and hash here at the next rebuild.
+//   entry.js — CryptIRC's own wrapper (the last lines of this file): it exposes
+//     globalThis.CryptIRCMLKEM and is the only code here that is not library code.
+// The library code is unmodified. For the two packages listed with a hash, registry signatures and
+// provenance attestations were verified with `npm audit signatures` when the bundle was made.
+// Checked against OpenSSL's ML-KEM-768 in both directions (encapsulate here / decapsulate there and back).
+// This file is pinned: static/index.html loads it with a Subresource Integrity hash, and
+// scripts/test-e2e-fbl-G.mjs fails when the file and that hash differ, or when a bundled package is
+// missing from the list above. After any change to this file, update the integrity value there.
 /*
 @noble/post-quantum license:
 The MIT License (MIT)
@@ -30,6 +41,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 @noble/hashes license:
+The MIT License (MIT)
+
+Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the “Software”), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+@noble/curves license:
 The MIT License (MIT)
 
 Copyright (c) 2022 Paul Miller (https://paulmillr.com)

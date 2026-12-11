@@ -20,7 +20,10 @@
 <link rel="icon" href="/cryptirc/icon-192.png" sizes="192x192" type="image/png">
 <title>CryptIRC</title>
 <script src="/cryptirc/Sortable.min.js"></script>
-<script src="/cryptirc/pq-mlkem.js" defer></script>
+<!-- FBL-8-4: the vendored ML-KEM bundle is pinned. The browser runs it only if it is byte for
+     byte the reviewed file (also when the service worker serves its cached copy). After a change
+     to pq-mlkem.js this value must change with it; scripts/test-e2e-fbl-G.mjs checks the two. -->
+<script src="/cryptirc/pq-mlkem.js" defer integrity="sha384-c2+XgU5mrbHfBpOMwFNLq5eh9QnaSaqYsHnJSrMDrDaleBQpCe/MIpuUTBPlye3p"></script>
 <script src="/cryptirc/e2e.js" defer></script>
 <script src="/cryptirc/esheep.js" defer></script>
 <script src="/cryptirc/crab.js" defer></script>
@@ -524,23 +527,41 @@ body.force-no-select * { -webkit-user-select:none!important; user-select:none!im
 }
 .fav-star:hover { opacity:1!important; }
 .fav-star.active { opacity:1; color:var(--warn); }
+/* Sidebar footer: three equal tiles (icon over label) — Add server, Settings, Logout.
+   Colours come from the theme variables (bg, text, border, error), so every theme keeps its own look. */
 #sidebar-footer {
-  padding:6px 6px calc(6px + var(--sab));
+  padding:8px 8px calc(8px + var(--sab));
   border-top:1px solid var(--border);
-  display:grid; grid-template-columns:1fr 1fr 1fr; gap:4px; flex-shrink:0;
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; flex-shrink:0;
   overflow:visible; box-sizing:border-box;
 }
+.sidebar-btn-wrap { position:relative; min-width:0; display:flex; }
 .sidebar-btn {
-  background:var(--bg3); border:1px solid var(--border); border-radius:8px;
-  color:var(--text2); font-family:var(--mono); font-size:11px; font-weight:500;
-  padding:8px 4px; min-height:44px;
-  cursor:pointer; transition:all .15s;
-  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-  -webkit-appearance:none; appearance:none;
-  display:flex; align-items:center; justify-content:center; gap:4px;
-  min-width:0; box-sizing:border-box; width:100%;
+  position:relative;
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px;
+  width:100%; min-width:0; min-height:44px; padding:5px 4px; box-sizing:border-box;
+  background:var(--bg2); border:1px solid var(--border); border-radius:10px;
+  color:var(--text2); font-family:var(--mono); font-size:11px; font-weight:500; line-height:1.2; letter-spacing:.01em;
+  cursor:pointer; -webkit-appearance:none; appearance:none;
+  -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  transition:background-color .15s, color .15s, border-color .15s, transform .1s;
 }
-.sidebar-btn:hover, .sidebar-btn:active { background:var(--bg4); color:var(--text); border-color:var(--border2); }
+.sidebar-btn-ico { width:18px; height:18px; flex:none; display:block; }
+.sidebar-btn-label { display:block; max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.sidebar-btn:hover { background:var(--bg3); color:var(--text); border-color:var(--border2); }
+.sidebar-btn:active { transform:scale(.97); }
+.sidebar-btn-wrap:has(.settings-menu.open) > .sidebar-btn { background:var(--bg3); color:var(--text); border-color:var(--border2); }
+/* Logout: quieter at rest, a soft red only on hover/press. */
+.sidebar-btn.sidebar-btn-logout { color:var(--text3); color:color-mix(in srgb, var(--text) 72%, var(--bg2)); }
+.sidebar-btn.sidebar-btn-logout:hover, .sidebar-btn.sidebar-btn-logout:active {
+  color:var(--error); border-color:var(--error);
+  border-color:color-mix(in srgb, var(--error) 45%, var(--border));
+  background:color-mix(in srgb, var(--error) 9%, var(--bg2));
+}
+/* "Unread news" dot (app.js _updateNewsDot): a badge on the Settings icon. */
+.news-dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#ff4d4f; margin-left:6px; vertical-align:middle; flex:none; }
+.sidebar-btn .news-dot { position:absolute; top:5px; left:calc(50% + 6px); margin:0; width:8px; height:8px; box-shadow:0 0 0 2px var(--bg2); }
+@media (prefers-reduced-motion:reduce) { .sidebar-btn { transition:none; } .sidebar-btn:active { transform:none; } }
 .settings-menu {
   display:none; position:absolute; bottom:calc(100% + 6px); left:50%; transform:translateX(-50%);
   background:var(--bg2); border:1px solid var(--border2); border-radius:10px;
@@ -1052,7 +1073,8 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
 /* Custom prompt modal (replaces window.prompt which doesn't work in Electron) */
 #custom-prompt-overlay { display:none; position:fixed; inset:0; z-index:10000; background:rgba(0,0,0,.6); align-items:center; justify-content:center; }
 #custom-prompt-overlay.open { display:flex; }
-#custom-prompt-box { background:var(--bg2); border:1px solid var(--border2); border-radius:10px; padding:20px; width:min(420px,90vw); box-shadow:0 8px 30px rgba(0,0,0,.5); }
+#custom-prompt-box { position:relative; background:var(--bg2); border:1px solid var(--border2); border-radius:10px; padding:20px; width:min(420px,90vw); box-shadow:0 8px 30px rgba(0,0,0,.5); }
+#custom-prompt-box:has(#custom-prompt-close:not([hidden])) #custom-prompt-msg { padding-right:34px; }
 #custom-prompt-msg { color:var(--text); font-size:13px; margin-bottom:12px; white-space:pre-wrap; line-height:1.5; }
 #custom-prompt-input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px; font-family:var(--mono); outline:none; box-sizing:border-box; }
 #custom-prompt-input:focus { border-color:var(--accent); }
@@ -1341,6 +1363,11 @@ html[data-theme='mirc'] #msg-input{background:#ffffff!important;color:#000000!im
 /* raised Win95 buttons that press in on click */
 html[data-theme='mirc'] #input-wrap button,html[data-theme='mirc'] #topbar button{background:#c0c0c0;border:2px solid;border-color:#ffffff #808080 #808080 #ffffff;color:#000000}
 html[data-theme='mirc'] #input-wrap button:active,html[data-theme='mirc'] #topbar button:active{border-color:#808080 #ffffff #ffffff #808080}
+html[data-theme='mirc'] .sidebar-btn{background:#c0c0c0;border:2px solid;border-color:#ffffff #808080 #808080 #ffffff;color:#000000;padding:4px 2px;font-family:'Fixedsys Excelsior','Fixedsys','Lucida Console','Consolas',monospace}
+html[data-theme='mirc'] .sidebar-btn:hover,html[data-theme='mirc'] .sidebar-btn.sidebar-btn-logout:hover{background:#c0c0c0;color:#000080;border-color:#ffffff #808080 #808080 #ffffff}
+html[data-theme='mirc'] .sidebar-btn:active,html[data-theme='mirc'] .sidebar-btn.sidebar-btn-logout:active{border-color:#808080 #ffffff #ffffff #808080;transform:none}
+html[data-theme='mirc'] .sidebar-btn .news-dot{box-shadow:0 0 0 2px #c0c0c0}
+@media (min-width:769px){html[data-theme='mirc'] .sidebar-btn{font-size:10px}} /* Fixedsys is wide: "Settings" fits the narrow desktop sidebar */
 /* treebar/switchbar: classic navy selection, white text */
 html[data-theme='mirc'] .net-label{color:#000000}
 html[data-theme='mirc'] .chan-item{color:#000000}
@@ -1680,6 +1707,8 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 .nick-ctx-head > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .nick-ctx-av { width:56px; height:56px; border-radius:50%; object-fit:cover; background:var(--bg3); flex-shrink:0; box-shadow:0 0 0 1px var(--border); }
 .nick-ctx-head > .nick-ctx-av-from { margin-left:auto; font-size:11px; font-weight:400; color:var(--text3); max-width:45%; }
+.nick-ctx-mhead > .ui-close { order:99; margin-left:auto; }
+.nick-ctx-mhead > .nick-ctx-av-from { margin-left:0; }
 .profile-av-preview { width:64px; height:64px; border-radius:50%; background:linear-gradient(135deg,#00d4aa,#0099ff); display:flex; align-items:center; justify-content:center; color:#04212a; font-weight:800; font-size:24px; flex:0 0 auto; overflow:hidden; }
 .profile-av-preview img, .adm-av img { width:100%; height:100%; object-fit:cover; display:block; }
 .adm-av.has-img { background:var(--bg3); overflow:hidden; }
@@ -1793,12 +1822,12 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 }
 #upload-confirm-overlay.show { display:flex; }
 .upc-box {
-  background:var(--bg2); border:1px solid var(--border2); border-radius:14px;
+  position:relative; background:var(--bg2); border:1px solid var(--border2); border-radius:14px;
   padding:16px; width:min(360px, calc(100vw - 32px)); max-height:min(80vh, 80dvh);
   display:flex; flex-direction:column; gap:10px; box-shadow:0 18px 50px rgba(0,0,0,.6);
   box-sizing:border-box;
 }
-.upc-title { font-family:var(--sans); font-size:15px; font-weight:700; color:var(--text); }
+.upc-title { padding-right:36px; font-family:var(--sans); font-size:15px; font-weight:700; color:var(--text); }
 .upc-preview { display:flex; align-items:center; justify-content:center; min-height:80px; max-height:min(300px, 40vh); overflow:hidden; border-radius:10px; background:var(--bg1); }
 .upc-thumb { max-width:100%; max-height:min(300px, 40vh); object-fit:contain; border-radius:10px; display:block; }
 .upc-meta { font-family:var(--mono); font-size:11px; color:var(--text3); word-break:break-all; }
@@ -2342,8 +2371,8 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
 }
 @media(max-width:480px) {
   .upload-btn { font-size:15px; padding:4px; }
-  .sidebar-btn { font-size:10px; min-height:36px; padding:5px 3px; }
-  #sidebar-footer { padding:4px 4px calc(4px + var(--sab)); gap:3px; }
+  .sidebar-btn { font-size:10.5px; min-height:44px; padding:5px 3px; }
+  #sidebar-footer { padding:6px 6px calc(6px + var(--sab)); gap:5px; }
   #input-wrap { padding:0 0 var(--sab); }
   #msg-input { padding-inline:8px; font-size:16px; }
   #send-btn { width:44px; height:44px; min-width:44px; font-size:15px; padding:0; }
@@ -2363,7 +2392,7 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
   .appear-header { padding:14px 14px 10px; }
   #te-preview { height:130px; }
   #help-overlay > div, #news-overlay > div { width:100% !important; max-width:100% !important; max-height:100dvh !important; border-radius:0 !important; padding-top:var(--sat); padding-bottom:var(--sab); padding-left:var(--sal); padding-right:var(--sar); }
-  #help-body { padding:14px !important; font-size:12px !important; word-wrap:break-word; }
+  #help-body { padding:12px 12px 20px !important; font-size:12px !important; word-wrap:break-word; }
   #help-body pre, #help-body code { white-space:pre-wrap !important; word-wrap:break-word !important; overflow-wrap:anywhere !important; }
   #monitor-overlay > div { width:100% !important; max-width:100% !important; max-height:100dvh !important; border-radius:0 !important; padding-top:var(--sat); padding-bottom:var(--sab); padding-left:var(--sal); padding-right:var(--sar); }
 }
@@ -2657,7 +2686,7 @@ body.no-nicklist #nick-panel{display:none!important}
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .chan-item.active:not(.ui-sortable-dragging):not(.ui-sortable-touch-cue):not(.ui-sortable-ghost) { background:var(--bg4); background:color-mix(in srgb,var(--accent) 12%,var(--bg1)); color:var(--sidebar-active-text,var(--text)); }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .chan-unread-badge { border-radius:6px; font-variant-numeric:tabular-nums; }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #sidebar-footer { padding:8px 8px calc(8px + var(--sab)); gap:6px; }
-:where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .sidebar-btn { border-radius:10px; background:var(--bg2); }
+:where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .sidebar-btn { border-radius:12px; border-color:color-mix(in srgb,var(--border) 70%,transparent); }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #nick-panel-hdr { font-weight:600; letter-spacing:.1em; padding:14px 12px 10px; }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .nick-entry { border-radius:6px; }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #input-wrap { padding:8px 10px calc(8px + var(--sab)); }
@@ -2693,7 +2722,6 @@ body.no-nicklist #nick-panel{display:none!important}
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #msg-input { padding-left:10px; }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #sidebar:not(.collapsed) { border-radius:0 18px 18px 0; }
 :where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) #nick-panel:not(.collapsed) { border-radius:18px 0 0 18px; }
-:where(html:not(:is([data-theme="mirc"],[data-theme="hexchat"],[data-theme="xchat"],[data-theme="irssi"]))) .sidebar-btn { min-height:44px; }
 }
 
 @media (max-width:360px) {
@@ -2737,6 +2765,35 @@ body.no-nicklist #nick-panel{display:none!important}
 }
 @media (max-width:380px) {
   #topbar #mentions-btn { width:44px; flex-basis:44px; }
+}
+/* ── Shared ✕ (close) button for every panel, sheet and dialog header ──────────
+   <button type="button" class="ui-close" aria-label="Close"> — the X is drawn by
+   CSS, so the markup stays empty. 36px on desktop, a 44px touch target on phones.
+   Each one runs its panel's own close function (the same path as Cancel / backdrop). */
+.ui-close {
+  position:relative; flex:none; display:inline-flex; align-items:center; justify-content:center;
+  box-sizing:border-box; width:36px; height:36px; min-width:36px; min-height:36px; padding:0; margin:0;
+  border:0; border-radius:50%; background:transparent; background-clip:content-box;
+  color:var(--text3); cursor:pointer; font-size:0; line-height:0;
+  -webkit-appearance:none; appearance:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation;
+  transition:background-color .15s, color .15s;
+}
+.ui-close::before, .ui-close::after {
+  content:''; position:absolute; left:50%; top:50%; width:16px; height:2px; margin:-1px 0 0 -8px;
+  border-radius:1px; background:currentColor; transform:rotate(45deg); pointer-events:none;
+}
+.ui-close::after { transform:rotate(-45deg); }
+.ui-close[hidden] { display:none; }
+.ui-close:hover { color:var(--text); background-color:var(--bg3); background-color:color-mix(in srgb, var(--text) 12%, transparent); }
+.ui-close:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+/* In a bottom sheet / centered .modal-box: pinned top-right, stays visible while the sheet scrolls. */
+.modal-box > .ui-close { float:right; position:sticky; top:0; z-index:3; margin:-8px -8px -8px 8px; background-color:var(--bg3); }
+.modal-box > .ui-close:hover { background-color:var(--bg4); background-color:color-mix(in srgb, var(--text) 14%, var(--bg3)); }
+/* In an absolutely placed corner (small dialogs built in app.js). */
+.ui-close.ui-close-corner { position:absolute; top:6px; right:6px; z-index:2; }
+@media (max-width:768px), (pointer:coarse) {
+  .ui-close { width:44px; height:44px; min-width:44px; min-height:44px; padding:4px; }
+  .ui-close.ui-close-corner { top:2px; right:2px; }
 }
 </style>
 <script nonce="__CRYPTIRC_SCRIPT_NONCE__">
@@ -2998,12 +3055,14 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <!-- ── VAULT OVERLAY ─────────── -->
 <div id="vault-overlay">
   <div class="vault-box">
-    <div class="vault-title">🔐 Unlock Vault</div>
-    <div class="vault-sub">Enter your vault passphrase to unlock your encrypted logs and settings.<br>The passphrase is sent to the server, which derives the vault key from it and holds that key in memory only while the vault is unlocked. Your end-to-end encryption keys are unwrapped in this browser: the server stores them only in encrypted form, but because the passphrase passes through it, a compromised server could capture it.</div>
-    <div class="auth-field"><label class="auth-label">Passphrase</label>
+    <div class="vault-title" id="vault-title">🔐 Unlock Vault</div>
+    <div class="vault-sub" id="vault-sub">Enter your vault passphrase to unlock your encrypted logs and settings.<br>The passphrase is sent to the server, which derives the vault key from it and holds that key in memory only while the vault is unlocked. Your end-to-end encryption keys are unwrapped in this browser: the server stores them only in encrypted form, but because the passphrase passes through it, a compromised server could capture it.</div>
+    <div class="auth-field"><label class="auth-label" id="vault-pass-label" for="vault-pass">Passphrase</label>
       <input class="auth-input" type="password" id="vault-pass" placeholder="Enter passphrase…" autocomplete="current-password"></div>
+    <div class="auth-field" id="vault-pass2-field" hidden><label class="auth-label" for="vault-pass2">Type it again</label>
+      <input class="auth-input" type="password" id="vault-pass2" placeholder="The same passphrase…" autocomplete="new-password"></div>
     <div class="auth-err" id="vault-err"></div>
-    <button class="auth-btn" data-cryptirc-click="doUnlock">Unlock</button>
+    <button class="auth-btn" id="vault-submit" data-cryptirc-click="doUnlock">Unlock</button>
     <button type="button" class="vault-later" id="vault-unlock-later" data-cryptirc-click="deferVaultUnlock" hidden>Later</button>
     <div style="font-size:10px;color:var(--text3);text-align:center;margin-top:10px;line-height:1.6;">
       AES-256-GCM · Argon2id KDF · Logs encrypted at rest · Non-E2E messages pass through the server in plaintext
@@ -3029,6 +3088,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <!-- ── UPLOAD PREVIEW/CONFIRM (images & videos: thumbnail + destination + Upload/Cancel) ──────── -->
 <div id="upload-confirm-overlay" data-cryptirc-click="cancelUploadOnBackdrop">
   <div class="upc-box">
+    <button type="button" class="ui-close ui-close-corner" id="upc-close" aria-label="Close"></button>
     <div class="upc-title">📤 Upload this?</div>
     <div class="upc-preview" id="upc-preview"></div>
     <div class="upc-meta" id="upc-meta"></div>
@@ -3048,6 +3108,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <!-- ── NOTIFICATION SETTINGS MODAL ── -->
 <div class="modal-overlay" id="notif-modal">
   <div class="modal-box">
+    <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeNotifModal"></button>
     <div class="modal-title">🔔 Notifications</div>
     <div id="notif-permission-banner" class="notif-permission-banner"></div>
     <div id="notif-status-badge" class="notif-status-badge">⬤ Checking…</div>
@@ -3210,7 +3271,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div class="encrypt-box">
     <div class="encrypt-header">
       <span class="encrypt-title" id="encrypt-panel-title">Encryption</span>
-      <button class="encrypt-close" data-cryptirc-click="closeEncryptPanel">&times;</button>
+      <button type="button" class="encrypt-close" aria-label="Close" data-cryptirc-click="closeEncryptPanel">&times;</button>
     </div>
     <div class="encrypt-body" id="encrypt-panel-body"></div>
   </div>
@@ -3224,7 +3285,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div class="appear-box">
     <div class="appear-header">
       <span class="appear-title">Appearance</span>
-      <button class="appear-close" data-cryptirc-click="closeAppearanceModal">&times;</button>
+      <button type="button" class="appear-close" aria-label="Close" data-cryptirc-click="closeAppearanceModal">&times;</button>
     </div>
     <div class="appear-body">
       <div class="appear-section">
@@ -3802,9 +3863,9 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="theme-editor-overlay">
   <div class="appear-box te-box">
     <div class="appear-header">
-      <button class="appear-close" data-cryptirc-click="closeThemeEditor" title="Back to Appearance" style="font-size:20px">&larr;</button>
+      <button type="button" class="appear-close" aria-label="Back to Appearance" data-cryptirc-click="closeThemeEditor" title="Back to Appearance" style="font-size:20px">&larr;</button>
       <span class="appear-title" id="te-title">Custom Theme</span>
-      <button class="appear-close" data-cryptirc-click="closeThemeEditor" title="Close">&times;</button>
+      <button type="button" class="appear-close" aria-label="Close" data-cryptirc-click="closeThemeEditor" title="Close">&times;</button>
     </div>
     <div class="appear-body">
       <div class="appear-section">
@@ -3909,6 +3970,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <!-- ── NETWORK ADD MODAL ──────── -->
 <div class="modal-overlay" id="modal-overlay">
   <div class="modal-box">
+    <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeModal"></button>
     <div class="modal-title" id="modal-title">Add Network</div>
     <div class="form-row">
       <div class="form-field"><label class="form-label">Preset (optional)</label>
@@ -4043,6 +4105,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <!-- ── CERT MODAL ─────────────── -->
 <div class="modal-overlay" id="cert-modal-overlay">
   <div class="modal-box">
+    <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeCertModal"></button>
     <div class="modal-title">🔑 Client Certificate</div>
     <div id="cert-conn-label" style="font-size:12px;color:var(--text2);margin-bottom:14px;"></div>
     <div id="cert-none-state">
@@ -4080,7 +4143,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-weight:600;color:var(--text)">Server Links</span>
       <span id="links-count" style="font-size:11px;color:var(--text3)"></span>
-      <span data-cryptirc-click="closeLinksOverlay" style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeLinksOverlay"></button>
     </div>
     <div id="links-body" style="overflow-y:auto;flex:1;padding:4px 0;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4117,9 +4180,9 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div id="uploads-pin"></div>
     </div>
     <div id="sidebar-footer">
-      <button class="sidebar-btn" data-cryptirc-click="showAddNetwork">+ Server</button>
-      <div style="position:relative">
-        <button class="sidebar-btn" data-cryptirc-click="toggleSettingsMenu" id="settings-gear-btn">⚙ Settings</button>
+      <button type="button" class="sidebar-btn" data-cryptirc-click="showAddNetwork" aria-label="Add server" title="Add a server"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg><span class="sidebar-btn-label">Server</span></button>
+      <div class="sidebar-btn-wrap">
+        <button type="button" class="sidebar-btn" data-cryptirc-click="toggleSettingsMenu" id="settings-gear-btn" title="Settings"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="sidebar-btn-label">Settings</span></button>
         <div id="settings-menu" class="settings-menu">
           <div class="settings-search-wrap">
             <input id="settings-search" type="search" role="combobox" aria-label="Search settings" aria-autocomplete="list"
@@ -4162,7 +4225,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <button class="settings-menu-item" data-cryptirc-click="clearAllLogs" style="color:#e05555"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>Clear All Data</button>
         </div>
       </div>
-      <button class="sidebar-btn" data-cryptirc-click="doLogout">Logout</button>
+      <button type="button" class="sidebar-btn sidebar-btn-logout" data-cryptirc-click="doLogout" title="Log out"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span class="sidebar-btn-label">Logout</span></button>
     </div>
   </div>
 
@@ -4195,7 +4258,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div id="search-panel">
         <div id="search-panel-hdr">
           <input id="search-input" placeholder="Search messages…" autocomplete="off" spellcheck="false">
-          <span data-cryptirc-click="closeSearchPanel" style="cursor:pointer;color:var(--text3);font-size:16px;padding:4px">✕</span>
+          <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSearchPanel"></button>
         </div>
         <div id="search-results"><div class="search-empty">Type to search current conversation</div></div>
       </div>
@@ -4233,7 +4296,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         </div>
       </div>
     </section>
-    <div id="split-panel"><div class="split-header"><span>Split:</span><select id="split-chan-select" data-cryptirc-change="setSplitTarget"></select><button data-cryptirc-click="toggleSplitView" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px" title="Close split">✕</button></div><div class="split-chat" id="split-chat-area" role="log" aria-label="Split conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div></div>
+    <div id="split-panel"><div class="split-header"><span>Split:</span><select id="split-chan-select" data-cryptirc-change="setSplitTarget"></select><button type="button" data-cryptirc-click="toggleSplitView" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px" title="Close split" aria-label="Close split">✕</button></div><div class="split-chat" id="split-chat-area" role="log" aria-label="Split conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div></div>
     <button id="scroll-bottom-btn" data-cryptirc-click="scrollForce" title="Jump to latest" aria-label="Jump to latest message">↓</button>
     <div id="welcome">
       <div class="welcome-logo">CryptIRC</div>
@@ -4298,7 +4361,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(440px,92vw);max-height:min(80vh,80dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-weight:600;color:var(--text)">Nick Monitor</span>
-      <span data-cryptirc-click="closeMonitorPanel" style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeMonitorPanel"></button>
     </div>
     <div style="padding:8px 16px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px">
       <div style="display:flex;align-items:center;justify-content:space-between">
@@ -4314,13 +4377,17 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   </div>
 </div>
 
-<div id="help-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center">
-  <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(560px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
-    <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-      <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:var(--text);display:flex;align-items:center;gap:8px">❓ Help <span class="ver-pill" id="help-ver-pill"></span></span>
-      <span data-cryptirc-click="closeHelpPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+<div id="help-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center" data-cryptirc-click="closeHelpPanelOnBackdrop">
+  <div class="help-dialog" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="help-header">
+      <span id="help-title" class="help-title">❓ Help <span class="ver-pill" id="help-ver-pill"></span></span>
+      <button type="button" class="help-close" data-cryptirc-click="closeHelpPanel" aria-label="Close help" title="Close">✕</button>
     </div>
-    <div id="help-body" style="overflow-y:auto;flex:1;padding:16px 20px;-webkit-overflow-scrolling:touch"></div>
+    <div class="help-search-wrap">
+      <svg class="help-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="help-search" type="search" placeholder="Search commands, e.g. kick, dm, encrypt" aria-label="Search commands" aria-controls="help-body" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" data-cryptirc-input="helpSearchInput" data-cryptirc-keydown="helpSearchKey">
+    </div>
+    <div id="help-body"></div>
   </div>
 </div>
 
@@ -4328,7 +4395,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(560px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px">
       <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:var(--text);display:flex;align-items:center;gap:8px">📰 News <span class="ver-pill" id="news-ver-pill"></span></span>
-      <span data-cryptirc-click="closeNewsPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeNewsPanel"></button>
     </div>
     <div id="news-body" style="overflow-y:auto;flex:1;padding:16px 20px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4359,11 +4426,97 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 .news-bullets li::marker { color:var(--accent2); }
 .news-more { display:inline-block; margin-top:2px; font-size:12px; color:var(--accent2); text-decoration:none; }
 .news-more:hover { text-decoration:underline; }
-.help-section { margin-bottom:18px; }
-.help-section-title { font-size:12px; font-weight:700; color:var(--accent); text-transform:uppercase; letter-spacing:.08em; margin-bottom:8px; padding-bottom:4px; border-bottom:1px solid var(--border); }
-.help-cmd { display:flex; gap:8px; padding:3px 0; font-size:12px; }
-.help-cmd-name { color:var(--accent2); font-weight:600; min-width:110px; flex-shrink:0; }
-.help-cmd-desc { color:var(--text2); }
+/* ── Help panel (Settings → Help): search, Most used, categories, command detail ── */
+.help-dialog { background:var(--bg1); border:1px solid var(--border); border-radius:12px; width:min(680px,94vw); height:min(760px,86vh,86dvh); display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 60px rgba(0,0,0,.6); color:var(--text); }
+.help-header { padding:12px 12px 10px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; }
+.help-title { font-family:var(--sans); font-weight:700; font-size:16px; color:var(--text); display:flex; align-items:center; gap:8px; flex:1; min-width:0; white-space:nowrap; }
+.help-title .ver-pill { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.help-close { background:none; border:1px solid transparent; color:var(--text3); font-size:18px; line-height:1; width:36px; height:36px; border-radius:8px; cursor:pointer; flex-shrink:0; }
+.help-close:hover { background:var(--bg3); color:var(--text); }
+.help-close:focus-visible, .help-row:focus-visible, .help-back:focus-visible, .help-use:focus-visible, .help-chip:focus-visible, .help-cat-sum:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.help-search-wrap { position:relative; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--bg1); }
+.help-search-icon { position:absolute; left:28px; top:50%; transform:translateY(-50%); color:var(--text3); pointer-events:none; }
+#help-search { width:100%; box-sizing:border-box; background:var(--bg3); border:1px solid var(--border); border-radius:8px; color:var(--control-text,var(--text)); font-family:var(--mono); font-size:13px; padding:9px 12px 9px 34px; min-height:40px; outline:none; }
+#help-search:focus { border-color:var(--accent); }
+#help-search::placeholder { color:var(--control-muted,var(--text3)); opacity:1; }
+#help-body { overflow-y:auto; flex:1; min-height:0; padding:12px 16px 20px; -webkit-overflow-scrolling:touch; font-size:13px; overscroll-behavior:contain; }
+.help-intro { margin:2px 2px 12px; font-size:12px; color:var(--text3); line-height:1.5; }
+.help-sec { margin-bottom:18px; }
+.help-h { margin:0 0 8px; font-family:var(--mono); font-size:11px; font-weight:700; color:var(--accent); text-transform:uppercase; letter-spacing:.12em; display:flex; align-items:center; gap:7px; }
+.help-h::before { content:''; width:3px; height:11px; border-radius:2px; background:var(--accent); flex-shrink:0; }
+.help-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+.help-row { display:flex; flex-direction:column; align-items:flex-start; gap:3px; width:100%; box-sizing:border-box; min-height:44px; padding:8px 10px; background:var(--bg2); border:1px solid var(--border); border-radius:8px; color:var(--text2); text-align:left; cursor:pointer; font:inherit; transition:border-color .12s, background .12s; }
+.help-row:hover { border-color:var(--accent); background:var(--bg3); }
+.help-syn { font-family:var(--mono); font-size:12.5px; overflow-wrap:anywhere; line-height:1.4; }
+.help-syn-name { color:var(--accent2); font-weight:700; }
+.help-syn-args { color:var(--text3); }
+.help-row-desc { font-size:12px; color:var(--text2); line-height:1.4; }
+.help-row-meta { font-size:11px; color:var(--text3); }
+.help-list { display:flex; flex-direction:column; }
+.help-list .help-row { display:grid; grid-template-columns:minmax(0,46%) minmax(0,1fr); column-gap:14px; row-gap:2px; align-items:baseline; background:transparent; border:none; border-bottom:1px solid var(--border); border-radius:0; padding:9px 8px; min-height:40px; }
+.help-list .help-row:last-child { border-bottom:none; }
+.help-list .help-row:hover { background:var(--bg3); border-color:var(--border); }
+.help-list .help-row .help-row-meta { grid-column:2; }
+.help-cat { border:1px solid var(--border); border-radius:10px; margin-bottom:6px; background:var(--bg1); }
+.help-cat[open] { background:var(--bg2); }
+.help-cat-sum { list-style:none; display:flex; align-items:center; gap:10px; padding:10px 12px; min-height:44px; box-sizing:border-box; cursor:pointer; border-radius:10px; }
+.help-cat-sum::-webkit-details-marker { display:none; }
+.help-cat-sum::before { content:'›'; color:var(--accent); font-size:18px; line-height:1; width:10px; flex-shrink:0; transition:transform .15s; }
+.help-cat[open] > .help-cat-sum::before { transform:rotate(90deg); }
+.help-cat-sum:hover { background:var(--bg3); }
+.help-cat-head { display:flex; flex-direction:column; gap:1px; flex:1; min-width:0; }
+.help-cat-title { font-weight:700; color:var(--text); font-size:13px; }
+.help-cat-blurb { font-size:11.5px; color:var(--text3); }
+.help-count { font-family:var(--mono); font-size:11px; color:var(--text3); background:var(--bg3); border:1px solid var(--border); border-radius:20px; padding:1px 8px; flex-shrink:0; }
+.help-cat > .help-list, .help-cat > .help-kv { padding:2px 10px 10px; }
+.help-note { font-size:12px; color:var(--text3); margin:10px 2px 0; line-height:1.5; }
+.help-kv { margin:0; display:grid; grid-template-columns:minmax(90px,max-content) 1fr; gap:5px 12px; font-size:12px; }
+.help-kv dt { color:var(--accent2); font-weight:600; font-family:var(--mono); }
+.help-kv dd { margin:0; color:var(--text2); }
+.help-result-count { margin:0 2px 8px; font-size:12px; color:var(--text3); }
+.help-result-count:empty { display:none; }
+.help-empty { text-align:center; padding:36px 12px; color:var(--text2); }
+.help-empty-title { font-weight:700; color:var(--text); margin-bottom:6px; overflow-wrap:anywhere; }
+.help-empty-text { font-size:12px; color:var(--text3); margin-bottom:10px; }
+.help-chips { display:flex; flex-wrap:wrap; justify-content:center; gap:6px; }
+.help-chip { background:var(--bg2); border:1px solid var(--border); color:var(--text2); border-radius:20px; padding:6px 12px; min-height:32px; font-family:var(--mono); font-size:12px; cursor:pointer; }
+.help-chip:hover { border-color:var(--accent); color:var(--text); }
+.help-back { background:none; border:none; color:var(--accent); font:inherit; font-size:12.5px; cursor:pointer; padding:6px 2px; margin-bottom:6px; min-height:36px; }
+.help-detail { background:var(--bg2); border:1px solid var(--border); border-radius:12px; padding:16px; }
+.help-detail-syn { display:block; font-family:var(--mono); font-size:16px; line-height:1.45; overflow-wrap:anywhere; }
+.help-detail-meta { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 4px; }
+.help-tag { font-size:11px; color:var(--text2); background:var(--bg3); border:1px solid var(--border); border-radius:20px; padding:2px 9px; }
+.help-tag-alias { font-family:var(--mono); color:var(--accent2); }
+.help-detail-desc { font-size:14px; color:var(--text); margin:10px 0 6px; line-height:1.5; }
+.help-detail-text { font-size:13px; color:var(--text2); margin:0 0 8px; line-height:1.6; }
+.help-detail-legend { font-size:11.5px; color:var(--text3); margin:0 0 8px; font-family:var(--mono); }
+.help-detail-h { margin:14px 0 6px; font-size:11px; font-family:var(--mono); text-transform:uppercase; letter-spacing:.12em; color:var(--accent); }
+.help-examples { display:flex; flex-direction:column; gap:5px; }
+.help-example { display:block; font-family:var(--mono); font-size:12.5px; color:var(--text); background:var(--bg1); border:1px solid var(--border); border-radius:6px; padding:6px 10px; overflow-wrap:anywhere; }
+.help-use { margin-top:16px; width:100%; min-height:44px; background:var(--accent); color:var(--accent-text,#000); border:1px solid var(--accent); border-radius:8px; font:inherit; font-size:13px; font-weight:600; cursor:pointer; padding:8px 12px; }
+.help-use code { font-family:var(--mono); font-weight:700; }
+.help-use:hover { filter:brightness(1.08); }
+.help-use-note { text-align:center; font-size:11px; color:var(--text3); margin:6px 0 0; }
+.help-about { text-align:center; padding:8px 0 4px; }
+.help-about-name { font-family:var(--sans); font-size:20px; font-weight:700; color:var(--accent); }
+.help-about-sub { font-size:11px; color:var(--text3); margin-bottom:6px; }
+.help-about-credits { font-size:11px; color:var(--text3); line-height:1.8; }
+.help-about-credits strong { color:var(--text2); font-weight:600; }
+.help-about-credits strong.help-accent { color:var(--accent); }
+.help-support-small { font-size:10.5px; color:var(--text3); margin-top:8px; }
+@media(max-width:600px) {
+  #help-overlay > .help-dialog { height:100dvh; border:none; box-sizing:border-box; }
+  .help-header { padding:8px 8px 8px 16px; }
+  .help-search-wrap { padding:8px 12px; }
+  .help-search-icon { left:24px; }
+  #help-search { font-size:16px; } /* 16px: iOS does not zoom the page when the field is focused */
+  .help-grid { grid-template-columns:1fr; gap:5px; }
+  .help-grid .help-row { padding:7px 10px; min-height:44px; }
+  .help-list .help-row { display:flex; padding:9px 6px; min-height:44px; }
+  .help-detail { padding:14px; }
+  .help-kv { grid-template-columns:1fr; gap:0; }
+  .help-kv dd { margin-bottom:7px; }
+}
 .help-support { margin-top:20px; padding:14px; background:var(--bg2); border:1px solid var(--border); border-radius:8px; text-align:center; }
 .help-support-title { font-size:13px; font-weight:600; color:var(--text); margin-bottom:6px; }
 .help-support-text { font-size:12px; color:var(--text2); line-height:1.6; }
@@ -4411,7 +4564,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(600px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:var(--accent)">🤖 Bots</span>
-      <span data-cryptirc-click="closeBotPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeBotPanel"></button>
     </div>
     <div id="bot-body" style="overflow-y:auto;flex:1;padding:16px 20px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4420,7 +4573,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(600px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:#f0c040">👑 Admin Panel</span>
-      <span data-cryptirc-click="closeAdminPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeAdminPanel"></button>
     </div>
     <div id="admin-body" style="overflow-y:auto;flex:1;padding:16px 20px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4529,7 +4682,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:480px;width:92%;max-height:min(80vh,80dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">🔧 IRCv3 Capabilities</span>
-      <span data-cryptirc-click="closeCapsPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeCapsPanel"></button>
     </div>
     <div style="padding:8px 20px 4px;font-size:11px;color:var(--text3)">Toggle capabilities per network. Changes take effect on next connect.</div>
     <div style="padding:4px 20px 8px">
@@ -4601,7 +4754,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:440px;width:92%;max-height:min(80vh,80dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">🔒 Security &amp; Privacy</span>
-      <span data-cryptirc-click="closeSecurityPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSecurityPanel"></button>
     </div>
     <div style="overflow-y:auto;flex:1;padding:12px 20px;-webkit-overflow-scrolling:touch">
 
@@ -4687,7 +4840,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
         Channel Stats
       </span>
-      <span data-cryptirc-click="closeStatsPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px 8px;border-radius:4px;min-width:32px;min-height:32px;display:flex;align-items:center;justify-content:center">&#10005;</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeStatsPanel"></button>
     </div>
     <div id="chanstats-body" style="overflow-y:auto;flex:1;padding:12px 20px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4715,7 +4868,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:440px;width:92%;max-height:min(70vh,70dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">📱 Active Sessions</span>
-      <span data-cryptirc-click="closeSessionsPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSessionsPanel"></button>
     </div>
     <div id="sessions-list" style="overflow-y:auto;flex:1;padding:12px 16px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4728,7 +4881,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">📁 My Uploads</span>
       <div style="display:flex;gap:8px;align-items:center">
         <button data-cryptirc-click="clearAllUploads" style="background:var(--bg4);border:1px solid var(--border);color:var(--error);padding:4px 10px;border-radius:4px;cursor:pointer;font-family:var(--mono);font-size:11px">Delete All</button>
-        <span data-cryptirc-click="closeUploadsPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px">✕</span>
+        <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeUploadsPanel"></button>
       </div>
     </div>
     <div id="uploads-list" style="overflow-y:auto;flex:1;padding:8px 16px;-webkit-overflow-scrolling:touch"></div>
@@ -4741,7 +4894,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:560px;width:94%;max-height:min(85vh,85dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-shrink:0">
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:#f0c040;display:flex;align-items:center;gap:8px">⚡ IRC Oper Panel</span>
-      <span data-cryptirc-click="closeOperPanel" style="cursor:pointer;color:var(--text3);font-size:18px;padding:4px 8px">&#10005;</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeOperPanel"></button>
     </div>
     <div id="oper-body" style="overflow-y:auto;flex:1;padding:12px 20px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4777,7 +4930,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
      measured rects by _layoutResizeHandles(); empty until app.js builds them. -->
 <div id="resize-handles" aria-hidden="true"></div>
 <!-- Custom prompt modal (Electron doesn't support window.prompt) -->
-<div id="custom-prompt-overlay"><div id="custom-prompt-box" role="dialog" aria-labelledby="custom-prompt-msg" tabindex="-1"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div></div></div>
+<div id="custom-prompt-overlay"><div id="custom-prompt-box" role="dialog" aria-labelledby="custom-prompt-msg" tabindex="-1"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div><button type="button" class="ui-close ui-close-corner" id="custom-prompt-close" aria-label="Close" hidden></button></div></div>
 <!-- Cover div prevents iOS keyboard from exposing raw source below the app -->
 <div style="position:fixed;inset:-100px;background:var(--bg0,#000004);z-index:-1;pointer-events:none"></div>
 </body>

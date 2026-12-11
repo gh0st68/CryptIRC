@@ -7,11 +7,11 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../static/e2e.js', import.meta.url), 'utf8');
 const ctx = vm.createContext({ crypto: webcrypto, TextEncoder, TextDecoder, Uint8Array, atob, btoa });
-for (const name of ['E2E_KEYRING_PREFIX','E2E_BLOB_PREFIX','E2E_V2_BLOB']) {
+for (const name of ['E2E_KEYRING_PREFIX','E2E_BLOB_PREFIX','E2E_V2_BLOB','E2E_KEYRING_GEN_MARK']) {
   vm.runInContext(source.match(new RegExp(`^const ${name}\\s*=.*$`, 'm'))[0], ctx);
 }
 for (const name of ['concat','base64ToBytes','bytesToBase64','_e2eGcmEnc','_e2eGcmDec','_e2eImportAesKey','_e2eKringParse',
-  '_e2eKeyringCheck','_e2eMasterMatchesCheck','_e2eSha256Hex','_e2eKeyringPin','_e2eKeyringFollows',
+  '_e2eKeyringCheck','_e2eMasterMatchesCheck','_e2eSha256Hex','_e2eKeyringGen','_e2eKeyringPin','_e2eKeyringFollows',
   '_e2eEmptyState','_e2eMergeStateInto','_e2eMergeLoadedState','_e2eStateFollows','_e2eStateCheckpoint',
   '_e2eLoadState','_e2eDecodeState','_e2eBlobAAD','_e2eCtxSession']) {
   const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));

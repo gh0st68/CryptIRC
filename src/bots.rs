@@ -1923,11 +1923,12 @@ async fn e2e_lists(state: &AppState, username: &str)
         }
         out
     };
-    // The same strict inventory the Send guard uses (protected_names: shared-key channels and
-    // the sessions of chats the account encrypts). A storage error makes nothing "unprotected":
-    // it yields a marker that e2e_hit treats as protecting every target (bot and AI output
-    // refused, like an ordinary send would be).
-    match state.e2e_store.protected_names(username).await {
+    // The inventory every sender that cannot encrypt is held to (FBL-7: guard_names, the
+    // shared-key channels, the chats the account encrypts or encrypted on purpose, what the
+    // browser reported, a protected contact's new nick). A storage error makes nothing
+    // "unprotected": it yields a marker that e2e_hit treats as protecting every target (bot
+    // and AI output refused, like an ordinary send would be).
+    match state.e2e_store.guard_names(username).await {
         Ok((channels, peers)) => (names(channels), names(peers)),
         Err(_) => (std::collections::HashSet::from([E2E_STATE_UNREADABLE.to_string()]), std::collections::HashSet::new()),
     }
@@ -2141,6 +2142,50 @@ where F: Fn(&str) -> Option<String>, M: Fn(&str, &str) -> Option<bool>
     }
 }
 
+/// FBL-7-5: verbs a person may type that name a nick or channel without carrying text
+/// there, beyond AI_TEXT_FREE_VERBS (NICK names the sender's own new nick; a login name or
+/// password in OPER / PASS / USER / AUTHENTICATE is not a message to anyone).
+const TYPED_TEXT_FREE_VERBS: &[&str] = &[
+    "NICK", "PING", "PONG", "CAP", "MONITOR", "WATCH", "ACCEPT", "SILENCE", "CHATHISTORY", "MARKREAD", "USERIP",
+    "OPER", "PASS", "USER", "AUTHENTICATE", "TRACE", "CYCLE",
+];
+/// Verbs with a check of their own: chat lines (crate::e2e_guarded_targets) and the
+/// commands whose free text a channel shows (crate::e2e_clear_text_line).
+const CHECKED_TEXT_VERBS: &[&str] = &[
+    "PRIVMSG", "NOTICE", "TAGMSG", "SQUERY", "CPRIVMSG", "CNOTICE", "KNOCK", "WALLCHOPS", "WALLVOICES",
+    "TOPIC", "KICK", "PART", "QUIT", "AWAY", "SETNAME",
+];
+
+/// FBL-7-5: a raw IRC command from a sender that cannot encrypt (the terminal client's
+/// /raw, MCP's irc_command, a perform line). The guard used to know a fixed list of
+/// text-carrying verbs and let every other verb through, so `REDACT bob <id> :reason`,
+/// `METADATA bob SET k :v`, a services alias or a network's own verb put text into a
+/// protected conversation. Now any verb that is neither checked elsewhere nor known to be
+/// text-free fails closed: when one of its parameters names a protected conversation
+/// (`prot`, as e2e_hit / match_e2e_target read a target), that name is returned and the
+/// line must not be sent. A command that names no protected conversation is unchanged.
+/// MODE: `strict` (MCP, like the AI path) refuses a change that is not text-free
+/// (mode_change_is_text_free: keys, masks, unknown modes); a person typing one is setting a
+/// channel mode, which stays possible.
+pub(crate) fn raw_command_text_target<F, M>(raw: &str, prot: F, members: M, strict: bool) -> Option<String>
+where F: Fn(&str) -> Option<String>, M: Fn(&str, &str) -> Option<bool>
+{
+    let (verb, params, trailing) = split_irc_command(raw)?;
+    let v = verb.as_str();
+    if CHECKED_TEXT_VERBS.contains(&v) || AI_TEXT_FREE_VERBS.contains(&v) || TYPED_TEXT_FREE_VERBS.contains(&v) { return None; }
+    let hit = params.iter().map(|p| p.as_str())
+        .chain(trailing.as_deref().filter(|t| !t.is_empty() && !t.contains(' ')))
+        .find_map(|t| prot(t))?;
+    if v == "MODE" && (!strict || mode_change_is_text_free(&params, trailing.as_deref(), &members)) { return None; }
+    Some(hit)
+}
+
+/// Channel membership on `c` for `raw_command_text_target`'s MODE rule.
+pub(crate) fn raw_command_members(c: &IrcConnection) -> impl Fn(&str, &str) -> Option<bool> {
+    let snapshot = member_snapshot(c);
+    move |chan: &str, nick: &str| snapshot.is_member(chan, nick)
+}
+
 /// r4 C1-3: throttle for the owner notice below — at most one per (account, network,
 /// conversation) per E2E_REFUSAL_NOTICE_GAP, so a stranger repeating a trigger in an
 /// encrypted channel can't flood the owner's window. Pruned with the cooldowns.
@@ -2316,6 +2361,9 @@ async fn log_own_bot_line(state: &AppState, username: &str, conn_id: &str, targe
     if owner_chose {
         crate::irc::log_own_line(state, username, conn_id, target, ts, from, text, kind).await
     } else {
+        // FB2-5-6: marked as the bot's, so it never counts as the user writing to them (PM
+        // protection answers the key requests of people the user wrote to).
+        let kind = if kind == "privmsg" { crate::logs::EncryptedLogger::BOT_REPLY_KIND } else { kind };
         crate::irc::log_line(state, username, conn_id, target, ts, from, text, kind).await
     }
 }

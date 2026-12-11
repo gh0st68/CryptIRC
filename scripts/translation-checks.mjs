@@ -182,7 +182,7 @@ export async function checkTranslation({
   await ownerWs.wait(e=>e.type==='vault_locked','account vault lock');
   check('a lock while translating suppresses the late provider response',(await delayed).status===423);
   check('locked vault blocks new requests',(await translate(sample)).status===423);
-  await ev(`document.getElementById('vault-pass').value='TestOnly-Vault-92!';doUnlock()`);
+  await ev(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value='TestOnly-Vault-92!';doUnlock()`);
   await waitFor(()=>ev("!document.getElementById('vault-overlay').classList.contains('show')"),'vault unlock after translation test');
   await ev('showTranslation()');
   await waitFor(()=>ev("translationFields().keyState.textContent==='Saved in vault'"),'credential retained across vault lock');

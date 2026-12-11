@@ -366,6 +366,12 @@ impl EncryptedLogger {
         self.append_irc_line(username, conn_id, target, ts, from, text, kind, None, None, None).await
     }
 
+    /// FB2-5-6: the kind a bot's automatic reply to someone else's message (an AI reply to a
+    /// private message, a help reply, a tell) is handed to the log with. It is written as an
+    /// ordinary `privmsg` (shown as before) marked `"bot":true`, so that `has_user_line` does
+    /// not take it for the user writing to that person.
+    pub(crate) const BOT_REPLY_KIND: &'static str = "privmsg\u{1f}bot-reply";
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn append_irc_line(
         &self, username: &str, conn_id: &str, target: &str,
@@ -386,7 +392,9 @@ impl EncryptedLogger {
             return 0;
         }
         let id = self.next_id(username).await;
+        let (kind, bot_reply) = if kind == Self::BOT_REPLY_KIND { ("privmsg", true) } else { (kind, false) };
         let mut record = serde_json::json!({ "id": id, "ts": ts, "from": from, "text": text, "kind": kind });
+        if bot_reply { record["bot"] = serde_json::Value::Bool(true); }
         if let Some(nick) = irc_recipient { record["irc_recipient"] = serde_json::Value::String(nick.into()); }
         if let Some(name) = irc_network { record["irc_network"] = serde_json::Value::String(name.into()); }
         if let Some(prefix) = pm_prefix { record["pm_prefix"] = serde_json::Value::String(prefix.into()); }
@@ -503,12 +511,16 @@ impl EncryptedLogger {
     /// Whether the private conversation with `nick` has, among its newest `scan` lines, a
     /// message (privmsg or action) that `nick` did not write: in a private conversation's log
     /// that is the user's own (e2e_bridge::talked_to). Notices don't count (PM protection's
-    /// automatic "messages turned off" reply is one). False when it can't be read (vault
-    /// locked, no history).
+    /// automatic "messages turned off" reply is one), nor do the bot's automatic replies
+    /// (FB2-5-6, BOT_REPLY_KIND). False when it can't be read (vault locked, no history).
     pub(crate) async fn has_user_line(&self, username: &str, conn_id: &str, nick: &str, scan: usize) -> bool {
         if nick.is_empty() || nick.starts_with(['#', '&', '+', '!', '*']) { return false; }
         let Ok(lines) = self.read_logs(username, conn_id, nick, scan).await else { return false };
-        lines.iter().any(|l| matches!(l.kind.as_str(), "privmsg" | "action")
+        // Round 2 (FB2-5-6): a copy of a bot reply that comes back from IRC (a bouncer's
+        // playback, a self-message) is logged again without the mark: the same text as a
+        // marked line in this conversation is the bot's too.
+        let bot: std::collections::HashSet<&str> = lines.iter().filter(|l| l.bot).map(|l| l.text.as_str()).collect();
+        lines.iter().any(|l| matches!(l.kind.as_str(), "privmsg" | "action") && !l.bot && !bot.contains(l.text.as_str())
             && !l.from.is_empty() && !l.from.starts_with('*') && !l.from.eq_ignore_ascii_case(nick))
     }
 
@@ -840,6 +852,7 @@ impl EncryptedLogger {
             kind: v["kind"].as_str().unwrap_or("privmsg").to_string(),
             irc_recipient: v["irc_recipient"].as_str().map(str::to_string),
             irc_network: v["irc_network"].as_str().map(str::to_string),
+            bot: v["bot"].as_bool() == Some(true),
         })
     }
 

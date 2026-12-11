@@ -13,14 +13,15 @@ const state = {v:1, seq:8, idfp:'own-fixture', trust:{peer:{fp:'verified-fixture
 
 async function fixture(cached) {
   const ctx = vm.createContext({crypto:webcrypto, TextEncoder, TextDecoder, Uint8Array, atob, btoa});
-  for (const name of ['E2E_KEYRING_PREFIX','E2E_V2_KEYRING','E2E_BLOB_PREFIX','E2E_V2_BLOB','E2E_KDF_ITER']) {
+  for (const name of ['E2E_KEYRING_PREFIX','E2E_V2_KEYRING','E2E_BLOB_PREFIX','E2E_V2_BLOB','E2E_KDF_ITER','E2E_KEYRING_GEN_MARK']) {
     vm.runInContext(source.match(new RegExp(`^const ${name}\\s*=.*$`, 'm'))[0], ctx);
   }
   for (const name of ['concat','base64ToBytes','bytesToBase64','_e2eBlobAAD','_e2eCtxSession','_e2eGcmEnc','_e2eGcmDec',
     '_e2eKringParse','_e2eKringValid','_e2eImportAesKey','_e2eDeriveV2Kek','_e2eUnwrapV2Keyring','_e2eUnwrapKeyring',
     '_e2eRecoveryKek','_e2eWrapKeyring','_e2eMasterMatchesCheck','_e2eKeyringCheck','_e2eMatchesV2Master','_e2eKeyringPin','_e2eKeyringFollows',
     '_e2eSha256Hex','_e2eIdbGetKey','_e2eOpenKeys','_e2eDecodeState','_e2eStateCheckpoint','_e2eStateFollows',
-    '_e2eEmptyState','_e2eMergeStateInto','_e2eMergeLoadedState','_e2eLoadState','_e2eDropHeld']) {
+    '_e2eEmptyState','_e2eMergeStateInto','_e2eMergeLoadedState','_e2eLoadState','_e2eDropHeld',
+    '_e2eKeyringGen','_e2eKeyChangeOffered','_e2eCount']) {   // helpers the functions above call since FBL-3-4
     const start = source.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
     assert.notEqual(start, -1, name);
     const line = source.slice(start, source.indexOf('\n', start));

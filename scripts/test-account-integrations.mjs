@@ -255,7 +255,7 @@ async function checkConcurrentPreferenceSave({token, ownerWs, networkA, browser}
   const ev=tab.evaluate;
   await ev("document.getElementById('l-user').value="+JSON.stringify(owner)+";document.getElementById('l-pass').value="+JSON.stringify(password)+";doLogin()");
   await waitFor(()=>ev('!!sessionToken&&_wsReady()&&_prefsSeen'),'second preference browser signed in');
-  await ev("document.getElementById('vault-pass').value="+JSON.stringify(vault)+";doUnlock()");
+  await ev("document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value="+JSON.stringify(vault)+";doUnlock()");
   await waitFor(()=>ev('E2E._vaultUp&&_prefsSeen'),'second preference browser unlocked');
   if(process.env.CRYPTIRC_TEST_PROTECTION_CLOCK==='1')return checkPrivacyClock(tab,browser,ownerWs,networkA);
   const patch=settings=>tool(token,'cryptirc_settings',{section:'preferences',settings});
@@ -616,7 +616,7 @@ async function checkComposerEncryption(browser, id, observer) {
       return composerCache.read(...args);
     };`);
   await login(locked,owner,password,waitFor);
-  await locked.evaluate(`if(!E2E._vaultUp){document.getElementById('vault-pass').value=${q(vault)};doUnlock();}`);
+  await locked.evaluate(`if(!E2E._vaultUp){document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${q(vault)};doUnlock();}`);
   const restoring=()=>locked.evaluate(`({lookup:composerCache.started,inventory:E2E._krReceived,
     key:E2E._serverHints?.channels.includes(${slot}),network:networks.some(n=>n.config.id===${q(id)}&&n.connected),phase:E2E._bootPhase})`);
   try{
@@ -777,7 +777,7 @@ async function stageLegacyHandoff({sender,peer}) {
         await waitFor(async()=>(await status()).ready,'the same old document signs back in');
       }
       check('cached browser reconnected with its old protocol and original document',(await status()).same);
-      await device.browser.evaluate(`document.getElementById('vault-pass').value=${JSON.stringify(vault)};doUnlock()`);
+      await device.browser.evaluate(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${JSON.stringify(vault)};doUnlock()`);
       await waitFor(async()=>(await status()).identity,'previously unlocked legacy identity is ready after reconnection');
     }catch(error){console.error('LEGACY-RECONNECT',await status(),{oldAuth:connected()});throw error;}
     device.observer=await legacyObserver(device.nick);
@@ -1115,7 +1115,7 @@ async function runIntegration() {
     await otherWs.wait(e=>e.type==='irc_message'&&e.text.includes(text),kind+' received by a real IRC peer');
     check('MCP '+kind+' reached the IRC peer',true);
   }
-  await ev("closeProfilePanel();document.getElementById('vault-pass').value="+JSON.stringify(vault)+";doUnlock()");
+  await ev("closeProfilePanel();document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value="+JSON.stringify(vault)+";doUnlock()");
   await waitFor(()=>ev(`networks.some(n=>n.config.id===${JSON.stringify(networkA)}&&n.connected) &&
     !document.getElementById('vault-overlay').classList.contains('show')`),'browser websocket and vault');
   if(process.env.CRYPTIRC_TEST_INBOX_RECOVERY==='1'){
@@ -1211,7 +1211,7 @@ async function runIntegration() {
     let actor=await chromium(profile);
     try{
       await signIn(actor);
-      await actor.evaluate(`document.getElementById('vault-pass').value=${q(vault)};doUnlock()`);
+      await actor.evaluate(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${q(vault)};doUnlock()`);
       await ready(actor);
       const reopen=async(previous,restartWeb)=>{
         await close(previous);
@@ -1322,7 +1322,7 @@ async function runIntegration() {
       const q=JSON.stringify;
       await peer(`document.getElementById('l-user').value=${q(other)};document.getElementById('l-pass').value=${q(password)};doLogin()`);
       await waitFor(()=>peer('!!sessionToken&&_wsReady()'),'second CryptIRC reaction viewer signed in');
-      await peer(`document.getElementById('vault-pass').value=${q(vault)};doUnlock()`);
+      await peer(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${q(vault)};doUnlock()`);
       await waitFor(()=>peer(`reactionEnabled(${q(networkB)})&&!document.getElementById('vault-overlay').classList.contains('show')`),
         'second CryptIRC reaction viewer ready');
       await checkOrdinaryClientReactions({ev:peer,peer:ev,check,waitFor,plain,plainNick,owner:other,
@@ -1580,6 +1580,7 @@ async function runIntegration() {
         'the policy disagreement line',10000).catch(async()=>{console.log('MISMATCH-STATE',JSON.stringify(await browser.evaluate(
         `({dm:E2E.state?.dm?.[${otherKey}],policy:E2E.dmPolicy,hints:_e2eHints(),saving:!!E2E._stateSaving})`)));return false;}));
       // The owner turning encryption off on a device with encryption unlocked: chats go back to normal.
+      const offAt=browser.frames.length;
       await browser.evaluate('e2eSetDmEncryption(false)');
       await waitFor(()=>ownerWs.events.some(e=>e.type==='e2e_dm_policy'&&e.enabled===false&&e.explicit.length===0),'server saved encryption off');
       await waitFor(()=>browser.evaluate(`E2E.dmPolicy?.enabled===false&&E2E.state.dm['*acct']?.off===1`),'the owner\'s choice is in the encrypted settings');
@@ -1588,6 +1589,14 @@ async function runIntegration() {
         signal:E2E.state?.dm?.[_e2eDmKey(${JSON.stringify(other)},${JSON.stringify(networkA)})]})`);
       if(offState.mode!=='none'||offState.conv) console.log('OPT-OUT-STATE',JSON.stringify(offState));
       check('with encryption off the established private chat is ordinary IRC',offState.mode==='none'&&!offState.conv);
+      // FBL-7-3: MCP cannot encrypt, and the server's own copy of the setting no longer opens a
+      // saved chat for it. What opens it is the unlocked page's report that this chat is not
+      // protected any more (sent a moment after the change). The keyring request after it is
+      // answered on the same socket, so the server has taken the report by then.
+      const otherChat=await browser.evaluate(otherKey);
+      await waitFor(()=>browser.frames.slice(offAt).map(JSON.parse).some(f=>f.type==='e2e_guard_names'&&
+        Array.isArray(f.peers)&&![...f.peers,...(f.local||[])].includes(otherChat)),'the unlocked page tells the server that the chat is no longer protected',30000);
+      await browser.evaluate(`_e2eReq({type:'e2e_load_keyring'},'e2e_keyring').then(()=>true)`);
       const plain='opt-out plain '+stamp;
       const sent=await tool(token,'irc_send',{network:networkA,target:other,text:plain});
       check('the server lets ordinary messages through to that chat',sent?.accepted===true);

@@ -356,10 +356,16 @@ async function run() {
     !n1.obs.events.slice(heldAt[0]).some(e => e.type === 'irc_message' && e.from === n3.nick));
   const release = 'live message from n1 ' + stamp;
   await compose(n1.page, n1.id, sChan, release);
+  // FBL-4-3 as refined by group H: this key was made by this version on new accounts, so its
+  // record carries the mark and a live message from another member releases the hold, as in
+  // 0.5.49. (A key without the mark, every key from before this version, is released only by
+  // Send anyway, the key code or a rotation: scripts/test-e2e-fbl-H.mjs, e2e-chat-checks.mjs.)
+  check('fresh browser: the key made by this version starts by itself when a member writes (its record carries the mark)',
+    await n3.page2.evaluate(`e2ePskHoldEndsItself(${q(sChan)}, ${q(n3.id)})`));
   check('fresh browser: a live message from another member opens and releases the hold',
     await settles(() => hasMsg(n3, sChan, release, {encrypted: true, page: n3.page2}), 30000) &&
     await settles(() => n3.page2.evaluate(`e2eTargetState(${q(sChan)},{conn_id:${q(n3.id)}}).readiness!=='psk-unconfirmed'`), 15000) &&
-    await settles(() => hasLine(n3, sChan, /wrote with the shared key for .*, so it is the key in use\. You can send now\./, n3.page2), 15000));
+    await settles(() => hasLine(n3, sChan, /just wrote with the shared key for .*\. You can send now\./, n3.page2), 15000));
   if (await draftIs(n3.page2, heldText)) await compose(n3.page2, n3.id, sChan, heldText);
   check('fresh browser: after the release the held message is sent and n1 and n2 read it',
     await settles(() => hasMsg(n1, sChan, heldText, {encrypted: true}), 30000) && await settles(() => hasMsg(n2, sChan, heldText, {encrypted: true}), 30000));

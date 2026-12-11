@@ -2,6 +2,8 @@
 // (DSE-4-5) and server-enforced revocation of remembered browsers (DSE-3-2).
 //   H-1  this account's own nicks (any connection, current or recent) never release a hold;
 //        the limit (a removed member working with the server) is stated where users read.
+//        (A hold is released by a member's message only for a key whose record carries the
+//        mark of group H, scripts/test-e2e-fbl-H.mjs; the H-1 tests use such keys.)
 //   M-1  after /encrypt scope the other connections hold the channel ("key missing"), never clear.
 //   M-2  a revocation locks every tab that opened from that saved key.
 //   L-1  the raw master key is held encrypted (zeroed) while remembering waits for the server.
@@ -57,7 +59,9 @@ function keyServer() {
     },
   };
 }
-async function chatBrowser(server, master, { store = new Map(), nicks = ['alice', 'alice'] } = {}) {
+// `upgraded`: the page knows the account's storage as being in the final format (_e2eBoot
+// sets this), so the keys it makes get group H's mark.
+async function chatBrowser(server, master, { store = new Map(), nicks = ['alice', 'alice'], upgraded = false } = {}) {
   const notices = [], asked = [];
   const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
   const networks = [
@@ -82,7 +86,7 @@ async function chatBrowser(server, master, { store = new Map(), nicks = ['alice'
   self.run(`const __seen = new Set(); _e2ePskAdmitLive = async id => __seen.has(id) ? 'duplicate' : (__seen.add(id), 'accepted');`);
   context.__master = master;
   context.__state = { v:1, seq:1, idfp:'', trust:{}, dm:{}, ch:{} };
-  self.run('E2E.e2eEncKey = __master; E2E.keyReady = true; E2E.state = __state; E2E._bootPhase = "ready";');
+  self.run(`E2E.e2eEncKey = __master; E2E.keyReady = true; E2E.state = __state; E2E._bootPhase = "ready"; E2E._migrated = ${!!upgraded}; E2E._fullyUpgraded = ${!!upgraded};`);
   server.devices.push(self);
   return self;
 }
@@ -101,12 +105,14 @@ const encryptOut = (d, cid = NET) => d.run(`e2eEncryptOutgoing('#ops', 'hello', 
 const words = d => d.run(`(async () => bytesToMnemonic(new Uint8Array(await crypto.subtle.exportKey('raw', E2E.channelKeys[__ev]))).join(' '))()`, SLOT);
 
 // The laptop made the key; a new browser of the account got it only from the server (held).
-async function heldBrowser(opts = {}) {
+// `marked` (default): a key with group H's mark, the kind a member's message releases;
+// false: a key as every earlier version made it, which no message releases (FBL-4-3).
+async function heldBrowser({ marked = true, ...opts } = {}) {
   const server = keyServer(), master = await masterKey();
-  const laptop = await chatBrowser(server, master);
+  const laptop = await chatBrowser(server, master, { upgraded:marked });
   await rotate(laptop);
   await settle();
-  const fresh = await chatBrowser(server, master, opts);
+  const fresh = await chatBrowser(server, master, { ...opts, upgraded:marked });
   await deliverKey(fresh, SLOT, server.slots.get(SLOT));
   assert.equal(sendState(fresh).readiness, 'psk-unconfirmed', 'held');
   return { server, master, laptop, fresh };
@@ -124,6 +130,9 @@ test('H-1: a message from this account\'s nick on ANOTHER connection never relea
   const wire2 = await seal(laptop, 'again', 'ALICE_');
   await receive(fresh, 'ALICE_', wire2);
   assert.equal(sendState(fresh).readiness, 'psk-unconfirmed');
+  // (The same key is released by someone who is not this account: the rule above is what held it.)
+  await receive(fresh, 'bob', await seal(laptop, 'hi', 'bob'));
+  assert.equal(sendState(fresh).mode, 'psk');
 });
 
 test('H-1: a nick this account used recently (renamed since) never releases the hold either', async () => {
@@ -144,20 +153,42 @@ test('H-1: a nick this account used recently (renamed since) never releases the 
   assert.match(repoFile('static/app.js'), /if\(nickSelf&&typeof e2eNoteOwnNick==='function'\) e2eNoteOwnNick\(ev\.old,ev\.new\);/);
 });
 
-test('H-1: another member still releases it (kept), and the limit is stated where users and operators read', async () => {
+// H-1 (as in 0.5.49, for a key with group H's mark): another member still releases it, and
+// the limit is stated where users and operators read.
+test('H-1: another member still releases a key with the mark, and the limit is stated where users and operators read', async () => {
   const { laptop, fresh } = await heldBrowser({ nicks:['alice', 'alice_'] });
-  await receive(fresh, 'bob', await seal(laptop, 'hi', 'bob'));
-  assert.equal(sendState(fresh).mode, 'psk', 'a live message from bob releases the hold');
-  // The Send anyway dialog (the hold's "why"), /encrypt help, README, runbook.
+  assert.equal(await receive(fresh, 'bob', await seal(laptop, 'hi', 'bob')), 'hi');
+  assert.equal(sendState(fresh).mode, 'psk', 'a live message from bob (not this account) releases the hold');
+  assert.equal(await encryptOut(fresh), 'wire');
+  // The Send anyway dialog (the hold's "why"), /encrypt help, runbook.
   const { fresh: other } = await heldBrowser();
   other.confirmAnswer = false;
   await other.run(`e2ePskSendAnyway('#ops', ${JSON.stringify(NET)})`);
-  assert.match(other.asked.at(-1) || '', /only protects you from the server acting alone, not from a removed member working with the server/);
-  assert.match(other.asked.at(-1), /\/encrypt add\) or rotate the key/);
+  assert.match(other.asked.at(-1) || '', /A member's message shows that the key is in use, not that it is the newest key: after a key change, a removed member working with the server, or a member who has not added the new key yet, can still write with the old one/);
+  assert.match(other.asked.at(-1), /add the key code a member gives you \(\/encrypt add\) or rotate the key/);
   other.run(`handleEncryptCommand(['help'], ${JSON.stringify(NET)}, '#ops')`);
-  assert.ok(other.notices.some(n => /stops the server alone, not a removed member working with it/.test(n)), '/encrypt help');
-  assert.match(repoFile('README.md'), /It cannot stop a removed member who works together with the server/);
-  assert.match(repoFile('docs/AUDIT-RUNBOOK.md'), /stops a server acting alone, not a removed member working with the server/);
+  assert.ok(other.notices.some(n => /removed member working with the server, or a member still on the/.test(n)), '/encrypt help');
+  assert.match(repoFile('docs/AUDIT-RUNBOOK.md'), /a fresh live message from another member that opens with the key also releases it/);
+});
+
+// FBL-4-3: for a key WITHOUT the mark (every key from before group H's version) a live
+// message from another member does not release the hold. Whoever knows the key can write
+// it, and for a key the server could once read that is the server alone. Only the user's
+// choice releases it.
+test('FBL-4-3: another member\'s live message does not release a key without the mark, and the reason is stated where users and operators read', async () => {
+  const { laptop, fresh } = await heldBrowser({ nicks:['alice', 'alice_'], marked:false });
+  assert.equal(await receive(fresh, 'bob', await seal(laptop, 'hi', 'bob')), 'hi', 'reading works');
+  assert.equal(sendState(fresh).readiness, 'psk-unconfirmed', 'a live message from bob does not release the hold');
+  assert.equal(await encryptOut(fresh), 'blocked');
+  // The Send anyway dialog (the hold's "why"), /encrypt help, runbook.
+  const { fresh: other } = await heldBrowser({ marked:false });
+  other.confirmAnswer = false;
+  await other.run(`e2ePskSendAnyway('#ops', ${JSON.stringify(NET)})`);
+  assert.match(other.asked.at(-1) || '', /Messages that open with this key do not settle it: anyone who knows the key can write them/);
+  assert.match(other.asked.at(-1), /\/encrypt add\), or rotate the key/);
+  other.run(`handleEncryptCommand(['help'], ${JSON.stringify(NET)}, '#ops')`);
+  assert.ok(other.notices.some(n => /messages from others do not start it/.test(n)), '/encrypt help');
+  assert.match(repoFile('docs/AUDIT-RUNBOOK.md'), /for a key without the mark no message does/);
 });
 
 // ── M-1 ──────────────────────────────────────────────────────────────────────────────

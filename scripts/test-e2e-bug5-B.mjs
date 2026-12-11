@@ -110,7 +110,10 @@ async function pair(bobNick = 'nb') {
   assert.equal((await deliver(bob, 'alice', await wire(alice, kb, 'how are you'))).plaintext, 'how are you');
   // alice's page reloads: what it learned from live lines (who wrote from where) is gone.
   alice.run('_e2eAuthHosts.clear(); E2E._senderPfx.clear();');
-  return { alice, bob, kb, ka, wire, deliver, fpB };
+  // FBL-1-6: bob's key answer as his CryptIRC sends it (the signed prekey signed by his identity).
+  const bundleB = { identity_dh_key: idB.dh, identity_sign_key: idB.sign, signed_prekey: { key_id: 1, public_key: spkB.pub,
+    signature: b64(new Uint8Array(await webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, idB.keys.signKeyPair.privateKey, Buffer.from(spkB.pub, 'base64')))) } };
+  return { alice, bob, kb, ka, wire, deliver, fpB, bundleB };
 }
 
 // ── P9: the renamed contact's encrypted message proves the rename ──────────────────────────
@@ -180,7 +183,7 @@ test('P9: before the proof, nothing goes to the renamed contact in clear (held, 
 });
 
 test('P9: the typed message\'s key request to the renamed contact waits for their CryptIRC (CTCP), and their identity continues the chat', async () => {
-  const { alice, kb, fpB } = await pair();
+  const { alice, kb, fpB, bundleB } = await pair();
   alice.run(`e2eOnPeerNick(${K(NET)}, 'nb', 'nd', '~b@host.example')`);
   alice.context.__approval = {};
   const started = alice.run(`_e2eAutoStart('nd', ${K(key('nd'))}, ${K(NET)}, __approval)`);
@@ -189,9 +192,9 @@ test('P9: the typed message\'s key request to the renamed contact waits for thei
   const frame = asked();
   assert.ok(frame, 'a key request that asks their CryptIRC (not the server-only first-contact check → plain)');
   // Their CryptIRC answers with nb's identity: the chat continues under nd.
-  const s = alice.run(`E2E.dmSessions[${K(kb)}]`);
-  alice.context.__ev = { type: 'e2e_bundle', conn_id: NET, req: frame.req, username: 'nd',
-    bundle: { identity_dh_key: s.theirIdentityPub, identity_sign_key: s.theirSignPub, signed_prekey: { key_id: 1, public_key: 'x', signature: 'x' } } };
+  // (FBL-1-6: with a real key answer. A made-up bundle around nb's public identity keys, which
+  // this test used to send, no longer counts: scripts/test-e2e-fbl-B.mjs.)
+  alice.context.__ev = { type: 'e2e_bundle', conn_id: NET, req: frame.req, username: 'nd', bridge: true, bundle: bundleB };
   await alice.run('e2eHandleEvent(__ev)');
   assert.equal(await started, 'ready');
   assert.equal(alice.run(`_e2eDmKey('nd', ${K(NET)})`), kb);

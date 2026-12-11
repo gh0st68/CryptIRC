@@ -131,6 +131,21 @@ const CTCP_KEYS_INFLIGHT: usize = 2;
 // conversation per NEW_TARGET_GAP: the user's own new private chats keep most of the
 // allowance even while strangers keep asking. Beyond it the request is left unanswered.
 const NEW_TARGET_GAP: Duration = Duration::from_secs(30);
+// FBL-5-1: that one slot per NEW_TARGET_GAP was shared by all strangers and keyed by nick
+// alone, so one IRC user changing nick every 30 s took every slot and everyone else's first
+// request was dropped silently. Now one requester host may start at most this many new
+// conversations as a stranger per ANSWER_TARGET_WINDOW; the slots it cannot take stay free
+// for other hosts. (The gap itself stays: it protects the user's own new-chat allowance on
+// the IRC server whoever asks, so many hosts together can still fill it.)
+const NEW_TARGETS_PER_HOST: usize = 3;
+// ── A hint when someone unknown got the keys (FBL-5-5) ──
+// With "Encrypt private messages" on and PM protection off, anyone's key request is
+// answered by itself: that is how an encrypted chat starts with someone who is offline. The
+// answer carries the account's identity keys, which are the same on every network, so a
+// requester who asks on two networks learns that both nicks are one account. The user is
+// told when it happens (once per nick a day, a few an hour) and how to stop it.
+const KEY_HINTS_PER_HOUR: usize = 4;
+const KEY_HINT_WINDOW: Duration = Duration::from_secs(3600);
 // ── PM protection (owner's decision, 0.5.49) ──
 // With PM protection on, a key request from someone it treats as a stranger gets no answer
 // at all: no keys, no "busy", no "setup". To the requester and anyone watching, the user is
@@ -143,8 +158,30 @@ const TALKED_MAX: usize = 1024;
 /// many of its newest lines, how long an answer is kept, and how many looks a minute.
 const TALK_SCAN_LINES: usize = 200;
 const TALK_PROBE_TTL: Duration = Duration::from_secs(600);
-const TALK_PROBES_PER_MIN: usize = 6;
-const TALK_PROBES_MAX: usize = 64;
+// FB2-5-5: the looks of a minute were one budget of 6 for every requester together, spent
+// before any per-host budget: six fresh nicks a minute from one host left the people the
+// user wrote to (before the last restart) unrecognised, so PM protection refused them. Now
+// one requester host may use TALK_PROBES_PER_HOST looks a minute, and all hosts together
+// TALK_PROBES_PER_MIN (it only bounds the work: a look reads the newest lines of one
+// conversation).
+const TALK_PROBES_PER_MIN: usize = 16;
+const TALK_PROBES_PER_HOST: usize = 2;
+const TALK_PROBES_MAX: usize = 160;
+// ── Clocks (FB2-5-7) ──
+// A key-exchange line counted only when its server-time tag was at most CTCP_FRESH_SECS
+// older than the moment it arrived: that keeps old lines a bouncer plays back when we
+// connect from being answered. But a tag is the IRC server's clock, so with that clock a
+// minute behind this host's, every request and every answer was dropped, without a word.
+// Now: an answer (pieces of keys, a status, "ready") needs no fresh tag (it counts only for
+// a request of ours that is still waiting, by its random ID, and requests start empty with
+// every IRC session); a request (and an "unknown CTCP" reply) with an old tag is dropped
+// only during the first CTCP_SETTLE after a live registration, when a bouncer plays back.
+// After that an old tag means the clocks differ: the line counts, and the user is told once
+// a day per network (`clock_notice`).
+const CTCP_FRESH_SECS: i64 = 60;
+const CTCP_SETTLE: Duration = Duration::from_secs(120);
+const CLOCK_NOTICE_GAP: Duration = Duration::from_secs(24 * 3600);
+const CLOCK_NOTICES_MAX: usize = 4096;
 const ANSWER_TARGET_WINDOW: Duration = Duration::from_secs(600);
 const ANSWER_TARGETS_MAX: usize = 32;
 
@@ -340,8 +377,27 @@ pub(crate) struct Bridge {
     refusal_notes: Vec<(String, Instant)>,
     /// When a key request refused by PM protection was last logged (see `log_pm_refusal`).
     pm_refusal_logs: Vec<Instant>,
+    /// FBL-5-1: new conversations started with strangers (requester host, when), see
+    /// NEW_TARGETS_PER_HOST.
+    stranger_starts: Vec<(String, Instant)>,
+    /// FBL-5-5: nicks the user was told got their keys (folded nick, when).
+    key_hints: Vec<(String, Instant)>,
+    /// FB2-5-7: when this IRC session registered, as a live 001 showed (None: this web
+    /// process attached to a session that was already running). Round 2: the time irc-core
+    /// read that line (unix seconds; this process's clock with an irc-core that does not say),
+    /// so a web process that is slow to work through a playback does not shorten the window.
+    live_since: Option<i64>,
+    /// The batch of paced CTCP lines queued last (see `paced_turn`).
+    paced_tail: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) pacer: Pacer,
 }
+
+/// A batch's place among the paced CTCP lines (T2): it goes out after the batch queued before
+/// it (`after` ends when that one is out, or gave up), and `_done` ends when this one is.
+/// Without it each batch looked for its turn on its own, so after Turn on the "ready" could
+/// leave before the "encryption is off" answer it follows, and the requester's CryptIRC, which
+/// counts a "ready" only for a request answered "off", dropped it.
+pub(crate) struct PacedTurn { after: Option<tokio::sync::oneshot::Receiver<()>>, _done: tokio::sync::oneshot::Sender<()> }
 
 /// How a key request is answered (see `Bridge::answer_busy`). `RefusedPmProtect`: PM
 /// protection treats the requester as a stranger, so nothing at all is sent (see
@@ -413,9 +469,14 @@ impl Bridge {
         let age = |at: &Instant| now.saturating_duration_since(*at);
         self.answer_targets.retain(|(_, at, _)| age(at) < ANSWER_TARGET_WINDOW);
         self.ctcp_keys.retain(|(_, _, _, at)| age(at) < CTCP_KEYS_HOST_WINDOW);
+        self.stranger_starts.retain(|(_, at)| age(at) < ANSWER_TARGET_WINDOW);
         // L-6: a new conversation with a stranger only now and then (see NEW_TARGET_GAP).
         let fresh = !self.answer_targets.iter().any(|(nick, _, _)| nick == folded);
         if fresh && !known && self.answer_targets.iter().any(|(_, at, stranger)| *stranger && age(at) < NEW_TARGET_GAP) {
+            return KeyAnswer::Drop;
+        }
+        // FBL-5-1: and one host only its share of them, however many nicks it uses.
+        if fresh && !known && self.stranger_starts.iter().filter(|(h, _)| h == host).count() >= NEW_TARGETS_PER_HOST {
             return KeyAnswer::Drop;
         }
         // Sending now: at most two, one per requester, one stranger, and a stranger never
@@ -434,8 +495,23 @@ impl Bridge {
         if fresh {
             if self.answer_targets.len() >= ANSWER_TARGETS_MAX { self.answer_targets.remove(0); }
             self.answer_targets.push((folded.to_owned(), now, !known));
+            if !known {
+                if self.stranger_starts.len() >= ANSWER_TARGETS_MAX { self.stranger_starts.remove(0); }
+                self.stranger_starts.push((host.to_owned(), now));
+            }
         }
         answer
+    }
+    /// FBL-5-5: whether to tell the user now that `folded` (someone they don't know) was
+    /// sent their keys: once per nick a day, at most KEY_HINTS_PER_HOUR an hour.
+    fn key_hint_due(&mut self, folded: &str, now: Instant) -> bool {
+        self.key_hints.retain(|(_, at)| now.saturating_duration_since(*at) < ASKED_TTL);
+        if self.key_hints.iter().any(|(nick, _)| nick == folded)
+            || self.key_hints.iter().filter(|(_, at)| now.saturating_duration_since(*at) < KEY_HINT_WINDOW).count() >= KEY_HINTS_PER_HOUR
+        { return false; }
+        if self.key_hints.len() >= 64 { self.key_hints.remove(0); }
+        self.key_hints.push((folded.to_owned(), now));
+        true
     }
     fn release_keys_slot(&mut self, host: &str, folded: &str) {
         if let Some(i) = self.ctcp_inflight.iter().position(|(h, n, _)| h == host && n == folded) { self.ctcp_inflight.remove(i); }
@@ -535,10 +611,21 @@ impl Bridge {
         true
     }
 
+    /// FB2-5-7: past the time in which a bouncer plays back old lines (see CTCP_SETTLE), for a
+    /// line irc-core read at `received` (unix seconds, the same clock as `live_since`).
+    fn settled(&self, received: i64) -> bool {
+        self.live_since.is_none_or(|since| received.saturating_sub(since) >= CTCP_SETTLE.as_secs() as i64)
+    }
+
     fn note_asked(&mut self, req: String, folded: String) {
         self.asked.retain(|(_, _, at)| at.elapsed() < ASKED_TTL);
         if self.asked.len() >= ASKED_MAX { self.asked.remove(0); }
         self.asked.push((req, folded, Instant::now()));
+    }
+    /// T2: the next place in the order of paced CTCP lines (taken where the lines are queued).
+    fn paced_turn(&mut self) -> PacedTurn {
+        let (done, next) = tokio::sync::oneshot::channel();
+        PacedTurn { after: self.paced_tail.replace(next), _done: done }
     }
     fn take_asked(&mut self, req: &str, folded: &str) -> bool {
         self.asked.retain(|(_, _, at)| at.elapsed() < ASKED_TTL);
@@ -560,6 +647,12 @@ pub(crate) fn valid_nick(nick: &str) -> bool {
 }
 
 fn live(c: &IrcConnection) -> bool { c.connected && c.registered }
+
+/// FB2-5-7: the IRC session registered just now (a live 001, read by irc-core at `received`,
+/// unix seconds): lines a bouncer plays back arrive in the next CTCP_SETTLE.
+pub(crate) fn note_live_registration(c: &mut IrcConnection, received: i64) {
+    c.e2e_bridge.live_since = Some(received);
+}
 
 pub(crate) fn observed_encrypting(c: &IrcConnection, nick: &str) -> bool {
     live(c) && c.e2e_bridge.is_encrypting(&c.casemapping.fold(nick))
@@ -676,6 +769,36 @@ fn ctcp_errmsg(text: &str) -> bool {
 /// A line CryptIRC handles itself and never shows, logs or counts.
 pub(crate) fn is_ctcp_line(text: &str) -> bool {
     ctcp_body(text).is_some() || ctcp_errmsg(text)
+}
+
+/// FBL-5-7: whether a line that `is_ctcp_line` is consumed (never shown, logged or counted).
+/// It used to be every PRIVMSG / NOTICE whose text started with the CTCP name, for any
+/// target, so `PRIVMSG #chan :\x01CRYPTIRC anything` was invisible to every CryptIRC user in
+/// the channel and to their logs. Now only a well-formed key-exchange line that travels
+/// between this user and one other person: to our nick, or our own line to someone as the
+/// IRC server echoes it back (echo-message); in this version's format a request as PRIVMSG
+/// and an answer as NOTICE, or a complete CTCP of a later format version, or an "unknown
+/// CTCP" NOTICE answering our request. Everything else is an ordinary line for the caller.
+pub(crate) fn swallows_ctcp(c: &IrcConnection, from: &str, target: &str, text: &str, notice: bool, replayed: bool) -> bool {
+    let mapping = c.casemapping;
+    let own = mapping.fold(&c.echo_nick(replayed));
+    let to_us = mapping.fold(target) == own;
+    let own_echo = mapping.fold(from) == own && valid_nick(target);
+    if !(to_us || own_echo) { return false; }
+    if ctcp_errmsg(text) { return notice; }
+    let Some(body) = ctcp_body(text).filter(|_| text.len() > 1 && text.ends_with('\x01')) else { return false };
+    match parse_ctcp(body) {
+        Ctcp::Request { .. } => !notice,
+        Ctcp::Chunk { .. } | Ctcp::Status { .. } | Ctcp::Ready { .. } => notice,
+        Ctcp::Other => {
+            // Another format version: `CRYPTIRC <version> <kind> <request id> …`, printable.
+            let mut words = body.split(' ');
+            let (_, Some(version), Some(kind), Some(id)) = (words.next(), words.next(), words.next(), words.next()) else { return false };
+            version != CTCP_VERSION && (1..=3).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_digit())
+                && (1..=8).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_alphanumeric())
+                && valid_id(id) && body.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        }
+    }
 }
 
 fn parse_ctcp(body: &str) -> Ctcp<'_> {
@@ -825,6 +948,15 @@ pub(crate) fn note_accept_command(c: &mut IrcConnection, list: &str) {
 
 #[cfg(test)]
 pub(crate) fn accepted_for_test(c: &IrcConnection, nick: &str) -> bool { c.e2e_bridge.accepted.contains(&c.casemapping.fold(nick)) }
+/// Forgets which requesters were answered (the new-conversation gap), for tests that send
+/// several strangers' requests one after the other.
+#[cfg(test)]
+pub(crate) fn forget_answers_for_test(c: &mut IrcConnection) {
+    c.e2e_bridge.answer_targets.clear();
+    c.e2e_bridge.stranger_starts.clear();
+    c.e2e_bridge.replies.clear();
+    c.e2e_bridge.busy_replies.clear();
+}
 
 /// Stop our key requests to the nick a live server numeric names (params: our nick, theirs):
 /// they are told `reason` at once instead of waiting for the timeout.
@@ -878,9 +1010,24 @@ pub(crate) async fn pm_copies(state: &AppState, username: &str) -> Vec<crate::no
             state.notifier.note_synced_pm(username, synced.clone()).await;
             copies.push(synced);
         }
-        Err(_) => copies.extend(state.notifier.synced_pm_fallback(username).await),
+        Err(_) => match state.notifier.synced_pm_fallback(username).await {
+            Some(last) => copies.push(last),
+            // FBL-5-3: the settings exist but can't be read (vault locked) and nothing
+            // recorded what they last said. "Unknown" used to count as "off", so a
+            // stranger's request was answered although protection was on. Now it counts as
+            // on until the settings are readable again (the record is written at every
+            // unlock): strangers get no answer meanwhile, people the account knows still do.
+            None => copies.push(pm_state_unknown()),
+        },
     }
     copies
+}
+
+/// PM protection on for every network, nobody on its allow list (see `pm_copies`).
+fn pm_state_unknown() -> crate::notifications::NotifPrefs {
+    let mut prefs = crate::notifications::NotifPrefs::default();
+    prefs.pm_protect.enabled = true;
+    prefs
 }
 
 fn pm_allow_listed_any(copies: &[crate::notifications::NotifPrefs], conn_id: &str, nick: &str) -> bool {
@@ -909,7 +1056,8 @@ struct TalkBook {
     talked: HashMap<String, Instant>,
     /// Answers from the history (nick, when, a line of the user's was found).
     probed: Vec<(String, Instant, bool)>,
-    probe_times: Vec<Instant>,
+    /// Looks of the last minute (requester host, when): FB2-5-5.
+    probe_times: Vec<(String, Instant)>,
 }
 
 fn talk_books() -> &'static std::sync::Mutex<HashMap<String, TalkBook>> {
@@ -933,17 +1081,19 @@ pub(crate) fn note_talked(username: &str, conn_id: &str, nick: &str) {
 
 /// What the talk book says about `nick`: Some(answer) when known (the user wrote to them, or a
 /// recent look in the history); None: the history should be looked at, and Some(false) also
-/// when the looks of the last minute are used up (a flood of strangers stays unanswered).
-fn talk_book_says(username: &str, conn_id: &str, nick: &str, now: Instant) -> Option<bool> {
+/// when the looks of the last minute are used up (a flood of strangers stays unanswered):
+/// FB2-5-5, those of the requester's `host`, or of everyone.
+fn talk_book_says(username: &str, conn_id: &str, nick: &str, host: &str, now: Instant) -> Option<bool> {
     let Ok(mut books) = talk_books().lock() else { return Some(false) };
     let book = books.entry(talk_key(username, conn_id)).or_default();
     let lc = nick.to_lowercase();
     if book.talked.contains_key(&lc) { return Some(true); }
     book.probed.retain(|(_, at, _)| now.saturating_duration_since(*at) < TALK_PROBE_TTL);
     if let Some((_, _, found)) = book.probed.iter().find(|(n, _, _)| n == &lc) { return Some(*found); }
-    book.probe_times.retain(|at| now.saturating_duration_since(*at) < Duration::from_secs(60));
-    if book.probe_times.len() >= TALK_PROBES_PER_MIN { return Some(false); }
-    book.probe_times.push(now);
+    book.probe_times.retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(60));
+    if book.probe_times.len() >= TALK_PROBES_PER_MIN
+        || book.probe_times.iter().filter(|(h, _)| h == host).count() >= TALK_PROBES_PER_HOST { return Some(false); }
+    book.probe_times.push((host.to_owned(), now));
     None
 }
 
@@ -956,11 +1106,11 @@ fn note_probe(username: &str, conn_id: &str, nick: &str, found: bool, now: Insta
 
 /// Whether the user has talked to `nick` on `conn_id`: wrote to them (or asked them for keys)
 /// since this server started, or their private conversation's history holds a line of the
-/// user's (needs the vault open; at most TALK_PROBES_PER_MIN looks a minute, answers kept
-/// TALK_PROBE_TTL).
-async fn talked_to(state: &AppState, username: &str, conn_id: &str, nick: &str) -> bool {
+/// user's (needs the vault open; at most TALK_PROBES_PER_MIN looks a minute, TALK_PROBES_PER_HOST
+/// of them for the requester host `host`, answers kept TALK_PROBE_TTL).
+async fn talked_to(state: &AppState, username: &str, conn_id: &str, nick: &str, host: &str) -> bool {
     let now = Instant::now();
-    if let Some(known) = talk_book_says(username, conn_id, nick, now) { return known; }
+    if let Some(known) = talk_book_says(username, conn_id, nick, host, now) { return known; }
     let found = state.logger.has_user_line(username, conn_id, nick, TALK_SCAN_LINES).await;
     note_probe(username, conn_id, nick, found, now);
     found
@@ -971,7 +1121,8 @@ enum Answer { Keys(Box<FetchedBundle>), Busy, Setup, Unavailable }
 
 /// `slot`: a key-sending slot was taken for this request (see `Bridge::admit_ctcp`).
 /// `folded`: the requester's nick as the budgets count it (with `requester`, its host).
-struct Decision { answer: Answer, registration: u64, needs_setup: bool, opted_out: bool, slot: bool, folded: String }
+/// `contact`: someone this account knows (the budgets' `known`) or wrote to (FBL-5-2, FBL-5-5).
+struct Decision { answer: Answer, registration: u64, needs_setup: bool, opted_out: bool, slot: bool, folded: String, contact: bool }
 
 /// How to answer a CTCP key request: the budgets (DSE-5-3, M-1, L-6, see `admit_ctcp`), the
 /// account's opt-in, and the target-wide one-time prekey budget. None: dropped (beyond every
@@ -1001,7 +1152,7 @@ async fn decide(state: &AppState, username: &str, conn: &Mutex<IrcConnection>, f
     // and counts as known for the budgets too.
     if pm_protect_refuses(&pm, &own_conn, from, known) {
         drop(c);
-        let talked = talked_to(state, username, &own_conn, from).await;
+        let talked = talked_to(state, username, &own_conn, from, requester).await;
         c = conn.lock().await;
         if !talked {
             if c.e2e_bridge.log_pm_refusal(Instant::now()) {
@@ -1023,10 +1174,16 @@ async fn decide(state: &AppState, username: &str, conn: &Mutex<IrcConnection>, f
     let registration = c.registration_epoch;
     drop(c);
     // The post-quantum prekey goes only to a requester that said it can take it.
-    let bundle = if busy || opted_out { None } else {
-        state.e2e_store.fetch_bundle(username, &format!("@irc:{requester}")).await
-            .map(|mut b| { if !wants_pq { b.pq_prekey = None; } b })
-    };
+    // FBL-5-4: a requester this account knows draws on its own small reserve of one-time
+    // prekeys first (e2e.rs OTPK_KNOWN_RESERVE_PER_TARGET_WINDOW), so strangers who used up
+    // the shared IRC budget cannot leave a contact without one.
+    let fetched = if busy || opted_out { None }
+        else if known { state.e2e_store.fetch_bundle(username, &format!("{}{folded}!{requester}", crate::e2e::OTPK_IRC_KNOWN_PREFIX)).await }
+        else { state.e2e_store.fetch_bundle(username, &format!("@irc:{requester}")).await };
+    let bundle = fetched.map(|mut b| { if !wants_pq { b.pq_prekey = None; } b });
+    // FBL-5-2 / FBL-5-5: someone the user wrote to is a contact too (for the prompt's own
+    // budget, and so that no "someone you don't know" hint is shown for them).
+    let contact = known || ((opted_out || bundle.is_some()) && talked_to(state, username, &own_conn, from, requester).await);
     let needs_setup = opted_out || (bundle.is_none() && state.e2e_store.needs_bundle_setup(username).await);
     if bundle.is_some() {
         let remaining = state.e2e_store.otpk_count(username).await;
@@ -1038,7 +1195,7 @@ async fn decide(state: &AppState, username: &str, conn: &Mutex<IrcConnection>, f
         else if let Some(bundle) = bundle { Answer::Keys(Box::new(bundle)) }
         else if needs_setup { Answer::Setup }
         else { Answer::Unavailable };
-    Some(Decision { answer, registration, needs_setup, opted_out, slot, folded })
+    Some(Decision { answer, registration, needs_setup, opted_out, slot, folded, contact })
 }
 
 /// The bundle encoded by `encode`, without its post-quantum prekey when the result would
@@ -1079,18 +1236,32 @@ fn bundle_reads_f1(json: &str) -> bool {
 }
 
 /// A `CRYPTIRC` CTCP (or an "unknown CTCP" answer to ours): handled here and never shown,
-/// logged, counted or answered with an error. `live`: a fresh line (not history playback).
-pub(crate) async fn receive_ctcp(state: &AppState, username: &str, conn: &Arc<Mutex<IrcConnection>>, line: &IrcLine, notice: bool, live_line: bool) {
+/// logged, counted or answered with an error. `live`: a line the IRC server sent now (not
+/// playback of irc-core's buffer, not in a batch); `age`: how many seconds its server-time
+/// tag is older than its arrival (FB2-5-7, see CTCP_FRESH_SECS); `received`: when irc-core
+/// read it (unix seconds, see `Bridge::live_since`).
+pub(crate) async fn receive_ctcp(state: &AppState, username: &str, conn: &Arc<Mutex<IrcConnection>>, line: &IrcLine, notice: bool, live_line: bool, age: i64, received: i64) {
     let (Some(target), Some(text)) = (line.params.first(), line.params.get(1)) else { return };
     let from = nick_from_prefix(&line.prefix);
     // Only from a user (the IRC server vouches for nick and host) to us, never from ourselves.
     let Some((_, host)) = line.prefix.as_deref().filter(|p| p.contains('!')).and_then(|p| p.rsplit_once('@')) else { return };
     if !live_line || !valid_nick(&from) { return; }
+    let mut clock_off = None;
     {
         let c = conn.lock().await;
         let mapping = c.casemapping;
         if !live(&c) || mapping.fold(target) != mapping.fold(&c.nick) || mapping.fold(&from) == mapping.fold(&c.nick) { return; }
+        // FB2-5-7: an old tag drops a request (or an "unknown CTCP" reply) only while a bouncer
+        // may be playing back; an answer counts by its request ID alone.
+        if age > CTCP_FRESH_SECS {
+            let answer = notice && !ctcp_errmsg(text) && ctcp_body(text).map(parse_ctcp)
+                .is_some_and(|ctcp| matches!(ctcp, Ctcp::Chunk { .. } | Ctcp::Status { .. } | Ctcp::Ready { .. }));
+            let settled = c.e2e_bridge.settled(received);
+            if !answer && !settled { return; }
+            if settled { clock_off = Some(c.conn_id.clone()); }
+        }
     }
+    if let Some(conn_id) = clock_off { clock_notice(state, username, &conn_id, age).await; }
     if notice && ctcp_errmsg(text) {
         peer_not_cryptirc(state, username, conn, &from, text).await;
         return;
@@ -1103,7 +1274,9 @@ pub(crate) async fn receive_ctcp(state: &AppState, username: &str, conn: &Arc<Mu
         (true, Ctcp::Ready { id }) => {
             let mut c = conn.lock().await;
             let folded = c.casemapping.fold(&from);
-            if c.e2e_bridge.take_asked(id, &folded) {
+            let asked = c.e2e_bridge.take_asked(id, &folded);
+            tracing::debug!(%folded, asked, "CTCP ready");
+            if asked {
                 // The request it names, so only the page that asked acts on it (ML-2).
                 state.send_to_user(username, ServerEvent::E2EPeerReady { conn_id: c.conn_id.clone(), nick: from.clone(), req: Some(id.to_owned()) });
             }
@@ -1120,9 +1293,21 @@ async fn answer_ctcp(state: &AppState, username: &str, conn: &Arc<Mutex<IrcConne
     // (A new IRC session starts with a fresh Bridge: no slot to give back.)
     if !live(&c) || c.registration_epoch != decision.registration { return; }
     if decision.needs_setup && !decision.opted_out { notify_setup(state, username, &mut c, from, prefix); }
+    // They use CryptIRC and asked to encrypt this chat, but this account keeps encryption off
+    // for them: offer to turn it on (one prompt per chat, capped, see PromptBook).
+    // FBL-5-2: a contact's prompt has its own budget, so other nicks on the contact's host
+    // cannot use it up; and when no prompt could be shown at all, the requester is told
+    // "busy" (try again later), not "setup", which their CryptIRC reads as "they were asked".
+    let asked = if decision.opted_out {
+        let folded = c.casemapping.fold(from);
+        let conn_id = c.conn_id.clone();
+        let host = if decision.contact { format!("{PROMPT_CONTACT}irc:{requester}!{folded}") } else { format!("irc:{requester}") };
+        record_prompt(state, username, &conn_id, from, folded, &host, PromptNotify::Ctcp { id: id.to_owned() }) != PromptOutcome::NotAsked
+    } else { true };
     let mut keys = false;
     let lines = match decision.answer {
         Answer::Busy => vec![ctcp_status_line(from, id, "busy")],
+        Answer::Setup if !asked => vec![ctcp_status_line(from, id, "busy")],
         Answer::Setup => vec![ctcp_status_line(from, id, "setup")],
         Answer::Unavailable => vec![ctcp_status_line(from, id, "unavailable")],
         Answer::Keys(bundle) => match fit_bundle(*bundle, |b| ctcp_json_caps(b, reads_f1), MAX_CTCP_BUNDLE, MAX_CTCP_BUNDLE) {
@@ -1130,24 +1315,131 @@ async fn answer_ctcp(state: &AppState, username: &str, conn: &Arc<Mutex<IrcConne
             None => vec![ctcp_status_line(from, id, "unavailable")],
         },
     };
-    // They use CryptIRC and asked to encrypt this chat, but this account keeps encryption off
-    // for them: offer to turn it on (one prompt per chat, capped, see PromptBook).
-    if decision.opted_out {
-        let folded = c.casemapping.fold(from);
-        let conn_id = c.conn_id.clone();
-        record_prompt(state, username, &conn_id, from, folded, &format!("irc:{requester}"), PromptNotify::Ctcp { id: id.to_owned() });
-    }
     if keys { c.e2e_bridge.note_keys_sent(requester, &decision.folded, Instant::now()); }
     else if decision.slot { c.e2e_bridge.release_keys_slot(requester, &decision.folded); }
+    // FBL-5-5: the keys went to someone this account does not know: say so.
+    let hint = keys && !decision.contact && c.e2e_bridge.key_hint_due(&decision.folded, Instant::now());
+    let conn_id = c.conn_id.clone();
+    let turn = c.e2e_bridge.paced_turn();
     drop(c);
-    send_paced(conn.clone(), decision.registration, lines, keys.then(|| (requester.to_owned(), decision.folded)));
+    send_paced(conn.clone(), decision.registration, lines, keys.then(|| (requester.to_owned(), decision.folded)), turn);
+    if hint { stranger_keys_hint(state, username, &conn_id, from).await; }
+}
+
+/// FBL-5-5: tells the user (in the network's status window, and in its history) that someone
+/// they don't know was sent their keys, what that reveals and how to stop it.
+async fn stranger_keys_hint(state: &AppState, username: &str, conn_id: &str, nick: &str) {
+    let text = format!("🔑 {nick} asked for your encryption keys and CryptIRC sent them: that is how an encrypted chat \
+        starts while \"Encrypt private messages\" is on. You have not talked to {nick} here before. Your keys are the same \
+        on all your networks, so someone who asks on two networks can tell that both nicks are you. \
+        To answer only people you know, turn on PM protection.");
+    let ts = chrono::Utc::now().timestamp();
+    let msg_id = crate::irc::log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await;
+    state.send_to_user(username, ServerEvent::IrcMessage {
+        replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(), text, ts,
+        kind: crate::MessageKind::Notice, msg_id, prefix: None,
+    });
+}
+
+/// FB2-5-1: a key request that reaches `account` through this CryptIRC server itself (another
+/// account of this server asking with e2e_fetch_bundle) is held to the rule a key request over
+/// IRC is held to (`decide`): with PM protection on, someone it treats as a stranger gets
+/// nothing, not even "encryption is off". `conn_id`: `account`'s own connection on the network
+/// the requester asks from; `from`: the requester's nick there; `requester`: who asks (the
+/// history-look budget, FB2-5-5). None: refused. Else whether `from` is someone the account
+/// knows (no "🔑" line then, see `local_keys_sent`). Without a network or a nick (an older
+/// page, the HTTP route) nobody can be known: refused while PM protection is on anywhere.
+pub(crate) async fn local_request_known(state: &AppState, account: &str, conn_id: &str, from: &str, requester: &str) -> Option<bool> {
+    let requester = local_look_host(requester);
+    let pm = pm_copies(state, account).await;
+    if conn_id.is_empty() || !valid_nick(from) {
+        let on = pm.iter().any(|p| p.pm_protect.enabled || p.pm_protect_net.values().any(|n| n.enabled));
+        return (!on).then_some(false);
+    }
+    let peer = crate::dm_peer_key(conn_id, from);
+    let mut known = state.e2e_store.dm_policy(account).await.explicit_for(&peer)
+        || has_saved_session(state, account, conn_id, from).await || pm_allow_listed_any(&pm, conn_id, from);
+    if !known {
+        if let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) {
+            let c = conn.lock().await;
+            let folded = c.casemapping.fold(from);
+            known = c.e2e_bridge.known_contact(&folded) || c.e2e_bridge.accepted.contains(&folded);
+        }
+    }
+    if pm_protect_refuses(&pm, conn_id, from, known) {
+        if !talked_to(state, account, conn_id, from, requester).await { return None; }
+        known = true;
+    }
+    Some(known)
+}
+
+/// Round 2 (FB2-5-5 with FB2-5-1): all accounts of this server together are one requester
+/// host for the history looks (TALK_PROBES_PER_HOST a minute): accounts cost nothing to
+/// make, and as one host each they could use up the looks that keep the people the user
+/// wrote to over IRC recognised.
+fn local_look_host(requester: &str) -> &str {
+    // (With a space: no IRC host can be named so.)
+    if requester.starts_with("local:") { "this server" } else { requester }
+}
+
+/// FB2-5-1 / FBL-5-5: `account`'s keys went to `from` through this server (see
+/// `local_request_known`, `known` its answer): the user is told when that is someone they
+/// don't know, as for a key request over IRC.
+pub(crate) async fn local_keys_sent(state: &AppState, account: &str, conn_id: &str, from: &str, requester: &str, known: bool) {
+    let requester = local_look_host(requester);
+    if known || conn_id.is_empty() || !valid_nick(from) || talked_to(state, account, conn_id, from, requester).await { return; }
+    let Some(conn) = state.connections.get(conn_id).map(|c| c.clone()) else { return };
+    let due = {
+        let mut c = conn.lock().await;
+        let folded = c.casemapping.fold(from);
+        live(&c) && c.e2e_bridge.key_hint_due(&folded, Instant::now())
+    };
+    if due { stranger_keys_hint(state, account, conn_id, from).await; }
+}
+
+/// FB2-5-7: a key-exchange line arrived with a server-time `age` seconds old, after the time in
+/// which a bouncer plays back: the IRC server's clock and this server's differ. The user is
+/// told in the network's status window, once a day per network.
+/// Whether the clock notice for `key` (user and connection) is due, and noted as shown if so.
+fn clock_notice_due(shown: &mut HashMap<String, Instant>, key: String, now: Instant) -> bool {
+    shown.retain(|_, at| now.saturating_duration_since(*at) < CLOCK_NOTICE_GAP);
+    if shown.contains_key(&key) { return false; }
+    // Round 2: full, the oldest entry gives way (refusing new ones let many accounts hide the
+    // notice from everyone else for a day; at worst someone is told twice that day).
+    if shown.len() >= CLOCK_NOTICES_MAX {
+        if let Some(oldest) = shown.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) { shown.remove(&oldest); }
+    }
+    shown.insert(key, now);
+    true
+}
+
+async fn clock_notice(state: &AppState, username: &str, conn_id: &str, age: i64) {
+    static SHOWN: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    {
+        let Ok(mut shown) = SHOWN.get_or_init(Default::default).lock() else { return };
+        if !clock_notice_due(&mut shown, talk_key(username, conn_id), Instant::now()) { return; }
+    }
+    let minutes = ((age + 30) / 60).max(1);
+    let text = format!("🕒 Encryption key requests on this network arrive with a time about {minutes} minute(s) old: the clock \
+        of this IRC network and the clock of your CryptIRC server differ. Encrypted chats still start, but for two minutes \
+        after each connect CryptIRC cannot tell new key requests from old ones and does not answer them. If you see this on \
+        every network, the CryptIRC server's clock is wrong: tell whoever runs it.");
+    let ts = chrono::Utc::now().timestamp();
+    let msg_id = crate::irc::log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await;
+    state.send_to_user(username, ServerEvent::IrcMessage {
+        replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(), text, ts,
+        kind: crate::MessageKind::Notice, msg_id, prefix: None,
+    });
 }
 
 /// Sends CTCP lines at the pace of the IRC server's flood limits (see Pacer). Only answers
 /// get here, within the budgets of `decide`; a dropped connection ends the task. `slot`: the
 /// requester (host, folded nick) whose key-sending slot is given back at the end, however it ends.
-fn send_paced(conn: Arc<Mutex<IrcConnection>>, registration: u64, lines: Vec<String>, slot: Option<(String, String)>) {
+fn send_paced(conn: Arc<Mutex<IrcConnection>>, registration: u64, lines: Vec<String>, slot: Option<(String, String)>, turn: PacedTurn) {
     tokio::spawn(async move {
+        // T2: after the lines queued before these (in order, whatever wakes first).
+        let PacedTurn { after, _done } = turn;
+        if let Some(after) = after { let _ = after.await; }
         'lines: for line in lines {
             loop {
                 let mut c = conn.lock().await;
@@ -1159,6 +1451,9 @@ fn send_paced(conn: Arc<Mutex<IrcConnection>>, registration: u64, lines: Vec<Str
                 if wait.is_zero() {
                     let _ = c.send_raw(&line).await;
                     c.e2e_bridge.pacer.mark_paced(now);
+                    // (The kind of line and to whom, never its content.)
+                    let words: Vec<&str> = line.split_ascii_whitespace().take(5).collect();
+                    tracing::debug!(to = words.get(1).copied().unwrap_or(""), kind = words.get(4).copied().unwrap_or(""), "CTCP line sent");
                     break;
                 }
                 drop(c);
@@ -1250,6 +1545,7 @@ async fn receive_chunk(state: &AppState, username: &str, conn: &Mutex<IrcConnect
 
 async fn receive_status(state: &AppState, username: &str, conn: &Mutex<IrcConnection>, from: &str, id: &str, status: &str) {
     let mut c = conn.lock().await;
+    tracing::debug!(status, "CTCP status");
     let Some(index) = live_lookup(state, username, &mut c, from, id, status == "setup") else { return };
     // The nick as this account's browser wrote it (its chat key), not the IRC
     // server's spelling of the reply's sender.
@@ -1283,7 +1579,7 @@ async fn receive_status(state: &AppState, username: &str, conn: &Mutex<IrcConnec
 /// After "Turn on": tell the requester's CryptIRC that this chat can be encrypted now.
 /// False: it can't be sent (not connected now).
 pub(crate) async fn send_ready(conn: Arc<Mutex<IrcConnection>>, nick: &str, id: &str) -> bool {
-    let registration = {
+    let (registration, turn) = {
         let mut c = conn.lock().await;
         if !live(&c) || !valid_nick(nick) || !valid_id(id) { return false; }
         // BUG5-B (P16): the user pressed Turn on, which invites their CryptIRC to ask again
@@ -1292,9 +1588,9 @@ pub(crate) async fn send_ready(conn: Arc<Mutex<IrcConnection>>, nick: &str, id: 
         let folded = c.casemapping.fold(nick);
         c.e2e_bridge.replies.retain(|(_, n, _)| n != &folded);
         c.e2e_bridge.busy_replies.retain(|(_, n, _)| n != &folded);
-        c.registration_epoch
+        (c.registration_epoch, c.e2e_bridge.paced_turn())
     };
-    send_paced(conn, registration, vec![format!("NOTICE {nick} :\x01{CTCP_VERB} {CTCP_VERSION} R {id}\x01")], None);
+    send_paced(conn, registration, vec![format!("NOTICE {nick} :\x01{CTCP_VERB} {CTCP_VERSION} R {id}\x01")], None, turn);
     true
 }
 
@@ -1328,6 +1624,26 @@ const PROMPT_TTL: Duration = Duration::from_secs(24 * 3600);
 const PROMPTS_OPEN_MAX: usize = 16;
 const PROMPTS_PER_HOST_DAY: usize = 3;
 const PROMPTS_PER_DAY: usize = 20;
+/// FBL-5-2: the caps above are per requester host, so three other nicks on a contact's host
+/// (a shared CryptIRC server, a bouncer, a gateway) used up that host's prompts and the
+/// contact's own request showed nothing for a day. A requester the account knows or wrote
+/// to is counted under this prefix with its own nick (`contact:irc:<host>!<nick>`), and may
+/// use this many prompts beyond the open and daily caps that strangers can fill.
+pub(crate) const PROMPT_CONTACT: &str = "contact:";
+const PROMPTS_CONTACT_RESERVE: usize = 8;
+
+/// What `record_prompt` did with a request to encrypt a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptOutcome {
+    /// A new prompt was shown on the account's devices (or waits for one to connect).
+    Shown,
+    /// The chat already has an open prompt.
+    Open,
+    /// The user answered "Not now" for this chat within the last day.
+    Dismissed,
+    /// Over the caps: the user was not and will not be asked for this request.
+    NotAsked,
+}
 
 #[derive(Default)]
 struct PromptBook {
@@ -1352,7 +1668,8 @@ impl PromptBook {
             open.notify = prompt.notify;
             return false;
         }
-        if self.open.len() >= PROMPTS_OPEN_MAX || self.created.len() >= PROMPTS_PER_DAY
+        let reserve = if prompt.host.starts_with(PROMPT_CONTACT) { PROMPTS_CONTACT_RESERVE } else { 0 };
+        if self.open.len() >= PROMPTS_OPEN_MAX + reserve || self.created.len() >= PROMPTS_PER_DAY + reserve
             || self.created.iter().filter(|(host, _)| host == &prompt.host).count() >= PROMPTS_PER_HOST_DAY
         { return false; }
         self.created.push((prompt.host.clone(), prompt.at));
@@ -1382,16 +1699,22 @@ fn prompt_books() -> &'static std::sync::Mutex<HashMap<String, PromptBook>> {
     BOOKS.get_or_init(Default::default)
 }
 
-/// Records a prompt for `account` and shows it on its devices if it is new.
-pub(crate) fn record_prompt(state: &AppState, account: &str, conn_id: &str, nick: &str, folded: String, host: &str, notify: PromptNotify) {
-    let prompt = EncryptPrompt { conn_id: conn_id.to_owned(), nick: nick.to_owned(), folded, host: host.to_owned(), notify, at: Instant::now() };
-    let new = {
+/// Records a prompt for `account` and shows it on its devices if it is new. Says what
+/// became of it (FBL-5-2: a requester must not be told "they were asked" when they weren't).
+pub(crate) fn record_prompt(state: &AppState, account: &str, conn_id: &str, nick: &str, folded: String, host: &str, notify: PromptNotify) -> PromptOutcome {
+    let prompt = EncryptPrompt { conn_id: conn_id.to_owned(), nick: nick.to_owned(), folded: folded.clone(), host: host.to_owned(), notify, at: Instant::now() };
+    let outcome = {
         let mut books = prompt_books().lock().unwrap_or_else(|e| e.into_inner());
-        books.entry(account.to_owned()).or_default().add(prompt)
+        let book = books.entry(account.to_owned()).or_default();
+        if book.add(prompt) { PromptOutcome::Shown }
+        else if book.open.iter().any(|p| p.conn_id == conn_id && p.folded == folded) { PromptOutcome::Open }
+        else if book.dismissed.iter().any(|(conn, f, _)| conn == conn_id && f == &folded) { PromptOutcome::Dismissed }
+        else { PromptOutcome::NotAsked }
     };
-    if new {
+    if outcome == PromptOutcome::Shown {
         state.send_to_user(account, ServerEvent::E2EEncryptRequest { conn_id: conn_id.to_owned(), nick: nick.to_owned() });
     }
+    outcome
 }
 
 /// The answer to a prompt (any device). `Not now` silences the chat for a day.
@@ -1410,6 +1733,16 @@ pub(crate) fn open_prompts(account: &str) -> Vec<(String, String)> {
     book.prune();
     book.open.iter().map(|p| (p.conn_id.clone(), p.nick.clone())).collect()
 }
+
+// FBL group F: FBL-5-1 reproduced (also runs against the release before the fix), and the
+// budgets and filters as they are now.
+#[cfg(test)]
+mod fbl_f_tests;
+#[cfg(test)]
+mod fbl_f_fix_tests;
+// Second Fable audit, area 5: the history-look budget per host and the clock rule.
+#[cfg(test)]
+mod fb2_m_fix_tests;
 
 #[cfg(test)]
 mod help_notice_tests {
@@ -2302,16 +2635,17 @@ mod pm_protect_key_tests {
         let (user, conn) = ("talk-book-user", "c-talk");
         let now = Instant::now();
         note_talked(user, conn, "Pal");
-        assert_eq!(talk_book_says(user, conn, "pal", now), Some(true));
-        assert_eq!(talk_book_says(user, conn, "pal", now), Some(true), "never a look for them");
+        assert_eq!(talk_book_says(user, conn, "pal", "h", now), Some(true));
+        assert_eq!(talk_book_says(user, conn, "pal", "h", now), Some(true), "never a look for them");
         note_talked(user, conn, "#chan");
-        assert_eq!(talk_book_says(user, conn, "#chan", now), None, "a channel is nobody");
+        assert_eq!(talk_book_says(user, conn, "#chan", "h0", now), None, "a channel is nobody");
         note_probe(user, conn, "#chan", false, now);
-        assert_eq!(talk_book_says(user, conn, "#chan", now), Some(false), "a look's answer is kept");
-        for i in 1..TALK_PROBES_PER_MIN { assert_eq!(talk_book_says(user, conn, &format!("s{i}"), now), None); }
-        assert_eq!(talk_book_says(user, conn, "one-more", now), Some(false), "looks are limited");
-        assert_eq!(talk_book_says(user, conn, "one-more", now + Duration::from_secs(61)), None);
-        assert_eq!(talk_book_says(user, "c-other", "pal", now), None, "per network");
+        assert_eq!(talk_book_says(user, conn, "#chan", "h0", now), Some(false), "a look's answer is kept");
+        // (FB2-5-5: each look from its own host; one host has a smaller share, see fb2_m tests.)
+        for i in 1..TALK_PROBES_PER_MIN { assert_eq!(talk_book_says(user, conn, &format!("s{i}"), &format!("h{i}"), now), None); }
+        assert_eq!(talk_book_says(user, conn, "one-more", "h-more", now), Some(false), "looks are limited");
+        assert_eq!(talk_book_says(user, conn, "one-more", "h-more", now + Duration::from_secs(61)), None);
+        assert_eq!(talk_book_says(user, "c-other", "pal", "h", now), None, "per network");
     }
 
     /// A refused request is logged at most PM_REFUSAL_LOGS times a minute.

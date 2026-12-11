@@ -1,6 +1,8 @@
 // Round 2, group G: shared-key (PSK) channel keys.
-//   DSE-4-2 — a key this browser only got from the server is held for sending until a live
-//             message from another member opens with it, or the user chooses Send anyway.
+//   DSE-4-2 — a key this browser only got from the server is held for sending until the
+//             user chooses Send anyway, or (only for a key whose record carries the mark of
+//             group H, scripts/test-e2e-fbl-H.mjs) a live message from another member opens
+//             with it. For a key without the mark no message releases it (FBL-4-3).
 //   DSE-4-5 — new, rotated and imported keys are tied to the connection they are added on;
 //             older any-connection keys keep working, get a one-time suggestion and can be
 //             tied with /encrypt scope.
@@ -53,7 +55,10 @@ function fakeServer() {
 }
 
 // A browser: its own localStorage (`store`, shared to simulate a reload of the same browser).
-async function browser(server, master, { store = new Map(), state = null, confirmAnswer = true } = {}) {
+// `upgraded`: the page knows the account's storage as being in the final format (_e2eBoot
+// sets this), so the keys it makes get the mark; without it they are keys as every version
+// before made them.
+async function browser(server, master, { store = new Map(), state = null, confirmAnswer = true, upgraded = false } = {}) {
   const notices = [], asked = [];
   const localStorage = {
     getItem: k => store.has(k) ? store.get(k) : null,
@@ -83,7 +88,7 @@ async function browser(server, master, { store = new Map(), state = null, confir
   self.run(`const __seen = new Set(); _e2ePskAdmitLive = async id => __seen.has(id) ? 'duplicate' : (__seen.add(id), 'accepted');`);
   context.__master = master;
   context.__state = state || { v:1, seq:1, idfp:'', trust:{}, dm:{}, ch:{} };
-  self.run('E2E.e2eEncKey = __master; E2E.keyReady = true; E2E.state = __state; E2E._bootPhase = "ready";');
+  self.run(`E2E.e2eEncKey = __master; E2E.keyReady = true; E2E.state = __state; E2E._bootPhase = "ready"; E2E._migrated = ${!!upgraded}; E2E._fullyUpgraded = ${!!upgraded};`);
   server.devices.push(self);
   return self;
 }
@@ -106,13 +111,13 @@ const receive = (d, from, wire, opts = {}) => d.run(`e2eDecryptIncoming(__ev[0],
 const encryptOut = (d, text = 'hello') => d.run(`e2eEncryptOutgoing('#ops', __ev, ${JSON.stringify(NET)}, {}).then(w => typeof w === 'string' ? 'wire' : w === null ? 'plain' : JSON.stringify({ ...w }))`, text);
 
 // A member's browser that created the key, and a new browser of the same account that
-// only gets the key from the server.
-async function memberAndNewBrowser() {
+// only gets the key from the server. `upgraded`: the key is made with the mark.
+async function memberAndNewBrowser({ upgraded = false } = {}) {
   const server = fakeServer(), master = await masterKey();
-  const laptop = await browser(server, master);
+  const laptop = await browser(server, master, { upgraded });
   const id = await rotate(laptop);
   await settle();
-  const fresh = await browser(server, master);
+  const fresh = await browser(server, master, { upgraded });
   await deliverKey(fresh, SLOT, server.slots.get(SLOT));
   return { server, master, laptop, fresh, id };
 }
@@ -154,7 +159,52 @@ test('DSE-4-2: a server replaying an old consistent snapshot to a new browser ca
   assert.equal(JSON.parse(await encryptOut(fresh, 'secret plans')).e2eBlocked, true);
 });
 
-test('DSE-4-2: only a fresh live message from another member releases the hold; it survives a reload', async () => {
+// The 0.5.49 rule, back for a key whose record carries the mark (group H): the server never
+// held such a key in a readable form, so it cannot write the releasing message by itself.
+test('DSE-4-2: for a key with the mark, only a fresh live message from another member releases the hold', async () => {
+  const { server, master, laptop, fresh, id } = await memberAndNewBrowser({ upgraded:true });
+  assert.match(sendState(fresh).reason, /It starts when another member writes with this key, or choose Send anyway/);
+  const stillHeld = () => assert.equal(sendState(fresh).mode, 'blocked');
+  assert.equal(JSON.parse(await encryptOut(fresh)).e2eBlocked, true, 'the user tried to send: held');
+  // Old (10 minutes): readable, but the server could have kept it from before a rotation.
+  assert.equal((await receive(fresh, 'bob', await seal(laptop, 'old', 'bob', 600))).plaintext, 'old');
+  stillHeld();
+  // This account's own nick (its other devices may be on an old key too).
+  assert.equal((await receive(fresh, 'alice', await seal(laptop, 'mine', 'alice'))).plaintext, 'mine');
+  stillHeld();
+  // A server replay / history label, and a line held while locked.
+  await receive(fresh, 'bob', await seal(laptop, 'replayed', 'bob'), { live:false });
+  await receive(fresh, 'bob', await seal(laptop, 'held', 'bob'), { held:true });
+  stillHeld();
+  // A message that does not open with this key changes nothing.
+  const other = await browser(fakeServer(), master, { upgraded:true });
+  await rotate(other);
+  assert.equal((await receive(fresh, 'bob', await seal(other, 'other key', 'bob'))).status, 'needs-key');
+  stillHeld();
+  assert.ok(!fresh.notices.some(n => /wrote with the shared key/.test(n)));
+  // A member writing now with this key: sending starts.
+  const live = await seal(laptop, 'hello now', 'bob', 5);
+  assert.equal((await receive(fresh, 'bob', live)).plaintext, 'hello now');
+  assert.equal(sendState(fresh).mode, 'psk');
+  assert.ok(fresh.notices.some(n => /bob just wrote with the shared key for #ops\. You can send now\./.test(n)));
+  assert.equal(await encryptOut(fresh), 'wire');
+  // The same browser after a reload: still allowed (the confirmation is this device's anchor).
+  const reloaded = await browser(server, master, { store:fresh.store, upgraded:true });
+  await deliverKey(reloaded, SLOT, server.slots.get(SLOT));
+  assert.deepEqual(installed(reloaded), [1, id]);
+  assert.equal(sendState(reloaded).mode, 'psk');
+  // A later rotation on another device continues the chain here without a new hold.
+  await rotate(laptop);
+  await settle();
+  assert.equal(installed(reloaded)[0], 2);
+  assert.equal(sendState(reloaded).mode, 'psk');
+});
+
+// FBL-4-3: for a key WITHOUT the mark (every key from before group H's version, here: the
+// fixture's default) that release stays gone: whoever knows the key can write such a
+// message, for a key from before the account's upgrade the server alone. The hold stays
+// until the user chooses.
+test('DSE-4-2 / FBL-4-3: for a key without the mark no message releases the hold, also a fresh live one from another member; Send anyway does and survives a reload', async () => {
   const { server, master, laptop, fresh, id } = await memberAndNewBrowser();
   const stillHeld = () => assert.equal(sendState(fresh).mode, 'blocked');
   assert.equal(JSON.parse(await encryptOut(fresh)).e2eBlocked, true, 'the user tried to send: held');
@@ -174,18 +224,28 @@ test('DSE-4-2: only a fresh live message from another member releases the hold; 
   assert.equal((await receive(fresh, 'bob', await seal(other, 'other key', 'bob'))).status, 'needs-key');
   stillHeld();
   assert.ok(!fresh.notices.some(n => /wrote with the shared key/.test(n)));
-  // A member writing now with this key: sending starts.
+  // A member writing now with this key: readable, and still held.
   const live = await seal(laptop, 'hello now', 'bob', 5);
   assert.equal((await receive(fresh, 'bob', live)).plaintext, 'hello now');
+  stillHeld();
+  assert.equal(JSON.parse(await encryptOut(fresh)).e2eBlocked, true);
+  assert.ok(!fresh.notices.some(n => /wrote with the shared key|You can send now/.test(n)));
+  assert.equal(fresh.store.get('cryptirc_e2e_psk_anchor_alice') ?? '{}', '{}', 'no record that this device vouches for the key');
+  // The user's own choice releases it.
+  fresh.confirmAnswer = true;
+  assert.equal(await fresh.run(`e2ePskSendAnyway('#ops', ${JSON.stringify(NET)})`), true);
   assert.equal(sendState(fresh).mode, 'psk');
   assert.equal(await encryptOut(fresh), 'wire');
-  assert.ok(fresh.notices.some(n => /bob wrote with the shared key for #ops, so it is the key in use\. You can send now\./.test(n)));
   // The same browser after a reload: still allowed (the confirmation is this device's anchor).
   const reloaded = await browser(server, master, { store:fresh.store });
   await deliverKey(reloaded, SLOT, server.slots.get(SLOT));
   assert.deepEqual(installed(reloaded), [1, id]);
   assert.equal(sendState(reloaded).mode, 'psk');
-  // A later rotation on another device continues the chain here without a new hold.
+  // A later rotation on another device continues the chain here without a new hold, when
+  // its record says that a device of this account stored it (FBL group I: `v`, which a
+  // page writes and reads on the account's final storage; scripts/test-e2e-fbl-I.mjs has
+  // the rotation by an older device, which is held).
+  for (const d of [laptop, reloaded]) d.run('E2E._migrated = true; E2E._fullyUpgraded = true;');
   await rotate(laptop);
   await settle();
   assert.equal(installed(reloaded)[0], 2);
@@ -193,13 +253,19 @@ test('DSE-4-2: only a fresh live message from another member releases the hold; 
 });
 
 test('DSE-4-2: "Send anyway" asks once, naming the chat, and is remembered for that key', async () => {
+  // A key with the mark: the question says a member's message starts it too (as in 0.5.49).
+  const { fresh: auto } = await memberAndNewBrowser({ upgraded:true });
+  auto.confirmAnswer = false;
+  assert.equal(await auto.run(`e2ePskSendAnyway('#ops', ${JSON.stringify(NET)})`), false);
+  assert.match(auto.asked[0], /ask a member to write in #ops \(sending then starts by itself\), or compare the key with them \(\/encrypt share\)/);
+  assert.match(auto.asked[0], /shows that the key is in use, not that it is the newest key: after a key change, a removed member working with the server, or a member who has not added the new key yet/);
   const { server, master, fresh } = await memberAndNewBrowser();
   fresh.confirmAnswer = false;
   assert.equal(await fresh.run(`e2ePskSendAnyway('#ops', ${JSON.stringify(NET)})`), false);
   assert.equal(fresh.asked.length, 1);
   assert.match(fresh.asked[0], /^Send in #ops with this shared key\?/);
-  assert.match(fresh.asked[0], /came from the server, and this device can't check yet/);
-  assert.match(fresh.asked[0], /ask a member to write in #ops/);
+  assert.match(fresh.asked[0], /came from the server, and this device can't check that it is the key the other members use now/);
+  assert.match(fresh.asked[0], /Messages that open with this key do not settle it/);   // (FBL-4-3, a key without the mark)
   assert.equal(sendState(fresh).mode, 'blocked', 'cancelled: still held');
   fresh.confirmAnswer = true;
   await fresh.run(`handleEncryptCommand(['send-anyway'], ${JSON.stringify(NET)}, '#ops')`);
@@ -320,6 +386,9 @@ test('DSE-4-5: /encrypt scope moves the same key into this connection\'s slot; o
   const { server, master, d, id } = await anyConnectionKey();
   const phone = await browser(server, master, { store:new Map(d.store) });   // another device that already used it
   await deliverKey(phone, '#ops', server.slots.get('#ops'));
+  // (Pages of a current account: the moved record then says that a device of this account
+  // moved it, FBL group I, which is what lets the other device follow without a hold.)
+  for (const x of [d, phone]) x.run('E2E._migrated = true; E2E._fullyUpgraded = true;');
   const before = await seal(d, 'before tying', 'bob', 0, '#ops');
   d.confirmAnswer = false;
   await d.run(`handleEncryptCommand(['scope'], ${JSON.stringify(NET)}, '#ops')`);

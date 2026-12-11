@@ -476,7 +476,7 @@ export async function checkLegacyReactionMenu({ev,check,waitFor,ownerWs,legacyNe
     ownerWs.send({type:'react',conn_id:legacyNetwork,target:legacyPlain,request_id,
       reaction:{kind:'plain',reference:anchor,emoji,remove:false,text,author:legacyPlain}});
     const result=await ownerWs.wait(e=>e.type==='reaction_result'&&e.request_id===request_id,emoji+' result on the old module');
-    check(`the web server sends ${emoji} on the old module too`,!result.error);
+    check(`the web server sends ${emoji} on the old module too`,!result.error||(console.log('LEGACY-REACTION-RESULT',JSON.stringify(result)),false));
   }
   check('Like still works with the old module',await ev(reactionButton(text,'👍'))&&await waitFor(
     ()=>ev(`Array.from((${reactionRow(text)})?.querySelectorAll('.reaction-count')||[]).some(chip=>chip.textContent==='👍 1')`),'old module reaction echo'));

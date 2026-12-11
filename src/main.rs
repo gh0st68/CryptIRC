@@ -53,6 +53,8 @@ mod paste;
 mod paste_render;
 mod preview;
 mod preferences;
+mod plain_guard;
+use plain_guard::SendFrom;
 mod sysstatus;
 mod twitter;
 mod upload;
@@ -636,7 +638,9 @@ pub enum ClientMessage {
     // app.js sends 2; older app.js and the TUI send nothing). Used to protect a stale
     // cached app.js from silently sending cleartext (see e2e_send_blocked).
     Auth             { token: String, #[serde(default)] e2e: u32 },
-    UnlockVault      { passphrase: String },
+    /// FB2-3-3: `device` = the id of this browser's remembered E2E key: a proven passphrase
+    /// lifts that browser's device lock (e2e_devices.rs `locked`).
+    UnlockVault      { passphrase: String, #[serde(default)] device: Option<String> },
     LockVault        {},
     ChangePassphrase { old: String, new: String },
     AddNetwork       { network: NetworkConfig },
@@ -708,6 +712,17 @@ pub enum ClientMessage {
     // Its private half is stored first (e2e_store_session `__pqspk__<id>`).
     #[serde(rename = "e2e_publish_pq_prekey")]
     E2EPublishPqPrekey { prekey: e2e::SignedPrekey, #[serde(default)] v: u32, id_hash: String },
+    // FBL-1-4: prekey rotation (see e2e.rs). `e2e_prekey_status` asks what is stored and
+    // published; `e2e_prekeys_update` replaces the sealed signed-prekey record if it is still
+    // the revision the browser read (`expect`), and with it publishes a new pair (`rotate`)
+    // and/or deletes private halves no offer can use any more (`retire`).
+    #[serde(rename = "e2e_prekey_status")]
+    E2EPrekeyStatus { req: String },
+    #[serde(rename = "e2e_prekeys_update")]
+    E2EPrekeysUpdate { req: String, #[serde(default)] v: u32, id_hash: String, expect: String, alias: String,
+                       #[serde(default)] rotate: Option<e2e::PrekeyRotation>,
+                       #[serde(default)] retire: e2e::PrekeyRetire,
+                       #[serde(default)] keep: Option<e2e::PrekeyKeep> },
     // conn_id (optional, F11): the connection the nick was seen on, so the lookup
     // prefers the account actually holding that nick on that network.
     #[serde(rename = "e2e_fetch_bundle")]
@@ -733,6 +748,13 @@ pub enum ClientMessage {
     // session: ask their CryptIRC to send normally.
     #[serde(rename = "e2e_peer_plain_signal")]
     E2EPeerPlainSignal { conn_id: String, nick: String },
+    // FBL-7: what this unlocked page treats as encrypted, for the senders that cannot
+    // encrypt (terminal client, MCP, bots, perform commands; see e2e_guard.rs). `peers` /
+    // `channels`: from the account's own settings; `local`: nicks only this device links to
+    // or holds for an encrypted chat. `device`: this browser's random id for that list.
+    #[serde(rename = "e2e_guard_names")]
+    E2EGuardNames { device: String, #[serde(default)] peers: Vec<String>, #[serde(default)] channels: Vec<String>,
+                    #[serde(default)] local: Vec<String> },
     // The answer to "<nick> wants to encrypt this chat" (Turn on / Not now).
     #[serde(rename = "e2e_encrypt_request_answer")]
     // `ignored`: this device didn't show the prompt (the sender is ignored or may not send
@@ -795,6 +817,18 @@ pub enum ClientMessage {
     E2ERewrapBlob { slot: String, name: String, expect: String, blob: String },
     #[serde(rename = "e2e_list_sessions")]
     E2EListSessions   {},
+    // FBL-3-4: change of the E2E master key and recovery code (e2e_rekey.rs). The browser
+    // seals every stored record again under a new key; nothing changes before the commit.
+    #[serde(rename = "e2e_rekey_begin")]
+    E2ERekeyBegin     { expect: String },
+    #[serde(rename = "e2e_rekey_get")]
+    E2ERekeyGet       { token: String, ids: Vec<String> },
+    #[serde(rename = "e2e_rekey_put")]
+    E2ERekeyPut       { token: String, items: Vec<e2e::RekeyPut> },
+    #[serde(rename = "e2e_rekey_commit")]
+    E2ERekeyCommit    { token: String, keyring: String, expect: String },
+    #[serde(rename = "e2e_rekey_abort")]
+    E2ERekeyAbort     { token: String },
     // DSE-3-2: browsers that remember the E2E key (e2e_devices.rs).
     // r2: `legacy` = a browser re-saving a key from before the list existed (refused after
     // "forget all others"). The reply carries the browser's secret (send_self only).
@@ -810,6 +844,10 @@ pub enum ClientMessage {
     /// id = one browser; none = every browser except `keep` (the one asking).
     #[serde(rename = "e2e_device_revoke")]
     E2EDeviceRevoke   { #[serde(default)] id: Option<String>, #[serde(default)] keep: Option<String> },
+    /// FB2-3-3: this browser's own lock (auto-lock) is on: hold its secret back until an
+    /// UnlockVault naming `id` proves the passphrase.
+    #[serde(rename = "e2e_device_lock")]
+    E2EDeviceLock     { id: String },
     // Appearance
     SaveAppearance    { settings: String },
     LoadAppearance    {},
@@ -864,6 +902,10 @@ pub enum ServerEvent {
     AuthOk           { username: String, assets: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] history_sync: bool },
     AuthFailed       { message: String },
     VaultLocked      {},
+    /// Sent at sign-in while the vault is locked: `new` = the account has no vault yet, so the
+    /// unlock screen asks to choose and confirm a passphrase (the first unlock creates the
+    /// vault with it); false = "Unlock Vault". Sent every time, so a reconnect settles the mode.
+    VaultNew         { new: bool },
     /// vault_verified distinguishes a passphrase-proven response from a state refresh.
     /// Older key material is sent only to a verified socket while migration requires it.
     /// e2e_enc_key is kept for older clients that still expect a string field.
@@ -875,7 +917,9 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] e2e_storage_unavailable: bool,
         #[serde(default)] vault_verified: bool,
     },
-    VaultError       { message: String },
+    /// `vault_new`: the account still has no vault after this failed attempt (the page stays
+    /// on "Create your vault passphrase"); absent once a vault exists.
+    VaultError       { message: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] vault_new: bool },
     /// `replayed` = true when this message was re-emitted from the daemon's
     /// Attach-time ring-buffer replay (a `cryptirc.service` restart reattaching to
     /// the still-live daemon), NOT received live. The browser renders it into
@@ -1066,6 +1110,16 @@ pub enum ServerEvent {
         #[serde(skip_serializing_if = "Option::is_none")] req: Option<String> },
     #[serde(rename = "e2e_otpk_low")]
     E2EOTPKLow       { remaining: usize },
+    // FBL-1-4: reply to e2e_prekey_status (`now`: this server's clock, Unix ms; a browser
+    // with a wrong clock must not delete prekeys early).
+    #[serde(rename = "e2e_prekey_status")]
+    E2EPrekeyStatus  { req: String, ok: bool, #[serde(flatten)] status: e2e::PrekeyStatus, now: i64 },
+    // Reply to e2e_prekeys_update. conflict = another device changed the record first.
+    #[serde(rename = "e2e_prekeys_updated")]
+    E2EPrekeysUpdated { req: String, ok: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] conflict: bool },
+    // Every session of the account: the prekeys changed (rotated or retired) on a device.
+    #[serde(rename = "e2e_prekeys_changed")]
+    E2EPrekeysChanged {},
     #[serde(rename = "e2e_x3dh_header")]
     E2EX3DHHeader    { from_nick: String, header: serde_json::Value, conn_id: String },
     // C1: reply to e2e_load_keyring. has_identity / peers / channels let a browser that
@@ -1074,7 +1128,11 @@ pub enum ServerEvent {
     #[serde(rename = "e2e_keyring")]
     E2EKeyring       { blob: String, migrated: bool, has_identity: bool, #[serde(default)] needs_legacy: bool, peers: Vec<String>, channels: Vec<String>, #[serde(default, skip_serializing_if = "Vec::is_empty")] disabled_channels: Vec<String>,
                        /// The published bundle carries a post-quantum (PQXDH) prekey.
-                       #[serde(default)] pq_prekey: bool },
+                       #[serde(default)] pq_prekey: bool,
+                       /// FB2-9-4: the private chats clients that cannot encrypt are kept from
+                       /// (`guard_names`), whatever the policy file says. A browser before its
+                       /// first unlock holds them instead of following the policy's "off".
+                       #[serde(default, skip_serializing_if = "Vec::is_empty")] guard_peers: Vec<String> },
     #[serde(rename = "e2e_keyring_stored")]
     E2EKeyringStored { migrated: bool,
                        // r2: CAS lost — nothing written; `blob` is the keyring to adopt.
@@ -1115,6 +1173,30 @@ pub enum ServerEvent {
                        #[serde(default, skip_serializing_if = "Option::is_none")] unsent_wire: Option<String> },
     #[serde(rename = "e2e_session_list")]
     E2ESessionList   { partners: Vec<String> },
+    /// FBL-3-4: sent to every session of the account when its E2E master key and recovery
+    /// code were changed (`revision`: SHA-256 of the new keyring). A page that works with
+    /// another keyring locks at once and asks for the new code.
+    #[serde(rename = "e2e_key_changed")]
+    E2EKeyChanged    { revision: String },
+    // FBL-3-4: answers to the e2e_rekey_* requests (this socket only).
+    #[serde(rename = "e2e_rekey_begun")]
+    E2ERekeyBegun    { ok: bool, #[serde(default, skip_serializing_if = "String::is_empty")] token: String,
+                       #[serde(default, skip_serializing_if = "Vec::is_empty")] entries: Vec<e2e::RekeyEntry>,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
+    #[serde(rename = "e2e_rekey_blobs")]
+    E2ERekeyBlobs    { token: String, ok: bool, blobs: Vec<(String, String)> },
+    #[serde(rename = "e2e_rekey_stored")]
+    E2ERekeyStored   { token: String, ok: bool, count: usize },
+    /// ok: the new key and recovery code are in force. Otherwise nothing was changed:
+    /// `stale` lists the records that changed meanwhile (seal them again and commit again),
+    /// `conflict` says the keyring is no longer the one the change started from.
+    #[serde(rename = "e2e_rekey_done")]
+    E2ERekeyDone     { token: String, ok: bool, #[serde(default, skip_serializing_if = "Vec::is_empty")] stale: Vec<e2e::RekeyEntry>,
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] conflict: bool,
+                       /// The change is decided but the server could not finish it yet: both
+                       /// recovery codes must be kept until the new one opens the account.
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] pending: bool,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String> },
     // DSE-3-2: reply to e2e_device_register / e2e_device_check (`error` = the registry
     // could not be read: unknown, not revoked).
     #[serde(rename = "e2e_device_status")]
@@ -1128,6 +1210,9 @@ pub enum ServerEvent {
     #[serde(rename = "e2e_device_secret")]
     E2EDeviceSecret  { id: String, ok: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] error: bool,
                        #[serde(default, skip_serializing_if = "std::ops::Not::not")] unknown: bool,
+                       /// K2: with `error` (older pages read "try again"): this browser's own lock
+                       /// is on (FB2-3-3); the vault passphrase entered on it opens it again.
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] locked: bool,
                        #[serde(default, skip_serializing_if = "Option::is_none")] secret: Option<String> },
     #[serde(rename = "e2e_device_list")]
     E2EDeviceList    { devices: Vec<e2e_devices::RememberedDevice> },
@@ -1362,6 +1447,9 @@ pub struct LogLine {
     pub irc_recipient: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub irc_network: Option<String>,
+    /// FB2-5-6: an automatic reply of the account's bot (logs::BOT_REPLY_KIND). Server-side only.
+    #[serde(skip)]
+    pub bot: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1894,6 +1982,20 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
     let e2e_store = Arc::new(E2EStore::new(&data_dir));
     if let Err(e) = e2e_store.remove_legacy_trust_mirrors().await {
         warn!("[E2E] could not scan for legacy trust mirrors: {}", e);
+    }
+    // FBL-3-4: a change of an account's encryption key that was committed when the server
+    // stopped is finished before any browser is served.
+    if let Err(e) = e2e_store.rekey_recover_all().await {
+        warn!("[E2E] could not scan for interrupted key changes: {}", e);
+    }
+    // FB2-11-4: a key change that was begun and never committed keeps its staging area only
+    // until its lease runs out.
+    {
+        let store = e2e_store.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+            loop { every.tick().await; store.rekey_sweep_expired().await; }
+        });
     }
     let paste_store = Arc::new(paste::PasteStore::new(&data_dir));
     // #33: one outbound-preview permit pool, shared by generic /preview and the X adapter.
@@ -4930,6 +5032,11 @@ async fn route_e2e_get_bundle(
     if !state.e2e_store.dm_policy(&safe).await.opted_in() {
         return (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response();
     }
+    // FB2-5-1: this route names no network and no nick, so PM protection knows nobody here:
+    // while it is on, the answer is the same as for an account without keys.
+    if safe != caller && e2e_bridge::local_request_known(&state, &safe, "", "", "").await.is_none() {
+        return (StatusCode::NOT_FOUND, Json(Msg { message: "No key bundle for this user".into() })).into_response();
+    }
     // DSE-7-5: this route needs no conversation with the target, so its callers get the
     // daily one-time-prekey budgets of the IRC bridge (per caller and for all HTTP callers
     // together), and the target is told when its pool runs low, as on the other paths.
@@ -6786,7 +6893,9 @@ fn cmd_allows_large_frame(cmd: &ClientMessage) -> bool {
         ClientMessage::SaveNotepad { .. } | ClientMessage::SaveStats { .. }
         | ClientMessage::SavePasswords { .. } | ClientMessage::SavePreferences { .. }
         | ClientMessage::SaveBotConfig { .. } | ClientMessage::SaveAiKey { .. }
-        | ClientMessage::E2ERewrapBlob { .. })
+        | ClientMessage::E2ERewrapBlob { .. } | ClientMessage::E2ERekeyPut { .. }
+        // FBL-7: an account with very many encrypted chats (the store bounds the lists).
+        | ClientMessage::E2EGuardNames { .. })
 }
 
 /// F2: the canonical spelling of a network id — validate_uuid's lower-case copy for a
@@ -7062,6 +7171,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     // r2 (codex-p3 HIGH main.rs:4697 / v-e2e NEW-1): a browser socket that did not
     // announce the current E2E protocol is an outdated cached app.js.
     let legacy_web = browser && client_e2e_proto < 4;
+    // FBL-7: a CryptIRC page, for the send guard: it encrypts, so it is held to what it was
+    // always held to. Recognised by its Origin header or by the E2E protocol it announced
+    // (so a proxy that drops Origin cannot turn every page into a client that "cannot
+    // encrypt"); the terminal client sends neither.
+    let page = browser || client_e2e_proto >= 4;
     let supports_history_sync = browser && !legacy_web;
     // r6 (codex P1 main.rs:4989): SUBSCRIBE FIRST, then re-validate the session (and with
     // it the account generation, r4 V3S-1) immediately before EVERY account-data snapshot
@@ -7128,6 +7242,14 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     }).unwrap();
     session_still_valid!();
     if !ws_send_bounded(&mut sender, state_snapshot).await { abort_handshake!(None::<&str>); }
+    // Whether the locked vault exists yet: without one the browser asks for a new passphrase
+    // twice instead of "unlock" (whatever the first unlock is given becomes the vault
+    // passphrase). Sent on every sign-in and reconnect while locked, so the mode is never stale.
+    if !vault_unlocked {
+        let new = state.crypto.vault_is_new(&username).await;
+        session_still_valid!();
+        if !ws_send_bounded(&mut sender, serde_json::to_string(&ServerEvent::VaultNew { new }).unwrap()).await { abort_handshake!(None::<&str>); }
+    }
     // Open "<nick> wants to encrypt this chat" prompts (at most 16), so a device that
     // connects later (after the network list) shows them in their chats too.
     for (conn_id, nick) in e2e_bridge::open_prompts(&username) {
@@ -7370,9 +7492,13 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                             let _ = socket_tx2.try_send(ServerEvent::Error { message: format!(
                                 "Message too large ({} KB; max {} KB) — not processed.",
                                 text.len() / 1024, WS_MAX_MSG_BYTES / 1024) });
-                        } else if e2e_send_blocked(&state2, &user2, &socket_tx2, &cmd, legacy_web).await {
+                        } else if let Some(answers) = e2e_key_change_answer(&state2.e2e_store, &user2, &cmd, frame_keyring(&cmd, text).flatten().as_deref()).await {
+                            // FBL-3-4: a write of sealed data from a page that does not hold
+                            // the account's current key is not carried out; the page is told.
+                            for answer in answers { let _ = socket_tx2.try_send(answer); }
+                        } else if e2e_send_blocked(&state2, &user2, &socket_tx2, &cmd, legacy_web, page).await {
                             // The client has been told why the encrypted target was blocked.
-                        } else if let Some(sender) = conn_sender_for(&mut conn_senders, &cmd, &state2, &user2, &socket_tx2, legacy_web, supports_history_sync) {
+                        } else if let Some(sender) = conn_sender_for_client(&mut conn_senders, &cmd, &state2, &user2, &socket_tx2, legacy_web, supports_history_sync, page) {
                             // R4FX-S (REVIEW-R4-C M2): a chat line or reaction for one of this
                             // account's networks waits for its turn (the IRC server's flood
                             // allowance, a long message still going out) in that network's own
@@ -7380,9 +7506,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                             // (other networks, history, vault lock …) go on meanwhile.
                             sender.submit(cmd, &state2, &user2, &socket_tx2);
                         } else {
-                            handle_command(cmd, &user2, &state2, &socket_tx2, CommandSource::WebSocket {
-                                outdated_browser: legacy_web, supports_history_sync, preferences_basis: &mut preferences_basis,
-                            }).await;
+                            // FBL-3-4: a write of sealed data carries the keyring its page
+                            // named into the handler, where it is compared once more under
+                            // the account's write lock (E2EStore::write_permit).
+                            let named = frame_keyring(&cmd, text);
+                            let handled = handle_command(cmd, &user2, &state2, &socket_tx2, CommandSource::WebSocket {
+                                outdated_browser: legacy_web, supports_history_sync, preferences_basis: &mut preferences_basis, browser: page,
+                            });
+                            match named {
+                                Some(kr) => e2e::FRAME_KEYRING.scope(kr, handled).await,
+                                None => handled.await,
+                            }
                         }
                         // F14: a full reply queue means this client is not reading its
                         // socket at all — close it rather than queue without bound.
@@ -7465,8 +7599,19 @@ const CONN_SENDERS_PER_SOCKET: usize = 64;
 
 /// The send task for `cmd` (a Send or React on one of the account's live networks), started
 /// on first use; None = handle it inline.
+/// (For a page; the socket loop passes what kind of client it is to `conn_sender_for_client`.)
+#[cfg(test)]
 fn conn_sender_for<'a>(senders: &'a mut std::collections::HashMap<String, ConnSender>, cmd: &ClientMessage, state: &AppState, username: &str,
                        socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool)
+    -> Option<&'a ConnSender> {
+    conn_sender_for_client(senders, cmd, state, username, socket_tx, outdated_browser, supports_history_sync, true)
+}
+
+/// `browser`: the socket is a CryptIRC page (FBL-7: any other client cannot encrypt, and its
+/// lines are held to everything the server knows is encrypted).
+#[allow(clippy::too_many_arguments)]
+fn conn_sender_for_client<'a>(senders: &'a mut std::collections::HashMap<String, ConnSender>, cmd: &ClientMessage, state: &AppState, username: &str,
+                       socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool, browser: bool)
     -> Option<&'a ConnSender> {
     let conn_id = match cmd {
         ClientMessage::Send { conn_id, .. } | ClientMessage::React { conn_id, .. } => conn_id,
@@ -7474,13 +7619,13 @@ fn conn_sender_for<'a>(senders: &'a mut std::collections::HashMap<String, ConnSe
     };
     if !senders.contains_key(conn_id) {
         if senders.len() >= CONN_SENDERS_PER_SOCKET || !state.owns_conn(username, conn_id) { return None; }
-        senders.insert(conn_id.clone(), ConnSender::spawn(state.clone(), username.to_owned(), socket_tx.clone(), outdated_browser, supports_history_sync));
+        senders.insert(conn_id.clone(), ConnSender::spawn(state.clone(), username.to_owned(), socket_tx.clone(), outdated_browser, supports_history_sync, browser));
     }
     senders.get(conn_id)
 }
 
 impl ConnSender {
-    fn spawn(state: AppState, username: String, socket_tx: tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool) -> Self {
+    fn spawn(state: AppState, username: String, socket_tx: tokio::sync::mpsc::Sender<ServerEvent>, outdated_browser: bool, supports_history_sync: bool, browser: bool) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(ClientMessage, outbox::Waiting)>(CONN_SENDER_QUEUE);
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let done = pending.clone();
@@ -7489,7 +7634,7 @@ impl ConnSender {
             let mut basis = preferences::SocketBasis::default();
             while let Some((cmd, waiting)) = rx.recv().await {
                 handle_command(cmd, &username, &state, &socket_tx, CommandSource::WebSocket {
-                    outdated_browser, supports_history_sync, preferences_basis: &mut basis,
+                    outdated_browser, supports_history_sync, preferences_basis: &mut basis, browser,
                 }).await;
                 drop(waiting);
                 done.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
@@ -7958,18 +8103,19 @@ enum OrdinarySendRefusal {
 /// under the account's slot lock. An allowed line gets that lock back: the caller holds
 /// it through the IRC handoff, so protection saved meanwhile (another tab, a device,
 /// MCP) is ordered strictly before or after the send, never between check and send.
+/// (For a message that leaves in several lines this holds for its queueing on the lane:
+/// `irc::lane_run` sends the lines after the lock is released, without a new check.)
+/// (The Send handler calls `plain_guard::send_permit` with the kind of sender; this is the
+/// same check for a page, `strict` false, or an MCP send, `strict` true.)
+#[cfg(test)]
 async fn e2e_ordinary_send_permit(
     store: &e2e::E2EStore, username: &str, conn_id: &str, raw: &str, strict: bool, revision_permit_held: bool,
 ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, OrdinarySendRefusal> {
     // A revision-specific permit (approved plaintext, Signal identity) already holds
     // the account's slot lock and checked its own policy: never wait for it again.
-    if revision_permit_held { return Ok(None); }
-    let Some(targets) = e2e_guarded_targets(raw, strict) else { return Ok(None) };
-    let (guard, channels, peers) = store.protected_names_permit(username).await.map_err(|_| OrdinarySendRefusal::Unverified)?;
-    match match_e2e_target(&targets, conn_id, channels, peers) {
-        Some(name) => Err(OrdinarySendRefusal::Protected(name)),
-        None => Ok(Some(guard)),
-    }
+    // FBL-7: `strict` is an MCP send, which cannot encrypt: it is held to everything the
+    // server knows is encrypted (plain_guard::send_permit; the terminal client too).
+    plain_guard::send_permit(store, username, conn_id, raw, if strict { SendFrom::Mcp } else { SendFrom::Browser }, revision_permit_held).await
 }
 
 /// The policy key for the chat with `nick` on connection `conn_id` ("@<conn>:<nick>"), or
@@ -8020,9 +8166,46 @@ async fn note_peer_plain_from(state: &AppState, username: &str, conn_id: &str, p
 pub(crate) async fn add_peer_plain(state: &AppState, username: &str, key: &str) -> bool {
     // Decided and written under the account's slot lock (a session saved meanwhile counts).
     match state.e2e_store.add_peer_plain_checked(username, key).await {
-        Ok(Some(policy)) => { state.send_to_user(username, dm_policy_event(policy)); true }
+        Ok(Some(policy)) => { note_learned_plain(key); state.send_to_user(username, dm_policy_event(policy)); true }
         _ => false,
     }
+}
+
+// FBL-9-8: a learned "keeps encryption off" mark is about whoever held the nick when it was
+// recorded, and it lasts up to six hours. When the nick passes to an account of this server
+// that has encryption on, the mark made the first messages to the new holder go out as
+// ordinary IRC although their chat would have been encrypted. So when such an account's
+// connection registers with a nick or changes to one, the marks other accounts keep for
+// that nick are dropped (the clean-up that already runs when an account turns encryption
+// on). It reads every policy file, so it only runs for a nick that is known to carry a
+// learned mark: the nicks marked since this process started, plus one scan of the stored
+// policies the first time it is asked.
+const LEARNED_PLAIN_INDEX_MAX: usize = 16_384;
+fn learned_plain_index() -> &'static dashmap::DashMap<String, ()> {
+    static P: std::sync::OnceLock<dashmap::DashMap<String, ()>> = std::sync::OnceLock::new();
+    P.get_or_init(dashmap::DashMap::new)
+}
+fn note_learned_plain(key: &str) {
+    let map = learned_plain_index();
+    if map.len() <= LEARNED_PLAIN_INDEX_MAX { map.insert(e2e::DmPolicy::key_nick(key).to_lowercase(), ()); }
+}
+/// Whether some account may hold a learned mark for `nick` (an index past its limit no
+/// longer tells: then every nick counts).
+fn learned_plain_known(nick: &str) -> bool {
+    let map = learned_plain_index();
+    map.len() > LEARNED_PLAIN_INDEX_MAX || map.contains_key(&nick.to_lowercase())
+}
+/// One of `username`'s connections now holds `nick` (it registered, or changed its nick).
+pub(crate) fn forget_plain_marks_on_holder(state: &AppState, username: &str, nick: &str) {
+    static SCANNED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    if nick.is_empty() { return; }
+    let (state, username, nick) = (state.clone(), username.to_string(), nick.to_string());
+    tokio::spawn(async move {
+        SCANNED.get_or_init(|| async {
+            for known in state.e2e_store.learned_plain_nicks().await { learned_plain_index().insert(known, ()); }
+        }).await;
+        if learned_plain_known(&nick) { forget_plain_marks_for(&state, &username).await; }
+    });
 }
 
 /// This account turned encryption on: other accounts on this server that recorded it as
@@ -8154,12 +8337,183 @@ pub(crate) async fn note_peer_encrypts(state: &AppState, username: &str, conn_id
     }
 }
 
+/// FBL-3-4: the messages that write data sealed with the account's E2E master key (or
+/// publish keys whose private halves are sealed with it).
+fn e2e_sealed_write(cmd: &ClientMessage) -> bool {
+    matches!(cmd,
+        ClientMessage::E2EStoreIdentity { .. } | ClientMessage::E2EPublishBundle { .. }
+        | ClientMessage::E2EAddOTPKs { .. } | ClientMessage::E2EPublishPqPrekey { .. }
+        | ClientMessage::E2EStoreSession { .. } | ClientMessage::E2ECommitSession { .. }
+        | ClientMessage::E2ECloseSession { .. } | ClientMessage::E2EDeleteSession { .. }
+        | ClientMessage::E2EStoreChannelKey { .. } | ClientMessage::E2EDeleteChannelKey { .. }
+        | ClientMessage::E2EStoreKeyring { .. } | ClientMessage::E2ERewrapBlob { .. }
+        | ClientMessage::E2EDeviceRegister { .. }
+        // (prekey rotation: the sealed private halves and the record of what is kept)
+        | ClientMessage::E2EPrekeysUpdate { .. })
+}
+
+/// What a refused page is told. It starts with "E2E", which every CryptIRC page shows.
+const E2E_KEY_CHANGED_MSG: &str = "E2E: this account's recovery code was changed on another device. Reload CryptIRC on this device, then enter the new recovery code.";
+
+/// FBL-3-4: once an account has changed its E2E master key, every write of sealed data
+/// names the keyring the page works with (`kr`: its SHA-256). A page that still holds the
+/// old key, and a page of an older CryptIRC that knows nothing of key changes (it sends no
+/// `kr`), are refused here: what they would store could not be opened with the new key and
+/// would replace data that can. Accounts that never changed their key are not affected.
+/// For a write of sealed data: the keyring its frame names (`kr`; inner None = none named).
+/// None for every other message.
+fn frame_keyring(cmd: &ClientMessage, text: &str) -> Option<Option<String>> {
+    if !e2e_sealed_write(cmd) { return None; }
+    #[derive(Deserialize)]
+    struct Named { #[serde(default)] kr: Option<String> }
+    Some(serde_json::from_str::<Named>(text).ok().and_then(|named| named.kr))
+}
+
+/// Returns what a refused write is answered with (`named`: the keyring its frame names), or
+/// None. This is the early check that words the refusal; the write itself is checked again
+/// under the account's lock (E2EStore::write_permit).
+async fn e2e_key_change_answer(store: &E2EStore, username: &str, cmd: &ClientMessage, named: Option<&str>) -> Option<Vec<ServerEvent>> {
+    if !e2e_sealed_write(cmd) { return None; }
+    let current = store.key_change_revision(username).await?;
+    if named == Some(current.as_str()) { return None; }
+    // The requests that wait for an answer get the one that makes the page check its keys
+    // again (the same as after an identity change on another device). Every refused page
+    // also gets the text: an older page that opened the account with the new code passes
+    // that check and would otherwise never learn why nothing it does is saved.
+    let told = ServerEvent::Error { message: E2E_KEY_CHANGED_MSG.into() };
+    let answer = match cmd {
+        ClientMessage::E2ECommitSession { partner, req, .. } =>
+            ServerEvent::E2ESessionCommitted { partner: partner.clone(), req: req.clone(), ok: false, storage_retry: false,
+                identity_changed: true, conflict: None, floor_blob: None },
+        ClientMessage::E2EStoreSession { partner, req: Some(req), .. } =>
+            ServerEvent::E2ESessionCommitted { partner: partner.clone(), req: req.clone(), ok: false, storage_retry: false,
+                identity_changed: true, conflict: None, floor_blob: None },
+        ClientMessage::E2ECloseSession { partner, req, .. } =>
+            ServerEvent::E2ESessionClosed { partner: partner.clone(), req: req.clone(), ok: false, identity_changed: true,
+                conflict: None, floor_blob: None },
+        // Prekey upkeep waits for its answer too: "not taken" (it asks again at its next pass).
+        ClientMessage::E2EPrekeysUpdate { req, .. } =>
+            ServerEvent::E2EPrekeysUpdated { req: req.clone(), ok: false, conflict: false },
+        _ => return Some(vec![told]),
+    };
+    Some(vec![answer, told])
+}
+
+#[cfg(test)]
+mod fbl_g_key_change_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    fn keyring(tag: u8) -> String {
+        let body = serde_json::json!({ "v": 3, "s": STANDARD.encode([tag; 16]), "w": STANDARD.encode(vec![tag; 60]), "c": STANDARD.encode([tag; 52]) });
+        format!("e2k3.{}", STANDARD.encode(body.to_string()))
+    }
+    fn sha(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+    async fn answer(store: &E2EStore, frame: &str) -> Option<Vec<ServerEvent>> {
+        let cmd: ClientMessage = serde_json::from_str(frame).expect("a frame the server reads");
+        e2e_key_change_answer(store, "alice", &cmd, frame_keyring(&cmd, frame).flatten().as_deref()).await
+    }
+    /// The frames a page sends to write sealed data, as a page that names no keyring sends
+    /// them (0.5.49; the last one is the prekey rotation of later versions).
+    const WRITES: &[&str] = &[
+        r#"{"type":"e2e_store_identity","blob":"e2e3.x"}"#,
+        r#"{"type":"e2e_store_session","partner":"__spk__","blob":"e2e3.x"}"#,
+        r#"{"type":"e2e_store_session","partner":"__state__","blob":"e2e3.x","expect":"","req":"r1"}"#,
+        r#"{"type":"e2e_commit_session","partner":"bob","blob":"e2e3.x","expect":"","req":"r2","dv":"d"}"#,
+        r#"{"type":"e2e_close_session","partner":"bob","req":"r3","v":3,"expect":""}"#,
+        r#"{"type":"e2e_delete_session","partner":"__otpk__7","v":3}"#,
+        r##"{"type":"e2e_store_channel_key","channel":"#chat","blob":"e2e3.x"}"##,
+        r##"{"type":"e2e_delete_channel_key","channel":"#chat","v":3}"##,
+        r#"{"type":"e2e_add_otpks","keys":[],"v":3}"#,
+        r#"{"type":"e2e_store_keyring","blob":"e2k3.x","migrated":true,"expect":""}"#,
+        r#"{"type":"e2e_rewrap_blob","slot":"identity","name":"","expect":"e2e2.x","blob":"e2e3.x"}"#,
+        r#"{"type":"e2e_device_register","id":"abcdefghijklmnopqrstuv","label":"Browser"}"#,
+        r#"{"type":"e2e_prekeys_update","v":3,"req":"r4","id_hash":"aa","expect":"","alias":"e2e3.x","rotate":{"signed_prekey":{"key_id":5,"public_key":"AAAA","signature":"AAAA"},"spk_blob":"e2e3.s"},"retire":{"spk":[1],"pq":[]},"keep":{"id":1,"blob":"e2e3.k"}}"#,
+    ];
+
+    #[tokio::test]
+    async fn after_a_key_change_only_a_page_that_names_the_current_keyring_writes_sealed_data() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-fbl-g-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = E2EStore::new(&dir.to_string_lossy());
+        let old = keyring(1);
+        store.store_keyring("alice", &old, true, Some("")).await.unwrap();
+        store.store_identity_enc("alice", "e2e3.identity").await.unwrap();
+        store.store_session("alice", "bob", "e2e3.bob").await.unwrap();
+        // An account that never changed its key: nothing is asked of any page (0.5.49 pages
+        // keep working), whatever they send.
+        for frame in WRITES { assert!(answer(&store, frame).await.is_none(), "{frame}"); }
+
+        let (token, entries) = store.rekey_begin("alice", &old).await.unwrap();
+        let items: Vec<e2e::RekeyPut> = entries.iter().map(|e| e2e::RekeyPut { id: e.id.clone(), expect: e.rev.clone(),
+            blob: Some(format!("e2e3.new-{}", e.kind)) }).collect();
+        store.rekey_put("alice", &token, &items).await.unwrap();
+        let new = keyring(2);
+        assert!(matches!(store.rekey_commit("alice", &token, &new, &old).await.unwrap(), e2e::RekeyCommit::Done { .. }));
+
+        // A page that still holds the old key (it names the old keyring), and a page of an
+        // older CryptIRC (it names none): every write of sealed data is refused.
+        for frame in WRITES {
+            let with_old = frame.replacen('{', &format!(r#"{{"kr":"{}","#, sha(&old)), 1);
+            for refused in [frame.to_string(), with_old] {
+                let Some(events) = answer(&store, &refused).await else { panic!("not refused: {refused}") };
+                // Every refused page is told in words it shows ("E2E …"), last.
+                let Some(ServerEvent::Error { message }) = events.last() else { panic!("no text for {refused}") };
+                assert!(message.starts_with("E2E") && message.contains("Reload CryptIRC") && message.contains("new recovery code"), "{message}");
+                // A request that waits for its answer gets it, saying "check your keys".
+                match &events[..events.len() - 1] {
+                    [] => assert!(!refused.contains("\"req\"") || refused.contains("e2e_delete_session"), "{refused}"),
+                    [ServerEvent::E2ESessionCommitted { ok, identity_changed, req, .. }] =>
+                        assert!(!ok && *identity_changed && (req == "r1" || req == "r2"), "{refused}"),
+                    [ServerEvent::E2ESessionClosed { ok, identity_changed, req, .. }] => assert!(!ok && *identity_changed && req == "r3"),
+                    [ServerEvent::E2EPrekeysUpdated { ok, conflict, req }] => assert!(!ok && !conflict && req == "r4", "{refused}"),
+                    other => panic!("unexpected answer {other:?}"),
+                }
+            }
+            // The page that holds the new key names the new keyring and is served.
+            let with_new = frame.replacen('{', &format!(r#"{{"kr":"{}","#, sha(&new)), 1);
+            assert!(answer(&store, &with_new).await.is_none(), "{with_new}");
+            // (What it names is also what the handler compares under the account's write lock.)
+            let cmd: ClientMessage = serde_json::from_str(&with_new).unwrap();
+            assert_eq!(frame_keyring(&cmd, &with_new), Some(Some(sha(&new))), "{with_new}");
+        }
+        // Reading, taking a browser off the list, and the list of chats a page protects (it
+        // holds no sealed data and only adds protection) are never refused.
+        for frame in [r#"{"type":"e2e_load_keyring"}"#, r#"{"type":"e2e_load_identity"}"#,
+                      r#"{"type":"e2e_load_session","partner":"bob"}"#, r#"{"type":"e2e_device_revoke","id":"abcdefghijklmnopqrstuv"}"#,
+                      r#"{"type":"e2e_prekey_status","req":"r5"}"#,
+                      r#"{"type":"e2e_guard_names","device":"0123456789abcdef0123456789abcdef","peers":["bob"],"channels":[],"local":[]}"#] {
+            let with_old = frame.replacen('{', &format!(r#"{{"kr":"{}","#, sha(&old)), 1);
+            for served in [frame.to_string(), with_old] { assert!(answer(&store, &served).await.is_none(), "{served}"); }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_key_change_messages_have_their_wire_names() {
+        let m: ClientMessage = serde_json::from_str(r#"{"type":"e2e_rekey_put","token":"t","items":[{"id":"s:bob","expect":"ab","blob":"e2e3.x"},{"id":"c:marker","expect":"cd"}]}"#).unwrap();
+        let ClientMessage::E2ERekeyPut { items, .. } = &m else { panic!("wrong variant") };
+        assert_eq!((items.len(), items[1].blob.is_none()), (2, true));
+        assert!(cmd_allows_large_frame(&m), "a batch of re-sealed records may be larger than one chat frame");
+        assert!(matches!(serde_json::from_str::<ClientMessage>(r#"{"type":"e2e_rekey_begin","expect":"e2k3.x"}"#).unwrap(), ClientMessage::E2ERekeyBegin { .. }));
+        assert!(matches!(serde_json::from_str::<ClientMessage>(r#"{"type":"e2e_rekey_commit","token":"t","keyring":"e2k3.y","expect":"e2k3.x"}"#).unwrap(), ClientMessage::E2ERekeyCommit { .. }));
+        let done = serde_json::to_string(&ServerEvent::E2ERekeyDone { token: "t".into(), ok: true, stale: Vec::new(), conflict: false, pending: false, error: None }).unwrap();
+        assert_eq!(done, r#"{"type":"e2e_rekey_done","token":"t","ok":true}"#);
+        let pending = serde_json::to_string(&ServerEvent::E2ERekeyDone { token: "t".into(), ok: false, stale: Vec::new(), conflict: false, pending: true, error: None }).unwrap();
+        assert_eq!(pending, r#"{"type":"e2e_rekey_done","token":"t","ok":false,"pending":true}"#);
+        assert_eq!(serde_json::to_string(&ServerEvent::E2EKeyChanged { revision: "ab".into() }).unwrap(), r#"{"type":"e2e_key_changed","revision":"ab"}"#);
+    }
+}
+
 /// Protect known encrypted targets from plaintext sends, including from clients
 /// that do not implement E2E. Outdated browsers on recovery-keyring accounts
 /// also need to reload before sending ciphertext from a stale ratchet.
 async fn e2e_send_blocked(
     state: &AppState, username: &str,
-    socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>, cmd: &ClientMessage, outdated_browser: bool,
+    socket_tx: &tokio::sync::mpsc::Sender<ServerEvent>, cmd: &ClientMessage, outdated_browser: bool, browser: bool,
 ) -> bool {
     if let ClientMessage::React { request_id, reaction: reactions::ReactionSend::Sealed { .. }, .. } = cmd {
         if outdated_browser && state.e2e_store.minimum_slot_version(username).await.is_none_or(|v| v >= 3) {
@@ -8188,7 +8542,8 @@ async fn e2e_send_blocked(
     // though its obsolete store command was rejected and no peer slot exists.
     let protected = if outdated_recovery && (text.starts_with("[e2edm") || text.starts_with("[e2ex3dh]") || text.starts_with("sd8~")) {
         Some(targets.split(',').next().unwrap_or("status").to_owned())
-    } else { match state.e2e_store.protected_names(username).await {
+    // FBL-7: a client that is not a CryptIRC page cannot encrypt (the terminal client).
+    } else { match plain_guard::names_for(&state.e2e_store, username, if browser { SendFrom::Browser } else { SendFrom::Native }).await {
         Ok((channels, peers)) => match_e2e_target(&targets, conn_id, channels, peers),
         Err(_) => {
             let _ = socket_tx.try_send(ServerEvent::Error { message: "Unable to verify encryption for this conversation. Message blocked.".into() });
@@ -8197,7 +8552,9 @@ async fn e2e_send_blocked(
     }};
     if let Some(bare) = protected {
         // Typing notices and other client tags are dropped silently.
-        if verb != "TAGMSG" { let _ = socket_tx.try_send(e2e_blocked_notice(conn_id, bare, outdated_browser)); }
+        if verb != "TAGMSG" {
+            let _ = socket_tx.try_send(if browser { e2e_blocked_notice(conn_id, bare, outdated_browser) } else { plain_guard::blocked_notice(conn_id, bare) });
+        }
         return true;
     }
     false
@@ -8280,15 +8637,26 @@ enum ClearTextOutcome {
 /// Decide a [`ClearTextLine`] against the account's shared-key channels. `joined`: the
 /// channels this connection is in (for QUIT / AWAY / SETNAME). `confirmed`: the user
 /// accepted the clear text in CryptIRC (never for MCP). Unreadable protection fails closed.
+#[cfg(test)]
 async fn e2e_clear_text_check(store: &e2e::E2EStore, username: &str, conn_id: &str, line: &ClearTextLine,
                               joined: &[String], confirmed: bool) -> ClearTextOutcome {
+    e2e_clear_text_check_for(store, username, conn_id, line, joined, confirmed, false).await
+}
+
+/// `all_known` (FBL-7): the text comes from a sender that cannot encrypt (the terminal
+/// client, MCP, a configured quit message), so every conversation the server knows is
+/// encrypted counts (`guard_names`), not only what a page is held to.
+async fn e2e_clear_text_check_for(store: &e2e::E2EStore, username: &str, conn_id: &str, line: &ClearTextLine,
+                                  joined: &[String], confirmed: bool, all_known: bool) -> ClearTextOutcome {
     if confirmed { return ClearTextOutcome::Send; }
     let (targets, without_text) = match line {
         ClearTextLine::Channel { targets, without_text, .. } => (targets.clone(), without_text),
         ClearTextLine::Joined { without_text, .. } => (joined.join(","), without_text),
     };
     let hit = if targets.is_empty() { None } else {
-        match store.protected_channel_names(username).await {
+        let channels = if all_known { store.guard_names(username).await.map(|(channels, _)| channels) }
+            else { store.protected_channel_names(username).await };
+        match channels {
             Ok(channels) => match_e2e_target(&targets, conn_id, channels, Vec::new()),
             Err(_) => Some(targets.split(',').next().unwrap_or("status").to_string()),
         }
@@ -8304,7 +8672,8 @@ async fn e2e_clear_text_check(store: &e2e::E2EStore, username: &str, conn_id: &s
     // the account's policy encrypts, unscoped or scoped to this connection).
     if let ClearTextLine::Joined { verb, without_text: Some(l) } = line {
         if verb == "AWAY" {
-            let encrypted_chat = match store.protected_names(username).await {
+            let names = if all_known { store.guard_names(username).await } else { store.protected_names(username).await };
+            let encrypted_chat = match names {
                 Ok((_, peers)) => peers.iter().filter(|p| !p.starts_with("__")).any(|p| match scoped_psk_name(p) {
                     Some((scope, _)) => scope.eq_ignore_ascii_case(conn_id),
                     None => true,
@@ -8602,7 +8971,10 @@ async fn save_preferences(state: &AppState, username: &str, stored: preferences:
 // ─── Command handler ──────────────────────────────────────────────────────────
 
 enum CommandSource<'a> {
-    WebSocket { outdated_browser: bool, supports_history_sync: bool, preferences_basis: &'a mut preferences::SocketBasis },
+    /// `browser`: a CryptIRC page (its socket carries an Origin header or announced the E2E
+    /// protocol). Any other client on the WebSocket (the terminal client) cannot encrypt:
+    /// see `plain_guard::SendFrom`.
+    WebSocket { outdated_browser: bool, supports_history_sync: bool, preferences_basis: &'a mut preferences::SocketBasis, browser: bool },
     Mcp,
 }
 
@@ -8615,6 +8987,11 @@ async fn handle_command(
 ) {
     let report_command_errors = matches!(source, CommandSource::Mcp);
     let outdated_browser = matches!(&source, CommandSource::WebSocket { outdated_browser: true, .. });
+    let send_from = match &source {
+        CommandSource::Mcp => SendFrom::Mcp,
+        CommandSource::WebSocket { browser: true, .. } => SendFrom::Browser,
+        CommandSource::WebSocket { .. } => SendFrom::Native,
+    };
     let send = |evt: ServerEvent| {
         // MCP callers also get the command's Disconnected answer (DS-1-1: a connect the
         // server deferred or refused reports why instead of a bare "accepted").
@@ -8636,7 +9013,7 @@ async fn handle_command(
         // Idle/Active handled in handle_ws before reaching here
         ClientMessage::Idle {} | ClientMessage::Active {} => {}
 
-        ClientMessage::UnlockVault { passphrase } => {
+        ClientMessage::UnlockVault { passphrase, device } => {
             // DSE-3-5: the passphrase (and every copy below) is wiped when dropped.
             let passphrase = zeroize::Zeroizing::new(passphrase);
             // #13: rate-limit the KDF path per user so an authenticated client cannot
@@ -8654,7 +9031,7 @@ async fn handle_command(
             // while it waits for a KDF slot or derives.
             let lock_epoch = state.crypto.lock_epoch(username);
             if state.auth.check_ws_kdf_rate_limit(username, "unlock").is_err() {
-                send_self(ServerEvent::VaultError { message: "Too many unlock attempts — try again shortly".into() });
+                send_self(ServerEvent::VaultError { message: "Too many unlock attempts — try again shortly".into(), vault_new: state.crypto.vault_is_new(username).await });
                 return;
             }
             // #13: the Argon2id derive inside unlock() (64-MiB m_cost, t=3) is a
@@ -8682,6 +9059,13 @@ async fn handle_command(
                     None    => Err(anyhow::anyhow!("unlock task failed")),
                 }
             };
+            // FB2-3-3: the passphrase is proven: the browser that names its remembered key here
+            // may have it opened again (before the reply, which starts that browser's boot).
+            if let (Ok(_), Some(id)) = (&unlock_res, device.as_deref()) {
+                if let Err(e) = e2e_devices::DeviceRegistry::new(&state.data_dir).set_device_lock(username, id, false).await {
+                    warn!("[E2E] remembered-browser registry for {}: {}", username, e);
+                }
+            }
             match unlock_res {
                 Ok(_) if already_unlocked => {
                     // Passphrase re-verified on an already-unlocked vault: hand THIS socket
@@ -8705,8 +9089,11 @@ async fn handle_command(
                     state.reconnect_for_user(username).await;
                     // Chat lines that arrived while the vault was locked (irc.rs log_line).
                     crate::irc::flush_held_logs(&state, username).await;
+                    // FBL-5-3: note whether PM protection is on while the settings are readable,
+                    // so key requests are judged by it when the vault is locked again.
+                    let _ = e2e_bridge::pm_copies(&state, username).await;
                 }
-                Err(e) => send_self(ServerEvent::VaultError { message: unlock_error_message(&e) }),
+                Err(e) => send_self(ServerEvent::VaultError { message: unlock_error_message(&e), vault_new: state.crypto.vault_is_new(username).await }),
             }
         }
         ClientMessage::LockVault {} => {
@@ -8722,7 +9109,7 @@ async fn handle_command(
             // r4 C1-4: see UnlockVault — a lock requested after this change wins.
             let lock_epoch = state.crypto.lock_epoch(username);
             if state.auth.check_ws_kdf_rate_limit(username, "chpass").is_err() {
-                send_self(ServerEvent::VaultError { message: "Too many attempts — try again shortly".into() });
+                send_self(ServerEvent::VaultError { message: "Too many attempts — try again shortly".into(), vault_new: false });
                 return;
             }
             // #13: change_passphrase runs the synchronous 64-MiB Argon2id KDF twice
@@ -8748,7 +9135,7 @@ async fn handle_command(
                     // Only acknowledge the passphrase change on the initiating socket.
                     send_self(e2e_vault_unlocked_event(state, username, true).await);
                 }
-                Err(e) => send_self(ServerEvent::VaultError { message: e.to_string() }),
+                Err(e) => send_self(ServerEvent::VaultError { message: e.to_string(), vault_new: false }),
             }
         }
 
@@ -8847,8 +9234,8 @@ async fn handle_command(
                 let conn = state.connections.get(&conn_id).map(|c| c.clone());
                 let turn = match &conn { Some(conn) => crate::irc::pace_wait(state, conn, 160).await.ok_or(()), None => Err(()) };
                 match turn {
-                    Ok(_turn) => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await,
-                    Err(()) if conn.is_none() => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser).await,
+                    Ok(_turn) => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser, send_from).await,
+                    Err(()) if conn.is_none() => reactions::send(state, username, &conn_id, &target, request_id.clone(), reaction, outdated_browser, send_from).await,
                     Err(()) => Err("CryptIRC is restarting. The reaction was not sent."),
                 }
             } else {
@@ -8872,10 +9259,8 @@ async fn handle_command(
             let _rekey_gate = state.crypto.network_config_guard(username).await;
             state.avatars.forget_session(&id);
             // #20: resolve the reason before any await elsewhere.
-            let reason = match state.get_network_config(&id, username).await {
-                Some(cfg) => strip_crlf(quit_reason_for(&cfg)),
-                None => DEFAULT_QUIT_MESSAGE.to_string(),
-            };
+            // FBL-7-4: the configured quit message is not sent into an encrypted channel.
+            let (reason, _) = plain_guard::configured_quit_reason(&state, username, &id, false).await;
             // #4 + C-1: hold the per-config lock across the file DELETE **and** the in-memory
             // map removals **and** the Drop send — one critical section. #4 (the file half):
             // without the lock a concurrent Join/Part/Update/Send/GenerateCert for this id
@@ -9000,10 +9385,12 @@ async fn handle_command(
             // DSE-7-1: a typed reason is shown in clear in every channel this connection
             // is in; for a shared-key channel only when the user confirmed it in CryptIRC.
             let user_reason = match user_reason {
-                Some(r) if !reason_clear_ok && !strip_crlf(&r).trim().is_empty() => {
+                // (FBL-7: only a page can confirm; other senders are held to every
+                // conversation the server knows is encrypted.)
+                Some(r) if !(reason_clear_ok && send_from == SendFrom::Browser) && !strip_crlf(&r).trim().is_empty() => {
                     let joined = joined_channel_names(&state, &id).await;
                     let line = ClearTextLine::Joined { verb: "QUIT".into(), without_text: Some("QUIT".into()) };
-                    match e2e_clear_text_check(&state.e2e_store, username, &id, &line, &joined, false).await {
+                    match e2e_clear_text_check_for(&state.e2e_store, username, &id, &line, &joined, false, send_from.cannot_encrypt()).await {
                         ClearTextOutcome::Send => Some(r),
                         _ => None,
                     }
@@ -9018,12 +9405,20 @@ async fn handle_command(
             let user_reason = user_reason
                 .map(|r| strip_crlf(&r).trim().to_string())
                 .filter(|r| !r.is_empty());
+            // FBL-7-4: the configured quit message is free text as well. It used to be sent
+            // unchecked (also in place of a typed reason refused above, and for MCP, which can
+            // set it): now only when no channel of this connection is end-to-end encrypted,
+            // or the user confirmed it in CryptIRC (a page, with `reason_clear_ok`).
             let reason = match user_reason {
                 Some(r) => r,
-                None => match state.get_network_config(&id, username).await {
-                    Some(cfg) => strip_crlf(quit_reason_for(&cfg)),
-                    None => DEFAULT_QUIT_MESSAGE.to_string(),
-                },
+                None => {
+                    let confirmed = reason_clear_ok && send_from == SendFrom::Browser;
+                    let (reason, held_for) = plain_guard::configured_quit_reason(&state, username, &id, confirmed).await;
+                    if let Some(shown_in) = held_for.filter(|_| !report_command_errors && !from_lock) {
+                        send_self(e2e_clear_text_notice(&id, "QUIT", shown_in, false));
+                    }
+                    reason
+                }
             };
             // I-1: serialize under the same per-config lock so the disconnect-flag set +
             // Drop are atomic vs a concurrent two-tab Connect (which clears the flag + Dials)
@@ -9115,8 +9510,10 @@ async fn handle_command(
                     Some(line) => {
                         let joined = if matches!(line, ClearTextLine::Joined { .. }) { joined_channel_names(&state, &conn_id).await } else { Vec::new() };
                         let verb = match &line { ClearTextLine::Channel { verb, .. } | ClearTextLine::Joined { verb, .. } => verb.clone() };
-                        match e2e_clear_text_check(&state.e2e_store, username, &conn_id, &line, &joined,
-                                                   e2e_clear_ok && !report_command_errors).await {
+                        // FBL-7: only a page can confirm; the terminal client and MCP are
+                        // held to every conversation the server knows is encrypted.
+                        match e2e_clear_text_check_for(&state.e2e_store, username, &conn_id, &line, &joined,
+                                                       e2e_clear_ok && send_from == SendFrom::Browser, send_from.cannot_encrypt()).await {
                             ClearTextOutcome::Send => safe,
                             ClearTextOutcome::Rewrite { line, shown_in } => {
                                 if !report_command_errors { send_self(e2e_clear_text_notice(&conn_id, &verb, shown_in, false)); }
@@ -9176,7 +9573,10 @@ async fn handle_command(
                     if busy { return; }
                     None
                 } else { None };
-                let plain_permit = if let Some(revision) = e2e_plain_revision.as_deref() {
+                // FB2-7-4: only a page asks the user before a reply leaves in clear. From a
+                // client that cannot encrypt the revision is not taken: the line gets that
+                // client's own check below (everything the server knows is encrypted).
+                let plain_permit = if let Some(revision) = e2e_plain_revision.as_deref().filter(|_| send_from == SendFrom::Browser) {
                     let [target, body] = out.params.as_slice() else { return; };
                     if !matches!(out.verb.as_str(), "PRIVMSG" | "NOTICE") || !e2e_bridge::valid_nick(target)
                         || !e2e_text_is_cleartext(body) { return; }
@@ -9207,7 +9607,10 @@ async fn handle_command(
                         // Only a nick this connection holds now (a dialing one keeps its saved nick).
                         let me = { let c = conn.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } };
                         if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(target, username, &conn_id).await {
-                            if peer_account != username && !me.is_empty() && !state.e2e_store.accepts_encryption_from(&peer_account, &dm_peer_key(&peer_conn, &me)).await {
+                            // FB2-5-1: never for someone the other account's PM protection treats as
+                            // a stranger (it would tell them "encryption is off", with its keys).
+                            if peer_account != username && !me.is_empty() && !state.e2e_store.accepts_encryption_from(&peer_account, &dm_peer_key(&peer_conn, &me)).await
+                                && e2e_bridge::local_request_known(&state, &peer_account, &peer_conn, &me, &format!("local:{username}")).await.is_some() {
                                 let identity = state.e2e_store.bundle_identity_keys(&peer_account).await;
                                 note_peer_plain(&state, username, &conn_id, target, Some(wire.to_string()), identity).await;
                                 return;
@@ -9228,8 +9631,8 @@ async fn handle_command(
                     };
                     Some(permit)
                 } else { None };
-                let ordinary_permit = match e2e_ordinary_send_permit(&state.e2e_store, username, &conn_id, &safe,
-                    report_command_errors, plain_permit.is_some() || identity_permit.is_some()).await {
+                let ordinary_permit = match plain_guard::send_permit(&state.e2e_store, username, &conn_id, &safe,
+                    send_from, plain_permit.is_some() || identity_permit.is_some()).await {
                     Ok(permit) => permit,
                     Err(refusal) => {
                         if report_command_errors {
@@ -9239,6 +9642,7 @@ async fn handle_command(
                             } });
                         } else if out.verb != "TAGMSG" {
                             send_self(match refusal {
+                                OrdinarySendRefusal::Protected(bare) if send_from == SendFrom::Native => plain_guard::blocked_notice(&conn_id, bare),
                                 OrdinarySendRefusal::Protected(bare) => e2e_blocked_notice(&conn_id, bare, outdated_browser),
                                 OrdinarySendRefusal::Unverified => ServerEvent::Error {
                                     message: "Unable to verify encryption for this conversation. Message blocked.".into() },
@@ -9247,6 +9651,22 @@ async fn handle_command(
                         return;
                     }
                 };
+                // FBL-7-5: from a sender that cannot encrypt, a command CryptIRC does not know
+                // to be text-free is refused when it names an encrypted conversation.
+                if send_from.cannot_encrypt() && ordinary_permit.is_none() && plain_permit.is_none() && identity_permit.is_none() {
+                    let members = if out.verb == "MODE" && send_from.strict() { Some(bots::raw_command_members(&*conn.lock().await)) } else { None };
+                    let checked = plain_guard::other_command_check(&state.e2e_store, username, &conn_id, &safe, send_from,
+                        |chan, nick| members.as_ref().and_then(|m| m(chan, nick))).await;
+                    if let Err(refusal) = checked {
+                        send_self(match refusal {
+                            OrdinarySendRefusal::Protected(_) if report_command_errors => ServerEvent::Error { message: plain_guard::MCP_COMMAND_REFUSED.into() },
+                            OrdinarySendRefusal::Protected(name) => plain_guard::command_blocked_notice(&conn_id, &out.verb, name),
+                            OrdinarySendRefusal::Unverified => ServerEvent::Error {
+                                message: "Unable to verify encryption for this conversation. The command was not sent.".into() },
+                        });
+                        return;
+                    }
+                }
                 let is_tagmsg = out.verb == "TAGMSG";
                 // An account-wide permit (identity, approved plaintext or the ordinary
                 // protection check) orders this send against protection changes. Hold it
@@ -9669,18 +10089,40 @@ async fn handle_command(
             // so offline parts still work — previously this bailed out when
             // disconnected because conn_owners is cleared on disconnect.
             if !state.owns_network(username, &conn_id).await { return; }
-            let safe = strip_crlf(&channel);
+            // FB2-7-1: the terminal client passes everything typed after /part ("#chan see
+            // you"). Only the first word names the channel; the rest is a part reason, which
+            // IRC shows in the channel in clear: it takes the same check as a reason sent
+            // with `send` (dropped, with a notice, where the channel is end-to-end encrypted).
+            let typed = strip_crlf(&channel);
+            let (safe, reason) = match typed.trim().split_once(char::is_whitespace) {
+                Some((chan, reason)) => { let reason = reason.trim(); (chan.to_string(), reason.strip_prefix(':').unwrap_or(reason).trim().to_string()) }
+                None => (typed.trim().to_string(), String::new()),
+            };
             if safe.is_empty() { return; }
             // #20: clone the Arc out and drop the DashMap Ref before awaiting.
             let conn = state.connections.get(&conn_id).map(|c| c.clone());
             let live = conn.is_some();
+            let line = if reason.is_empty() || !live { format!("PART {}", safe) } else {
+                let typed = format!("PART {} :{}", safe, reason);
+                match e2e_clear_text_line(&typed) {
+                    None => typed,
+                    Some(line) => match e2e_clear_text_check_for(&state.e2e_store, username, &conn_id, &line, &[], false, send_from.cannot_encrypt()).await {
+                        ClearTextOutcome::Send => typed,
+                        ClearTextOutcome::Rewrite { shown_in, .. } | ClearTextOutcome::Refuse(shown_in) => {
+                            if !report_command_errors { send_self(e2e_clear_text_notice(&conn_id, "PART", shown_in, false)); }
+                            format!("PART {}", safe)
+                        }
+                        ClearTextOutcome::RewriteForPrivateChats { .. } => format!("PART {}", safe),
+                    },
+                }
+            };
             // codex P2 irc.rs:206 / w-srv #14: which saved key/auto-join spelling is "this
             // channel" depends on the SERVER's CASEMAPPING (unknown = exact spelling only).
             let mut server_cm = crate::irc::known_casemapping(&conn_id);
             if let Some(conn) = conn {
                 let mut c = conn.lock().await;
                 server_cm = c.server_casemapping.or(server_cm);
-                let _ = c.send_raw(&format!("PART {}\r\n", safe)).await;
+                let _ = c.send_raw(&format!("{}\r\n", line)).await;
             }
             // Always strip from auto_join so reconnect doesn't re-join it.
             let mut user_nick = String::new();
@@ -9968,6 +10410,40 @@ async fn handle_command(
                 tracing::debug!("[E2E] post-quantum prekey not published: {}", e);
             }
         }
+        // ── FBL-1-4: prekey rotation ──────────────────────────────────────────
+        ClientMessage::E2EPrekeyStatus { req } => {
+            let Some(req) = validate_uuid(&req) else { return; };
+            let now = chrono::Utc::now().timestamp_millis();
+            match state.e2e_store.prekey_status(username).await {
+                Ok(status) => send_self(ServerEvent::E2EPrekeyStatus { req, ok: true, status, now }),
+                Err(_) => send_self(ServerEvent::E2EPrekeyStatus { req, ok: false, status: Default::default(), now }),
+            }
+        }
+        ClientMessage::E2EPrekeysUpdate { req, v, id_hash, expect, alias, rotate, retire, keep } => {
+            let Some(req) = validate_uuid(&req) else { return; };
+            // Like every bundle write: only with the vault unlocked, by a current client,
+            // and atomically with the account's other key writes (the permit).
+            let permit = if state.crypto.is_unlocked(username).await {
+                state.e2e_store.write_permit(username, v.max(1)).await
+            } else { None };
+            let Some(_permit) = permit else {
+                send_self(ServerEvent::E2EPrekeysUpdated { req, ok: false, conflict: false }); return;
+            };
+            // The account's other sessions look again only when keys were published or
+            // deleted (a change of the bookkeeping alone can wait for their next regular pass).
+            let notify = rotate.is_some() || !retire.spk.is_empty() || !retire.pq.is_empty();
+            match state.e2e_store.update_prekeys(username, &id_hash, &expect, &alias, rotate.as_ref(), &retire, keep.as_ref()).await {
+                Ok(true) => {
+                    send_self(ServerEvent::E2EPrekeysUpdated { req, ok: true, conflict: false });
+                    if notify { state.send_to_user(username, ServerEvent::E2EPrekeysChanged {}); }
+                }
+                Ok(false) => send_self(ServerEvent::E2EPrekeysUpdated { req, ok: false, conflict: true }),
+                Err(e) => {
+                    tracing::debug!("[E2E] prekey update refused: {}", e);
+                    send_self(ServerEvent::E2EPrekeysUpdated { req, ok: false, conflict: false });
+                }
+            }
+        }
         ClientMessage::E2EAddOTPKs { mut keys, v } => {
             // #14: reject OTPK writes while the vault is locked (private halves are only
             // producible by an unlocked vault).
@@ -10113,7 +10589,22 @@ async fn handle_command(
             // mark again from the old setting.
             if turned_on { forget_plain_marks_for(&state, username).await; }
             let event = dm_policy_event(policy);
-            if changed { state.send_to_user(username, event); } else { send_self(event); }
+            if changed {
+                state.send_to_user(username, event);
+                // FBL-7-4: a chat encrypted on purpose is one a held perform command may write into.
+                tokio::spawn(plain_guard::guard_grew(state.clone(), username.to_string()));
+            } else { send_self(event); }
+        }
+        ClientMessage::E2EGuardNames { device, peers, channels, local } => {
+            // Only a page reads the sealed settings this list comes from. It can only add
+            // to what the server protects by itself (see e2e_guard.rs).
+            if send_from != SendFrom::Browser { return; }
+            match state.e2e_store.set_guard_report(username, &device, peers, channels, local).await {
+                // FBL-7-4: a perform command irc-core holds may now write into one of them.
+                Ok(true) => { tokio::spawn(plain_guard::guard_grew(state.clone(), username.to_string())); }
+                Ok(false) => {}
+                Err(error) => tracing::debug!("[E2E] guard names not saved: {error}"),
+            }
         }
         ClientMessage::E2EFetchBundle { username: target_user, conn_id, req, wait_for_peer } => {
             // The IRC nick as typed (used only for an in-memory comparison against live
@@ -10133,6 +10624,36 @@ async fn handle_command(
             if let Some(id) = &req {
                 if !e2e_bridge::valid_id(id) || !conn_id.as_deref().is_some_and(|cid| state.owns_conn(username, cid)) { return; }
             }
+            // Whether they accept encryption from this caller (on, or this chat on purpose).
+            let caller_nick = match conn_id.as_deref() {
+                // Only a nick the connection holds now (a dialing one keeps its saved nick).
+                Some(cid) => match state.connections.get(cid).map(|c| c.clone()) {
+                    Some(c) => { let c = c.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } }
+                    None => String::new(),
+                },
+                None => String::new(),
+            };
+            // The caller's connection is still connecting: its nick isn't known yet, so it
+            // can't be told whether this contact encrypts with it on purpose. Ask again in a
+            // moment (never record "keeps encryption off" on a guess). FB2-5-1 (round 2): the
+            // same answer for every nick, before anything looks at who holds it: answered only
+            // when an account of this server held the nick, it told a stranger account which
+            // nicks belong to accounts of this server.
+            if let Some(cid) = conn_id.as_deref().filter(|cid| caller_nick.is_empty() && state.owns_conn(username, cid)) {
+                if let Some(req) = req {
+                    send_self(ServerEvent::E2EBundleMissing { conn_id: cid.to_owned(), req, reason: "reconnecting" });
+                } else {
+                    send_self(ServerEvent::Error { message: "Still connecting to the IRC network. Try again in a moment.".into() });
+                }
+                return;
+            }
+            // FB2-5-1 (round 2): a request without a network (an older page, or anyone typing it
+            // by hand) uses the budget before the nick is looked up, and gets one answer whoever
+            // holds it (see the None arm and the budget check below).
+            if conn_id.is_none() && state.auth.check_ws_kdf_rate_limit(username, "e2e_bundle").is_err() {
+                send_self(ServerEvent::Error { message: "Too many key-bundle requests — slow down".into() });
+                return;
+            }
             let resolved = match conn_id.as_deref() {
                 // Current clients: strictly the holder of the nick on the caller's network.
                 Some(cid) => match state.resolve_e2e_peer(&nick, username, cid).await {
@@ -10151,8 +10672,9 @@ async fn handle_command(
                 // the nick (any network, ambiguity refused), else a username match.
                 None => match state.resolve_nick_to_username(&nick).await {
                     Some(real_user) => Some((real_user, String::new())),
+                    // (FB2-5-1, round 2: the answer for "nobody has keys under this nick".)
                     None if state.e2e_nick_is_held(&nick).await => {
-                        send_self(ServerEvent::Error { message: format!("No E2E key bundle for {} (nick is ambiguous on this server)", nick) });
+                        send_self(ServerEvent::Error { message: format!("No E2E key bundle for {} on this network", nick) });
                         return;
                     }
                     None => Some((safe, String::new())),
@@ -10160,6 +10682,21 @@ async fn handle_command(
             };
             // F17: no INFO log of who fetches whose bundle (E2E contact metadata).
             tracing::debug!("[E2E] fetch_bundle resolved");
+            // FB2-5-1: PM protection holds for the accounts of this server too. A request it
+            // refuses gets no keys and no "encryption is off" here: it is handled like a request
+            // for an IRC user (below), i.e. it goes out as a key request over IRC, which the other
+            // account's CryptIRC leaves unanswered by the same rule (e2e_bridge::decide).
+            let requester = format!("local:{username}");
+            let mut local_known = true;
+            let resolved = match resolved {
+                Some((peer, peer_conn)) if peer != username => {
+                    match e2e_bridge::local_request_known(&state, &peer, &peer_conn, &caller_nick, &requester).await {
+                        Some(known) => { local_known = known; Some((peer, peer_conn)) }
+                        None => None,
+                    }
+                }
+                other => other,
+            };
             let local_peer = resolved.is_some();
             let mut needs_setup = false;
             if let Some((resolved, peer_conn)) = resolved {
@@ -10169,26 +10706,7 @@ async fn handle_command(
                 // Encryption for private messages is opt-in. An account that has not
                 // turned it on looks like one without encryption ("peer-setup": the
                 // sender's client sends normally), unless it encrypted this chat on purpose.
-                // Whether they accept encryption from this caller (on, or this chat on purpose).
-                let caller_nick = match conn_id.as_deref() {
-                    // Only a nick the connection holds now (a dialing one keeps its saved nick).
-                    Some(cid) => match state.connections.get(cid).map(|c| c.clone()) {
-                        Some(c) => { let c = c.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } }
-                        None => String::new(),
-                    },
-                    None => String::new(),
-                };
-                // The caller's connection is still connecting: its nick isn't known yet, so it
-                // can't be told whether this contact encrypts with it on purpose. Ask again in a
-                // moment (never record "keeps encryption off" on a guess).
-                if conn_id.is_some() && caller_nick.is_empty() && resolved != username {
-                    if let (Some(conn_id), Some(req)) = (conn_id, req) {
-                        send_self(ServerEvent::E2EBundleMissing { conn_id, req, reason: "reconnecting" });
-                    } else {
-                        send_self(ServerEvent::Error { message: "Still connecting to the IRC network. Try again in a moment.".into() });
-                    }
-                    return;
-                }
+                // (A caller whose connection is still connecting was answered above.)
                 // Their explicit entries name the chat on THEIR connection: the same nick on
                 // another network is another person.
                 let opted_out = resolved != username && !state.e2e_store.accepts_encryption_from(&resolved, &dm_peer_key(&peer_conn, &caller_nick)).await;
@@ -10221,7 +10739,8 @@ async fn handle_command(
                     }
                 }
                 let action = if needs_setup { "e2e_setup_probe" } else { "e2e_bundle" };
-                if state.auth.check_ws_kdf_rate_limit(username, action).is_err() {
+                // (Without a network the budget was used above.)
+                if conn_id.is_some() && state.auth.check_ws_kdf_rate_limit(username, action).is_err() {
                     if let (Some(conn_id), Some(req)) = (conn_id, req) {
                         send_self(ServerEvent::E2EBundleMissing { conn_id, req, reason: "rate-limited" });
                     } else {
@@ -10233,6 +10752,10 @@ async fn handle_command(
                 if let Some(bundle) = bundle {
                     // (A contact on this server: this server joins f1 fragments for them.)
                     send_self(ServerEvent::E2EBundle { username: nick.clone(), bundle, conn_id, req, bridge: false, reads_f1: true });
+                    // FB2-5-1 / FBL-5-5: they are told when that was someone they don't know.
+                    if resolved != username {
+                        e2e_bridge::local_keys_sent(&state, &resolved, &peer_conn, &caller_nick, &requester, local_known).await;
+                    }
                     // Check if the target user's prekeys are running low and notify them.
                     // #58: debounce so a fetch flood can't spam the victim's channel.
                     let remaining = state.e2e_store.otpk_count(&resolved).await;
@@ -10306,6 +10829,9 @@ async fn handle_command(
                 state.send_to_user(username, ServerEvent::E2ELiveReceive { partner: partner.clone(), previous });
             }
             let first = create && !snd && blob.starts_with("e2e3.");
+            // FB2-7 (docs): a new session can make a chat end-to-end encrypted by itself; a
+            // perform command irc-core holds for it is looked at now, as for a new channel key.
+            if ok && create { tokio::spawn(plain_guard::guard_grew(state.clone(), username.to_string())); }
             if ok && (snd || first) && !dv.is_empty() && dv.len() <= 32 && dv.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
                 // A currently connected sibling can see the initial sealed state
                 // before the first send replaces it, including after a restart
@@ -10457,9 +10983,26 @@ async fn handle_command(
             let Some(req) = validate_uuid(&req) else { return; };
             let checked = async {
                 if !e2e_bridge::valid_nick(&target) || !state.owns_conn(username, &conn_id)
-                    || !state.crypto.is_unlocked(username).await
-                    || !matches!(state.resolve_e2e_peer(&target, username, &conn_id).await, Ok(None)) {
+                    || !state.crypto.is_unlocked(username).await {
                     return None;
+                }
+                // FB2-5-1 (round 2): no clear reply to an account of this server (it encrypts by
+                // itself), but only where it would answer this caller's key request: one that
+                // PM protection treats as a stranger is answered like anyone on IRC, so this
+                // answer does not tell them that the nick is an account of this server. A
+                // connection that is not on IRC yet sends nothing: no answer for any nick.
+                let me = match state.connections.get(&conn_id).map(|c| c.clone()) {
+                    Some(c) => { let c = c.lock().await; if c.connected && c.registered { c.nick.clone() } else { String::new() } }
+                    None => String::new(),
+                };
+                if me.is_empty() { return None; }
+                match state.resolve_e2e_peer(&target, username, &conn_id).await {
+                    Ok(None) => {}
+                    Ok(Some((peer, peer_conn))) => if peer == username
+                        || e2e_bridge::local_request_known(&state, &peer, &peer_conn, &me, &format!("local:{username}")).await.is_some() {
+                        return None;
+                    },
+                    Err(()) => return None,
                 }
                 state.e2e_store.check_plain_reply(username, cold, |channels, peers| {
                     match_e2e_target(&target, &conn_id, channels, peers).is_none()
@@ -10512,6 +11055,8 @@ async fn handle_command(
                 Ok(Some(current)) => reply(false, Some(current)),
                 Ok(None) => {
                     reply(true, None);
+                    // FBL-7-4: a perform command irc-core holds may write into this channel.
+                    tokio::spawn(plain_guard::guard_grew(state.clone(), username.to_string()));
                     // The key is saved, so other devices still load it. A stale opt-out left
                     // behind would leave a re-added legacy key off on that network, or let a
                     // later removal of a scoped key skip the legacy key: report it, never
@@ -10658,7 +11203,14 @@ async fn handle_command(
                         send_self(ServerEvent::Error { message: "E2E relay refused: that connection is not registered on IRC yet".into() });
                         return;
                     };
-                    (nick, state.resolve_e2e_peer(&target, username, cid).await.ok().flatten())
+                    let peer = state.resolve_e2e_peer(&target, username, cid).await.ok().flatten();
+                    // FB2-5-1 (round 2): not into the browser of an account whose PM protection
+                    // treats the sender as a stranger (it waits for the line over IRC instead).
+                    let peer = match peer {
+                        Some((u, c)) if u != username && e2e_bridge::local_request_known(&state, &u, &c, &nick, &format!("local:{username}")).await.is_none() => None,
+                        other => other,
+                    };
+                    (nick, peer)
                 }
                 None => {
                     let mut conn_ids: Vec<String> = state.conn_owners.iter()
@@ -10674,7 +11226,11 @@ async fn handle_command(
                         let Some(nick) = registered_nick(&*conn.lock().await) else { continue };
                         any_registered = true;
                         if let Ok(Some(t)) = state.resolve_e2e_peer(&target, username, &cid).await {
-                            hits.push((nick, t));
+                            // FB2-5-1 (round 2): as above; a refused account is no hit (else
+                            // "belongs to different users" told a stranger it is an account here).
+                            if t.0 == username || e2e_bridge::local_request_known(&state, &t.0, &t.1, &nick, &format!("local:{username}")).await.is_some() {
+                                hits.push((nick, t));
+                            }
                         }
                     }
                     if !any_registered {
@@ -10725,6 +11281,9 @@ async fn handle_command(
             match reg.register_secret(username, &id, &label, legacy).await {
                 Ok(secret) => send_self(ServerEvent::E2EDeviceStatus { id, ok: secret.is_some(), error: false,
                                                                      secret: secret.map(|s| s.to_string()) }),
+                // FB2-3-3: that browser's own lock is on: nothing handed out ("try again later").
+                Err(e) if e.is::<e2e_devices::DeviceLocked>() =>
+                    send_self(ServerEvent::E2EDeviceStatus { id, ok: false, error: true, secret: None }),
                 Err(e) => { warn!("[E2E] remembered-browser registry for {}: {}", username, e);
                             send_self(ServerEvent::E2EDeviceStatus { id, ok: false, error: true, secret: None }); }
             }
@@ -10750,10 +11309,11 @@ async fn handle_command(
             let unlocked = state.crypto.is_unlocked(username).await;
             let within = unlocked && state.auth.check_remember_secret_rate_limit(username).is_ok();
             let ev = match e2e_devices::DeviceRegistry::new(&state.data_dir).release(username, &id, unlocked, within).await {
-                e2e_devices::Release::Secret(s) => ServerEvent::E2EDeviceSecret { id, ok: true, error: false, unknown: false, secret: Some(s.to_string()) },
-                e2e_devices::Release::NotListed => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: false, secret: None },
-                e2e_devices::Release::Unknown => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: true, secret: None },
-                e2e_devices::Release::Unavailable => ServerEvent::E2EDeviceSecret { id, ok: false, error: true, unknown: false, secret: None },
+                e2e_devices::Release::Secret(s) => ServerEvent::E2EDeviceSecret { id, ok: true, error: false, unknown: false, locked: false, secret: Some(s.to_string()) },
+                e2e_devices::Release::NotListed => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: false, locked: false, secret: None },
+                e2e_devices::Release::Unknown => ServerEvent::E2EDeviceSecret { id, ok: false, error: false, unknown: true, locked: false, secret: None },
+                e2e_devices::Release::Unavailable => ServerEvent::E2EDeviceSecret { id, ok: false, error: true, unknown: false, locked: false, secret: None },
+                e2e_devices::Release::Locked => ServerEvent::E2EDeviceSecret { id, ok: false, error: true, unknown: false, locked: true, secret: None },
             };
             send_self(ev);
         }
@@ -10761,6 +11321,13 @@ async fn handle_command(
             match e2e_devices::DeviceRegistry::new(&state.data_dir).list(username).await {
                 Ok(devices) => send_self(ServerEvent::E2EDeviceList { devices }),
                 Err(_) => send_self(ServerEvent::Error { message: "E2E: could not read the list of remembered browsers".into() }),
+            }
+        }
+        ClientMessage::E2EDeviceLock { id } => {
+            // FB2-3-3: no vault needed (it only takes access away); no reply (a locked page
+            // ignores E2E events; it sends this again at every new socket while locked).
+            if let Err(e) = e2e_devices::DeviceRegistry::new(&state.data_dir).set_device_lock(username, &id, true).await {
+                warn!("[E2E] remembered-browser registry for {}: {}", username, e);
             }
         }
         ClientMessage::E2EDeviceRevoke { id, keep } => {
@@ -10772,7 +11339,8 @@ async fn handle_command(
             }
         }
         ClientMessage::E2ELoadKeyring {} => {
-            let Ok(keyring) = state.e2e_store.read_keyring(username).await else {
+            // FBL-3-4: never the old keyring while a decided key change is being finished.
+            let Ok(keyring) = state.e2e_store.read_keyring_settled(username).await else {
                 send_self(ServerEvent::Error { message: "Could not read your encryption keyring. Reconnect after storage is available again.".into() });
                 return;
             };
@@ -10799,7 +11367,16 @@ async fn handle_command(
                 required
             };
             let pq_prekey = state.e2e_store.bundle_has_pq_prekey(username).await;
-            send_self(ServerEvent::E2EKeyring { blob, migrated, has_identity, needs_legacy, peers, channels, disabled_channels, pq_prekey });
+            // FB2-9-4: what the account's own unlocked browser reported as encrypted (also chats
+            // kept encrypted against the policy file), chats encrypted on purpose, and, before
+            // any report, every saved session. A browser with no record of its own (new, or
+            // signed out) holds these while locked. It can only add holds. Unreadable: every
+            // saved session.
+            let guard_peers: Vec<String> = match state.e2e_store.guard_names(username).await {
+                Ok((_, names)) => names,
+                Err(_) => state.e2e_store.session_peers(username).await.unwrap_or_default(),
+            }.into_iter().filter(|p| !p.starts_with("__")).collect();
+            send_self(ServerEvent::E2EKeyring { blob, migrated, has_identity, needs_legacy, peers, channels, disabled_channels, pq_prekey, guard_peers });
         }
         ClientMessage::E2EStoreKeyring { blob, migrated, expect } => {
             if !blob.starts_with("e2k3.") {
@@ -10825,6 +11402,79 @@ async fn handle_command(
         ClientMessage::E2EListSessions {} => {
             let partners = state.e2e_store.list_sessions(username).await;
             send_self(ServerEvent::E2ESessionList { partners });
+        }
+        // ── FBL-3-4: change of the E2E master key and recovery code ──────────
+        ClientMessage::E2ERekeyBegin { expect } => {
+            if !state.crypto.is_unlocked(username).await {
+                send_self(ServerEvent::E2ERekeyBegun { ok: false, token: String::new(), entries: Vec::new(),
+                    error: Some("Unlock the vault first.".into()) });
+                return;
+            }
+            match state.e2e_store.rekey_begin(username, &expect).await {
+                Ok((token, entries)) => send_self(ServerEvent::E2ERekeyBegun { ok: true, token, entries, error: None }),
+                Err(e) => send_self(ServerEvent::E2ERekeyBegun { ok: false, token: String::new(), entries: Vec::new(),
+                    error: Some(e.to_string()) }),
+            }
+        }
+        ClientMessage::E2ERekeyGet { token, ids } => {
+            let got = if state.crypto.is_unlocked(username).await && ids.len() <= 256 {
+                state.e2e_store.rekey_get(username, &token, &ids, 192 * 1024).await.ok()
+            } else { None };
+            send_self(ServerEvent::E2ERekeyBlobs { token, ok: got.is_some(), blobs: got.unwrap_or_default() });
+        }
+        ClientMessage::E2ERekeyPut { token, items } => {
+            let stored = if state.crypto.is_unlocked(username).await && items.len() <= 256 {
+                state.e2e_store.rekey_put(username, &token, &items).await.ok()
+            } else { None };
+            send_self(ServerEvent::E2ERekeyStored { token, ok: stored.is_some(), count: stored.unwrap_or(0) });
+        }
+        ClientMessage::E2ERekeyCommit { token, keyring, expect } => {
+            if !state.crypto.is_unlocked(username).await {
+                send_self(ServerEvent::E2ERekeyDone { token, ok: false, stale: Vec::new(), conflict: false, pending: false,
+                    error: Some("Unlock the vault first.".into()) });
+                return;
+            }
+            // In a task of its own: a socket that closes in this moment must not stop the
+            // commit between its journal and its last move.
+            let outcome = {
+                let (store, user, token, keyring, expect) = (state.e2e_store.clone(), username.to_string(), token.clone(), keyring.clone(), expect.clone());
+                match tokio::spawn(async move { store.rekey_commit(&user, &token, &keyring, &expect).await }).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => Err(anyhow::anyhow!("key change task: {e}")),
+                }
+            };
+            if matches!(outcome, Ok(e2e::RekeyCommit::Done { .. } | e2e::RekeyCommit::Unfinished)) {
+                // Decided. Every page of the account that works with another keyring locks
+                // now (it keeps its old key just long enough to move its own saved copies
+                // once the new code is entered); then the remembered browsers, which the
+                // store has forgotten (rekey_finish), drop their saved copies of the old key.
+                use sha2::{Digest, Sha256};
+                send(ServerEvent::E2EKeyChanged { revision: format!("{:x}", Sha256::digest(keyring.as_bytes())) });
+                send(ServerEvent::E2EDeviceRevoked { id: None, keep: None, count: 0 });
+            }
+            let done = |ok: bool, stale: Vec<e2e::RekeyEntry>, conflict: bool, pending: bool, error: Option<String>|
+                ServerEvent::E2ERekeyDone { token: token.clone(), ok, stale, conflict, pending, error };
+            match outcome {
+                Ok(e2e::RekeyCommit::Done { identity_revision }) => {
+                    send_self(done(true, Vec::new(), false, false, None));
+                    // Pages of an older CryptIRC do not know the event above: this one makes
+                    // them check their keyring, which they then refuse.
+                    if let Some(revision) = identity_revision {
+                        state.send_to_user(username, ServerEvent::E2EIdentityMoved { revision });
+                    }
+                }
+                Ok(e2e::RekeyCommit::Unfinished) => send_self(done(false, Vec::new(), false, true, None)),
+                Ok(e2e::RekeyCommit::Stale(stale)) => send_self(done(false, stale, false, false, None)),
+                Ok(e2e::RekeyCommit::KeyringChanged) => send_self(done(false, Vec::new(), true, false, None)),
+                Err(e) => {
+                    // Before the point of no return (see rekey_commit): nothing was changed.
+                    warn!("[E2E] key change for {} failed: {}", username, e);
+                    send_self(done(false, Vec::new(), false, false, Some(e.to_string())));
+                }
+            }
+        }
+        ClientMessage::E2ERekeyAbort { token } => {
+            let _ = state.e2e_store.rekey_abort(username, &token).await;
         }
         ClientMessage::SaveAppearance { settings } => {
             // Limit to 4KB to prevent abuse; require well-formed JSON that is also an
@@ -12012,6 +12662,10 @@ fn unlock_error_message(e: &anyhow::Error) -> String {
     }
     if let Some(missing) = e.downcast_ref::<crypto::MissingVaultSalt>() {
         return missing.to_string();
+    }
+    // FBL-3-7: a new vault was not created because the passphrase is too weak.
+    if let Some(weak) = e.downcast_ref::<crypto::WeakPassphrase>() {
+        return weak.to_string();
     }
     "Incorrect passphrase".into()
 }
@@ -13418,7 +14072,7 @@ mod disconnect_reason_tests {
         assert!(!tagged(&super::mark_lock_burst(dc("a"), &mut burst, t0)));
         // unlock_vault also ends it.
         let _ = super::mark_lock_burst(ClientMessage::LockVault {}, &mut burst, t0);
-        let _ = super::mark_lock_burst(ClientMessage::UnlockVault { passphrase: "x".into() }, &mut burst, t0);
+        let _ = super::mark_lock_burst(ClientMessage::UnlockVault { passphrase: "x".into(), device: None }, &mut burst, t0);
         assert!(!tagged(&super::mark_lock_burst(dc("a"), &mut burst, t0)));
         // r4 (w3-srv INFO 5): the burst is time-bounded — a Disconnect long after the lock,
         // with nothing in between, is explicit.
@@ -13507,6 +14161,26 @@ mod e2e_r2_protocol_tests {
         // the stored reply keeps its old shape unless there was a conflict
         let s = serde_json::to_string(&ServerEvent::E2EKeyringStored { migrated: true, conflict: false, blob: None }).unwrap();
         assert_eq!(s, r#"{"type":"e2e_keyring_stored","migrated":true}"#);
+    }
+
+    /// FB2-9-4: the keyring reply carries the chats clients that cannot encrypt are kept from
+    /// (`guard_names`: also a chat the browser reported although the policy file says "off"),
+    /// for a browser before its first unlock; without any, the reply keeps its old shape.
+    #[tokio::test]
+    async fn keyring_reply_names_the_guarded_chats_for_a_browser_before_its_first_unlock() {
+        let event = |guard_peers: Vec<String>| serde_json::to_value(ServerEvent::E2EKeyring { blob: String::new(), migrated: true,
+            has_identity: true, needs_legacy: false, peers: vec![], channels: vec![], disabled_channels: vec![], pq_prekey: false, guard_peers }).unwrap();
+        assert!(event(vec![]).get("guard_peers").is_none());
+        let net = "0f7e3c1a-1111-4222-8333-944455556666";
+        let dir = std::env::temp_dir().join(format!("cryptirc-fb2-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = e2e::E2EStore::new(&dir.to_string_lossy());
+        store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(false), asked: Some(true), ..Default::default() }).await.unwrap();
+        store.set_guard_report("alice", "0123456789abcdef", vec![format!("@{net}:bob")], vec![], vec![]).await.unwrap();
+        assert!(store.protected_names("alice").await.unwrap().1.is_empty(), "the old list follows the policy file");
+        let (_, guarded) = store.guard_names("alice").await.unwrap();
+        assert_eq!(event(guarded)["guard_peers"], serde_json::json!([format!("@{net}:bob")]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -14736,6 +15410,31 @@ mod e2e_send_policy_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // FBL-9-8: a learned "keeps encryption off" mark is dropped when an account with
+    // encryption on takes the marked nick. The clean-up reads every policy file, so the
+    // trigger (a connection registering, or changing its nick) first asks an index of the
+    // nicks that carry a learned mark: filled as marks are recorded, and once from disk.
+    #[tokio::test]
+    async fn learned_plain_marks_are_indexed_by_nick_for_the_holder_change_cleanup() {
+        let dir = tmpdir();
+        let store = e2e::E2EStore::new(&dir);
+        store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(true), ..Default::default() }).await.unwrap();
+        // What a lookup records for a same-server nick whose holder keeps encryption off.
+        let learned = format!("@{NET_A}:fbl98dave");
+        assert!(store.add_peer_plain_checked("alice", &learned).await.unwrap().is_some());
+        // A mark the user confirmed (/encrypt peer-off) is not a learned one.
+        store.update_dm_policy("alice", e2e::DmPolicyChange { plain_add: vec![format!("@{NET_A}:fbl98erin")], ..Default::default() }).await.unwrap();
+        assert_eq!(store.learned_plain_nicks().await, vec!["fbl98dave".to_string()], "the scan of stored policies");
+        assert_eq!(e2e::DmPolicy::key_nick(&learned), "fbl98dave");
+        assert_eq!(e2e::DmPolicy::key_nick("fbl98dave"), "fbl98dave");
+        // The index the trigger asks (case-insensitive, by nick on any network).
+        assert!(!learned_plain_known("fbl98dave"), "not known before it is recorded or scanned");
+        note_learned_plain(&learned);
+        assert!(learned_plain_known("FBL98Dave"));
+        assert!(!learned_plain_known("fbl98erin"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn cprivmsg_cnotice_squery_to_protected_targets_are_refused() {
         let dir = tmpdir();
@@ -15510,5 +16209,94 @@ mod r2fx_e_ws_budget_tests {
         let between = &src[from..to];
         assert!(between.contains(concat!("budget.admit(", "cost).await;")), "the loop waits on the budget");
         assert!(!between.contains("continue"), "no command is skipped between the budget and handle_command");
+    }
+}
+
+#[cfg(test)]
+mod fbl_d_tests {
+    use super::*;
+
+    /// FBL-1-4: the prekey rotation messages (static/e2e.js _e2ePrekeyPass sends exactly these).
+    #[test]
+    fn prekey_rotation_messages_parse_and_answers_keep_their_shape() {
+        let req = "0123456789abcdef0123456789abcdef";
+        let m: ClientMessage = serde_json::from_str(&format!(r#"{{"type":"e2e_prekey_status","req":"{req}"}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::E2EPrekeyStatus { .. }));
+        let m: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"type":"e2e_prekeys_update","v":3,"req":"{req}","id_hash":"aa","expect":"","alias":"e2e3.x","retire":{{"spk":[1],"pq":[77]}}}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::E2EPrekeysUpdate { v: 3, rotate: None, ref retire, .. } if retire.spk == [1] && retire.pq == [77]));
+        let m: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"type":"e2e_prekeys_update","v":3,"req":"{req}","id_hash":"aa","expect":"","alias":"e2e3.x",
+               "rotate":{{"signed_prekey":{{"key_id":5,"public_key":"AAAA","signature":"AAAA"}},"spk_blob":"e2e3.s"}}}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::E2EPrekeysUpdate { rotate: Some(ref r), ref retire, keep: None, .. }
+            if r.signed_prekey.key_id == 5 && r.pq_prekey.is_none() && retire.spk.is_empty()));
+        let m: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"type":"e2e_prekeys_update","v":3,"req":"{req}","id_hash":"aa","expect":"","alias":"e2e3.x","keep":{{"id":1,"blob":"e2e3.k"}}}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::E2EPrekeysUpdate { keep: Some(ref k), .. } if k.id == 1 && k.blob == "e2e3.k"));
+        let status = e2e::PrekeyStatus { alias: "e2e3.x".into(), spk_id: Some(1), spk_pub: Some("AAAA".into()), pq_id: None, spk_slots: vec![1], pq_slots: vec![], legacy: vec![] };
+        let s = serde_json::to_value(ServerEvent::E2EPrekeyStatus { req: req.into(), ok: true, status, now: 5 }).unwrap();
+        assert_eq!(s, serde_json::json!({"type":"e2e_prekey_status","req":req,"ok":true,"alias":"e2e3.x","spk_id":1,"spk_pub":"AAAA","pq_id":null,
+            "spk_slots":[1],"pq_slots":[],"legacy":[],"now":5}));
+        assert_eq!(serde_json::to_string(&ServerEvent::E2EPrekeysUpdated { req: req.into(), ok: true, conflict: false }).unwrap(),
+            format!(r#"{{"type":"e2e_prekeys_updated","req":"{req}","ok":true}}"#));
+        assert_eq!(serde_json::to_string(&ServerEvent::E2EPrekeysChanged {}).unwrap(), r#"{"type":"e2e_prekeys_changed"}"#);
+    }
+
+    /// FBL-3-7: the unlock screen shows why a new vault was not created, not "Incorrect passphrase".
+    #[test]
+    fn a_refused_new_vault_passphrase_is_named_on_the_unlock_screen() {
+        let weak: anyhow::Error = crypto::WeakPassphrase::TooShort.into();
+        assert!(unlock_error_message(&weak).contains("at least 10 characters"));
+        assert_eq!(unlock_error_message(&anyhow::anyhow!("anything else")), "Incorrect passphrase");
+    }
+}
+
+#[cfg(test)]
+mod fb2_k_tests {
+    use super::*;
+
+    /// FB2-3-3: the frames static/e2e.js (_e2eTellDeviceLock) and static/app.js (doUnlock) send.
+    #[test]
+    fn device_lock_frames_parse_and_older_unlock_frames_still_do() {
+        let id = "dddddddddddddddddddddd";
+        let m: ClientMessage = serde_json::from_str(&format!(r#"{{"type":"e2e_device_lock","id":"{id}"}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::E2EDeviceLock { id: ref got } if got == id));
+        let m: ClientMessage = serde_json::from_str(r#"{"type":"unlock_vault","passphrase":"p"}"#).unwrap();
+        assert!(matches!(m, ClientMessage::UnlockVault { device: None, .. }), "the terminal client and older pages send no id");
+        let m: ClientMessage = serde_json::from_str(&format!(r#"{{"type":"unlock_vault","passphrase":"p","device":"{id}"}}"#)).unwrap();
+        assert!(matches!(m, ClientMessage::UnlockVault { device: Some(ref got), .. } if got == id));
+    }
+
+    /// K2: a locked browser's secret request is answered "locked" (with `error`, so a page of
+    /// 0.5.49 or an earlier 0.5.50 build still reads "try again later" and keeps its copy), and
+    /// never with the secret.
+    #[test]
+    fn a_locked_browser_is_answered_locked_and_older_pages_read_try_again() {
+        let ev = ServerEvent::E2EDeviceSecret { id: "d".into(), ok: false, error: true, unknown: false, locked: true, secret: None };
+        let v: serde_json::Value = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v, serde_json::json!({ "type": "e2e_device_secret", "id": "d", "ok": false, "error": true, "locked": true }));
+        let ev = ServerEvent::E2EDeviceSecret { id: "d".into(), ok: false, error: true, unknown: false, locked: false, secret: None };
+        assert!(serde_json::to_value(&ev).unwrap().get("locked").is_none(), "other answers unchanged");
+        let src = include_str!("main.rs");
+        let h = &src[src.find(concat!("ClientMessage::", "E2EDeviceSecret { id } =>")).expect("handler")..];
+        let h = &h[..h.find(concat!("ClientMessage::", "E2EDeviceList {} =>")).unwrap()];
+        let arm = &h[h.find(concat!("Release::", "Locked =>")).expect("its own arm")..];
+        let arm = &arm[..arm.find('\n').unwrap()];
+        assert!(arm.contains("error: true") && arm.contains("locked: true") && arm.contains("secret: None"), "{arm}");
+    }
+
+    /// FB2-3-3: only a proven passphrase lifts the lock (never a wrong one), and it is lifted
+    /// before the answer that starts that browser's boot; locking needs no vault.
+    #[test]
+    fn only_a_proven_passphrase_lifts_a_device_lock() {
+        let src = include_str!("main.rs");
+        let unlock = &src[src.find(concat!("ClientMessage::", "UnlockVault { passphrase, device } =>")).expect("handler")..];
+        let unlock = &unlock[..unlock.find(concat!("ClientMessage::", "LockVault {} =>")).expect("next handler")];
+        let lift = unlock.find(concat!("set_device_lock(username, id, ", "false)")).expect("lifted here");
+        assert!(unlock[..lift].contains(concat!("if let (Ok(_), Some(id)) = (&unlock_res, ", "device.as_deref())")), "only after Ok");
+        assert!(lift < unlock.find(concat!("send_self(e2e_vault_unlocked_", "event(")).unwrap(), "before the answer");
+        let lock = &src[src.find(concat!("ClientMessage::", "E2EDeviceLock { id } =>")).expect("handler")..];
+        let lock = &lock[..lock.find(concat!("ClientMessage::", "E2EDeviceRevoke {")).unwrap()];
+        assert!(lock.contains(concat!("set_device_lock(username, &id, ", "true)")) && !lock.contains("is_unlocked"));
     }
 }

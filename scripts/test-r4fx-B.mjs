@@ -217,7 +217,9 @@ try{
 
  await section('H2 (closed page)',async()=>{
  // ── H2: lines a closed page could not send are marked "not sent" when it opens again ──
- await ev(`_sendLanes.clear(); _prepareUnsentUser();`);
+ // FBL-6-5: the text of a plain line is kept only when its chat is known not to be encrypted (this
+ // fixture has no account server, so the page is told that the list of encrypted chats arrived).
+ await ev(`_sendLanes.clear(); _prepareUnsentUser(); E2E._krReceived=true;`);
  await sleep(200);
  await ev(`_noteSendLane('libera',5,60000); window.U1=q('libera','#fast','typed before closing'); window.U2=q('libera','#fast','secret',{encrypted:true},'[e2edm2]eyJ4IjoxfQ');`);
  await ev(`window.dispatchEvent(new Event('pagehide'))`);

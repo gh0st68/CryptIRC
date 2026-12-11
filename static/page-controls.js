@@ -113,6 +113,7 @@ document.addEventListener('DOMContentLoaded', () => bindControls(document, {
     toggleMonitorNotifs: ()=>toggleMonitorNotifs(),
     toggleMonitorPush: ()=>toggleMonitorPush(),
     closeHelpPanel: ()=>closeHelpPanel(),
+    closeHelpPanelOnBackdrop: function(event){if(event.target===this&&window._helpDownOnBackdrop!==false)closeHelpPanel()},
     closeNewsPanelOnBackdrop: function(event){if(event.target===this)closeNewsPanel()},
     closeNewsPanel: ()=>closeNewsPanel(),
     closeBotPanel: ()=>closeBotPanel(),
@@ -182,6 +183,7 @@ document.addEventListener('DOMContentLoaded', () => bindControls(document, {
   keydown: {
     addHighlightOnEnter: (event)=>{if(event.key==='Enter'){event.preventDefault();addHighlightWord();}},
     settingsSearchKey: event=>settingsSearchKey(event),
+    helpSearchKey: event=>helpSearchKey(event),
   },
   input: {
     filterThemeGrid: ()=>filterThemeGrid(),
@@ -203,6 +205,7 @@ document.addEventListener('DOMContentLoaded', () => bindControls(document, {
     filterChanList: ()=>filterChanList(),
     filterNewMessageList: ()=>filterNewMessageList(),
     settingsSearch: function(){settingsSearch(this.value)},
+    helpSearchInput: ()=>helpSearchInput(),
   },
   focus: {
     focusSettingsSearch: ()=>{document.getElementById('settings-menu').classList.add('search-focus')},

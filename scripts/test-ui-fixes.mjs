@@ -110,7 +110,7 @@ await load();
  ok('M1: the rejoin of a channel the user was not viewing does not switch the view',r.elsewhere.active==='preview/alice',r);
  ok('M1: the rejoin of the channel being viewed keeps it selected',r.same.active==='preview/#music'&&r.same.pending===0,r);
  ok('M1: a delayed auto-rejoin does not switch away from a newer draft',r.delayed?.active==='preview/alice'&&r.delayed?.draft==='draft for alice',r);
- const p=await ev(`(()=>{
+ const p=await ev(`(async()=>{
   const ts=Math.floor(Date.now()/1000);
   // Forced part (REMOVE / SAPART): no part request came from this client.
   setActive('preview','#dev');
@@ -120,7 +120,10 @@ await load();
   networks[0].channels.push({name:'#dev',names:['@ghost'],topic:''});
   setActive('preview','#music');
   frames_.length=0;
-  handleInput('/part');
+  // Awaited, as the composer does: a typed command is checked first (FBL-6-1, the
+  // clear-text question of encrypted chats), so its frame leaves one step later, never
+  // after the server's answer to it.
+  await handleInput('/part');
   const sentPart=frames_.some(f=>f.type==='part_channel'&&f.channel==='#music');
   handleEvent({type:'irc_part',conn_id:'preview',channel:'#music',nick:'ghost',reason:'',ts});
   const own=active.conn_id+'/'+active.target;

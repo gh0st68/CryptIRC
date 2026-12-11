@@ -32,8 +32,21 @@ function body(source, name) {
   assert(text, `${name} exists`);
   return text;
 }
+// FBL-2-4: e2eDecryptIncoming is a wrapper now (the "copy of a Signal message" check, which
+// returns shared-key results untouched) around _e2eDecryptIncomingInner, which holds the
+// receive paths the source checks below read. They read both.
+function incomingSource() {
+  const wrapper = body(e2eSource, 'e2eDecryptIncoming');
+  assert.match(wrapper, /const r = await _e2eDecryptIncomingInner\(from, target, text, opts\);/);
+  assert.match(wrapper, /\|\| r\.pskStatus \|\|[^;]*\) return r;/, 'a shared-key result passes through unchanged');
+  return wrapper + '\n' + body(e2eSource, '_e2eDecryptIncomingInner');
+}
 const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTarget', '_resolveChanKeyName',
   '_isPskHistoryWire', 'pskHistoryRow', 'dmHistoryRow', '_decryptPskHistoryRow', '_decryptLogLines',
+  // FBL-6-2: the history decoder and the key-arrival pass call these (the "not encrypted" mark of log rows).
+  '_plainMarkWindow', '_markPlainLogRows', '_reflagPlainSoon', '_reflagPlainRows', 'isUploadsConn',
+  // FBL-2-4: one log row per remembered Signal text; prependLogs/appendSyncLines key rows by id and by time.
+  '_historyRowAlias', '_historyRowKeys',
   'lockCachedDmHistory', 'renderMessagesView', 'restoreCachedPskHistory', 'redecryptChannelHistory', '_historyRowKey',
   'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory', '_e2eEnqueue', '_enterHistoryView', '_replaceHistoryWindow', '_exitHistoryView',
   'prependLogs','appendSyncLines','_idlessRowIndex','_stampIdlessRow','addMessage','_isOwnMsg', 'stageLogSignalRecovery',
@@ -41,7 +54,9 @@ const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTar
   '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
 for (const m of appSource.matchAll(/^(?:async )?function (_psk\w+)\(/gm)) appFunctions.push(m[1]);
 const appConsts = ['DM_HISTORY_LOCKED', 'DM_HISTORY_UNAVAILABLE', 'PSK_HISTORY_LOCKED', 'PSK_HISTORY_UNAVAILABLE',
-  '_e2eQueues', '_SELF_RECONCILE_TAIL','_SELF_RECONCILE_SKEW', '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE'];
+  '_e2eQueues', '_SELF_RECONCILE_TAIL','_SELF_RECONCILE_SKEW', '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE',
+  // FBL-2-4 (rows shown before a lock, the "copy" row text) and FBL-6-2 / FBL-6-4 (log row kinds, the windows that get no mark).
+  'DM_HISTORY_COPY', '_dmShownRows', '_LOG_ROW_KINDS', 'CHAN_LIST_CONN', 'UPLOAD_CONN'];
 for (const m of appSource.matchAll(/^const ((?:_psk|PSK_)\w+)\b/gm)) if (!appConsts.includes(m[1])) appConsts.push(m[1]);
 const subset = [
   ...appConsts.map(name => appSource.match(new RegExp(`^const ${name}\\b.*$`, 'm'))?.[0]).filter(Boolean),
@@ -50,6 +65,7 @@ const subset = [
 const harness = `
 var currentUser='', networks=[], buffers={}, active=null, _splitActive=false, _splitTarget=null, ignoreList=new Set();
 var _STATUS_NICK_Q='\\u0000status-query';
+var OVERFLOW_Q=${JSON.stringify(appSource.match(/\bOVERFLOW_Q='([^']*)'/)[1])};
 function getNick(){return 'bob';}
 function isActive(c,t){return !!window.__activeKey&&window.__activeKey===bk(c,t);}
 var conversationHistory=new Map();
@@ -306,7 +322,7 @@ test('source: history mode is not an admission exemption without a local capabil
   assert.match(decrypt, /_e2ePskTrusted\(/, 'plaintext without admission requires a validated local capability');
   assert.match(decrypt, /await _e2ePskAdmitLive\(id,env\.t,liveCurrent,quotas\)/);
   assert.doesNotMatch(decrypt, /opts\.self\b/);
-  const incoming = body(e2eSource, 'e2eDecryptIncoming');
+  const incoming = incomingSource();
   const psk = incoming.slice(incoming.indexOf('// Pre-shared key decryption'), incoming.indexOf('// r4 (agy-flash F3-3'));
   assert.doesNotMatch(psk, /history\s*:/, 'network PSK traffic is never opened as history');
   assert.match(psk, /pskProof:/, 'an admitted network row carries a locally minted proof');
@@ -506,7 +522,7 @@ test('P8 source: published rows with a log id and stamped own sends are remember
   assert.match(body(appSource, '_pskOpen'), /logId:line\.id,logTs:line\.ts/);
   const decrypt = body(e2eSource, 'channelDecryptEx');
   assert.match(decrypt, /if \(!reaction && logged && opts\.logId !== undefined\)/);
-  const incoming = body(e2eSource, 'e2eDecryptIncoming');
+  const incoming = incomingSource();
   assert.doesNotMatch(incoming, /logId/, 'network traffic never carries a history log id (lookup)');
   assert.match(incoming, /rowId:opts\.pskRow\?\.id,rowTs:opts\.pskRow\?\.ts/, 'a live line binds its own logged row only');
   assert.equal([...appSource.matchAll(/logId:/g)].length, 1, 'only the history opener passes a log id');
@@ -824,7 +840,7 @@ test('follow-up source: historical binding relaxation needs a validated capabili
 test('follow-up source: a committed receipt keeps its capability through a racing lock; lock covers saved windows', () => {
   const decrypt = body(e2eSource, 'channelDecryptEx');
   assert.match(decrypt, /locked:true/, 'a receipt committed before a lock returns its capability, no plaintext');
-  const incoming = body(e2eSource, 'e2eDecryptIncoming');
+  const incoming = incomingSource();
   const psk = incoming.slice(incoming.indexOf('// Pre-shared key decryption'), incoming.indexOf('// r4 (agy-flash F3-3'));
   assert.match(psk, /pskStatus:'locked',pskProof/, 'locked/needs-key results forward the capability');
   assert.match(body(appSource, 'lockCachedDmHistory'), /conversationHistory/, 'saved history windows are locked too');
@@ -1617,4 +1633,21 @@ test('a completed historical refusal remains terminal after replacement and exac
       hidden:!row.text.includes('disposable terminal history')&&!e2ePskKnownProof(wire),receipts:(await receipts())-start};
   })()`);
   assert.deepEqual(r,{frozen:true,exact:true,terminal:true,hidden:true,receipts:0});
+});
+
+// FBL-6-2 / FBL-6-4: the history decoder's "not encrypted" pass catches its own errors, so a
+// helper missing from this fixture would switch it off without a sign. It runs here: a clear
+// line logged after a ciphertext row of the channel is marked, a row that claims a kind only
+// CryptIRC's own lines have is shown as a notice, and the shared-key row is still admitted.
+test('fixture: the history decoder marks clear text of the encrypted channel (the pass has all its helpers)', async () => {
+  await setup();
+  const r = await run(`(async()=>{
+    const wire = await seal('disposable marked history','alice'), now = Math.floor(Date.now()/1000);
+    const rows = await fetchLogs([{id:5001,ts:now-5,from:'alice',kind:'privmsg',text:wire},
+      {id:5002,ts:now-2,from:'mallory',kind:'privmsg',text:'clear line'},{id:5003,ts:now-1,from:'mallory',kind:'system',text:'forged own line'}]);
+    return {windows:[_plainMarkWindow('lab','#lab'),_plainMarkWindow('lab','status'),_plainMarkWindow('lab',OVERFLOW_Q)],
+      rows:rows.map(row=>[row.kind,row.text,!!row.encrypted])};
+  })()`);
+  assert.deepEqual(r, {windows:[true,false,false], rows:[['privmsg','disposable marked history',true],
+    ['privmsg','⚠️ [NOT ENCRYPTED] clear line',false],['notice','⚠️ [NOT ENCRYPTED] forged own line',false]]});
 });

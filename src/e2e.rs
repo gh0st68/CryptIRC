@@ -29,6 +29,11 @@ use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::Mutex;
 use tracing::warn;
 
+// FBL-3-4: changing the master key and recovery code (staging, commit, recovery).
+#[path = "e2e_rekey.rs"]
+mod rekey;
+pub use rekey::{RekeyCommit, RekeyEntry, RekeyPut, FRAME_KEYRING};
+
 // #27: Bound the rate at which any third party can drain a given user's
 // one-time-prekey (OTPK) pool. Each `fetch_bundle` consumes one OTPK, and the
 // fetch is reachable by any authenticated user against any target, so without a
@@ -68,6 +73,18 @@ const OTPK_BRIDGE_MAX_PER_TARGET_WINDOW: u32 = 10;
 // takes one; past the limit the bundle comes without one (the 3-DH fallback), never an error.
 const OTPK_DAILY_MAX_PER_REQUESTER: u32 = 3;
 pub(crate) const OTPK_HTTP_PREFIX: &str = "@http:";
+// FBL-1-5: an account asking over the WebSocket has the same daily limit per target
+// (OTPK_DAILY_MAX_PER_REQUESTER). It had only the per-minute one, so one account on this
+// server emptied an offline user's pool of about 20 in ten minutes. No shared daily cap for
+// accounts: one account must not be able to use up what the others get.
+// FBL-5-4: over IRC, everyone shares OTPK_BRIDGE_MAX_PER_TARGET_WINDOW a day, which four
+// hosts can use up. A requester the account knows (`@irck:<nick>!<host>`, see
+// e2e_bridge::decide: a saved session, a chat encrypted on purpose, the allow list) draws
+// on this small reserve first, per (host, nick), and only then on the shared budget, so
+// strangers cannot take a contact's one-time prekeys. IRC as a whole stays below a real
+// pool of about 20 (10 + 5).
+const OTPK_KNOWN_RESERVE_PER_TARGET_WINDOW: u32 = 5;
+pub(crate) const OTPK_IRC_KNOWN_PREFIX: &str = "@irck:";
 
 // HIGH: cap the number of one-time-prekey files written per call. A single
 // publish/add carrying an unbounded `Vec<OneTimePrekey>` would create one inode
@@ -109,6 +126,18 @@ fn otpk_priv_slot(key_id: u32) -> SlotName {
     slot_name(&format!("{}{}", OTPK_PRIV_PREFIX, key_id), partner_is_safe)
 }
 
+// FBL-7: the names senders that cannot encrypt are held to (guard_names, the browser's
+// report, nick changes the server saw). A child module: it uses this file's storage helpers.
+#[path = "e2e_guard.rs"]
+mod guard;
+#[cfg(test)]
+mod fbl_f_tests;
+#[cfg(test)]
+mod fbl_f_fix_tests;
+// FB2-5-2: one account is one requester on every route (also runs against the tree before the fix).
+#[cfg(test)]
+mod fb2_m_tests;
+
 // ─── Public key bundle types ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +178,77 @@ pub struct FetchedBundle {
     pub one_time_prekey:   Option<OneTimePrekey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_prekey:         Option<SignedPrekey>,
+}
+
+// ─── FBL-1-4: rotating the signed prekey and the post-quantum prekey ──────────
+// The browser publishes a fresh pair on a schedule and keeps the previous private halves
+// (`__spk__<id>`, `__pqspk__<id>`) only while an offer made against them can still be valid;
+// then it has them deleted here. Which halves are kept, and until when, is written by the
+// browser into the sealed `__spk__` blob (the current signed prekey); the server only
+// compares and swaps that blob, so two devices of one account cannot both rotate at once.
+
+/// Session slot holding the current signed prekey's private half (and `<prefix><id>`).
+pub const SPK_SLOT: &str = "__spk__";
+/// Sealed prekey blobs: the signed-prekey record carries the list of kept halves, the
+/// post-quantum one an ML-KEM-768 private key (2400 bytes) and its public key.
+const MAX_SEALED_PREKEY_BYTES: usize = 16 * 1024;
+const MAX_PREKEY_RETIRE: usize = 64;
+const MAX_LEGACY_SLOTS_LISTED: usize = 512;
+
+/// What a browser needs to decide about rotation (`E2EStore::prekey_status`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrekeyStatus {
+    /// The sealed `__spk__` blob ("" = none stored).
+    pub alias: String,
+    /// The pair the published bundle names (and the signed prekey's public key: a record
+    /// from before prekeys had ids is recognised by it).
+    pub spk_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spk_pub: Option<String>,
+    pub pq_id: Option<u32>,
+    /// Every stored private half, by id.
+    pub spk_slots: Vec<u32>,
+    pub pq_slots: Vec<u32>,
+    /// Archived pre-upgrade ratchets (`__legacy__<chat>`): they can hold a copy of an old
+    /// signed prekey's private half.
+    pub legacy: Vec<String>,
+}
+
+/// A new signed prekey (and post-quantum prekey) with its sealed private halves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrekeyRotation {
+    pub signed_prekey: SignedPrekey,
+    pub spk_blob: String,
+    #[serde(default)] pub pq_prekey: Option<SignedPrekey>,
+    #[serde(default)] pub pq_blob: Option<String>,
+    #[serde(default)] pub pq_alias: Option<String>,
+}
+
+/// Private halves to delete (ids).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrekeyRetire {
+    #[serde(default)] pub spk: Vec<u32>,
+    #[serde(default)] pub pq: Vec<u32>,
+}
+
+/// The signed prekey the record names so far, sealed for its own id. Accounts from before
+/// prekeys were stored by id hold it only in the `__spk__` record: before that record is
+/// replaced, the private half is stored under its id (if nothing is there), so an offer
+/// made against it still finds it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrekeyKeep {
+    pub id: u32,
+    pub blob: String,
+}
+
+/// `<prefix><id>` with the id in its one decimal form (what the browser writes).
+fn prekey_slot_id(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
+    rest.parse::<u32>().ok().filter(|id| id.to_string() == rest)
+}
+
+fn sealed_prekey_ok(blob: &str) -> bool {
+    blob.starts_with("e2e3.") && blob.len() <= MAX_SEALED_PREKEY_BYTES
 }
 
 // ─── E2E Store ────────────────────────────────────────────────────────────────
@@ -233,6 +333,10 @@ impl DmPolicy {
 
     /// The other person in this chat keeps encryption off (and it is not encrypted on purpose).
     pub fn peer_plain(&self, peer: &str) -> bool { Self::listed(&self.plain, peer) }
+    /// The nick part of a policy key ("@<connection>:nick", or a bare "nick").
+    pub fn key_nick(key: &str) -> &str {
+        key.strip_prefix('@').and_then(|rest| rest.split_once(':')).map_or(key, |(_, nick)| nick)
+    }
 
     // A chat key may be scoped to a network ("@<id>:nick") or not ("nick"); a bare nick
     // matches either form.
@@ -393,6 +497,19 @@ impl E2EStore {
     /// budget is charged solely when an OTPK actually exists to be consumed. Called under
     /// the target's otpk_lock (atomic with the consume).
     fn otpk_consume_allowed(&self, username: &str, requester: &str) -> OtpkBudget {
+        // FBL-5-4: a known contact's reserve is used up: the shared IRC budget of its host.
+        if let Some(rest) = requester.strip_prefix(OTPK_IRC_KNOWN_PREFIX) {
+            let now = Instant::now();
+            let used = self.otpk_bridge_rate.get(&format!("irck\n{username}")).map(|e| *e)
+                .filter(|(ws, _)| now.duration_since(*ws) < OTPK_BRIDGE_WINDOW).map_or(0, |(_, n)| n);
+            if used >= OTPK_KNOWN_RESERVE_PER_TARGET_WINDOW {
+                return self.otpk_budget(username, &format!("@irc:{}", rest.split_once('!').map_or(rest, |(_, host)| host)));
+            }
+        }
+        self.otpk_budget(username, requester)
+    }
+
+    fn otpk_budget(&self, username: &str, requester: &str) -> OtpkBudget {
         let now = Instant::now();
         // Bound the maps: an attacker querying many distinct targets would otherwise grow
         // them without limit. Drop fully-expired windows (which would be reset to a fresh
@@ -415,29 +532,34 @@ impl E2EStore {
             Some((ws, n)) if now.duration_since(ws) < OTPK_CONSUME_WINDOW => (ws, n),
             _ => (now, 0),
         };
-        let pair_key = (username.to_string(), requester.to_string());
+        // FB2-5-2: an account is one requester, whichever route it asks by (the WebSocket:
+        // its name; GET /e2e/bundle: `@http:` + its name). Counted apart, one account took
+        // three a day on each.
+        let pair_key = (username.to_string(), requester.strip_prefix(OTPK_HTTP_PREFIX).unwrap_or(requester).to_string());
         let (pws, pn) = live(self.otpk_pair_rate.get(&pair_key).map(|e| *e));
         let (tws, tn) = live(self.otpk_consume_rate.get(username).map(|e| *e));
         // Requesters without a conversation (an IRC host over the bridge, an account over
         // the HTTP route) have daily budgets: per class and target, and per requester.
+        // FBL-1-5: the daily budget per requester also applies to an account asking over
+        // the WebSocket (no class: accounts share no daily cap).
         let class = if requester.starts_with("@irc:") { Some("irc") }
+            else if requester.starts_with(OTPK_IRC_KNOWN_PREFIX) { Some("irck") }
             else if requester.starts_with(OTPK_HTTP_PREFIX) { Some("http") } else { None };
         let bridge = class.is_some();
+        let class_cap = if class == Some("irck") { OTPK_KNOWN_RESERVE_PER_TARGET_WINDOW } else { OTPK_BRIDGE_MAX_PER_TARGET_WINDOW };
         let class_key = format!("{}\n{}", class.unwrap_or(""), username);
         let daily = |v: Option<(Instant, u32)>| match v {
-            Some((ws, n)) if bridge && now.duration_since(ws) < OTPK_BRIDGE_WINDOW => (ws, n),
+            Some((ws, n)) if now.duration_since(ws) < OTPK_BRIDGE_WINDOW => (ws, n),
             _ => (now, 0),
         };
-        let (bws, bn) = daily(self.otpk_bridge_rate.get(&class_key).map(|e| *e));
+        let (bws, bn) = if bridge { daily(self.otpk_bridge_rate.get(&class_key).map(|e| *e)) } else { (now, 0) };
         let (dws, dn) = daily(self.otpk_daily_pair_rate.get(&pair_key).map(|e| *e));
-        let bridge_ok = !bridge || (bn < OTPK_BRIDGE_MAX_PER_TARGET_WINDOW && dn < OTPK_DAILY_MAX_PER_REQUESTER);
+        let bridge_ok = (!bridge || bn < class_cap) && dn < OTPK_DAILY_MAX_PER_REQUESTER;
         if pn < OTPK_CONSUME_MAX_PER_WINDOW && tn < OTPK_CONSUME_MAX_PER_TARGET_WINDOW && bridge_ok {
             self.otpk_pair_rate.insert(pair_key.clone(), (pws, pn + 1));
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn + 1));
-            if bridge {
-                self.otpk_bridge_rate.insert(class_key, (bws, bn + 1));
-                self.otpk_daily_pair_rate.insert(pair_key, (dws, dn + 1));
-            }
+            if bridge { self.otpk_bridge_rate.insert(class_key, (bws, bn + 1)); }
+            self.otpk_daily_pair_rate.insert(pair_key, (dws, dn + 1));
             return OtpkBudget::Allowed;
         }
         // Over budget — count on the exhausted counter so the first block of its window is
@@ -448,9 +570,9 @@ impl E2EStore {
         } else if tn >= OTPK_CONSUME_MAX_PER_TARGET_WINDOW {
             self.otpk_consume_rate.insert(username.to_string(), (tws, tn.saturating_add(1)));
             OtpkBudget::Blocked { first: tn == OTPK_CONSUME_MAX_PER_TARGET_WINDOW }
-        } else if bn >= OTPK_BRIDGE_MAX_PER_TARGET_WINDOW {
+        } else if bridge && bn >= class_cap {
             self.otpk_bridge_rate.insert(class_key, (bws, bn.saturating_add(1)));
-            OtpkBudget::Blocked { first: bn == OTPK_BRIDGE_MAX_PER_TARGET_WINDOW }
+            OtpkBudget::Blocked { first: bn == class_cap }
         } else {
             self.otpk_daily_pair_rate.insert(pair_key, (dws, dn.saturating_add(1)));
             OtpkBudget::Blocked { first: dn == OTPK_DAILY_MAX_PER_REQUESTER }
@@ -716,12 +838,17 @@ impl E2EStore {
     pub async fn write_permit(&self, username: &str, version: u32) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let permit = self.slot_update_lock(username).await;
         let minimum = self.minimum_slot_version(username).await?;
+        // FBL-3-4: under the lock, a frame that names another keyring than the current one
+        // (the key was changed while it waited here, or just before) writes nothing.
+        if !self.frame_names_keyring(username).await { return None; }
         (version >= minimum && (version < 3 || minimum == 3)).then_some(permit)
     }
 
     // Call with the slot lock held so a migration cannot change the answer
     // between this check and the protected operation.
     pub(crate) async fn minimum_slot_version(&self, username: &str) -> Option<u32> {
+        // FBL-3-4: no sealed write while a committed key change still has files to move.
+        if self.rekey_blocked(username).await { return None; }
         match self.read_keyring(username).await.ok()? {
             Some((blob, _)) if blob.starts_with("e2k3.") => Some(3),
             Some((_, true)) => Some(2),
@@ -860,6 +987,11 @@ impl E2EStore {
             if previous && finalized {
                 anyhow::bail!("E2E keyring migration rollback refused");
             }
+            // FBL-3-4: a final keyring is replaced only by a key change (rekey_commit), which
+            // moves every sealed record to the new key in the same step.
+            if finalized && matches!(&cur, Some((old, _)) if old != blob) {
+                anyhow::bail!("E2E keyring replacement needs a key change");
+            }
             if !previous && !finalized
                 && self.has_stored_blob_matching(username, |p| p.starts_with(b"e2e2.")).await?
             {
@@ -872,8 +1004,7 @@ impl E2EStore {
         }
         let dir = self.user_dir(username);
         create_dir_secure(&dir).await?;
-        let body = serde_json::json!({ "v": 1, "blob": blob, "migrated": eff });
-        write_secret(&self.keyring_path(username), serde_json::to_string(&body)?).await?;
+        write_secret(&self.keyring_path(username), self.keyring_record(username, blob, eff).await?).await?;
         Ok((eff, None))
     }
 
@@ -981,7 +1112,8 @@ impl E2EStore {
     pub async fn repair_bundle(&self, username: &str, bundle: &KeyBundle, by_id: &str, current: &str) -> Result<()> {
         anyhow::ensure!(valid_key_field(&bundle.identity_sign_key) && valid_key_field(&bundle.identity_dh_key)
             && valid_signed_prekey(&bundle.signed_prekey) && bundle.one_time_prekeys.is_empty(), "invalid repair bundle");
-        anyhow::ensure!([by_id,current].iter().all(|blob| blob.starts_with("e2e3.") && blob.len() <= 4096),
+        // FBL-1-4: the current-prekey record also lists the earlier private halves still kept.
+        anyhow::ensure!(by_id.starts_with("e2e3.") && by_id.len() <= 4096 && sealed_prekey_ok(current),
             "invalid sealed signed prekey");
         if self.bundle_identity_keys(username).await.as_ref().is_some_and(|(dh, sign)|
             *dh == bundle.identity_dh_key && *sign == bundle.identity_sign_key) { return Ok(()); }
@@ -1068,6 +1200,118 @@ impl E2EStore {
         bundle.pq_prekey = Some(pq.clone());
         write_secret(&dir.join("bundle.json"), serde_json::to_string(&bundle)?).await?;
         Ok(())
+    }
+
+    /// FBL-1-4: the stored signed-prekey record, the pair the bundle names, and every stored
+    /// private half. Names only; the blobs are sealed by the browser.
+    pub async fn prekey_status(&self, username: &str) -> Result<PrekeyStatus> {
+        let dir = self.user_dir(username);
+        let sessions = dir.join("sessions");
+        let alias = read_slot(&sessions, &slot_name(SPK_SLOT, partner_is_safe)).await?.unwrap_or_default();
+        let bundle = match tokio::fs::read_to_string(dir.join("bundle.json")).await {
+            Ok(json) => serde_json::from_str::<KeyBundle>(&json).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut status = PrekeyStatus {
+            alias,
+            spk_id: bundle.as_ref().map(|b| b.signed_prekey.key_id),
+            spk_pub: bundle.as_ref().map(|b| b.signed_prekey.public_key.clone()),
+            pq_id: bundle.and_then(|b| b.pq_prekey).filter(valid_pq_prekey).map(|pq| pq.key_id),
+            ..Default::default()
+        };
+        for name in list_slots(&sessions, partner_is_safe, MAX_SESSION_FILES).await {
+            if let Some(id) = prekey_slot_id(&name, SPK_SLOT) { status.spk_slots.push(id); }
+            else if let Some(id) = prekey_slot_id(&name, PQ_PREKEY_SLOT) { status.pq_slots.push(id); }
+            else if name.starts_with("__legacy__") && status.legacy.len() < MAX_LEGACY_SLOTS_LISTED { status.legacy.push(name); }
+        }
+        status.spk_slots.sort_unstable();
+        status.pq_slots.sort_unstable();
+        Ok(status)
+    }
+
+    /// FBL-1-4: one step of prekey upkeep, all or nothing for the caller: replace the sealed
+    /// signed-prekey record `alias` if it is still the revision the browser read (`expect`,
+    /// SHA-256 hex, "" = none), and with it publish a new pair (`rotate`) and/or delete
+    /// private halves that are no longer needed (`retire`). Ok(false) = another device
+    /// changed the record first; nothing was written.
+    ///
+    /// Called with the account write permit (it serializes every slot and bundle write of
+    /// the account). Order, so that a crash in between leaves nothing unusable: the private
+    /// half the record named so far under its id (`keep`, only if none is stored), the new
+    /// private halves, then the bundle that names them, then the deletions, then the record
+    /// (the browser repeats the step from whatever it finds). The pair the bundle names is
+    /// never deleted. The directory is synced before the answer, so a power loss cannot
+    /// bring a deleted private half back.
+    pub async fn update_prekeys(&self, username: &str, identity_revision: &str, expect: &str, alias: &str,
+                                rotate: Option<&PrekeyRotation>, retire: &PrekeyRetire, keep: Option<&PrekeyKeep>) -> Result<bool> {
+        anyhow::ensure!(valid_session_revision(expect) && sealed_prekey_ok(alias), "invalid signed prekey record");
+        anyhow::ensure!(retire.spk.len() + retire.pq.len() <= MAX_PREKEY_RETIRE, "too many prekeys to delete at once");
+        anyhow::ensure!(self.identity_blob_hash(username).await.as_deref() == Some(identity_revision),
+            "the encryption identity was changed on another device");
+        let dir = self.user_dir(username);
+        let sessions = dir.join("sessions");
+        let current = read_session_revision(&sessions, &slot_name(SPK_SLOT, partner_is_safe)).await?;
+        // A repeated request (its answer was lost) finds its own record and is completed again.
+        if current != alias && !session_revision_matches(&current, expect) { return Ok(false); }
+        let json = tokio::fs::read_to_string(dir.join("bundle.json")).await?;
+        let mut bundle: KeyBundle = serde_json::from_str(&json)?;
+        if let Some(keep) = keep {
+            anyhow::ensure!(sealed_prekey_ok(&keep.blob), "invalid sealed signed prekey");
+            let name = format!("{}{}", SPK_SLOT, keep.id);
+            if read_session_revision(&sessions, &slot_name(&name, partner_is_safe)).await?.is_empty() {
+                self.store_session(username, &name, &keep.blob).await?;
+            }
+        }
+        if let Some(new) = rotate {
+            anyhow::ensure!(valid_signed_prekey(&new.signed_prekey) && sealed_prekey_ok(&new.spk_blob), "invalid signed prekey");
+            let pq = match (&new.pq_prekey, &new.pq_blob, &new.pq_alias) {
+                (Some(pq), Some(by_id), Some(cur)) => {
+                    anyhow::ensure!(valid_pq_prekey(pq) && sealed_prekey_ok(by_id) && sealed_prekey_ok(cur), "invalid post-quantum prekey");
+                    Some((pq, by_id, cur))
+                }
+                (None, None, None) => None,
+                _ => anyhow::bail!("incomplete post-quantum prekey"),
+            };
+            // A bundle that offers post-quantum setup keeps offering it.
+            anyhow::ensure!(pq.is_some() || bundle.pq_prekey.is_none(), "the new prekeys must include a post-quantum prekey");
+            let spk_name = format!("{}{}", SPK_SLOT, new.signed_prekey.key_id);
+            let pq_name = pq.map(|(pq, _, _)| format!("{}{}", PQ_PREKEY_SLOT, pq.key_id));
+            // An id names one key for good: a private half already stored under it is never replaced.
+            let stored = read_session_revision(&sessions, &slot_name(&spk_name, partner_is_safe)).await?;
+            anyhow::ensure!(stored.is_empty() || stored == new.spk_blob, "signed prekey ID is already in use");
+            if let (Some((_, by_id, _)), Some(name)) = (pq, &pq_name) {
+                let stored = read_session_revision(&sessions, &slot_name(name, partner_is_safe)).await?;
+                anyhow::ensure!(stored.is_empty() || stored == **by_id, "post-quantum prekey ID is already in use");
+            }
+            self.store_session(username, &spk_name, &new.spk_blob).await?;
+            if let (Some((pq_prekey, by_id, cur)), Some(name)) = (pq, &pq_name) {
+                self.store_session(username, name, by_id).await?;
+                self.store_session(username, PQ_PREKEY_SLOT, cur).await?;
+                bundle.pq_prekey = Some(pq_prekey.clone());
+            }
+            bundle.signed_prekey = new.signed_prekey.clone();
+            #[cfg(unix)]
+            sync_slot_directory(&sessions).await?;   // the private halves are durable before the bundle names them
+            {
+                let lock = self.otpk_lock(username);
+                let _guard = lock.lock().await;
+                write_secret(&dir.join("bundle.json"), serde_json::to_string(&bundle)?).await?;
+            }
+            #[cfg(unix)]
+            sync_slot_directory(&dir).await?;
+        }
+        let (live_spk, live_pq) = (bundle.signed_prekey.key_id, bundle.pq_prekey.as_ref().map(|pq| pq.key_id));
+        for id in retire.spk.iter().filter(|id| **id != live_spk) {
+            delete_slot(&sessions, &slot_name(&format!("{}{}", SPK_SLOT, id), partner_is_safe)).await?;
+        }
+        for id in retire.pq.iter().filter(|id| Some(**id) != live_pq) {
+            delete_slot(&sessions, &slot_name(&format!("{}{}", PQ_PREKEY_SLOT, id), partner_is_safe)).await?;
+        }
+        if current != alias { self.store_session(username, SPK_SLOT, alias).await?; }
+        #[cfg(unix)]
+        sync_slot_directory(&sessions).await?;
+        Ok(true)
     }
 
     /// r8 (codex P1 e2e.rs:658): write up to `limit` OTPK public halves, but only those
@@ -1456,7 +1700,18 @@ impl E2EStore {
             let current = read_session_revision(&dir, &slot).await?;
             anyhow::ensure!(!current.starts_with("e2e3."), "reload CryptIRC to close this encrypted conversation");
         }
-        delete_slot(&dir, &slot).await
+        delete_slot(&dir, &slot).await?;
+        // FBL-1-4: a deleted private key half (`__otpk__<id>`, `__spk__<id>`, `__pqspk__<id>`)
+        // must stay deleted: without this a power loss right after the answer could bring
+        // the file back. No directory = nothing was stored = nothing to make durable.
+        #[cfg(unix)]
+        if partner.starts_with("__") {
+            match sync_slot_directory(&dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     // ── Channel PSKs ──────────────────────────────────────────────────────────
@@ -1529,6 +1784,22 @@ impl E2EStore {
     pub(crate) async fn session_peers(&self, username: &str) -> Result<Vec<String>> {
         Ok(self.protected_slots(self.user_dir(username).join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?
             .into_iter().filter(|p| !p.starts_with("__")).collect())
+    }
+
+    /// FBL-9-8: the nicks (lower case) for which some account on this server holds a LEARNED
+    /// "keeps encryption off" mark (one that expires: recorded from a lookup or from the
+    /// nick holder's signal, not confirmed by the user). Reads every policy file once.
+    pub(crate) async fn learned_plain_nicks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for account in self.policy_accounts().await {
+            let Ok(policy) = self.dm_policy_checked(&account).await else { continue };
+            for (key, at) in &policy.plain_learned {
+                if *at > 0 && policy.peer_plain(key) { out.push(DmPolicy::key_nick(key).to_lowercase()); }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Accounts on this server with an encryption policy file (at most 10 000).
@@ -3440,5 +3711,208 @@ mod srv_b_r8_otpk_tests {
         st.add_one_time_prekeys("victim", vec![opk(31)]).await.unwrap();
         assert!(!otpk.join("31.json").exists(), "published although its private half was refused");
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod fbl_d_prekey_tests {
+    //! FBL-1-4: rotating the signed prekey and the post-quantum prekey, and deleting the
+    //! private halves of retired ones. (The browser side: scripts/test-e2e-fbl-D.mjs.)
+    use super::*;
+    use base64::Engine;
+
+    fn tmpdir() -> String {
+        let d = std::env::temp_dir().join(format!("cryptirc-e2e-fbl-d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d.to_string_lossy().into_owned()
+    }
+    fn spk(id: u32) -> SignedPrekey { SignedPrekey { key_id: id, public_key: "AAAA".into(), signature: "AAAA".into() } }
+    fn pq(id: u32) -> SignedPrekey {
+        SignedPrekey { key_id: id, public_key: base64::engine::general_purpose::STANDARD.encode(vec![7u8; MLKEM768_PUBLIC_KEY_BYTES]), signature: "AAAA".into() }
+    }
+    fn revision(blob: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(blob.as_bytes()))
+    }
+    fn rotation(id: u32) -> PrekeyRotation {
+        PrekeyRotation { signed_prekey: spk(id), spk_blob: format!("e2e3.spk{id}"), pq_prekey: Some(pq(id)),
+            pq_blob: Some(format!("e2e3.pq{id}")), pq_alias: Some(format!("e2e3.pqcur{id}")) }
+    }
+    /// An account as 0.5.49 left it: identity, one signed prekey (id 1) and one post-quantum
+    /// prekey (id 77), both published, their private halves stored. Returns the identity revision.
+    async fn account(st: &E2EStore, user: &str) -> String {
+        st.store_identity_enc(user, "e2e3.identity").await.unwrap();
+        st.store_session(user, "__spk__", "e2e3.cur1").await.unwrap();
+        st.store_session(user, "__spk__1", "e2e3.spk1").await.unwrap();
+        st.store_session(user, "__pqspk__77", "e2e3.pq77").await.unwrap();
+        st.store_session(user, "__pqspk__", "e2e3.pqcur77").await.unwrap();
+        st.store_session(user, "bob", "e2e3.bob").await.unwrap();
+        st.store_session(user, "__legacy__@net:carol", "e2e3.archived").await.unwrap();
+        st.store_bundle(user, &KeyBundle { identity_sign_key: "U0lH".into(), identity_dh_key: "REg=".into(),
+            signed_prekey: spk(1), one_time_prekeys: vec![], pq_prekey: Some(pq(77)) }).await.unwrap();
+        st.identity_blob_hash(user).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_names_the_published_pair_and_every_stored_private_half() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        assert_eq!(st.prekey_status("nobody").await.unwrap().spk_id, None, "no bundle, no pair");
+        account(&st, "alice").await;
+        let s = st.prekey_status("alice").await.unwrap();
+        assert_eq!((s.alias.as_str(), s.spk_id, s.pq_id), ("e2e3.cur1", Some(1), Some(77)));
+        assert_eq!((s.spk_slots, s.pq_slots), (vec![1], vec![77]), "ids only; the `__spk__` / `__pqspk__` records are not ids");
+        assert_eq!(s.legacy, vec!["__legacy__@net:carol".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The fix for "never rotated": a new pair is published, an offer made against the
+    /// previous pair still finds its private halves, and fetches hand out the new pair.
+    #[tokio::test]
+    async fn a_rotation_publishes_a_new_pair_and_keeps_the_previous_private_halves() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let id = account(&st, "alice").await;
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur1"), "e2e3.cur500", Some(&rotation(500)), &PrekeyRetire::default(), None).await.unwrap());
+        let fetched = st.fetch_bundle("alice", "bob").await.unwrap();
+        assert_eq!((fetched.signed_prekey.key_id, fetched.pq_prekey.map(|p| p.key_id)), (500, Some(500)));
+        assert_eq!((fetched.identity_dh_key.as_str(), fetched.identity_sign_key.as_str()), ("REg=", "U0lH"), "the identity stays");
+        for (slot, blob) in [("__spk__", "e2e3.cur500"), ("__spk__500", "e2e3.spk500"), ("__pqspk__500", "e2e3.pq500"),
+                             ("__pqspk__", "e2e3.pqcur500"), ("__spk__1", "e2e3.spk1"), ("__pqspk__77", "e2e3.pq77"), ("bob", "e2e3.bob")] {
+            assert_eq!(st.load_session("alice", slot).await.as_deref(), Some(blob), "{slot}");
+        }
+        let s = st.prekey_status("alice").await.unwrap();
+        assert_eq!((s.spk_id, s.pq_id, s.spk_slots, s.pq_slots), (Some(500), Some(500), vec![1, 500], vec![77, 500]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two devices of one account decide to rotate at the same moment: one wins, the other
+    /// is told and nothing of its pair is stored or published.
+    #[tokio::test]
+    async fn only_the_device_that_read_the_latest_record_rotates() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let id = account(&st, "alice").await;
+        let seen = revision("e2e3.cur1");
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur500", Some(&rotation(500)), &PrekeyRetire::default(), None).await.unwrap());
+        assert!(!st.update_prekeys("alice", &id, &seen, "e2e3.cur600", Some(&rotation(600)), &PrekeyRetire::default(), None).await.unwrap(),
+            "the second device read the record before the first one replaced it");
+        assert_eq!(st.fetch_bundle("alice", "bob").await.unwrap().signed_prekey.key_id, 500);
+        assert!(st.load_session("alice", "__spk__600").await.is_none() && st.load_session("alice", "__pqspk__600").await.is_none());
+        assert_eq!(st.load_session("alice", "__spk__").await.as_deref(), Some("e2e3.cur500"));
+        // The winner's request repeated (its answer was lost): completed again, nothing changes.
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur500", Some(&rotation(500)), &PrekeyRetire::default(), None).await.unwrap());
+        assert_eq!(st.prekey_status("alice").await.unwrap().spk_slots, vec![1, 500]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The fix for "never deleted": retired private halves are removed from the server,
+    /// the pair the bundle names never is, and deleting twice is fine (a retry after a crash).
+    #[tokio::test]
+    async fn retired_private_halves_are_deleted_but_never_the_published_pair() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let id = account(&st, "alice").await;
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur1"), "e2e3.cur500", Some(&rotation(500)), &PrekeyRetire::default(), None).await.unwrap());
+        let retire = PrekeyRetire { spk: vec![1, 500, 999], pq: vec![77, 500] };
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur500"), "e2e3.cur500b", None, &retire, None).await.unwrap());
+        let sessions = std::path::Path::new(&d).join("e2e/alice/sessions");
+        assert!(!sessions.join("__spk__1.enc").exists() && !sessions.join("__pqspk__77.enc").exists(), "the retired halves are gone from disk");
+        assert!(sessions.join("__spk__500.enc").exists() && sessions.join("__pqspk__500.enc").exists(), "the published pair stays");
+        assert_eq!(st.load_session("alice", "__spk__").await.as_deref(), Some("e2e3.cur500b"));
+        assert_eq!(st.load_session("alice", "bob").await.as_deref(), Some("e2e3.bob"), "chats are untouched");
+        // Again, from the record it left (the browser repeats a step whose answer it missed).
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur500b"), "e2e3.cur500c", None, &retire, None).await.unwrap());
+        let s = st.prekey_status("alice").await.unwrap();
+        assert_eq!((s.spk_slots, s.pq_slots), (vec![500], vec![500]));
+        // The one-at-a-time delete the browser uses for one-time prekeys is durable too.
+        st.store_session("alice", "__otpk__9", "e2e3.otpk").await.unwrap();
+        st.delete_session("alice", "__otpk__9").await.unwrap();
+        st.delete_session("alice", "__otpk__9").await.unwrap();
+        assert!(!sessions.join("__otpk__9.enc").exists());
+        st.delete_session("nobody", "__otpk__9").await.unwrap();   // no directory: nothing stored
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn an_update_is_refused_for_another_identity_a_used_id_or_malformed_keys() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let id = account(&st, "alice").await;
+        let seen = revision("e2e3.cur1");
+        let none = PrekeyRetire::default();
+        assert!(st.update_prekeys("alice", &revision("e2e3.other"), &seen, "e2e3.cur500", Some(&rotation(500)), &none, None).await.is_err(), "another identity");
+        // An id names one key for good: the stored half of id 1 is never replaced.
+        let mut reuse = rotation(1);
+        reuse.spk_blob = "e2e3.other-key".into();
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur1b", Some(&reuse), &none, None).await.is_err());
+        assert_eq!(st.load_session("alice", "__spk__1").await.as_deref(), Some("e2e3.spk1"));
+        // The bundle offers post-quantum setup: a rotation cannot take that away.
+        let classic = PrekeyRotation { signed_prekey: spk(500), spk_blob: "e2e3.spk500".into(), pq_prekey: None, pq_blob: None, pq_alias: None };
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur500", Some(&classic), &none, None).await.is_err());
+        let mut half = rotation(500);
+        half.pq_blob = None;
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur500", Some(&half), &none, None).await.is_err(), "a public key without its private half");
+        let mut legacy = rotation(500);
+        legacy.spk_blob = "plain".into();
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur500", Some(&legacy), &none, None).await.is_err(), "unsealed private half");
+        assert!(st.update_prekeys("alice", &id, &seen, "not-sealed", None, &none, None).await.is_err());
+        assert!(st.update_prekeys("alice", &id, "zz", "e2e3.cur500", None, &none, None).await.is_err());
+        let many = PrekeyRetire { spk: (0..65).collect(), pq: vec![] };
+        assert!(st.update_prekeys("alice", &id, &seen, "e2e3.cur1b", None, &many, None).await.is_err());
+        // Nothing of the refused requests was written or published.
+        let s = st.prekey_status("alice").await.unwrap();
+        assert_eq!((s.alias.as_str(), s.spk_id, s.pq_id, s.spk_slots, s.pq_slots), ("e2e3.cur1", Some(1), Some(77), vec![1], vec![77]));
+        // An account without a bundle has nothing to rotate.
+        st.store_identity_enc("dave", "e2e3.identity").await.unwrap();
+        let dave = st.identity_blob_hash("dave").await.unwrap();
+        assert!(st.update_prekeys("dave", &dave, "", "e2e3.cur500", Some(&rotation(500)), &none, None).await.is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An account from before prekeys were stored by id holds its signed prekey only in the
+    /// `__spk__` record. Rotating must not lose it: it is stored under its id first, and a
+    /// private half that is already stored under that id is never replaced.
+    #[tokio::test]
+    async fn a_signed_prekey_stored_only_in_the_record_is_kept_under_its_id_before_the_record_is_replaced() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        let id = account(&st, "alice").await;
+        st.delete_session("alice", "__spk__1").await.unwrap();   // as such an account is stored
+        let status = st.prekey_status("alice").await.unwrap();
+        assert_eq!((status.spk_id, status.spk_pub.as_deref(), status.spk_slots.clone()), (Some(1), Some("AAAA"), vec![]));
+        let keep = PrekeyKeep { id: 1, blob: "e2e3.kept1".into() };
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur1"), "e2e3.cur500", Some(&rotation(500)), &PrekeyRetire::default(), Some(&keep)).await.unwrap());
+        assert_eq!(st.load_session("alice", "__spk__1").await.as_deref(), Some("e2e3.kept1"), "an offer made against the old prekey still finds it");
+        assert_eq!(st.load_session("alice", "__spk__").await.as_deref(), Some("e2e3.cur500"));
+        let other = PrekeyKeep { id: 1, blob: "e2e3.another".into() };
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur500"), "e2e3.cur500b", None, &PrekeyRetire::default(), Some(&other)).await.unwrap());
+        assert_eq!(st.load_session("alice", "__spk__1").await.as_deref(), Some("e2e3.kept1"), "never replaced");
+        let unsealed = PrekeyKeep { id: 2, blob: "plain".into() };
+        assert!(st.update_prekeys("alice", &id, &revision("e2e3.cur500b"), "e2e3.cur500c", None, &PrekeyRetire::default(), Some(&unsealed)).await.is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A browser on 0.5.49 can still repair a lost bundle while the record lists kept halves.
+    #[tokio::test]
+    async fn bundle_repair_accepts_a_record_that_lists_kept_halves() {
+        let d = tmpdir();
+        let st = E2EStore::new(&d);
+        st.store_identity_enc("alice", "e2e3.identity").await.unwrap();
+        let bundle = KeyBundle { identity_sign_key: "U0lH".into(), identity_dh_key: "REg=".into(), signed_prekey: spk(27), one_time_prekeys: vec![], pq_prekey: None };
+        let record = format!("e2e3.{}", "A".repeat(9000));
+        st.repair_bundle("alice", &bundle, "e2e3.numbered", &record).await.unwrap();
+        assert_eq!(st.load_session("alice", "__spk__").await, Some(record));
+        assert!(st.repair_bundle("erin", &bundle, "e2e3.numbered", &format!("e2e3.{}", "A".repeat(MAX_SEALED_PREKEY_BYTES))).await.is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prekey_slot_ids_have_one_spelling() {
+        assert_eq!(prekey_slot_id("__spk__12", SPK_SLOT), Some(12));
+        assert_eq!(prekey_slot_id("__pqspk__4294967295", PQ_PREKEY_SLOT), Some(u32::MAX));
+        for name in ["__spk__", "__spk__012", "__spk__+1", "__spk__4294967296", "__spk__1x", "__otpk__1", "__pqspk__7"] {
+            assert_eq!(prekey_slot_id(name, SPK_SLOT), None, "{name}");
+        }
     }
 }

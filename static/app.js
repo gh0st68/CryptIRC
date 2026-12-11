@@ -369,12 +369,45 @@ function _sealSave(name){
 // The E2E key became available: merge every sealed copy in, then re-seal (which also
 // moves an older build's clear copies under the seal).
 function _sealRestoreAll(){
+  // FBL-6-5: a draft sealed for the update reload can be opened now.
+  try{ if(_reloadDraft&&active) _restoreReloadDraft(active.conn_id,active.target); }catch(_){}
   return _sealQueue(async()=>{
     if(!_sealKey()) return;
     _sealOpened.clear();
     for(const name of Object.keys(_SEAL_STORES)) await _sealOpen(name);
     for(const name of Object.keys(_SEAL_STORES)) await _sealWrite(name);
   });
+}
+// FBL-6-5: one text sealed under this account's E2E key (the reload draft of an encrypted
+// chat). null: the key is not available here (encryption locked), or the blob does not open.
+async function _sealText(name,text){
+  const key=_sealKey(), user=currentUser; if(!key) return null;
+  const data=new TextEncoder().encode(String(text));
+  try{ return bytesToBase64(await _e2eGcmEnc(key,data,_sealAAD(name,user))); }
+  finally{ data.fill(0); }
+}
+async function _unsealText(name,blob){
+  const key=_sealKey(), user=currentUser; if(!key||typeof blob!=='string'||!blob) return null;
+  try{
+    const pt=await _e2eGcmDec(key,base64ToBytes(blob),_sealAAD(name,user));
+    try{ return new TextDecoder().decode(pt); }finally{ pt.fill(0); }
+  }catch(_){ return null; }
+}
+// Is text typed for this conversation E2E plaintext, or could it be (its encryption is on,
+// cannot be told yet, or may start with the first message)? Such text is never written to
+// browser storage in clear.
+function _typedTextProtected(conn_id,target,draft=false){
+  if(!conn_id||!target||target==='status'||conn_id===CHAN_LIST_CONN||isUploadsConn(conn_id)) return false;
+  try{
+    return !_e2eKnown()||_isE2eConversation(target,conn_id,true)||_e2eChatHeld(conn_id,target)||
+      (draft&&typeof e2eMayAutoEncrypt==='function'&&!!e2eMayAutoEncrypt(target,conn_id));
+  }catch(_){ return true; }
+}
+// A private chat that is encrypted on purpose but has no session yet, or whose nick is
+// held: the send path alone would call it "not encrypted" (e2e.js e2eExplicitPending).
+function _e2eChatHeld(conn_id,target){
+  if(!conn_id||!target||target==='status'||/^[#&+!]/.test(String(target))||typeof e2eExplicitPending!=='function') return false;
+  try{ return !!e2eExplicitPending(_e2eRealTarget(target),conn_id); }catch(_){ return true; }
 }
 // Another tab re-sealed a store: merge its plaintext in (no re-seal here, so two tabs
 // never keep answering each other).
@@ -495,11 +528,20 @@ function _isE2eConversation(target,cid,outgoing=false){
 // message command (comma lists split; /quote|/raw PRIVMSG|NOTICE <t>).
 const _HIST_NO_TEXT_CMDS=new Set(['JOIN','J','PART','LEAVE','CYCLE','REJOIN','NICK','WHOIS','WI','WHO','WHOWAS','MONITOR','WATCH','UNMONITOR','UNWATCH','IGNORE','UNIGNORE','AWAY','BACK','MODE','OP','DEOP','VOICE','DEVOICE','INVITE','NAMES','LIST','CLEAR','HELP','ENCRYPT','E2E','KEY','CHANKEY','SEEN','PING','LAG','VERSION','TIME','MOTD','LINKS']);
 const _HIST_TARGET_CMDS=new Set(['MSG','PRIVMSG','QUERY','Q','NOTICE','CTCP','DESCRIBE']);
+// FB2-6-2: such a command sends nothing to the window only in its form without words of
+// the user's own (an away message, a part reason, a sentence after /seen or /mode are text).
+function _histNoTextForm(raw){
+  const p=raw.slice(1).split(/\s+/), cmd=(p[0]||'').toUpperCase(), n=p.slice(1).filter(Boolean).length;
+  if(!_HIST_NO_TEXT_CMDS.has(cmd)) return false;
+  if(cmd==='MODE') return _modeTextFree(p.slice(1));
+  return n<=(cmd==='AWAY'?0:['JOIN','J','WHOIS','WI','MONITOR','WATCH','UNMONITOR','UNWATCH','IGNORE','UNIGNORE','OP','DEOP','VOICE',
+    'DEVOICE','INVITE','ENCRYPT','E2E','KEY','CHANKEY'].includes(cmd)?2:1);
+}
 function _histTargetsOf(raw,act){
   const out=[]; const cur=act&&act.target;
   if(!raw.startsWith('/')){ if(cur) out.push(cur); return out; }
   const p=raw.slice(1).split(/\s+/), cmd=(p[0]||'').toUpperCase();
-  if(cur && !_HIST_NO_TEXT_CMDS.has(cmd)) out.push(cur);
+  if(cur && !_histNoTextForm(raw)) out.push(cur);
   let tg='';
   if(_HIST_TARGET_CMDS.has(cmd)) tg=p[1]||'';
   else if(cmd==='QUOTE'||cmd==='RAW') tg=/^(?:@\S+\s+)?(?::\S+\s+)?(?:privmsg|notice)\s+(\S+)/i.exec(p.slice(1).join(' '))?.[1]||'';
@@ -574,7 +616,7 @@ function _histE2eSeen(){
 }
 // A command that never sends text to any conversation is safe to sync whatever window
 // it was typed in — so such lines keep syncing even when their origin is unknown.
-function _histNoTextCmd(l){ return typeof l==='string' && l.charAt(0)==='/' && _HIST_NO_TEXT_CMDS.has((l.slice(1).split(/\s+/)[0]||'').toUpperCase()); }
+function _histNoTextCmd(l){ return typeof l==='string' && l.charAt(0)==='/' && _histNoTextForm(l); }
 function _histSyncable(l){ return !_histLocal.has(l) && (_histSyncOk.has(l) || _histNoTextCmd(l)); }
 // No E2E conversation exists for this account at all (none on the server's list, none
 // held or switched on here): then no history line can be E2E plaintext, whatever its origin.
@@ -952,7 +994,7 @@ async function completeLogin(data,lights) {
   sessionToken=data.token;
   currentUser=data.username;
   localStorage.setItem('cryptirc_token',sessionToken);
-  localStorage.setItem('cryptirc_user',currentUser);
+  if(typeof currentUser==='string' && /\S/.test(currentUser)) localStorage.setItem('cryptirc_user',currentUser);   // FB2-10-3 (showApp refuses it)
   document.cookie=`cryptirc_token=${sessionToken};path=/cryptirc;max-age=31536000;SameSite=Strict${location.protocol==='https:'?';Secure':''}`;
   await new Promise(r=>setTimeout(r,1500));
   lights.classList.remove('active');
@@ -1096,6 +1138,15 @@ async function doLogout() {
   clearTranslationData();
   clearTweetData();
   resetChatReactions();
+  // FBL-3-5: delete this browser's saved encryption key and have the server forget this
+  // browser while the session can still ask for it (a copy of this browser's data made
+  // earlier can then never be opened again). If the server could not be reached, the
+  // request is kept for the next sign-in of this account here, and the user is told.
+  let _forgot=null;
+  try{ if(typeof e2eRevokeOnSignOut==='function') _forgot=await e2eRevokeOnSignOut(); }catch(_){}
+  if(_forgot&&!_forgot.ok){
+    try{ await customAlert('Signing out: this browser\'s saved encryption key was deleted, but the server could not be told to forget this browser (no connection).\n\nIt will be told the next time you sign in to this account on this browser. Until then, a copy of this browser\'s data made earlier could still be opened by someone who can sign in to your account.\n\nTo close that now, sign in on another device, run /encrypt devices and forget this browser there.'); }catch(_){}
+  }
   try{ if(typeof e2eOnSessionEnd==='function') e2eOnSessionEnd(); }catch(_){}
   // #6/F25: unsubscribe push BEFORE the logout POST (and before dropping the token).
   // DELETE /cryptirc/push/subscribe needs the Bearer token to remove the server
@@ -1135,7 +1186,9 @@ async function doLogout() {
 // Device-level keys that hold no account data and survive a wipe. Kept tiny:
 //   cryptirc_pwa_dismissed — "don't offer Install App again" timestamp for this device.
 // Device settings, not account data: kept on sign-out and account switch.
-const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed','cryptirc_e2e_confirm_new','cryptirc_e2e_fix_popups','cryptirc_http_ack']);
+// cryptirc_e2e_signout_revokes (FBL-3-5): "forget this browser" requests a sign-out could not
+// confirm with the server, by a hash of the account name (random ids, no account data).
+const _CRYPTIRC_KEEP_KEYS=new Set(['cryptirc_pwa_dismissed','cryptirc_e2e_confirm_new','cryptirc_e2e_fix_popups','cryptirc_http_ack','cryptirc_e2e_signout_revokes']);
 // Keys that identify the session itself rather than hold user data.
 const _CRYPTIRC_SESSION_KEYS=new Set(['cryptirc_token','cryptirc_user','cryptirc_data_owner','cryptirc_wipe_pending']);
 function _cryptircStoreKeys(st){
@@ -1234,6 +1287,76 @@ function _localDataBelongsElsewhere(user){
     return _hasCryptircUserData();
   }catch(_){ return false; }
 }
+// FBL-10-5: the account name comes from the server (the login answer, /auth/me on a saved
+// session). The wipe below also removes the records that protect this browser's encrypted
+// chats from a lying server (the pinned keyring, the settings copy, the "account is
+// upgraded" flag, the list of encrypted chats), so a server that answered with another
+// name once turned any browser into one with no saved state, without a word. It is now the
+// user's choice: the question names both accounts, and Cancel keeps everything and ends
+// the new session instead.
+// FB2-10-3: with no recorded owner, the names this browser's encryption records carry.
+function _e2eRecordNamesHeld(){
+  const names=new Set();
+  for(const k of _cryptircStoreKeys(localStorage)) if(k.startsWith('cryptirc_e2e_dev_') && k.length>17) names.add(k.slice(17));
+  return [...names].slice(0,3);
+}
+function _accountSwitchQuestion(owner,user){
+  let named=[]; try{ if(!owner) named=_e2eRecordNamesHeld(); }catch(_){}
+  const held=owner?`the account \u201c${owner}\u201d`:named.length?`an earlier sign-in (encryption records of ${named.map(n=>`\u201c${n}\u201d`).join(', ')})`:'an earlier sign-in';
+  return `This browser holds saved CryptIRC data of ${held}: settings, drafts and the records that protect its encrypted chats.\n\n`+
+    `The server says you are now signed in as \u201c${user}\u201d. Continuing removes the saved data of ${owner?`\u201c${owner}\u201d`:'the earlier sign-in'} from this browser; its encrypted chats will need the recovery code here again.\n\n`+
+    `If you did not just sign in as \u201c${user}\u201d yourself, press Cancel: nothing is removed and you are signed out.`;
+}
+async function _confirmAccountSwitch(user,token){
+  let owner=null;
+  try{ owner=localStorage.getItem('cryptirc_data_owner'); }catch(_){}
+  try{ hideBootSplash(); }catch(_){}
+  let ok=false;
+  try{ ok=await customConfirm(_accountSwitchQuestion(owner,user),'Remove and continue','Cancel',true,'Switch account on this browser'); }catch(_){}
+  if(ok){ await _switchAccountWipe(user,token); return true; }
+  // Keep this browser's data: end the session that was just opened and show the login.
+  try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
+  try{ if(token) fetch('/cryptirc/auth/logout',{method:'POST',keepalive:true,headers:{'Authorization':'Bearer '+token}}).catch(()=>{}); }catch(_){}
+  try{
+    if(localStorage.getItem('cryptirc_token')===token) localStorage.removeItem('cryptirc_token');
+    if(owner) localStorage.setItem('cryptirc_user',owner); else localStorage.removeItem('cryptirc_user');
+    document.cookie='cryptirc_token=;max-age=0;path=/cryptirc';
+  }catch(_){}
+  sessionToken=null; currentUser=null;
+  try{
+    document.getElementById('auth-screen').style.display='flex';
+    document.getElementById('app').style.display='none';
+    setErr('login-err','Signed out. The saved data on this browser was kept.');
+  }catch(_){}
+  return false;
+}
+function _refuseNamelessSignIn(){
+  const token=sessionToken;
+  try{ if(token) fetch('/cryptirc/auth/logout',{method:'POST',keepalive:true,headers:{'Authorization':'Bearer '+token}}).catch(()=>{}); }catch(_){}
+  try{
+    if(localStorage.getItem('cryptirc_token')===token) localStorage.removeItem('cryptirc_token');
+    document.cookie='cryptirc_token=;max-age=0;path=/cryptirc';
+  }catch(_){}
+  try{ const owner=localStorage.getItem('cryptirc_data_owner'); if(owner) localStorage.setItem('cryptirc_user',owner); }catch(_){}
+  sessionToken=null; currentUser=null;
+  try{ hideBootSplash(); }catch(_){}
+  try{
+    document.getElementById('auth-screen').style.display='flex';
+    document.getElementById('app').style.display='none';
+    setErr('login-err','The server did not say which account you are signed in as. Nothing on this browser was changed. Try again later.');
+  }catch(_){}
+}
+// The server reported this account under another spelling ("Alice" for "alice"). The
+// records on this browser are named with the spelling it saved, and encryption keys are
+// bound to the exact name, so the saved spelling stays in use (a new one would hide every
+// record without removing anything).
+function _savedAccountSpelling(user){
+  try{
+    const owner=localStorage.getItem('cryptirc_data_owner');
+    if(owner!=null && user!=null && owner!==String(user) && owner.toLowerCase()===String(user).toLowerCase()) return owner;
+  }catch(_){}
+  return user;
+}
 async function _switchAccountWipe(user,token){
   try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
   // The previous account's browser push subscription would keep delivering ITS
@@ -1244,6 +1367,9 @@ async function _switchAccountWipe(user,token){
     const sub=await reg?.pushManager?.getSubscription();
     if(sub) await sub.unsubscribe();
   }catch(_){}
+  // FBL-3-5: the previous account's saved encryption key goes with its data; the server is
+  // told to forget this browser when that account signs in here again (it cannot be asked now).
+  try{ const prev=localStorage.getItem('cryptirc_data_owner'); if(prev&&typeof e2eNoteRevokesBeforeWipe==='function') await e2eNoteRevokesBeforeWipe(prev); }catch(_){}
   await _wipeCryptircData({cryptirc_token:token, cryptirc_user:user, cryptirc_data_owner:user});
   try{ sessionStorage.setItem('cryptirc_switch_wipe',String(Date.now())); }catch(_){}
   _cryptircHardReload();
@@ -1510,7 +1636,13 @@ async function checkAuth() {
   } catch(e){hideBootSplash();document.getElementById('auth-screen').style.display='flex';}
 }
 function showApp() {
-  if(_localDataBelongsElsewhere(currentUser)){ _switchAccountWipe(currentUser,sessionToken); return; }
+  // FB2-10-3: an answer without an account name is not a sign-in. Taken as one, it skipped
+  // every check below and recorded "" as the owner of this browser's data, so the next
+  // sign-in asked to remove the data of "an earlier sign-in" (the user's own).
+  if(typeof currentUser!=='string' || !/\S/.test(currentUser)){ _refuseNamelessSignIn(); return; }
+  // FBL-10-5: never without asking (see _confirmAccountSwitch).
+  if(_localDataBelongsElsewhere(currentUser)){ _confirmAccountSwitch(currentUser,sessionToken); return; }
+  currentUser=_savedAccountSpelling(currentUser);
   // This tab still holds another account's in-memory state (its session ended and a
   // different account signed in on the login screen): start clean.
   if(window._tabUser && window._tabUser.toLowerCase()!==String(currentUser).toLowerCase()){
@@ -1756,7 +1888,8 @@ function _applySendState(row,msg){
         input.value=msg.kind==='action'?'/me '+msg.text:msg.kind==='notice'?'/notice '+_e2eRealTarget(draft.target)+' '+msg.text:
           msg.text.startsWith('/')?'/say '+msg.text:msg.text;
         input.dispatchEvent(new Event('input',{bubbles:true}));
-        if(draft.signal) _heldSignalDraft={user:draft.user,connId:draft.connId,target:draft.target};
+        // (FBL-9-1: not held when the user's own settings already say this chat is sent normally.)
+        if(draft.signal&&!(typeof e2eUserChosePlain==='function'&&e2eUserChosePlain(draft.target,draft.connId))) _heldSignalDraft={user:draft.user,connId:draft.connId,target:draft.target};
         input.focus();
       };
       f.appendChild(edit);
@@ -2369,7 +2502,7 @@ function handleEvent(ev) {
       break;
     case 'bot_result':
       // Owner's private /w //ud //ai result — show locally in the active buffer only.
-      if(active&&active.conn_id) sysMsg(active.conn_id,active.target,`🤖 ${ev.text}`,'system');
+      if(active&&active.conn_id) sysMsg(active.conn_id,active.target,`🤖 ${ev.text}`,'system',{_fromServer:true});   // FB2-6-6: shown as -server-
       else showToast(ev.text||'');
       break;
     case 'ai_keys_set':
@@ -2380,7 +2513,17 @@ function handleEvent(ev) {
     case 'auth_ok':
       // Avatars: NICK/QUIT/JOIN missed while the socket was down are not replayed.
       avatarForgetAll();
-      currentUser=ev.username;ensureTweetAccount();refreshTweetCapabilities();
+      // FBL-10-5: the socket answers for the account this page signed in as. Another name
+      // here would move every per-account record (also the ones that protect encrypted
+      // chats) to that name without a reload, so it is never taken over.
+      if(window._tabUser && currentUser && typeof ev.username==='string' && ev.username &&
+         ev.username.toLowerCase()!==window._tabUser.toLowerCase()){
+        console.error('[auth] the server answered for another account');
+        try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
+        customAlert(`The server answered for another account (\u201c${ev.username}\u201d) than this page is signed in as (\u201c${window._tabUser}\u201d). Nothing on this browser was changed. Reload the page to try again.`);
+        break;
+      }
+      currentUser=window._tabUser&&currentUser?currentUser:_savedAccountSpelling(ev.username);ensureTweetAccount();refreshTweetCapabilities();
       _prepareUnsentUser();
       _checkFrontendId(ev.assets);   // r10: redeployed while this page stayed open? → reload banner
       // If idle on reconnect, tell server immediately after auth
@@ -2425,8 +2568,9 @@ function handleEvent(ev) {
     // mark them "not sent"; hide the previous account's UI behind the login screen;
     // and only drop the stored token if it is the one that failed (another tab may
     // already hold a newer one, e.g. after a password change).
-    case 'auth_failed': { pendingCtcpNotices.length=0; highLagNotified.clear(); lagMap={}; clearTranslationData(); clearTweetData(); resetChanLists(); resetChatReactions(); hideBootSplash(); try{ if(typeof e2eOnSessionEnd==='function') e2eOnSessionEnd(); }catch(_){} const _ft=sessionToken; sessionToken=null; _wsAuthed=false; _failRateQueue(); try{ if(localStorage.getItem('cryptirc_token')===_ft){ localStorage.removeItem('cryptirc_token'); document.cookie='cryptirc_token=;max-age=0;path=/cryptirc'; } }catch(_){} document.getElementById('auth-screen').style.display='flex'; document.getElementById('app').style.display='none'; window._appShown=false; try{_hidePwaBanner();}catch(_){} break; }
+    case 'auth_failed': { _deleteAcctPendingAt=0; pendingCtcpNotices.length=0; highLagNotified.clear(); lagMap={}; clearTranslationData(); clearTweetData(); resetChanLists(); resetChatReactions(); hideBootSplash(); try{ if(typeof e2eOnSessionEnd==='function') e2eOnSessionEnd(); }catch(_){} const _ft=sessionToken; sessionToken=null; _wsAuthed=false; _failRateQueue(); try{ if(localStorage.getItem('cryptirc_token')===_ft){ localStorage.removeItem('cryptirc_token'); document.cookie='cryptirc_token=;max-age=0;path=/cryptirc'; } }catch(_){} document.getElementById('auth-screen').style.display='flex'; document.getElementById('app').style.display='none'; window._appShown=false; try{_hidePwaBanner();}catch(_){} break; }
     case 'vault_unlocked': {
+      if(typeof _vaultModeExists==='function') _vaultModeExists();
       // Locked→unlocked transition (overlay still up ⇒ we were locked): Messages
       // preview get_logs sent while locked got EMPTY log_lines replies (read_logs
       // can't decrypt → unwrap_or_default) and burned their once-per-connection
@@ -2440,6 +2584,7 @@ function handleEvent(ev) {
       if(_wasLocked){ _msgsPreviewAsked.clear(); if(isMessagesActive()) _scheduleMessagesRender(); }
       _vo.classList.remove('show'); renderSidebar();
       if(_wasLocked) tweetVaultUnlocked();   // X previews were torn down at the lock
+      _adviseWeakVaultPassphrase();   // FBL-3-7
       // C1: E2E derives its own key (client-held keyring); the event only carries the
       // pepper/legacy key for a passphrase-proven unlock. Always hand it to e2e.js.
       if(typeof e2eOnVaultUnlocked==='function') e2eOnVaultUnlocked(ev); else if(ev.e2e_enc_key) e2eInit(ev.e2e_enc_key);
@@ -2453,7 +2598,8 @@ function handleEvent(ev) {
       // before vault_unlocked — no need to request logs here (avoids double delivery)
       break;
     }
-    case 'vault_error': document.getElementById('vault-err').textContent=ev.message; if(typeof e2eOnVaultError==='function') e2eOnVaultError(ev.message); break;
+    case 'vault_new': if(typeof _onVaultNewEvent==='function') _onVaultNewEvent(ev); break;
+    case 'vault_error': _vaultWeakTyped=''; document.getElementById('vault-err').textContent=typeof _vaultErrorText==='function'?_vaultErrorText(ev):ev.message; if(typeof e2eOnVaultError==='function') e2eOnVaultError(ev.message); break;
     // Vault locked server-side (manual Lock on any session): E2E drops its keys + this browser's cached key (e2e), app2 shows the lock UI.
     case 'vault_locked': if(typeof e2eOnVaultLocked==='function') e2eOnVaultLocked(); _onVaultLocked(); break;
     case 'state':
@@ -2511,6 +2657,7 @@ function handleEvent(ev) {
         // must retry now that logs decrypt. On the unlocking socket vault_unlocked
         // already ran and removed .show, so this doesn't double-fire.
         const _wasLocked=_vaultNeedsUnlock||_vo.classList.contains('show');
+        if(typeof _vaultModeExists==='function') _vaultModeExists();   // unlocked (perhaps created) from another tab or device
         setVaultUnlockNeeded(false);
         if(_wasLocked){ _msgsPreviewAsked.clear(); if(isMessagesActive()) _scheduleMessagesRender(); }
         _vo.classList.remove('show');
@@ -2673,7 +2820,7 @@ function handleEvent(ev) {
         if(row&&row.sendState!=='failed'){ row._sendNote=ev.text||''; _markRowUnsent(ev.conn_id,target,row,'unconfirmed'); }
       }
       // BUG5-B (P15): further lines of one refused message only mark their rows.
-      if(ev.text) sysMsg(ev.conn_id,target,ev.text,'error');
+      if(ev.text) sysMsg(ev.conn_id,target,ev.text,'error',{_fromServer:true});   // FB2-6-6: the server's words, shown as -server-
       break;
     }
     case 'reaction_anchor': rememberReactionAnchor(ev); break;
@@ -2815,7 +2962,7 @@ function handleEvent(ev) {
             kind:_eKind==='Notice'?'notice':_eKind==='Action'?'action':'privmsg'},_eConn,
             {displayTarget:_eTarget,label:_ePre,ingress:pskIngress,defer:true}):null;
           if(pskHistory){dtext=pskHistory.text;enc=true;_eKind=pskHistory.kind==='action'?'Action':pskHistory.kind==='notice'?'Notice':'Privmsg';}
-          const dmHistory = dmWire ? (await _decryptLogLines(_eTarget,[{text:_eText,from:_eFrom,ts:_eTs,kind:_eKind==='Notice'?'notice':'privmsg'}],_eConn))[0] : null;
+          const dmHistory = dmWire ? (await _decryptLogLines(_eTarget,[{id:_eId,text:_eText,from:_eFrom,ts:_eTs,kind:_eKind==='Notice'?'notice':'privmsg'}],_eConn))[0] : null;
           if(dmHistory){dtext=dmHistory.text;enc=true;_eKind=dmHistory.kind==='action'?'Action':dmHistory.kind==='notice'?'Notice':'Privmsg';}
           const reactionRef=pskHistory?pskHistory.reactionRef:
             enc&&(!dmHistory||dmHistory._dmHistoryState==='ready')&&reactionEnabled(_eConn)?await hashChatReactionReference(_eText):null;
@@ -2902,6 +3049,12 @@ function handleEvent(ev) {
       // #61: gate on a NON-user-message kind so a legitimate user PRIVMSG that merely
       // *contains* one of these phrases isn't silently dropped — only server-originated
       // notices/errors are suppressed.
+      // FBL-6-1: not the answer to a command the user just typed (it used to vanish, so a
+      // mistyped line looked as if it had been sent to the chat).
+      if(ev.kind==='Notice'&&ev.from==='*'&&ev.target==='status'&&!ev.replayed&&typeof ev.text==='string'&&ev.text.includes('Unknown command')){
+        const typed=_takeTypedRaw(ev.conn_id,ev.text);
+        if(typed){ sysMsg(ev.conn_id,typed.win,`⚠ The IRC server does not know the command "${typed.verb.slice(0,32)}". Your line was not delivered to anyone in the chat.`,'error'); break; }
+      }
       if(ev.kind!=='Privmsg'&&ev.kind!=='Action'&&ev.text&&(ev.text.includes('No such nick/channel')||ev.text.includes('Command disabled')||ev.text.includes('Unknown command')||ev.text.includes('@+typing'))) break;
       // Intercept links data for /links overlay
       // Only the server's own 364/365 relay matches (status target, Notice, no msg_id) —
@@ -2943,7 +3096,12 @@ function handleEvent(ev) {
         }
         const receiveAttempt=pskAttempt?{...pskAttempt,current:()=>pskAttempt.current()&&
           _historyView?.bk!==displayKey&&!retained()&&!(ev.msg_id&&buffers[displayKey]?.some(m=>m.id===ev.msg_id))}:null;
-        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume, pskRow:ev.msg_id?{id:ev.msg_id,ts:ev.ts}:null });
+        let _dr = await e2eDecryptIncoming(ev.from, _realTarget, _txt, { conn_id: ev.conn_id, live: !ev.replayed, prefix: ev.prefix || undefined, kind: ev.kind, recipient:ircRecipient, pskIngress, pskAttempt:receiveAttempt, resume, pskRow:ev.msg_id?{id:ev.msg_id,ts:ev.ts}:null,
+          // FBL-2-4 / FBL-11-1: the log row this line arrived in (a Signal line that this
+          // browser already showed in another row comes back as a copy, never as a message).
+          // FBL-9-6: when a replayed line was sent (ms), so one newer than the user's "send normally" choice ends it.
+          row:{id:ev.msg_id||0,ts:ev.ts},
+          at: ev.replayed&&Number(ev.ts)>0?Number(ev.ts)*1000:undefined });
         // For shared-key messages, finish the async reference before any plaintext
         // publication, including the existing local Notices/blocked-PM previews.
         let pskReactionRef=null;
@@ -2958,6 +3116,30 @@ function handleEvent(ev) {
         let { plaintext, encrypted } = _dr;
         // A repeat of an encrypted channel line already shown (replayed copy): drop it.
         if (_dr.duplicate) return;
+        // FBL-6-4: a chat line whose sender is a server name, or missing, in an encrypted chat
+        // is clear text too (e2e.js marks lines from nicks itself). FBL-6-2: a line marked
+        // live is remembered, so its copy in the log is marked as well.
+        if(typeof e2ePlainRowMark==='function'&&_plainMarkWindow(ev.conn_id,_realTarget)){
+          if(encrypted) e2ePlainNoteEncrypted(ev.conn_id,_realTarget,ev.ts,ev.msg_id||0);
+          else if(e2eIsPlainMarked(plaintext)) e2eNotePlainSince(ev.conn_id,_realTarget,ev.ts,ev.msg_id||0);
+          else if(plaintext===null&&!/^(?:\[e2edm2\]|\[e2ex3dh\]|sd8~)/.test(_txt)){
+            if(ev.from==='*'||String(ev.from||'').includes('.')){
+              const marked=e2ePlainRowMark(ev.conn_id,_realTarget,{from:ev.from,text:_txt,kind:ev.kind,ts:ev.ts,id:ev.msg_id||0},{live:!ev.replayed});
+              if(marked!==null) plaintext=marked;
+            } else e2ePlainNoteClear(ev.conn_id,_realTarget);   // (a chat that is not encrypted any more: see e2e.js)
+          }
+        }
+        // FB2-6-7 / FB2-6-8: e2e.js judged a nick's clear line by the chat with that nick. Shown
+        // in a private chat window (under a nick that may not be the contact's) or in another
+        // window (a private notice shown in the open one), it is marked if that window's chat is
+        // encrypted.
+        if(plaintext===null&&!encrypted&&typeof e2ePlainRowMark==='function'&&_plainMarkWindow(ev.conn_id,ev.target)&&
+            (ev.target!==_realTarget||_isDMTarget(ev.target))&&ev.from&&ev.from!=='*'&&!String(ev.from).includes('.')&&
+            !/^(?:\[e2edm2\]|\[e2ex3dh\]|sd8~)/.test(_txt)){
+          // (A replayed line is judged like a log row: it must not move the chat's start back.)
+          const marked=e2ePlainRowMark(ev.conn_id,ev.target,{from:ev.from,text:_txt,kind:ev.kind,ts:ev.ts,id:ev.msg_id||0},{live:!ev.replayed});
+          if(marked!==null) plaintext=marked;
+        }
         // An encrypted private message to someone who keeps encryption off (opt-in): they
         // never have to deal with it. Their CryptIRC asks the sender's to send normally,
         // and an unreadable one says so in plain words (old CryptIRC gets a short notice).
@@ -3052,8 +3234,24 @@ function handleEvent(ev) {
         }
         const dmHistoryWire=(_dr.reactionReady||_dr.historyPending)&&e2eIsDmHistoryWire(_txt)&&ev.target===_realTarget?_txt:null;
         // A duplicate delivery can reach the renderer before the queued sibling retry.
+        const dmLogRow=dmHistoryWire?[ev.msg_id||0,ev.ts]:null;
+        // FBL-11-1: this ciphertext already has an (unread) row in the log, under another log
+        // id or time: the line was sent again. The text belongs to that row (it opens there,
+        // at its own time); the repeated line is not shown as a new message.
+        if(dmHistoryWire&&_dr.reactionReady){
+          const _ocm=_e2eRecvCaseMap(ev.conn_id), _ofrom=_e2eRecvFold(ev.from,_ocm);
+          const _old=getBuf(ev.conn_id,ev.target).find(m=>m._dmHistoryWire===dmHistoryWire&&_isUnreadSignalRow(m,false)&&
+            !_livePendingSignalRows.has(m)&&_e2eRecvFold(m.from,_ocm)===_ofrom&&
+            (m.ts!==ev.ts||(m.id>0&&ev.msg_id>0&&m.id!==ev.msg_id)));
+          if(_old){
+            const _oldRow=[_old.id||0,_old.ts];
+            if(applyHeldDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext,false,false,_oldRow))
+              void e2eRememberDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext,false,_oldRow);
+            return;
+          }
+        }
         if(_dr.siblingReceive&&dmHistoryWire&&applyHeldDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext,false,true)){
-          void e2eRememberDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext);
+          void e2eRememberDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext,false,dmLogRow);
           return;
         }
         // Every shared-key row keeps its wire with client-owned provenance: a refusal
@@ -3065,7 +3263,7 @@ function handleEvent(ev) {
         }
         const dmGeneration=window.E2E?._lockGen;
         const dmBuffer=dmHistoryWire?getBuf(ev.conn_id,ev.target):null;
-        if(dmHistoryWire&&_dr.reactionReady) void e2eRememberDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext);
+        if(dmHistoryWire&&_dr.reactionReady) void e2eRememberDmHistory(ev.conn_id,_realTarget,ev.from,dmHistoryWire,plaintext,false,dmLogRow);
         const reactionRef=pskHistoryWire?pskReactionRef:
           _dr.reactionReady&&reactionEnabled(ev.conn_id)?await hashChatReactionReference(_txt):null;
         if(dmBuffer&&buffers[bk(ev.conn_id,ev.target)]!==dmBuffer) return;
@@ -3097,6 +3295,9 @@ function handleEvent(ev) {
           _pskHistoryWire:pskHistoryWire,_pskHistoryState:pskHistoryWire?(pskLocked?'locked':pskFields._pskHistoryState):undefined,
           irc_recipient:pskFields.irc_recipient};
         _pskAdoptLive(zncMsg,_dr,_pskRoute);
+        // FB2-2-3: a piece of a long Signal message shown outside its chat keeps "part i of n".
+        const _livePiece=!dmHistoryWire&&!pskHistoryWire&&_dr.reactionReady&&encrypted&&typeof e2ePieceOf==='function'?e2ePieceOf(_txt):null;
+        if(_livePiece) _contLivePieces.set(zncMsg,_livePiece);
         // Daemon ring-buffer replay (a cryptirc.service restart reattaching to the
         // live daemon) sets ev.replayed — a DETERMINISTIC signal to take the silent
         // path (render to scrollback, dedup, but no notification/unread/sound),
@@ -3214,6 +3415,7 @@ function handleEvent(ev) {
           irc_recipient:zncMsg.irc_recipient,
         };
         _pskAdoptLive(liveMessage,_dr,_pskRoute);
+        if(_livePiece) _contLivePieces.set(liveMessage,_livePiece);   // FB2-2-3
         if(liveMessage._dmHistoryState==='pending') _livePendingSignalRows.add(liveMessage);
         markLiveTranslation(ev.conn_id,ev.target,liveMessage);
         addMessage(ev.conn_id,ev.target,liveMessage);
@@ -3259,6 +3461,9 @@ function handleEvent(ev) {
     case 'e2e_channel_key_stored':
     case 'e2e_channel_list':
     case 'e2e_otpk_low':
+    case 'e2e_prekey_status':
+    case 'e2e_prekeys_updated':
+    case 'e2e_prekeys_changed':
     case 'e2e_x3dh_header':
     case 'e2e_keyring':
     case 'e2e_keyring_stored':
@@ -3275,6 +3480,7 @@ function handleEvent(ev) {
     case 'e2e_device_secret':
     case 'e2e_device_list':
     case 'e2e_device_revoked':
+    case 'e2e_rekey_begun': case 'e2e_rekey_blobs': case 'e2e_rekey_stored': case 'e2e_rekey_done': case 'e2e_key_changed':   // FBL-3-4
       // .catch: e2eHandleEvent is async + fire-and-forget; a malformed server-supplied
       // bundle/header parsing throw would otherwise be an unhandled promise rejection.
       if (window.E2E) e2eHandleEvent(ev).catch(e=>{try{console.error('e2e event error:',e);}catch(_){}});
@@ -3884,15 +4090,7 @@ function handleEvent(ev) {
       renderSidebar();
       break;
     }
-    case 'account_deleted':
-      // Same wipe as sign-out: all CryptIRC storage (incl. IndexedDB upload blobs / E2E
-      // key store and the cookie) — but NOT localStorage.clear(), which also erased
-      // every other app hosted on this origin.
-      customAlert('Your account has been deleted.').then(async()=>{
-        try{ await _wipeCryptircData(null); }catch(_){}
-        _cryptircHardReload();
-      });
-      break;
+    case 'account_deleted': _onAccountDeleted(); break;
     case 'error':      if(_lockRaceRefusal(ev.message)) console.info('[vault locked] '+ev.message); else console.error(ev.message); try{ if(!(typeof e2eOnServerError==='function' && e2eOnServerError(ev.message))) _onServerError(ev.message); }catch(_){} break;
   }
 }
@@ -4402,6 +4600,9 @@ function addMessage(conn_id,target,msg){
   if(isDM && isMessagesActive()) renderMessagesView();
 }
 function sysMsg(c,t,text,kind='system',extras){
+  // FB2-6-6: IRC events happen in channels. One addressed to a private chat (only a server
+  // that lies sends that) goes to the status window, not into the chat with a status line's look.
+  if(['join','part','quit','nick','mode','topic','kick','away','back'].includes(kind)&&_isDMTarget(t)) t='status';
   // Allow extras to override `from` (e.g. subject nick for join/part/etc so
   // the reload path can derive `self` from msg.from === getNick).
   const m={ts:Date.now()/1000|0,from:(extras&&extras.from)||'*',text,kind};
@@ -4469,6 +4670,79 @@ function e2eCanRecoverSignalHistory(target){
     return bang>=0?wildcardMatch(target.toLowerCase(),mask.slice(0,bang)||'*'):mask.includes('@');
   });
 }
+// ── FBL-6-2 / FBL-6-4: clear text in an encrypted chat is marked wherever it is read ──
+// The live path marks a line that arrives unencrypted in an encrypted chat with
+// "⚠️ [NOT ENCRYPTED]". Rows read from the server's log (history, catch-up sync, search)
+// had no such mark. e2e.js (e2ePlainRowMark) decides from the account's own E2E state and
+// from where the chat's encryption starts; the mark is part of the row text, so every view
+// that shows the row shows it. The mark is only ever added, never taken back.
+function _plainMarkWindow(cid,target){
+  return !!cid&&!!target&&target!=='status'&&cid!==CHAN_LIST_CONN&&!isUploadsConn(cid)&&String(target).toLowerCase()!==OVERFLOW_Q;
+}
+// The kinds a row of the server's log can have. Anything else a server sends (such as
+// 'system' or 'error', which only lines CryptIRC writes itself have) is shown as a notice.
+const _LOG_ROW_KINDS=new Set(['privmsg','action','notice','join','part','quit','nick','mode','topic','kick','away','back']);
+function _markPlainLogRows(cid,target,lines,out){
+  try{
+    // FB2-6-6: an IRC event row is drawn like CryptIRC's own lines ("—"), so in a chat window
+    // its text must start with the form the server writes for it (src/irc.rs), with plain
+    // names; a private chat's log has no event rows at all, and none of topic, away or back.
+    // Anything else is shown as a notice, with its source, and marked like other clear text.
+    // (A row without a kind is read as a message, as e2ePlainRowMark reads it.)
+    const N='[^\\s\\x00-\\x1f\\x7f]+', chatWin=_plainMarkWindow(cid,target), dmWin=chatWin&&_isDMTarget(target);
+    const forms={join:`→ ${N} joined`,part:`← ${N} left`,quit:`⊗ ${N} quit`,nick:`• ${N} is now known as ${N}$`,kick:`✗ ${N} kicked by ${N}`,mode:`(?:${N} sets mode|MODE) `};
+    for(const row of out){
+      if(!row||typeof row!=='object') continue;
+      if(row.kind===undefined||row.kind===null) row.kind='privmsg';
+      else if(!_LOG_ROW_KINDS.has(row.kind)) row.kind='notice';
+      else if(chatWin&&!['privmsg','action','notice'].includes(row.kind)&&
+        (dmWin||!forms[row.kind]||!new RegExp('^'+forms[row.kind]).test(String(row.text||'')))) row.kind='notice';
+    }
+    if(typeof e2ePlainRowMark!=='function'||!_plainMarkWindow(cid,target)) return;
+    if(!e2ePlainChatOn(cid,target)){ e2ePlainSinceDrop(cid,target); return; }
+    const lastId=_lastMsgId[bk(cid,target)]||0;
+    // The ciphertext rows of this page: the chat was encrypted when they were logged.
+    // (Signal lines only in a private chat: in a channel such text is ordinary text.)
+    const dm=_isDMTarget(target);
+    const wires=lines.filter(l=>typeof l?.text==='string'&&(_isPskHistoryWire(l.text)||(dm&&/^\[e2e(?:dm[12]|x3dh)\]/.test(l.text))));
+    const moved=e2ePlainLogEvidence(cid,target,wires.map(l=>({ts:l.ts,id:l.id})),lastId);
+    for(const row of out){
+      if(!row||typeof row!=='object'||row.encrypted||row._dmHistoryWire||row._pskHistoryWire||row._e2eSetupLine) continue;
+      const marked=e2ePlainRowMark(cid,target,row,{on:true,lastId});
+      if(marked!==null) row.text=marked;
+    }
+    if(moved) _reflagPlainSoon();   // rows already shown may now be after the start
+  }catch(_){}
+}
+// Rows that were loaded before the E2E state was known (history read while encryption was
+// locked, before a key arrived, or before an older page showed where encryption starts).
+function _reflagPlainSoon(){
+  if(_reflagPlainSoon.timer) return;
+  _reflagPlainSoon.timer=setTimeout(()=>{ _reflagPlainSoon.timer=null; try{ _reflagPlainRows(); }catch(_){} },250);
+}
+function _reflagPlainRows(){
+  if(typeof e2ePlainRowMark!=='function'||!window.E2E) return;
+  try{
+    e2ePlainSinceSeed();
+    const views=Object.entries(buffers);
+    for(const [key,saved] of conversationHistory) if(Array.isArray(saved?.rows)) views.push([key,saved.rows]);
+    const changed=new Set();
+    for(const [key,rows] of views){
+      const [cid,tgt]=_splitParse(key);
+      if(!Array.isArray(rows)||!rows.length||!_plainMarkWindow(cid,tgt)) continue;
+      if(!e2ePlainChatOn(cid,tgt)){ e2ePlainSinceDrop(cid,tgt); continue; }
+      const lastId=_lastMsgId[key]||0;
+      e2ePlainLogEvidence(cid,tgt,rows.filter(m=>m&&m.id>0&&(m._dmHistoryWire||m._pskHistoryWire)).map(m=>({ts:m.ts,id:m.id})),lastId);
+      for(const m of rows){
+        if(!m||m.encrypted||m.self||m._dmHistoryWire||m._pskHistoryWire) continue;
+        const marked=e2ePlainRowMark(cid,tgt,m,{on:true,lastId,shown:true});
+        if(marked!==null){ m.text=marked; changed.add(key); }
+      }
+    }
+    if(active&&changed.has(bk(active.conn_id,active.target))) renderChat();
+    if(typeof _splitActive!=='undefined'&&_splitActive&&changed.has(_splitTarget)) renderSplitChat();
+  }catch(_){}
+}
 async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
   if(!Array.isArray(lines)||!lines.length) return lines;
   // A line that is not ciphertext was not decrypted here, so nothing about it may say
@@ -4492,12 +4766,18 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
     const ingress=_e2eCapturePskIngress(cid,target,line.from,line.text,'history');
     return {ingress,attempt:deferPsk?null:_e2eCapturePskAttempt(ingress),defer:deferPsk};
   });
-  const dmText=historyReady ? await e2eReadDmHistory(cid,target,lines,{deviceCopies}) : new Map();
+  // FBL-2-4: rows whose ciphertext this browser already showed in another log row.
+  const dmCopies=new Set();
+  const dmText=historyReady ? await e2eReadDmHistory(cid,target,lines,{deviceCopies,copies:dmCopies}) : new Map();
   const out=new Array(lines.length);
   for(let i=0;i<lines.length;i++){
     const l=lines[i];
     if(dm&&e2eIsDmHistoryWire(l?.text)){
-      out[i]=dmHistoryRow(l,dmText.get(l),historyReady,deviceCopies.has(l));
+      // FBL-11-6: a Signal row is rebuilt from the plain log fields too. A server-supplied
+      // `_dmHistoryWire` (which the duplicate check and the "part i of n" tag read) or
+      // `reactionRef` must not replace what this client derives from the line's own text.
+      const own=plainRow(l); delete own.reactionRef;
+      out[i]=dmHistoryRow(own,dmText.get(l),historyReady,deviceCopies.has(l),dmCopies.has(l));
       await restoreSignalReactionReference(cid,out[i]);
       continue;
     }
@@ -4522,6 +4802,7 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
       _pskCheckPublication(out[i]);
     }
   }
+  _markPlainLogRows(cid,target,lines,out);   // FBL-6-2 / FBL-6-4
   return out;
 }
 
@@ -4535,6 +4816,8 @@ function stageLogSignalRecovery(connId,target,lines,decoded){
 
 const DM_HISTORY_LOCKED = '🔒 Encrypted message. Unlock encrypted chats to read it on this device.';
 const DM_HISTORY_UNAVAILABLE = '🔒 No readable copy of this Signal message on this device. Keep another device that can read it online and unlocked to sync it.';
+// FBL-2-4: this ciphertext was already shown in another row of the log (see e2eRememberDmHistory).
+const DM_HISTORY_COPY = '🔐 Copy of an encrypted message you already received (it was sent or logged again). It is not shown again.';
 const PSK_HISTORY_LOCKED = '🔒 Shared-key message. Unlock encrypted chats to check for the key.';
 const PSK_HISTORY_UNAVAILABLE = '🔒 Shared-key message could not be opened. It requires the shared key used when it was sent.';
 const ENCRYPTED_LOCKED_INCOMPLETE = '🔒 Encrypted message hidden on lock. This device kept no ciphertext for it, so it cannot be reopened here.';
@@ -5093,14 +5376,14 @@ async function _pskOpenArchive(event,row,connId,target){
   return true;
 }
 
-function dmHistoryRow(line,plaintext,ready,deviceCopy=false) {
-  const decoded = typeof plaintext==='string' ? e2eSplitAction(plaintext) : null;
+function dmHistoryRow(line,plaintext,ready,deviceCopy=false,copy=false) {
+  const decoded = !copy && typeof plaintext==='string' ? e2eSplitAction(plaintext) : null;
   return Object.assign({},line,{
     _dmHistoryWire:line._dmHistoryWire||line.text,
-    _dmHistoryState:decoded?'ready':ready?'unavailable':'locked',
+    _dmHistoryState:decoded?'ready':!ready?'locked':copy?'copy':'unavailable',
     _dmHistoryDeviceCopy:!!decoded&&deviceCopy,
     reactionRef:decoded ? line.reactionRef : null,
-    text:decoded ? decoded.text : ready ? DM_HISTORY_UNAVAILABLE : DM_HISTORY_LOCKED,
+    text:decoded ? decoded.text : !ready ? DM_HISTORY_LOCKED : copy ? DM_HISTORY_COPY : DM_HISTORY_UNAVAILABLE,
     kind:decoded?.action?'action':line.kind==='notice'?'notice':'privmsg',
     encrypted:true,
   });
@@ -5132,13 +5415,17 @@ async function restoreCachedDmHistory(connId,target,retryOwn=false) {
     if(!rows?.length) continue;
     const lines=rows.map(m=>({from:m.from,text:m._dmHistoryWire,kind:m.kind,ts:m.ts,id:m.id}));
     const deviceCopies=new Set();
-    const cache=await e2eReadDmHistory(cid,tgt,lines,{deviceCopies});
+    // FBL-2-4: a row this page itself showed readable before the lock opens again as it is
+    // (its own row can carry this device's clock, not the logged time); every other row is
+    // judged against the row its text belongs to, so a refused copy stays refused.
+    const copies=new Set(), shown=new Set(lines.filter((_,i)=>_dmShownRows.has(rows[i])));
+    const cache=await e2eReadDmHistory(cid,tgt,lines,{deviceCopies,copies,shown});
     if(!E2E.keyReady||E2E._lockGen!==generation) return;
     if(buffers[key]!==buffer) continue; // The conversation was cleared while the cache was loading.
     let changed=false;
     for(let i=0;i<rows.length;i++){
       if(!pending(rows[i]) || !buffer.includes(rows[i]) || (rows[i]._dmHistoryState==='unavailable' && !cache.has(lines[i]))) continue;
-      const restored=dmHistoryRow(lines[i],cache.get(lines[i]),true,deviceCopies.has(lines[i]));
+      const restored=dmHistoryRow(lines[i],cache.get(lines[i]),true,deviceCopies.has(lines[i]),copies.has(lines[i]));
       rows[i].text=restored.text;
       rows[i].kind=restored.kind;
       rows[i]._dmHistoryState=restored._dmHistoryState;
@@ -5158,6 +5445,7 @@ async function restoreCachedDmHistory(connId,target,retryOwn=false) {
 }
 
 function restoreCachedPskHistory() {
+  _reflagPlainSoon();   // FBL-6-2: the E2E state is known now
   const targets=new Set();
   for(const [key,rows] of Object.entries(buffers)){
     // A rerouted row reopens under its recorded conversation, not its display buffer.
@@ -5174,6 +5462,7 @@ function lockCachedDmHistory(){
   const hidden=new Set();
   for(const [key,buffer] of views) {
     for(const message of buffer) if(message._dmHistoryWire){
+      if(message._dmHistoryState==='ready') _dmShownRows.add(message);
       message.text=DM_HISTORY_LOCKED;
       if(message.kind==='action') message.kind='privmsg';
       message._dmHistoryState='locked';
@@ -5208,16 +5497,29 @@ function lockCachedDmHistory(){
 
 // The same wire can later be loaded into a different row by history or replay.
 const _livePendingSignalRows=new WeakSet();
+// FBL-2-4: rows that were readable on this page when it locked (client-owned: a WeakSet of
+// this page's own row objects, never a field a server row could carry).
+const _dmShownRows=new WeakSet();
+// FBL-2-4: a row refused as a copy is never an unread row: no later text fills it.
 function _isUnreadSignalRow(row,liveOnly){
-  return row._dmHistoryState!=='ready'&&(!liveOnly||_livePendingSignalRows.has(row));
+  return row._dmHistoryState!=='ready'&&row._dmHistoryState!=='copy'&&(!liveOnly||_livePendingSignalRows.has(row));
 }
-function applyHeldDmHistory(connId,target,from,wire,plaintext,deviceCopy=false,liveOnly=false){
+// `only` ([log id, logged time]): fill just the row logged there (a text another device
+// sends for a row names the row it belongs to). A device copy without it goes to ONE row,
+// the earliest logged; the same ciphertext in later rows is a copy.
+function applyHeldDmHistory(connId,target,from,wire,plaintext,deviceCopy=false,liveOnly=false,only=null){
   if(!window.E2E?.keyReady) return false;
   const key=bk(connId,target);
   const cm=_e2eRecvCaseMap(connId),sender=_e2eRecvFold(from,cm);
-  const matches=m=>m._dmHistoryWire===wire&&_e2eRecvFold(m.from,cm)===sender&&(!liveOnly||_isUnreadSignalRow(m,true));
+  const matches=m=>m._dmHistoryWire===wire&&m._dmHistoryState!=='copy'&&_e2eRecvFold(m.from,cm)===sender&&(!liveOnly||_isUnreadSignalRow(m,true))&&
+    (!only||(m.ts===only[1]&&(!only[0]||!m.id||m.id===only[0])));
   const buffer=buffers[key]||[];
-  const rows=deviceCopy?buffer.filter(m=>m._dmHistoryState==='unavailable'&&matches(m)):[buffer.find(matches)].filter(Boolean);
+  let rows=deviceCopy?buffer.filter(m=>m._dmHistoryState==='unavailable'&&matches(m)):[buffer.find(matches)].filter(Boolean);
+  if(deviceCopy&&rows.length>1){
+    const first=rows.reduce((a,b)=>((b.id||Infinity)<(a.id||Infinity)||((b.id||Infinity)===(a.id||Infinity)&&b.ts<a.ts))?b:a);
+    for(const row of rows) if(row!==first){ row.text=DM_HISTORY_COPY; row._dmHistoryState='copy'; row.reactionRef=null; }
+    rows=[first];
+  }
   if(!rows.length) return false;
   for(const row of rows){
     const restored=dmHistoryRow(row,plaintext,true,deviceCopy);
@@ -5238,6 +5540,32 @@ function isUnreadSignalHistory(connId,target,from,wire,liveOnly=false){
   return buffers[bk(connId,target)]?.some(m=>m._dmHistoryWire===wire&&
     _e2eRecvFold(m.from,cm)===sender&&_isUnreadSignalRow(m,liveOnly));
 }
+// FBL-2-4: the log row ([id, logged time]) of the row a text for (from, wire) would fill.
+function signalHistoryRowOf(connId,target,from,wire,deviceCopy=false){
+  const cm=_e2eRecvCaseMap(connId),sender=_e2eRecvFold(from,cm);
+  const rows=(buffers[bk(connId,target)]||[]).filter(m=>m._dmHistoryWire===wire&&_e2eRecvFold(m.from,cm)===sender&&
+    (deviceCopy?m._dmHistoryState==='unavailable':_isUnreadSignalRow(m,false)));
+  if(!rows.length) return null;
+  const first=deviceCopy?rows.reduce((a,b)=>((b.id||Infinity)<(a.id||Infinity)||((b.id||Infinity)===(a.id||Infinity)&&b.ts<a.ts))?b:a):rows[0];
+  return [first.id||0,first.ts];
+}
+// Unread rows found to be copies after they were drawn: every row with this ciphertext
+// except the one logged at `owner` ([log id, logged time]), the row the text belongs to.
+function markSignalRowCopy(connId,target,from,wire,owner){
+  const cm=_e2eRecvCaseMap(connId),sender=_e2eRecvFold(from,cm),key=bk(connId,target);
+  let changed=false;
+  for(const m of buffers[key]||[]){
+    if(m._dmHistoryWire!==wire||_e2eRecvFold(m.from,cm)!==sender||m._dmHistoryState==='ready'||m._dmHistoryState==='copy'||
+        m._dmHistoryState==='locked'||_livePendingSignalRows.has(m)) continue;
+    if(!owner||(m.ts===owner[1]&&(!owner[0]||!m.id||m.id===owner[0]))) continue;
+    m.text=DM_HISTORY_COPY; m._dmHistoryState='copy'; m.reactionRef=null; if(m.kind==='action') m.kind='privmsg';
+    changed=true;
+  }
+  if(!changed) return false;
+  if(isActive(connId,target)) renderChat();
+  if(_splitActive&&_splitTarget===key) renderSplitChat();
+  return true;
+}
 function requestVisibleDmHistorySync(sourceReady=false){
   if(!active||!_isDMTarget(active.target)||typeof e2eSyncDmHistory!=='function') return;
   const rows=buffers[bk(active.conn_id,active.target)];
@@ -5248,6 +5576,7 @@ function requestVisibleDmHistorySync(sourceReady=false){
 const _pskReopenLanes=new Map();
 async function redecryptChannelHistory(channel){
   if(typeof channelDecrypt!=='function'||!window.E2E||!window.E2E.channelKeys) return;
+  _reflagPlainSoon();   // FBL-6-2: a key arrived
   const requested=channel, scope=_e2eDmScope(channel);
   channel=_e2eDmNick(channel);
   const lc=String(channel).toLowerCase();
@@ -5433,8 +5762,22 @@ function _historyRowKey(row){
       return JSON.stringify([from,'psk',v,btoa(atob(n)),btoa(atob(c)),t,i,m]);
     }catch(_){return JSON.stringify([from,row._pskHistoryWire]);}
   }
+  // FBL-2-4: a refused copy is its own row, so the original (loaded later) is not dropped
+  // for it. Copies logged at one time are one row (see _historyRowAlias).
+  if(row._dmHistoryWire&&row._dmHistoryState==='copy') return JSON.stringify([from,row._dmHistoryWire,'copy',row.ts]);
   if(row._dmHistoryWire) return JSON.stringify([from,row._dmHistoryWire]);
   return row.ts+'|'+row.from+'|'+(row.text||'').slice(0,50);
+}
+// The key a copy of this Signal row logged at the SAME time would have: the line was only
+// logged twice (a bouncer playing it back), so that copy is dropped, not shown beside it.
+function _historyRowAlias(row){
+  if(!row?._dmHistoryWire||row._dmHistoryState==='copy') return null;
+  return JSON.stringify([String(row.from||'').toLowerCase(),row._dmHistoryWire,'copy',row.ts]);
+}
+function _historyRowKeys(buf){
+  const keys=new Set();
+  for(const m of buf){ keys.add(_historyRowKey(m)); const alias=_historyRowAlias(m); if(alias) keys.add(alias); }
+  return keys;
 }
 function _stampIdlessRow(idx,key,id,connId,target){
   const a=idx.get(key); if(!a||!a.length) return false;
@@ -5464,7 +5807,7 @@ async function prependLogs(conn_id,target,lines){
   if(target==='status'){ for(const m of newMsgs){ if(m.from==='*'&&_isIsupportLine(m.text)) _sniffIsupport(conn_id,m.text); } }
   // Deduplicate: use msg_id when available, fall back to ts+from+text
   const existingIds=new Set(buf.filter(m=>m.id>0).map(m=>m.id));
-  const existingKeys=new Set(buf.map(_historyRowKey));
+  const existingKeys=_historyRowKeys(buf);
   const idless=_idlessRowIndex(buf);
   let stamped=false;
   const pskOwners=new Set();
@@ -5479,6 +5822,7 @@ async function prependLogs(conn_id,target,lines){
     if(m._dmHistoryWire||m._pskHistoryWire){
       if(existingKeys.has(rowKey)) return false;
       existingKeys.add(rowKey);
+      const alias=_historyRowAlias(m); if(alias) existingKeys.add(alias);
     }
     // Clock-skew reconcile: stamp a self-sent optimistic row (id 0, client ts)
     // with this id'd server copy instead of duplicating it (mobile dropped-echo
@@ -5575,7 +5919,7 @@ async function appendSyncLines(conn_id,target,lines){
   if(generation===window.E2E?._lockGen) stageLogSignalRecovery(conn_id,target,raw,lines);
   const _selfNick=getNick(conn_id);
   const existingIds=new Set(buf.filter(m=>m.id>0).map(m=>m.id));
-  const existingKeys=new Set(buf.map(_historyRowKey));
+  const existingKeys=_historyRowKeys(buf);
   const idless=_idlessRowIndex(buf);
   let added=0;
   let restoreDm=false;
@@ -5631,6 +5975,7 @@ async function appendSyncLines(conn_id,target,lines){
     // above, which were computed once before the loop.
     if(id>0) existingIds.add(id);
     existingKeys.add(fk);
+    { const alias=_historyRowAlias(l); if(alias) existingKeys.add(alias); }
     if(l._pskHistoryWire) _pskCheckPublication(l,true);
     const key=bk(conn_id,target);
     if(_pskWindowOwners.get(l)?.detached){buf.push(l);_pskAttachWindowOwner(key,l);}
@@ -6739,11 +7084,17 @@ function buildCondensedRow(group){
 // marker and the server-supplied time — nothing authenticates that those belong together.
 const _CONT_MARK='\u2063';
 const _contPieces=new WeakMap();
+// FB2-2-3: a piece shown live outside its own chat (a private notice in the active window)
+// has no row wire there; its descriptor, from the line that opened, is kept here.
+const _contLivePieces=new WeakMap();
 // The piece descriptor of a row that shows the authenticated text of exactly one v3 wire.
+// FB2-2-3: whatever the row's kind: the verb (PRIVMSG / NOTICE) is not authenticated, so a
+// piece delivered or logged as a notice used to show without its "part i of n".
 function _contPiece(m){
-  if(!m||typeof m!=='object'||m.encrypted!==true||!['privmsg','action'].includes(m.kind)||
+  if(!m||typeof m!=='object'||m.encrypted!==true||!['privmsg','action','notice'].includes(m.kind)||
      typeof m.text!=='string'||typeof e2ePieceOf!=='function') return null;
   let wire;
+  if(!m._dmHistoryWire&&!m._pskHistoryWire&&_contLivePieces.has(m)) return _contLivePieces.get(m);
   if(m._dmHistoryWire&&!m._pskHistoryWire){
     // _signalParts > 1: this device's own send row, which shows the whole message.
     if(m._dmHistoryState!=='ready'||m._signalParts>1) return null;
@@ -6816,6 +7167,12 @@ function _contRow(buf,i,conv,tweetConv){
   return [row,last,skipped.map(m=>buildRow(m,conv,tweetConv))];
 }
 
+function _serverSourcedRow(msg,rc){
+  if(!msg||!rc||rc.target==='status') return false;
+  if(msg._fromServer) return true;   // FB2-6-6: text the server sent for an error or result line
+  if(msg.kind!=='notice'&&msg.kind!=='privmsg'&&msg.kind!=='action') return false;
+  return msg.from==='*'||String(msg.from||'').includes('.');
+}
 function buildRow(msg,conv,tweetConv){
   const row=document.createElement('div'); row.className=`msg-row row-${msg.kind}`; row.dataset.ts=msg.ts; row.dataset.from=msg.from||''; row.dataset.msgId=msg.id||0; row._jumpText=msg.text||''; row.dataset.fp=_msgFp(msg);
   if(msg.self) row.dataset.self='1';
@@ -6840,9 +7197,13 @@ function buildRow(msg,conv,tweetConv){
   let nickHtml,bodyHtml;
   // A NOTICE from a user (incl. services) shows its sender as -nick-: rendered as an
   // anonymous "—" system line, anyone could pass a notice off as a server/services
-  // message in whatever window the victim is reading. Server notices (name has a
-  // '.') and '*' lines keep the system look.
+  // message in whatever window the victim is reading. (Lines from a server name or
+  // without a sender: see _serverSourcedRow below.)
   if(msg.kind==='notice'&&msg.from&&msg.from!=='*'&&!String(msg.from).includes('.')){nickHtml=`<span class="msg-nick msg-notice-from" data-nick="${esc(msg.from)}" style="color:var(--notice,var(--text3));cursor:pointer">-${esc(msg.from)}-</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(_ctcpReplyView(msg),rc)}</span>`;}
+  // FBL-6-4: in a chat window a notice or chat line from a server name, or with no sender,
+  // names its source. The plain "—" is left to the lines CryptIRC writes itself and to IRC
+  // events (kinds no chat line from a server has), so server text cannot pass for them.
+  else if(_serverSourcedRow(msg,rc)){nickHtml=`<span class="msg-nick msg-server-from" title="From the server (not a message from CryptIRC on this device)" style="color:var(--notice,var(--text3))">-${esc(msg.from==='*'?'server':msg.from)}-</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(msg,rc)}</span>`;}
   else if(isSys){nickHtml=`<span class="msg-nick" style="color:var(--text3)">—</span>`;bodyHtml=`<span class="msg-body">${renderStatusText(msg,rc)}</span>`;}
   else if(msg.kind==='action'){nickHtml=`<span class="msg-nick ${nc}">* ${pfxHtml}${esc(msg.from)}</span>`;bodyHtml=`<span class="msg-body">${renderText(msg.text,rc)}</span>`;}
   else{
@@ -9229,6 +9590,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   });
   document.getElementById('f-email')?.addEventListener('keydown',e=>{if(e.key==='Enter')doForgot();});
   document.getElementById('vault-pass')?.addEventListener('keydown',e=>{if(e.key==='Enter')doUnlock();});
+  document.getElementById('vault-pass2')?.addEventListener('keydown',e=>{if(e.key==='Enter')doUnlock();});
 
   // Drag & drop
   document.addEventListener('dragover',e=>{e.preventDefault();if(!active)return;if(!e.dataTransfer.types.includes('Files'))return;document.getElementById('drop-overlay').classList.add('show');});
@@ -9523,9 +9885,15 @@ function _showComposerEncryptionStatus(attempt,readiness){
     timeout:'Encryption check timed out. Your draft is still here.',
     'peer-check':`Checking whether ${attempt.recipient||attempt.target} supports encryption…`,
     unlock:'Unlock encrypted chats to send.',
-    'psk-unconfirmed':`Sending waits: the shared key for ${attempt.recipient||attempt.target} came from the server and can't be checked yet. It starts when another member writes. Your draft is still here.`,
+    // (A key made on the account's final storage starts by itself when a member writes:
+    // e2ePskHoldEndsItself. For any other key only the user's choice does, FBL-4-3.)
+    'psk-unconfirmed':`Sending waits: the shared key for ${attempt.recipient||attempt.target} came from the server and can't be checked yet. ${typeof e2ePskHoldEndsItself==='function'&&e2ePskHoldEndsItself(attempt.recipient||attempt.target,attempt.connId)?'It starts when another member writes, or choose Send anyway.':'Choose Send anyway, or add the key code a member gives you.'} Your draft is still here.`,
     finished:'Your draft is still here. Press Send to try again.',
   };
+  // The key replaced one this browser vouches for, and it cannot confirm that one of the
+  // account's own devices did that (e2e.js _e2ePskChangeUnproven): say that instead.
+  if(phase==='psk-unconfirmed'&&typeof e2ePskHoldChanged==='function'&&e2ePskHoldChanged(attempt.recipient||attempt.target,attempt.connId))
+    labels[phase]=`Sending waits: the shared key for ${attempt.recipient||attempt.target} was changed, and this browser can't confirm that one of your own devices did it. Choose Send anyway if you changed it yourself on a device with an older CryptIRC. If not, add the key code a member gives you, or rotate the key. Your draft is still here.`;
   document.getElementById('composer-encryption-status').classList.add('show');
   { const st=document.getElementById('composer-encryption-status'); if(st?.dataset) st.dataset.phase=phase; }   // (see #e2e-setup-progress)
   document.getElementById('composer-encryption-status-text').textContent=labels[phase];
@@ -9847,7 +10215,9 @@ async function handleInput(raw,composer=null,draftCurrent=null){
     _histE2eSeen();   // record E2E evidence BEFORE this line runs (it may be "/encrypt off")
     // The first DM can trigger encryption discovery after this history save.
     const mayAutoEncrypt=sendsText&&typeof e2eMayAutoEncrypt==='function';
-    const localOnly=heldSignal||_histTargetsOf(raw,active).some(t=>_isE2eConversation(t,active.conn_id,true)||
+    // FB2-6-2: by the typed-commands gate's own test (also a chat encrypted on purpose that
+    // has no session yet, a held nick, a nick linked to a contact's chat).
+    const localOnly=heldSignal||[..._histTargetsOf(raw,active),..._gateTargetsOf(raw)].some(t=>_rawProtectedTarget(active.conn_id,t)!==null||
       (mayAutoEncrypt&&e2eMayAutoEncrypt(t,active.conn_id)));
     if(localOnly){ _histLocal.add(_hist); _histE2eSeen(); }
     if(localOnly||uncheckedOff.size||!_e2eKnown()) _histSyncOk.delete(_hist); else _histSyncOk.add(_hist);
@@ -9892,9 +10262,11 @@ async function handleInput(raw,composer=null,draftCurrent=null){
     const parts=raw.slice(1).split(' ');const cmd=parts[0].toUpperCase();const args=parts.slice(1);
     // "/msg status …", "/query status": the USER "status" (its query), never the status window.
     if(['MSG','PRIVMSG','QUERY','NOTICE','CTCP'].includes(cmd)&&args[0]) args[0]=args[0].split(',').map(_dmTarget).join(',');
+    // FBL-6-1 / FBL-4-5 / FBL-6-3: text that would leave in clear from an encrypted chat.
+    if(!(await _typedClearGate(conn_id,target,cmd,args,raw))) return 'keep';
     switch(cmd){
       // ── Navigation ──────────────────────────────────────────────────
-      case 'JOIN': _sendJoinCommand(conn_id,args); break;
+      case 'JOIN': case 'J': _sendJoinCommand(conn_id,args); break;
       case 'PART': case 'LEAVE':
         wsend({type:'part_channel',conn_id,channel:args[0]||target}); break;
       case 'CYCLE': case 'REJOIN': {
@@ -10049,8 +10421,9 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         const to=args[0],ctcpcmd=args[1]?.toUpperCase()||'VERSION';
         if(!to){sysMsg(conn_id,target,'Usage: /ctcp <nick> [VERSION|PING|TIME|…] [arguments]','error');break;}
         const ctcpdata=args.slice(2).join(' ');
-        wsend({type:'send',conn_id,raw:`PRIVMSG ${to} :\x01${ctcpcmd}${ctcpdata?' '+ctcpdata:''}\x01`});
-        sysMsg(conn_id,target,`CTCP ${ctcpcmd} → ${to}`,'system'); break;
+        if(wsend({type:'send',conn_id,raw:`PRIVMSG ${to} :\x01${ctcpcmd}${ctcpdata?' '+ctcpdata:''}\x01`}))
+          sysMsg(conn_id,target,`CTCP ${ctcpcmd} → ${to}`,'system');
+        break;
       }
 
       // ── Channel info ────────────────────────────────────────────────
@@ -10376,7 +10749,8 @@ async function handleInput(raw,composer=null,draftCurrent=null){
 
       // ── Utility ─────────────────────────────────────────────────────
       case 'QUOTE': case 'RAW':
-        wsend({type:'send',conn_id,raw:args.join(' ')}); break;
+        if(wsend({type:'send',conn_id,raw:args.join(' ')})) _noteTypedRaw(conn_id,target,args.join(' '));
+        break;
       case 'CLOSE': case 'WC': {
         // Close a PM window or part a channel
         const closeTarget=args[0]||target;
@@ -10432,7 +10806,7 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         sysMsg(conn_id,target,`Stopped monitoring ${args[0]}`,'system'); break;
       }
       case 'HELP':
-        showHelp(conn_id, target, args[0]); break;
+        showHelp(conn_id, target, args.filter(Boolean).join(' ')); break;
       case 'SHRUG': { const t='¯\\_(ツ)_/¯'+(args.length?' '+args.join(' '):'');await sendSlash(conn_id,target,t);break; }
       case 'ADVERTISE': case 'AD': { const t='\x02✦ CryptIRC v'+CRYPTIRC_VERSION+' ✦\x02 End-to-end encrypted IRC client — \x02AES-256-GCM\x02 encrypted logs • \x02Signal Protocol\x02 E2E DMs (X3DH + Double Ratchet) • Channel encryption • Argon2id vault at rest • 257 themes • 140 fonts • 100+ commands • https://github.com/gh0st68/CryptIRC';await sendSlash(conn_id,target,t);break; }
       case 'NP': case 'NOWPLAYING': {
@@ -10753,7 +11127,9 @@ async function handleInput(raw,composer=null,draftCurrent=null){
         break;
       }
       default:
-        wsend({type:'send',conn_id,raw:raw.slice(1)});
+        // An unknown command goes to IRC as a raw line (/stats u, /lusers, ...). In an
+        // encrypted chat _typedClearGate asked first (FBL-6-1).
+        if(wsend({type:'send',conn_id,raw:raw.slice(1)})) _noteTypedRaw(conn_id,target,raw.slice(1));
     }
     if(sendFailed||approval.didHold||(heldSignal&&sendsText&&_heldSignalDraft===heldSignal)) return 'keep';
   } else {
@@ -10879,7 +11255,7 @@ function _renderMsgColorPop(){
   pop.innerHTML=`
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:9px">
       <span style="font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--text2)">My Message Color</span>
-      <span id="mc-x" style="cursor:pointer;color:var(--text3);padding:2px 8px;font-size:15px">&times;</span>
+      <button type="button" id="mc-x" class="ui-close" aria-label="Close"></button>
     </div>`+_msgColorControlsHTML(_mcCfg());
   pop.querySelector('#mc-x').onclick=closeMsgColorPop;
   _wireMsgColor(pop);
@@ -10899,7 +11275,7 @@ function showMircColorPicker(inp){
   picker.innerHTML=`
     <div style="font-size:10px;color:var(--text3);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center">
       <span>mIRC Colors — Ctrl+K</span>
-      <span data-cryptirc-click="closeMircColors" style="cursor:pointer;padding:2px 6px">✕</span>
+      <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeMircColors"></button>
     </div>
     <div style="display:flex;gap:2px;flex-wrap:wrap;margin-bottom:6px">
       <span style="font-size:9px;color:var(--text3);width:100%">Foreground:</span>
@@ -11079,7 +11455,7 @@ function showNotepad(){
       <span style="font-weight:700;font-size:14px;color:var(--text)">📝 Encrypted Notepad</span>
       <div style="display:flex;align-items:center;gap:8px">
         <span id="notepad-status" style="font-size:10px;color:var(--text3)">Loading…</span>
-        <span class="notepad-close" style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+        <button type="button" class="ui-close notepad-close" aria-label="Close"></button>
       </div>
     </div>
     <textarea id="notepad-area" readonly placeholder="Your private encrypted notes..." style="flex:1;min-height:300px;background:var(--bg2);color:var(--text);font-family:var(--mono);font-size:14px;padding:16px;border:none;outline:none;resize:none;-webkit-overflow-scrolling:touch"></textarea>`;
@@ -11121,7 +11497,7 @@ async function showPasteModal(){
   box.innerHTML=`
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-weight:700;font-size:14px;color:var(--text)">📋 New Paste</span>
-      <span class="paste-close" style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+      <button type="button" class="ui-close paste-close" aria-label="Close"></button>
     </div>
     <div style="padding:16px 20px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:10px">
       <textarea id="paste-content" placeholder="Paste your text here..." style="width:100%;min-height:200px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:14px;padding:10px;resize:vertical;outline:none;box-sizing:border-box"></textarea>
@@ -11258,6 +11634,9 @@ function confirmUploadPreview(file,src){
     const go=document.getElementById('upc-go'), no=document.getElementById('upc-cancel');
     if(go) go.onclick=()=>_upcClose(true);
     if(no) no.onclick=()=>_upcClose(false);
+    // The ✕ is Cancel: the same _upcClose(false) as the Cancel button, backdrop and Back.
+    const x=document.getElementById('upc-close');
+    if(x) x.onclick=()=>_upcClose(false);
     ov.classList.add('show');
     _overlayOpen('uploadConfirm', ()=>_upcClose(false));
   });
@@ -12827,6 +13206,7 @@ function showVaultForEncryptedChat(){
 function deferVaultUnlock(){
   if(document.getElementById('vault-unlock-later').hidden) return;
   document.getElementById('vault-pass').value='';
+  const vp2=document.getElementById('vault-pass2'); if(vp2) vp2.value='';
   document.getElementById('vault-overlay').classList.remove('show');
   _vaultUnlockForEncryption=false;
   if(window.E2E) E2E._devicePromptPending=false;
@@ -12868,11 +13248,85 @@ async function confirmInsecureTransport(){
   })();
   try{ return await _httpAckAsking; } finally{ _httpAckAsking=null; }
 }
+// FBL-3-7: a minimum for NEW vault passphrases (the server enforces the same rule when a
+// vault is created or its passphrase changed, src/crypto.rs vault_passphrase_problem).
+// '' = fine, else what to tell the user. An existing vault always opens with the passphrase
+// it has; a weak one only gets the advice below.
+const VAULT_PASSPHRASE_MIN=10;
+const _VAULT_COMMON_PASSPHRASES=new Set(['1234567890','0123456789','12345678910','1234567891','0987654321','9876543210','123456789a','1q2w3e4r5t','1qaz2wsx3edc','qwertyuiop','qwerty12345','qwerty123456','qwertyuiop123','password123','password1234','password12345','passwordpassword','iloveyou123','letmein123','abcdefghij','abcdefghijk','abc1234567','administrator','changeme123','welcome123','trustno1trustno1','correcthorsebatterystaple','correct horse battery staple']);
+function vaultPassphraseProblem(pass,user){
+  const chars=Array.from(String(pass||''));
+  if(chars.length<VAULT_PASSPHRASE_MIN) return 'Use at least '+VAULT_PASSPHRASE_MIN+' characters for the vault passphrase. A few words work well.';
+  const lower=chars.join('').toLowerCase();
+  if(new Set(chars).size<5||_VAULT_COMMON_PASSPHRASES.has(lower)||(user&&lower===String(user).toLowerCase()))
+    return 'That vault passphrase is too easy to guess. Use at least '+VAULT_PASSPHRASE_MIN+' characters that are not a common password, a repeated pattern or your user name.';
+  return '';
+}
+// The passphrase just typed into the unlock screen is weaker than that minimum: say so once
+// it opened the vault (at most once a month per browser and account). Never a refusal.
+let _vaultWeakTyped='';
+function _adviseWeakVaultPassphrase(){
+  const why=_vaultWeakTyped; _vaultWeakTyped='';
+  if(!why) return;
+  const key='cryptirc_vault_weak_advised_'+(currentUser||'');
+  try{ if(Date.now()-Number(localStorage.getItem(key)||0)<30*86400*1000) return; localStorage.setItem(key,String(Date.now())); }catch(_){}
+  customAlert('Your vault passphrase is weak: it is shorter than '+VAULT_PASSPHRASE_MIN+' characters or easy to guess.\n\nIt still works and nothing was changed. The vault protects your saved IRC passwords, logs and settings on the server, so a stronger one is safer: open Settings → Profile → Change vault passphrase. That protects the vault from then on; a copy of the server’s files made before still opens with the old passphrase.');
+}
+// First sign-in: the server says (vault_new) that this account has no vault yet. Its first
+// unlock creates the vault with whatever passphrase it is given, so the screen asks to choose
+// one and type it twice, and says what it is for, instead of asking to "unlock".
+let _vaultIsNew=false, _vaultUnlockTexts=null;
+// vault_new {new}: sent at every sign-in and reconnect while the vault is locked.
+function _onVaultNewEvent(ev){ _vaultIsNew=ev?.new!==false; _applyVaultMode(); }
+// The vault exists (it opened, was locked, or is open in another tab or device): "Unlock".
+function _vaultModeExists(){ if(typeof _vaultIsNew!=='undefined'&&_vaultIsNew){ _vaultIsNew=false; _applyVaultMode(); } }
+// A refused unlock. In create mode the server says (vault_new) whether the account still has
+// no vault: then the error stands as it is. Otherwise a vault exists by now (created in
+// another tab or on another device), so the screen goes back to "Unlock" and says so.
+function _vaultErrorText(ev){
+  const msg=String(ev?.message||'');
+  if(!(typeof _vaultIsNew!=='undefined'&&_vaultIsNew)||ev?.vault_new===true) return msg;
+  _vaultIsNew=false; _applyVaultMode();
+  return /^Incorrect passphrase/.test(msg)
+    ? 'Your vault was already created, perhaps in another tab or on another device. Enter the passphrase it was created with.'
+    : msg;
+}
+function _applyVaultMode(){
+  const t=document.getElementById('vault-title'), sub=document.getElementById('vault-sub'), lab=document.getElementById('vault-pass-label'),
+    vp=document.getElementById('vault-pass'), f2=document.getElementById('vault-pass2-field'), vp2=document.getElementById('vault-pass2'),
+    btn=document.getElementById('vault-submit'), banner=document.getElementById('vault-unlock-banner');
+  if(!t||!sub||!lab||!vp||!f2||!btn) return;
+  if(!_vaultUnlockTexts) _vaultUnlockTexts={t:t.textContent,sub:sub.innerHTML,lab:lab.textContent,ph:vp.placeholder,btn:btn.textContent,
+    strip:banner?.querySelector('span')?.textContent||'',stripBtn:banner?.querySelector('button')?.textContent||''};
+  const u=_vaultUnlockTexts;
+  if(_vaultIsNew){
+    t.textContent='🔐 Create your vault passphrase';
+    sub.innerHTML='This is your first sign-in, so choose a passphrase for your vault. The vault keeps your saved IRC networks and passwords, your logs and your settings encrypted on this server, and you enter this passphrase whenever you unlock CryptIRC.<br>'+
+      'It can be the same as your login password, but a different one is safer. It stays the same when your login password is changed or reset, and the server admin can’t recover it if you forget it. Use at least '+VAULT_PASSPHRASE_MIN+' characters; a few words work well.<br>'+
+      'Like every unlock, the passphrase is sent to the server, which derives the vault key from it, so a compromised server could capture it.';
+    lab.textContent='New vault passphrase'; vp.placeholder='Choose a passphrase…'; vp.autocomplete='new-password';
+    f2.hidden=false; btn.textContent='Create vault';
+  } else {
+    t.textContent=u.t; sub.innerHTML=u.sub; lab.textContent=u.lab; vp.placeholder=u.ph; vp.autocomplete='current-password';
+    f2.hidden=true; if(vp2) vp2.value=''; btn.textContent=u.btn;
+  }
+  const span=banner?.querySelector('span'), bb=banner?.querySelector('button');
+  if(span) span.textContent=_vaultIsNew?'Set up your vault to save connections and history.':u.strip;
+  if(bb) bb.textContent=_vaultIsNew?'Set up vault':u.stripBtn;
+}
 async function doUnlock(){
   const vp=document.getElementById('vault-pass');
   const p=vp.value;
   if(!p){document.getElementById('vault-err').textContent='Passphrase required';return;}
   document.getElementById('vault-err').textContent='';
+  // First sign-in (vault_new): this passphrase becomes the vault's, so it is typed twice and
+  // must meet the rule for a new one (the server checks the rule too).
+  const vp2=typeof _vaultIsNew!=='undefined'&&_vaultIsNew?document.getElementById('vault-pass2'):null;
+  if(vp2){
+    if(vp2.value!==p){document.getElementById('vault-err').textContent='The two passphrases don’t match. Type the same one in both fields.';return;}
+    const why=typeof vaultPassphraseProblem==='function'?vaultPassphraseProblem(p,typeof currentUser==='undefined'?'':currentUser):'';
+    if(why){document.getElementById('vault-err').textContent=why;return;}
+  }
   // DSE-3-3: asked inside the unlock screen itself (a dialog would be hidden behind this
   // device's lock screen): the first Unlock only warns, the second one continues and is
   // remembered for this browser. The passphrase stays in the field in between.
@@ -12889,13 +13343,28 @@ async function doUnlock(){
   // its required keyring upgrade starts at this unlock.
   if(typeof e2eNotePassphrase==='function') e2eNotePassphrase(p);
   if(_vaultUnlockForEncryption&&window.E2E) E2E._devicePromptPending=true;
-  if(_deviceLocked||_devLockFlag()) _devUnlockPending=Date.now();   // this reply may unlock the locked device
-  if(!wsend({type:'unlock_vault',passphrase:p})&&typeof e2eOnVaultError==='function') e2eOnVaultError('Connection unavailable');
+  if(_deviceLocked||_devLockFlag()){
+    _devUnlockPending=Date.now();   // this reply may unlock the locked device
+    // K2: other tabs of this browser see it too (one reconnecting now does not lock it again).
+    try{ localStorage.setItem(_DEVUNLOCK_KEY,String(_devUnlockPending)); }catch(_){}
+  }
+  // K2: out of the field before the id is looked up (a second press sends nothing more).
+  vp.value='';
+  if(vp2) vp2.value='';
+  // FB2-3-3: the id of this browser's remembered encryption key: the proven passphrase lets
+  // the server hand that browser its secret again (its device lock is lifted).
+  let device=null;
+  try{ if(typeof e2eDeviceLockId==='function') device=await e2eDeviceLockId(); }catch(_){}
+  const sent=wsend({type:'unlock_vault',passphrase:p,...(device?{device}:{})});
+  if(!sent&&typeof e2eOnVaultError==='function') e2eOnVaultError('Connection unavailable');
+  // FBL-3-7: remembered only as "weak or not", for the advice shown once this passphrase
+  // opened the vault (not when it never reached the server).
+  _vaultWeakTyped=sent&&typeof vaultPassphraseProblem==='function'?vaultPassphraseProblem(p,typeof currentUser==='undefined'?'':currentUser):'';
   // #2: never leave the passphrase sitting in the DOM — a later Lock re-shows this
   // same overlay, and a pre-filled field made "Unlock" a one-click reopen for
   // anyone at the device (and readable by any script for the life of the tab).
-  // A wrong passphrase just means typing it again, as on any login form.
-  vp.value='';
+  // A wrong passphrase just means typing it again, as on any login form. (K2: emptied above,
+  // before the wait.)
 }
 async function lockVault(){if(_vaultNeedsUnlock){_showVaultLockedUi(true);return;}if(!(await customConfirm('Lock the vault? This will disconnect you from all IRC networks. You will need to enter your passphrase again to reconnect.','Lock')))return;_lockVaultNow();}
 // Manual Lock (account-wide, as before): the server drops the vault key for every
@@ -12921,6 +13390,7 @@ function _showVaultLockedUi(allowLater=false){
   if(allowLater&&overlay.classList.contains('show')&&later.hidden) return;
   allowLater=allowLater&&!_vaultWasUnlocked&&!encryptionDeviceLocked();
   const vp=document.getElementById('vault-pass'); if(vp) vp.value='';
+  const vp2=document.getElementById('vault-pass2'); if(vp2) vp2.value='';
   const ve=document.getElementById('vault-err'); if(ve) ve.textContent='';
   const dn=document.getElementById('vault-devlock-note'); if(dn) dn.style.display='none';
   later.hidden=!allowLater;
@@ -12932,6 +13402,7 @@ function _showVaultLockedUi(allowLater=false){
 // session (manual or auto-lock) locks this one too — show the unlock screen instead
 // of carrying on with a vault the server can no longer decrypt.
 function _onVaultLocked(){
+  if(typeof _vaultModeExists==='function') _vaultModeExists();   // a vault that was locked exists
   _vaultLockAt=Date.now(); setVaultUnlockNeeded(true); _vaultUnlockForEncryption=false; _closeSecretPanels();
   const overlay=document.getElementById('vault-overlay');
   if(!overlay.classList.contains('show')) _showVaultLockedUi();
@@ -12954,8 +13425,23 @@ function _onVaultLocked(){
 // passphrase is refused ("Incorrect passphrase") and the device stays locked; an
 // unprompted VaultUnlocked (sent on every WS (re)connect) never unlocks the device.
 const _DEVLOCK_KEY='cryptirc_device_locked';
+const _DEVUNLOCK_KEY='cryptirc_device_unlocking';   // K2: an unlock of this browser is on its way (any tab)
 let _deviceLocked=false, _devUnlockPending=0, _devLockMins=0;
 function encryptionDeviceLocked(){return _deviceLocked||_devLockFlag();}
+// K2 (FB2-3-3): while an unlock of this browser's lock is on its way, in this tab or another
+// tab of the browser, no tab tells the server "locked" again (e2e.js _e2eTellDeviceLock):
+// that frame could arrive after the unlock and keep the browser locked on the server.
+function _devUnlocking(){
+  const recent=t=>t>0&&Date.now()-t<60000;
+  if(recent(_devUnlockPending)) return true;
+  try{ return recent(Number(localStorage.getItem(_DEVUNLOCK_KEY))||0); }catch(_){ return false; }
+}
+function _devUnlockClear(){
+  _devUnlockPending=0;
+  try{ localStorage.removeItem(_DEVUNLOCK_KEY); }catch(_){}
+}
+// A new socket: an unlock this tab sent on the old one gets no answer any more.
+function _devUnlockAbandoned(){ if(_devUnlockPending) _devUnlockClear(); }
 // Flag value: 'm<minutes>' (or 'm' when unknown) — any non-empty value means locked.
 function _devLockFlag(){ try{ return !!localStorage.getItem(_DEVLOCK_KEY); }catch(_){ return false; } }
 function _devLockFlagMins(){ try{ return parseFloat((localStorage.getItem(_DEVLOCK_KEY)||'').slice(1))||0; }catch(_){ return 0; } }
@@ -13047,8 +13533,9 @@ function _deviceLockNow(fromOtherTab,mins){
 }
 function _deviceUnlock(){
   if(!_deviceLocked && !_devLockFlag()) return;
-  _deviceLocked=false; _devUnlockPending=0;
+  _deviceLocked=false; _devUnlockClear();
   try{ localStorage.removeItem(_DEVLOCK_KEY); }catch(_){}
+  try{ if(typeof e2eDeviceLockLifted==='function') e2eDeviceLockLifted(); }catch(_){}
   _swDeviceLock(false);
   document.body.classList.remove('cryptirc-device-locked','cryptirc-device-locked-ui');
   const dn=document.getElementById('vault-devlock-note'); if(dn) dn.style.display='none';
@@ -13070,7 +13557,7 @@ if(typeof handleEvent==='function'){
         if(!proven){ if(!_deviceLocked) _deviceLockNow(true); return; }   // unprompted (WS reconnect): ignore while locked
         const r=_hev.apply(this,arguments); _deviceUnlock(); return r;
       }
-      if(ev.type==='vault_error') _devUnlockPending=0;
+      if(ev.type==='vault_error') _devUnlockClear();
       // E2E engine events while this device's E2E memory is wiped: drop them. Replies to
       // another tab's/device's e2e_load_* are broadcast to every session; handling an
       // identity blob here with no key would make e2e.js "regenerate" the identity.
@@ -13121,6 +13608,9 @@ async function showChangePass(){
   if(!(await confirmInsecureTransport()))return;   // DSE-3-3
   const old=await customPrompt('Current vault passphrase:','',true);if(!old)return;
   const nw=await customPrompt('New vault passphrase:','',true);if(!nw)return;
+  // FBL-3-7: the same minimum the server enforces, said before anything is sent.
+  const weak=vaultPassphraseProblem(nw,currentUser);
+  if(weak){customAlert('Vault passphrase NOT changed. '+weak);return;}
   const confirm=await customPrompt('Confirm new vault passphrase:','',true);
   if(nw!==confirm){showToast('Passphrases do not match');return;}
   const sock=ws;
@@ -13136,7 +13626,10 @@ async function showChangePass(){
     // saved — the server says "Your vault passphrase WAS changed, but the vault was
     // locked …" (crypto.rs LockedMeanwhile{committed:true}; this prefix is the marker).
     const changedButLocked=!ok && /^Your vault passphrase WAS changed\b/.test(String(why||''));
-    if(ok) showToast('✓ Vault passphrase changed');
+    // FB2-3-2: the change re-wraps the same vault key (it does not re-encrypt the data), so say
+    // what it does not do.
+    if(ok) customAlert('✓ Vault passphrase changed. From now on the vault opens only with the new one.\n\nThe key that encrypts your vault data stays the same, so a copy of the server’s files made before this change still opens with the old passphrase.'+
+      (window.E2E&&E2E._fullyUpgraded===true?' Your end-to-end encrypted chats do not depend on this passphrase: your recovery code protects them (/encrypt new-recovery-code replaces it).':''));
     else if(changedButLocked) customAlert(String(why));
     else customAlert('Vault passphrase NOT changed: '+why);
   };
@@ -13160,7 +13653,7 @@ async function showProfilePanel(){
     ov.innerHTML=`<div style="background:var(--bg1);border:1px solid var(--border);border-radius:14px;width:min(440px,94vw);max-height:min(90vh,90dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.6)">
       <div style="padding:16px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
         <span style="font-weight:700;font-size:15px;color:var(--text);display:flex;align-items:center;gap:8px">👤 User Profile</span>
-        <span class="profile-close" style="cursor:pointer;color:var(--text3);font-size:18px;line-height:1">✕</span>
+        <button type="button" class="ui-close profile-close" aria-label="Close"></button>
       </div>
       <div id="profile-body" style="padding:18px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div>
     </div>`;
@@ -13905,7 +14398,7 @@ function showPasswordPanel(){
     ov.innerHTML=`<div id="pwsafe-box" style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(500px,94vw);max-height:min(88vh,88dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
       <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
         <span style="font-weight:700;font-size:14px;color:var(--text)">🔐 Password Safe</span>
-        <span class="pwsafe-close" style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+        <button type="button" class="ui-close pwsafe-close" aria-label="Close"></button>
       </div>
       <div id="pwsafe-body" style="padding:14px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div>
     </div>`;
@@ -14035,6 +14528,32 @@ async function clearAllLogs(){
   // Tell server to clear logs, notepad, and pastes
   wsend({type:'clear_all_data'});
   showToast('All data cleared');
+}
+// The answer to this page's own "delete account" request (password checked by the server).
+// Same wipe as sign-out: all CryptIRC storage (incl. IndexedDB upload blobs / E2E key store
+// and the cookie), but NOT localStorage.clear(), which also erased every other app hosted on
+// this origin.
+// FB2-10-1: the wipe also removes the records that protect this browser's encrypted chats
+// from a lying server (FBL-10-5), and the server sends this event only in answer to a
+// request of the page. Any other such event (none was asked for here) only ends the
+// session: the login screen, with this browser's data kept.
+function _onAccountDeleted(){
+  const asked=_deleteAcctPendingAt>0 && Date.now()-_deleteAcctPendingAt<600000;
+  _deleteAcctPendingAt=0;
+  if(asked){
+    customAlert('Your account has been deleted.').then(async()=>{
+      try{ await _wipeCryptircData(null); }catch(_){}
+      _cryptircHardReload();
+    });
+    return;
+  }
+  console.error('[auth] the server reported this account as deleted, but this page did not ask for that');
+  const token=sessionToken;
+  try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
+  try{ if(token) fetch('/cryptirc/auth/logout',{method:'POST',keepalive:true,headers:{'Authorization':'Bearer '+token}}).catch(()=>{}); }catch(_){}
+  // The same end of the session as a refused sign-in (no data removed), with its reason.
+  handleEvent({type:'auth_failed'});
+  try{ setErr('login-err','Signed out: the server said this account was deleted, but nobody asked for that on this page. The saved data on this browser was kept.'); }catch(_){}
 }
 async function showDeleteAccount(){
   const pw=await customPrompt('To delete your account permanently, enter your password:','',true);
@@ -14570,14 +15089,19 @@ function _showEncryptPanel(){
     title.textContent=`Encryption — ${target}`;
     const keySlot=_e2ePskSlot(_e2eUiName(target,conn_id),conn_id);
     const hasKey=E2E.channelKeys[keySlot];
+    let heldNoKey=null;
     if(hasKey){
       // DSE-4-2 / DSE-4-5: why sending waits, and a key not yet tied to this connection.
       const held=typeof e2ePskSendConfirmed==='function'&&!e2ePskSendConfirmed(keySlot);
+      // FBL-4-3: only a key made on the account's final storage starts by itself.
+      const heldAuto=held&&typeof _e2ePskMarked==='function'&&_e2ePskMarked(keySlot);
+      // The key replaced one this browser vouches for and nothing confirms the change.
+      const heldChanged=held&&typeof _e2ePskChangeUnproven==='function'&&_e2ePskChangeUnproven(keySlot);
       const anyConn=!_e2eDmScope(keySlot)&&_e2eScopedPskSlot(keySlot,conn_id)!==keySlot;
       body.innerHTML=`
         <div class="encrypt-status on">
           <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Encrypted</strong><br><span class="encrypt-status-detail">${held?'Reading works. Sending waits: this key came from the server and can\'t be checked yet. It starts when another member writes with it.':'Messages in this channel are encrypted with a shared key'}</span></div>
+          <div><strong>Encrypted</strong><br><span class="encrypt-status-detail">${heldChanged?'Reading works. Sending waits: this key was changed, and this browser can\'t confirm that one of your own devices did it. Choose Send anyway if you changed the key yourself on a device with an older CryptIRC. If not, add the key code a member gives you, or rotate the key.':held?'Reading works. Sending waits: this key came from the server and can\'t be checked yet. '+(heldAuto?'It starts when another member writes here, or choose Send anyway.':'Choose Send anyway, or add the key code a member gives you. Rotating the key makes your future browsers start sending by themselves.'):'Messages in this channel are encrypted with a shared key'}</span></div>
         </div>
         <div class="encrypt-actions">
           ${held?`<button class="encrypt-btn" data-encrypt-cmd="send-anyway">
@@ -14598,13 +15122,33 @@ function _showEncryptPanel(){
           </button>
           <button class="encrypt-btn" data-encrypt-cmd="rotate">
             <span class="encrypt-btn-icon">🔄</span>
-            <div class="encrypt-btn-text">Rotate Key<div class="encrypt-btn-sub">Generate a new key — old key holders lose access</div></div>
+            <div class="encrypt-btn-text">Rotate Key<div class="encrypt-btn-sub">Make a new key. Every member must add the new key code; until then their messages still use the old key</div></div>
           </button>
           <button class="encrypt-btn danger" data-encrypt-cmd="off">
             <span class="encrypt-btn-icon">🔓</span>
             <div class="encrypt-btn-text">Disable Encryption<div class="encrypt-btn-sub">Remove channel key and send messages in plaintext</div></div>
           </button>
         </div>`;
+    } else if((heldNoKey=typeof e2eTargetState==='function'?e2eTargetState(_e2eRealTarget(target),{conn_id}):null)?.mode==='blocked'){
+      // FB2-4-6: no key here, but messages are held (the settings say this channel is
+      // encrypted, or others write here with a shared key): not "sent in plaintext".
+      const why=heldNoKey.reason||'';
+      body.innerHTML=`
+        <div class="encrypt-status">
+          <span class="encrypt-status-icon">⏸</span>
+          <div><strong>Messages Are Held</strong><br><span class="encrypt-status-detail"></span></div>
+        </div>
+        <div class="encrypt-actions">
+          <button class="encrypt-btn" data-encrypt-fn="importKey">
+            <span class="encrypt-btn-icon">📥</span>
+            <div class="encrypt-btn-text">Import Key<div class="encrypt-btn-sub">Enter the 32-word key a member gives you</div></div>
+          </button>
+          <button class="encrypt-btn danger" data-encrypt-cmd="off">
+            <span class="encrypt-btn-icon">🔓</span>
+            <div class="encrypt-btn-text">Allow Plain Text Here<div class="encrypt-btn-sub">Send your messages to this channel without encryption</div></div>
+          </button>
+        </div>`;
+      body.querySelector('.encrypt-status-detail').textContent=why;
     } else {
       body.innerHTML=`
         <div class="encrypt-status off">
@@ -14677,10 +15221,12 @@ function _showEncryptPanel(){
       const detail=state.mode==='blocked'
         ? state.reason
         : session?.x3dhPending ? 'Ready to send. An encrypted reply will confirm the Signal session.' : 'Using Signal encryption.';
+      // FBL-1-3: the chat keeps saying so while its session has no post-quantum protection.
+      const noPq=state.mode!=='blocked'&&typeof e2eDmSessionLacksPq==='function'&&e2eDmSessionLacksPq(name,conn_id)===true;
       body.innerHTML=`
         <div class="encrypt-status on">
           <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Signal encryption</strong><br><span class="encrypt-status-detail">${esc(detail)}</span></div>
+          <div><strong>Signal encryption</strong><br><span class="encrypt-status-detail">${esc(detail)}</span>${noPq?'<br><span class="encrypt-status-detail" data-e2e-nopq>⚠️ Without post-quantum protection. Restart the Signal session to add it.</span>':''}</div>
         </div>
         <div class="encrypt-actions">
           ${signalPreferred&&hasPSK?'<button class="encrypt-btn" data-encrypt-cmd="use-shared-key">Use saved shared key for new messages</button>':''}
@@ -14766,6 +15312,13 @@ function _showEncryptPanel(){
         others.textContent='Forget encryption on other browsers';
         actions.appendChild(others);
       }
+      // FBL-3-4: a new recovery code and encryption key (a code someone saw, a lost device).
+      if(typeof _e2eChangeKeys==='function'){
+        const rekey=document.createElement('button');
+        rekey.type='button';rekey.className='encrypt-btn';rekey.dataset.encryptCmd='new-recovery-code';
+        rekey.textContent='Change recovery code';
+        actions.appendChild(rekey);
+      }
     }).catch(()=>{note.textContent='Could not check whether this browser remembers encryption.';});
   }
   if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
@@ -14805,7 +15358,7 @@ async function encryptAction(cmd,arg){
     if(typeof e2eForgetRememberedDevices!=='function')return;
     if(!(await customConfirm('Make every other browser forget its saved encryption key? They will need the recovery code to open encrypted chats again. To also sign them out, use Settings → Sessions.','Forget')))return;
     const n=await e2eForgetRememberedDevices(null);
-    showToast(n===null?'Could not confirm the change. Try again.':`${n} other browser${n===1?'':'s'} forgot the saved encryption key.`);
+    showToast(n===null?'Could not confirm the change. Try again.':`${n} other browser${n===1?'':'s'} forgot the saved encryption key. If one of them is lost or in someone else's hands, also use "Change recovery code".`);
     return;
   }
   if(cmd==='remember-device'||cmd==='forget-device'){
@@ -14919,6 +15472,8 @@ async function copyChannelKey(){
   if(active!==view)return;
   const key=name?window.E2E?.channelKeys?.[_e2ePskSlot(name,view.conn_id)]:null;
   if(!key){showToast('No key set for this channel');return;}
+  // A changed key this browser cannot confirm: asked first (e2e.js e2ePskShareCheck).
+  if(typeof e2ePskShareCheck==='function'&&!(await e2ePskShareCheck(_e2ePskSlot(name,view.conn_id),name)))return;
   const raw=await crypto.subtle.exportKey('raw',key);
   const bytes=new Uint8Array(raw);
   const code=_e2ePskShareText(key,bytesToMnemonic(bytes).join(' '));
@@ -17736,137 +18291,10 @@ document.addEventListener('click',e=>{
 (function(){
   const inp=document.getElementById('msg-input');
   if(!inp)return;
-  const CMDS=[
-    // ── Channel ──
-    {cmd:'join',desc:'Join a channel',usage:'/join #channel [key]'},
-    {cmd:'part',desc:'Leave channel',usage:'/part [#channel] [reason]'},
-    {cmd:'cycle',desc:'Part and rejoin',usage:'/cycle [#channel]'},
-    {cmd:'topic',desc:'View/set topic',usage:'/topic [text]'},
-    {cmd:'list',desc:'Browse and search channels',usage:'/list [pattern]'},
-    {cmd:'links',desc:'Show server links',usage:'/links'},
-    {cmd:'invite',desc:'Invite user to channel',usage:'/invite nick [#channel]'},
-    {cmd:'names',desc:'Refresh nick list',usage:'/names'},
-    {cmd:'key',desc:'Save/clear a channel key (+k)',usage:'/key #channel [key]'},
-    // ── Messaging ──
-    {cmd:'msg',desc:'Send private message',usage:'/msg nick text'},
-    {cmd:'query',desc:'Open DM window',usage:'/query nick [text]'},
-    {cmd:'me',desc:'Send action',usage:'/me does something'},
-    {cmd:'say',desc:'Send raw text',usage:'/say text'},
-    {cmd:'notice',desc:'Send notice',usage:'/notice nick text'},
-    {cmd:'ctcp',desc:'Send CTCP command',usage:'/ctcp nick command'},
-    {cmd:'slap',desc:'Slap with a trout',usage:'/slap nick'},
-    // ── Identity ──
-    {cmd:'nick',desc:'Change nickname',usage:'/nick newnick'},
-    {cmd:'away',desc:'Set away status',usage:'/away [message]'},
-    {cmd:'back',desc:'Remove away',usage:'/back'},
-    {cmd:'setname',desc:'Change your real name',usage:'/setname real name'},
-    {cmd:'whois',desc:'Look up user info',usage:'/whois nick'},
-    {cmd:'whowas',desc:'Look up offline user',usage:'/whowas nick'},
-    {cmd:'who',desc:'List channel users',usage:'/who #channel'},
-    // ── User Modes ──
-    {cmd:'mode',desc:'Show or set channel modes (no modes = show current)',usage:'/mode [#channel] [+/-modes]'},
-    {cmd:'op',desc:'Give operator',usage:'/op nick'},
-    {cmd:'deop',desc:'Remove operator',usage:'/deop nick'},
-    {cmd:'voice',desc:'Give voice',usage:'/voice nick'},
-    {cmd:'devoice',desc:'Remove voice',usage:'/devoice nick'},
-    {cmd:'halfop',desc:'Give half-op',usage:'/halfop nick'},
-    {cmd:'dehalfop',desc:'Remove half-op',usage:'/dehalfop nick'},
-    {cmd:'owner',desc:'Give owner (+q)',usage:'/owner nick'},
-    {cmd:'deowner',desc:'Remove owner (-q)',usage:'/deowner nick'},
-    {cmd:'admin',desc:'Give admin/protect (+a)',usage:'/admin nick'},
-    {cmd:'deadmin',desc:'Remove admin (-a)',usage:'/deadmin nick'},
-    // ── Mass Operations ──
-    {cmd:'opall',desc:'Op everyone in channel',usage:'/opall'},
-    {cmd:'deopall',desc:'Deop everyone',usage:'/deopall'},
-    {cmd:'mdop',desc:'Mass deop all but yourself',usage:'/mdop'},
-    {cmd:'drop',desc:'Strip all status from everyone',usage:'/drop'},
-    {cmd:'voiceall',desc:'Voice everyone',usage:'/voiceall'},
-    {cmd:'devoiceall',desc:'Devoice everyone',usage:'/devoiceall'},
-    {cmd:'kickall',desc:'Kick everyone (except you)',usage:'/kickall'},
-    // ── Moderation ──
-    {cmd:'kick',desc:'Kick user',usage:'/kick nick [reason]'},
-    {cmd:'ban',desc:'Ban user',usage:'/ban nick'},
-    {cmd:'unban',desc:'Remove ban',usage:'/unban mask'},
-    {cmd:'kickban',desc:'Kick and ban',usage:'/kickban nick [reason]'},
-    {cmd:'tban',desc:'Temporary ban',usage:'/tban nick seconds [reason]'},
-    {cmd:'banlist',desc:'View ban list',usage:'/banlist'},
-    {cmd:'unbanall',desc:'Remove all bans',usage:'/unbanall'},
-    {cmd:'unexemptall',desc:'Remove all ban exempts (+e)',usage:'/unexemptall'},
-    {cmd:'ignore',desc:'Ignore user or mask',usage:'/ignore nick|mask'},
-    {cmd:'unignore',desc:'Remove ignore',usage:'/unignore nick|mask'},
-    {cmd:'ignorelist',desc:'Show ignored users',usage:'/ignorelist'},
-    {cmd:'pmallow',desc:'Allow PMs from user (bypass protection)',usage:'/pmallow nick'},
-    {cmd:'pmremove',desc:'Remove from PM allow list',usage:'/pmremove nick'},
-    {cmd:'pmallowlist',desc:'Show PM allow list',usage:'/pmallowlist'},
-    {cmd:'pmprotection',desc:'Open PM protection settings',usage:'/pmprotection'},
-    // ── Giphy ──
-    {cmd:'giphy',desc:'Search GIFs (Giphy/Tenor live picker — arrow keys + Enter)',usage:'/giphy query'},
-    {cmd:'gif',desc:'Search GIFs (alias for /giphy)',usage:'/gif query'},
-    // ── Services ──
-    {cmd:'ns',desc:'NickServ command',usage:'/ns identify password'},
-    {cmd:'cs',desc:'ChanServ command',usage:'/cs op #chan nick'},
-    {cmd:'identify',desc:'Identify to NickServ',usage:'/identify password'},
-    {cmd:'register',desc:'Register with NickServ',usage:'/register password email'},
-    {cmd:'ghost',desc:'Ghost a nick',usage:'/ghost nick [password]'},
-    {cmd:'regain',desc:'Recover a nick',usage:'/regain nick [password]'},
-    // ── IRCOp ──
-    {cmd:'oper',desc:'Authenticate as IRCOp',usage:'/oper login password'},
-    {cmd:'kill',desc:'Kill a user',usage:'/kill nick reason'},
-    {cmd:'shun',desc:'Shun a user',usage:'/shun +user@host duration reason  (or nick duration reason)'},
-    {cmd:'gline',desc:'G-line (network ban)',usage:'/gline *@host duration reason'},
-    {cmd:'zline',desc:'Z-line (IP ban)',usage:'/zline *@ipmask duration reason'},
-    {cmd:'kline',desc:'K-line (server ban)',usage:'/kline *@host duration reason'},
-    {cmd:'rehash',desc:'Reload server config',usage:'/rehash'},
-    {cmd:'squit',desc:'Disconnect a server',usage:'/squit server reason'},
-    // ── Connection ──
-    {cmd:'connect',desc:'Connect to server',usage:'/connect'},
-    {cmd:'disconnect',desc:'Disconnect from server',usage:'/disconnect'},
-    {cmd:'quit',desc:'Disconnect with a quit message everyone can see',usage:'/quit [message]'},
-    {cmd:'quote',desc:'Send raw IRC command',usage:'/quote RAW LINE'},
-    // ── Encryption ──
-    {cmd:'encrypt',desc:'Manage E2E encryption',usage:'/encrypt on|off|keygen|add|rotate'},
-    // ── Client ──
-    {cmd:'close',desc:'Close current DM/channel',usage:'/close'},
-    {cmd:'clear',desc:'Clear current chat',usage:'/clear'},
-    {cmd:'clearall',desc:'Clear all chat buffers',usage:'/clearall'},
-    {cmd:'uploads',desc:'Open Upload Status',usage:'/uploads'},
-    {cmd:'help',desc:'Show help panel',usage:'/help'},
-    {cmd:'ping',desc:'CTCP ping user',usage:'/ping nick'},
-    {cmd:'version',desc:'CTCP version user',usage:'/version nick'},
-    {cmd:'time',desc:'CTCP time user',usage:'/time nick'},
-    {cmd:'monitor',desc:'Monitor nick online/offline',usage:'/monitor nick'},
-    {cmd:'unmonitor',desc:'Stop monitoring',usage:'/unmonitor nick'},
-    // ── Tools ──
-    {cmd:'ascii',desc:'Generate ASCII art text',usage:'/ascii <text>'},
-    {cmd:'ud',desc:'Urban Dictionary lookup',usage:'/ud <word>'},
-    {cmd:'shorten',desc:'Shorten a URL',usage:'/shorten <url>'},
-    {cmd:'chanstats',desc:'Channel statistics dashboard',usage:'/chanstats'},
-    {cmd:'note',desc:'Personal notes (Notes bot)',usage:'/note <text> · /notes · /note del <n>'},
-    {cmd:'dnd',desc:'Do Not Disturb mode',usage:'/dnd on|off|schedule HH:MM HH:MM'},
-    {cmd:'split',desc:'Toggle split view (two channels)',usage:'/split'},
-    {cmd:'seen',desc:'When was a nick last seen? (Seen bot)',usage:'/seen <nick>'},
-    {cmd:'ratelimit',desc:'Set message rate limit (ms)',usage:'/ratelimit <ms>'},
-    {cmd:'expire',desc:'Auto-delete old messages (hours)',usage:'/expire <hours>'},
-    {cmd:'autolock',desc:'Vault auto-lock timer (minutes)',usage:'/autolock <minutes>'},
-    {cmd:'keepnick',desc:'Remember and reclaim a nick',usage:'/keepnick [nick] or /keepnick stop [nick]'},
-    {cmd:'unkeepnick',desc:'Stop keeping a nick',usage:'/unkeepnick [nick]'},
-    {cmd:'listnick',desc:'List all kept nicks',usage:'/listnick'},
-    // ── Fun ──
-    {cmd:'prism',desc:'Rainbow colored text',usage:'/prism message'},
-    {cmd:'advertise',desc:'Tell the channel about CryptIRC',usage:'/advertise'},
-    {cmd:'shrug',desc:'¯\\_(ツ)_/¯',usage:'/shrug [text]'},
-    {cmd:'tableflip',desc:'(╯°□°)╯︵ ┻━┻',usage:'/tableflip [text]'},
-    {cmd:'unflip',desc:'┬─┬ノ( º _ ºノ)',usage:'/unflip [text]'},
-    {cmd:'lenny',desc:'( ͡° ͜ʖ ͡°)',usage:'/lenny [text]'},
-    {cmd:'disapprove',desc:'ಠ_ಠ',usage:'/disapprove [text]'},
-    {cmd:'rage',desc:'(ノಠ益ಠ)ノ彡┻━┻',usage:'/rage [text]'},
-    {cmd:'bear',desc:'ʕ•ᴥ•ʔ',usage:'/bear [text]'},
-    {cmd:'sparkle',desc:'✧･ﾟ sparkle text ･ﾟ✧',usage:'/sparkle text'},
-    {cmd:'finger',desc:'╭∩╮(︶︿︶)╭∩╮',usage:'/finger [text]'},
-    {cmd:'dance',desc:'♪┏(・o・)┛♪',usage:'/dance [text]'},
-    {cmd:'rip',desc:'⚰️ R.I.P. ⚰️',usage:'/rip name'},
-    {cmd:'hug',desc:'(づ｡◕‿‿◕｡)づ',usage:'/hug nick'},
-  ];
+  // One row per command from the help data (HELP_COMMANDS), most used first. Built on
+  // first use: this IIFE runs before the help data further down the file is defined.
+  let CMDS=null;
+  const cmds=()=>CMDS||(CMDS=helpSlashCommands());
   let slashEl=document.createElement('div');
   slashEl.id='slash-autocomplete';
   const wrap=inp.closest('#input-wrap');
@@ -17878,11 +18306,18 @@ document.addEventListener('click',e=>{
     const v=inp.value;
     if(!active||!v.startsWith('/')||v.includes(' ')){slashEl.style.display='none';slashIdx=-1;return;}
     const q=v.slice(1).toLowerCase();
-    const matches=q?CMDS.filter(c=>c.cmd.startsWith(q)):CMDS;
+    const matches=q?cmds().filter(c=>c.cmd.startsWith(q)):cmds();
     const show=matches.slice(0,80);
     if(!show.length){slashEl.style.display='none';slashIdx=-1;return;}
     slashEl.style.display='block'; slashIdx=0;
-    slashEl.innerHTML=show.map((c,i)=>`<div class="slash-ac-item${i===0?' active':''}" data-i="${i}"><span class="slash-ac-cmd">/${c.cmd}</span><span class="slash-ac-desc">${c.desc}</span></div>`).join('');
+    slashEl.replaceChildren(...show.map((c,i)=>{
+      const row=document.createElement('div');
+      row.className='slash-ac-item'+(i===0?' active':''); row.dataset.i=i;
+      const name=document.createElement('span'); name.className='slash-ac-cmd'; name.textContent='/'+c.cmd;
+      const desc=document.createElement('span'); desc.className='slash-ac-desc'; desc.textContent=c.desc;
+      row.append(name,desc);
+      return row;
+    }));
     slashEl.querySelectorAll('.slash-ac-item').forEach(el=>{
       el.addEventListener('pointerdown',e=>{e.preventDefault();completeSlash(show[+el.dataset.i]);});
     });
@@ -17917,13 +18352,16 @@ document.addEventListener('click',e=>{
       e.stopImmediatePropagation();
       const v=inp.value;
       const q=v.slice(1).toLowerCase();
-      const matches=q?CMDS.filter(c=>c.cmd.startsWith(q)):CMDS;
+      const matches=q?cmds().filter(c=>c.cmd.startsWith(q)):cmds();
       const show=matches.slice(0,80);
       const picked=show[slashIdx];
       if(picked){
         completeSlash(picked);
         const argless = (picked.usage||'').trim() === '/'+picked.cmd;
-        if(e.key==='Enter' && argless){
+        // Only a command typed out in full runs on this Enter: a prefix ("/c") just fills in
+        // the suggestion, so the first suggestion (e.g. /clear, which deletes the chat's
+        // saved history) never runs because it happens to be on top.
+        if(e.key==='Enter' && argless && q.trim()===picked.cmd){
           // Belt-and-suspenders against any other handler firing on this same
           // keydown event: synchronously clear inp.value FIRST so any
           // downstream `handleInput(inp.value)` call (main keydown, etc.) sees
@@ -19380,7 +19818,7 @@ async function _onSendFailed(ev){
   const text=typeof ev.text==='string'&&ev.text?ev.text:
     `⚠ Your ${encrypted?'encrypted ':''}message was not fully sent: ${reason}. ${encrypted?'The recipient sees it as incomplete and cannot open it':'Its last lines did not go out'}. ${row?'Use “Restore draft” on it to send it again':'Send it again'} once you are reconnected.`;
   if(row){ row._sendNote=text.replace(/^⚠ /,''); _markRowUnsent(connId,target,row); }
-  sysMsg(connId,target,text,'error');
+  sysMsg(connId,target,text,'error',text===ev.text?{_fromServer:true}:undefined);   // FB2-6-6: the server's own words, shown as -server-
 }
 // PM protection's automatic "private messages are off" NOTICE. It goes through the send
 // queue (paced like typed lines) and at most PM_AUTOREPLY_PER_MIN go out per network per
@@ -19586,6 +20024,13 @@ function _queuedPlainVerdict(msg,m=_queuedChatMatch(msg)){
     if(st?.mode==='none'&&_queuedGatedPlain.get(msg)?.has(t)&&typeof _e2eTargetGated==='function'&&
         !_e2eTargetGated(t,msg.conn_id)&&typeof _e2eDmPolicy==='function'&&_e2eDmPolicy())
       return {refuse:true,target:t,restoreDraft:true,reason:'encryption was turned on for this chat'};
+    // FBL-9-4: the same hold a typed message gets at the keypress (e2eEncryptOutgoing): a chat
+    // encrypted on purpose that has no session yet reads 'none', and so does a nick that
+    // nothing may go to in clear (a renamed contact not proven yet, a nick whose link to an
+    // encrypted chat ended, someone whose encrypted lines wait here). A line queued before
+    // that (not "gated" then, so not caught above) used to leave in clear.
+    if(st?.mode==='none'&&typeof e2eExplicitPending==='function'&&e2eExplicitPending(t,msg.conn_id))
+      return {refuse:true,target:t,restoreDraft:true,reason:'encryption is on for this chat but is not set up yet'};
     if(!st||st.mode==='none') continue;
     if(st.mode==='blocked'&&st.discovery){ hold=true; continue; }
     return {refuse:true,target:t,reason:st.mode==='blocked'?(st.reason||'blocked'):'E2E is on for it now'};
@@ -22439,9 +22884,19 @@ function showNickMenu(e,nick){
   // Channel power options — only show if we have sufficient power and in a channel
   if(isChan&&myPower>=2){
     items.push({label:'─────',action:()=>{}});
-    items.push({label:'Kick',action:async()=>{const reason=await customPrompt('Kick reason (optional):','');if(reason===null)return;sendRaw(`KICK ${ch} ${nick}${reason?' :'+reason:''}`);}});
+    // FBL-6-6: the same rule as /kick (_kickRaw). In an encrypted channel no reason is asked
+    // for at all, so no typed reason goes to the server (which would only remove it again).
+    items.push({label:'Kick',action:async()=>{
+      if(_clearTextProtected(conv.conn_id,[ch])){
+        if(!(await customConfirm(`Kick ${nick} from ${ch}?\n\nNo reason is sent: ${ch} is end-to-end encrypted, and IRC would show a reason in clear.`,'Kick','Cancel'))) return;
+        sendRaw(_kickRaw(conv.conn_id,ch,nick,''));
+        return;
+      }
+      const reason=await customPrompt('Kick reason (optional):','');if(reason===null)return;
+      sendRaw(reason?_kickRaw(conv.conn_id,ch,nick,reason):`KICK ${ch} ${nick}`);
+    }});
     items.push({label:'Ban',action:()=>sendRaw(`MODE ${ch} +b ${nick}!*@*`)});
-    items.push({label:'Kick + Ban',action:()=>{sendRaw(`MODE ${ch} +b ${nick}!*@*`);setTimeout(()=>sendRaw(`KICK ${ch} ${nick} :Banned`),300);}});
+    items.push({label:'Kick + Ban',action:()=>{sendRaw(`MODE ${ch} +b ${nick}!*@*`);setTimeout(()=>sendRaw(_kickRaw(conv.conn_id,ch,nick,'Banned')),300);}});
   }
   if(isChan&&myPower>=2){
     items.push({label:'─────',action:()=>{}});
@@ -22501,8 +22956,17 @@ function showNickMenu(e,nick){
     overlay.addEventListener('click',()=>{if(Date.now()-menu._openedAt<400)return;closeNickMenu();});
     // Add nick name header
     const hdr=document.createElement('div');
-    hdr.style.cssText='padding:8px 12px;font-weight:700;color:var(--accent);border-bottom:1px solid var(--border);font-size:13px;';
-    hdr.textContent=nick;
+    hdr.className='nick-ctx-mhead';
+    hdr.style.cssText='padding:4px 4px 4px 12px;font-weight:700;color:var(--accent);border-bottom:1px solid var(--border);font-size:13px;display:flex;align-items:center;gap:8px;';
+    const hdrName=document.createElement('span');
+    hdrName.style.cssText='flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    hdrName.textContent=nick;
+    hdr.appendChild(hdrName);
+    // ✕ closes the menu the same way a tap on the backdrop does (closeNickMenu).
+    const hdrX=document.createElement('button');
+    hdrX.type='button'; hdrX.className='ui-close'; hdrX.setAttribute('aria-label','Close');
+    hdrX.onclick=ev=>{ev.stopPropagation();closeNickMenu();};
+    hdr.appendChild(hdrX);
     if(_ctxAv) _ctxHead(hdr);
     menu.insertBefore(hdr,menu.firstChild);
     menu.style.cssText='position:fixed;z-index:200;background:var(--bg2);border:1px solid var(--border2);border-radius:10px;padding:4px 0;min-width:180px;max-width:min(260px,85vw);max-height:min(65vh,400px);overflow-y:auto;box-shadow:0 8px 30px rgba(0,0,0,.6);font-size:13px;';
@@ -22738,7 +23202,10 @@ function viewFullTopic(){
   }
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px 20px;max-width:min(600px,90vw);max-height:min(60vh,60dvh);overflow-y:auto;color:var(--text);font-size:14px;line-height:1.6;word-break:break-word;';
-  box.innerHTML=`<div style="font-size:11px;color:var(--text3);margin-bottom:8px;text-transform:uppercase;letter-spacing:.05em">Topic — ${esc(active.target)}</div>${parseMircColors(topic)}`;
+  box.style.position='relative';
+  // ✕ closes it like a tap anywhere on the overlay does (ov.remove()).
+  box.innerHTML=`<button type="button" class="ui-close ui-close-corner" aria-label="Close"></button><div style="font-size:11px;color:var(--text3);margin-bottom:8px;padding-right:36px;text-transform:uppercase;letter-spacing:.05em">Topic — ${esc(active.target)}</div>${parseMircColors(topic)}`;
+  box.querySelector('.ui-close').onclick=e=>{e.stopPropagation();ov.remove();};
   ov.innerHTML='';ov.appendChild(box);
 }
 let _finishCustomPrompt=null;
@@ -22751,6 +23218,10 @@ function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,ca
     const inp=document.getElementById('custom-prompt-input');
     const ok=document.getElementById('custom-prompt-ok');
     const cancel=document.getElementById('custom-prompt-cancel');
+    // ✕ only where it can mean exactly Cancel: a plain "Cancel" with no extra action.
+    // A renamed choice ("Ignore", "Not now"…) with its own handler stays a deliberate button.
+    const closeX=document.getElementById('custom-prompt-close');
+    if(closeX) closeX.hidden=!(cancelLabel==='Cancel'&&!onCancelClick);
     cancel.textContent=cancelLabel;
     msg.textContent=message||'';
     // Honor the (previously ignored) isPassword flag so credentials — vault passphrase,
@@ -22763,15 +23234,22 @@ function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,ca
     else document.getElementById('custom-prompt-box').focus();
     // For password prompts, clear the shared input's value on close so the secret
     // doesn't linger in the live DOM for later scripts/inspection to read.
-    function finish(val){_finishCustomPrompt=null;ov.classList.remove('open');ok.onclick=null;cancel.onclick=null;cancel.textContent='Cancel';inp.onkeydown=null;if(clearOnClose)inp.value='';resolve(val);}
+    function finish(val){_finishCustomPrompt=null;ov.classList.remove('open');ok.onclick=null;cancel.onclick=null;if(closeX){closeX.onclick=null;closeX.hidden=true;}cancel.textContent='Cancel';inp.onkeydown=null;if(clearOnClose)inp.value='';resolve(val);}
     _finishCustomPrompt=finish;
     ok.onclick=()=>finish(inp.value);
     cancel.onclick=event=>{finish(null);if(event&&onCancelClick) onCancelClick();};
+    if(closeX&&!closeX.hidden) closeX.onclick=event=>cancel.onclick?.(event);
     inp.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();finish(inp.value);}else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();finish(null);}};
   });
 }
 // customConfirm — Promise-based replacement for window.confirm(), which is
 // unreliable in Electron. Resolves true on OK, false on Cancel/Escape/backdrop click.
+// FBL-6-7: with explicitApproval (every question whose "yes" sends something in clear,
+// the 4th argument) Cancel has the focus, Enter and Space act on the focused button only,
+// and a key press counts only when it is a new one made a moment after the question
+// opened: the Enter that sent the line, its key repeat, or a quick second press can
+// neither confirm nor dismiss it. A click on a button works at once. In the default mode
+// a held (repeating) Enter is ignored too.
 const _confirmDialogs=[];
 function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, approvalLabel='Send unencrypted message',expiresAt=0){
   okLabel = okLabel || 'OK';
@@ -22801,8 +23279,22 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
       box.setAttribute('aria-modal','true');
       box.setAttribute('aria-label',approvalLabel);
     }
+    // ✕ = Cancel (done(false), like Cancel, Escape and the backdrop). Not on an explicit
+    // approval: whether to send in clear is a deliberate choice of one of the two buttons.
+    // Appended last so the buttons keep their order (and their indexes) in the box.
+    let closeX=null;
+    if(!explicitApproval){
+      box.style.position='relative';
+      msgDiv.style.paddingRight='34px';
+      closeX=document.createElement('button');
+      closeX.type='button';
+      closeX.className='ui-close ui-close-corner';
+      closeX.setAttribute('aria-label','Close');
+      box.appendChild(closeX);
+    }
     ov.appendChild(box); document.body.appendChild(ov);
     _confirmDialogs.push(ov);
+    const openedAt=Date.now(), keyArmMs=500;
     const keyH=(e)=>{
       if(_confirmDialogs.at(-1)!==ov||e.defaultPrevented) return;
       if(e.key==='Escape'){e.preventDefault();e.stopPropagation();done(false);}
@@ -22814,9 +23306,9 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
       // used to confirm anyway — including the admin "DELETE user" double confirm.
       else if(explicitApproval&&(e.key==='Enter'||e.key===' ')){
         e.preventDefault();e.stopImmediatePropagation();
-        if(e.repeat) return;
+        if(e.repeat||Date.now()-openedAt<keyArmMs) return;
         if(document.activeElement===okBtn||document.activeElement===cancelBtn) done(document.activeElement===okBtn);
-      } else if(e.key==='Enter'){e.preventDefault();e.stopPropagation();done(document.activeElement!==cancelBtn);}
+      } else if(e.key==='Enter'){e.preventDefault();e.stopPropagation();if(e.repeat) return;done(document.activeElement!==cancelBtn);}
     };
     // A time-limited decision can expire beneath another open dialog.
     const expiry=expiresAt ? setTimeout(()=>done(false,true),Math.max(0,expiresAt-Date.now())) : null;
@@ -22827,6 +23319,7 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
       _confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();resolve(val);
     }
     cancelBtn.onclick=()=>done(false);
+    if(closeX) closeX.onclick=()=>done(false);
     okBtn.onclick=()=>done(true);
     ov.onclick=(e)=>{if(e.target===ov)done(false);};
     document.addEventListener('keydown',keyH,true);
@@ -22853,6 +23346,14 @@ function customAlert(message){
     okBtn.style.cssText='padding:8px 24px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--accent);color:#000;min-height:36px;';
     btnRow.appendChild(okBtn);
     box.appendChild(msgDiv); box.appendChild(btnRow);
+    // ✕ dismisses it exactly like OK / Escape / the backdrop (done()).
+    box.style.position='relative';
+    msgDiv.style.paddingRight='34px';
+    const closeX=document.createElement('button');
+    closeX.type='button';
+    closeX.className='ui-close ui-close-corner';
+    closeX.setAttribute('aria-label','Close');
+    box.appendChild(closeX);
     ov.appendChild(box); document.body.appendChild(ov);
     // On the same stack as customConfirm: only the dialog on top takes Enter / Escape, so
     // dismissing an alert shown over a confirm does not also confirm it.
@@ -22863,6 +23364,7 @@ function customAlert(message){
     };
     function done(){const at=_confirmDialogs.indexOf(ov);if(at>=0)_confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();resolve();}
     okBtn.onclick=done;
+    closeX.onclick=done;
     ov.onclick=(e)=>{if(e.target===ov)done();};
     document.addEventListener('keydown',keyH,true);
     setTimeout(()=>okBtn.focus(),50);
@@ -22892,17 +23394,19 @@ function _joinedChannelNames(conn_id){
 }
 // false: no shared-key channel shows it (send normally); true: the user chose to send it
 // in clear (the server needs that confirmation); null: the user declined.
+// FBL-6-7: these questions, the lookup and translation questions and _typedClearGate ask
+// with customConfirm's explicit approval (a deliberate answer only).
 async function _clearTextConfirm(conn_id,chans,what,okLabel,cancelLabel){
   const hit=_clearTextProtected(conn_id,chans);
   if(!hit) return false;
-  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, but IRC sends the ${what} in clear: the IRC server and everyone on IRC can read it.\n\nSend it in clear anyway?`,okLabel,cancelLabel);
+  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, but IRC sends the ${what} in clear: the IRC server and everyone on IRC can read it.\n\nSend it in clear anyway?`,okLabel,cancelLabel,true);
   return ok?true:null;
 }
 // R2-J: an away message is shown to everyone who messages you, so also to the partners
 // of this connection's encrypted private chats. Same answers as _clearTextConfirm.
 async function _awayDmConfirm(conn_id){
   if(typeof e2eDmPartnersEncrypted!=='function'||!e2eDmPartnersEncrypted(conn_id)) return false;
-  const ok=await customConfirm('🔒 People in your encrypted private chats will see this away message unencrypted. Set it anyway?','Set it anyway','Use “Away”');
+  const ok=await customConfirm('🔒 People in your encrypted private chats will see this away message unencrypted. Set it anyway?','Set it anyway','Use “Away”',true);
   return ok?true:null;
 }
 // /away <text>: the shared-key channel question, the private-chat question, or, when both
@@ -22912,10 +23416,11 @@ async function _awayConfirm(conn_id){
   const dm=typeof e2eDmPartnersEncrypted==='function'&&e2eDmPartnersEncrypted(conn_id);
   if(!hit) return _awayDmConfirm(conn_id);
   if(!dm) return _clearTextConfirm(conn_id,[hit],'away message','Send in clear','Use “Away”');
-  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, and so are some of your private chats, but IRC sends the away message in clear: the IRC server, everyone in ${hit} and the people in your encrypted private chats can read it.\n\nSet it anyway?`,'Set it anyway','Use “Away”');
+  const ok=await customConfirm(`🔒 ${hit} is end-to-end encrypted, and so are some of your private chats, but IRC sends the away message in clear: the IRC server, everyone in ${hit} and the people in your encrypted private chats can read it.\n\nSet it anyway?`,'Set it anyway','Use “Away”',true);
   return ok?true:null;
 }
 // A kick reason in a shared-key channel is left out (the kick itself still happens).
+// (A /kick with a reason typed in an encrypted private chat asks first: _typedClearGate.)
 function _kickRaw(conn_id,target,nick,reason){
   return _clearTextProtected(conn_id,[target])?`KICK ${target} ${nick}`:`KICK ${target} ${nick} :${reason}`;
 }
@@ -24116,7 +24621,7 @@ function showIgnorePanel(){
     const list=[...ignoreList].sort();
     let html=`<div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
       <span style="font-weight:700;font-size:14px;color:var(--text)">🚫 Ignored Users</span>
-      <span data-ov-close style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+      <button type="button" class="ui-close" data-ov-close aria-label="Close"></button>
     </div>
     <div style="padding:12px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch">
       <div style="display:flex;gap:6px;margin-bottom:12px">
@@ -24220,7 +24725,7 @@ function showPmProtectionPanel(){
 
     let html=`<div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
       <span style="font-weight:700;font-size:14px;color:var(--text)">🛡 PM Protection</span>
-      <span data-ov-close style="cursor:pointer;color:var(--text3);font-size:18px">✕</span>
+      <button type="button" class="ui-close" data-ov-close aria-label="Close"></button>
     </div>
     <div style="padding:14px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch">
 
@@ -24610,349 +25115,675 @@ window.addMessage = function(conn_id, target, msg) {
   _origAddMessage(conn_id, target, msg);
 };
 
-// ── /help ─────────────────────────────────────────────────────────────────────
+// ─── Help: command reference ──────────────────────────────────────────────────
+// The ONE list of slash commands. The Help panel (Settings → Help), "/help",
+// "/help <command>" and the "/" autocomplete above the message box all read it.
+// scripts/test-e2e-help.mjs fails when the command switch in handleInput (or the
+// /encrypt switch in e2e.js) accepts a name that is missing here, so a new command
+// cannot ship without help.
+//   name      the command as typed, without "/" (for /encrypt subcommands: the subcommand)
+//   aliases   other spellings the client accepts for the same thing
+//   args      the arguments: <required>, [optional], a|b for a choice
+//   desc      one line, plain language
+//   detail    optional, a few sentences shown in the command's detail view
+//   examples  optional, full lines as the user would type them
+//   cat       a HELP_CATEGORIES id
+//   top       position in "Most used" (absent = not listed there)
+//   keys      optional extra search words (synonyms people may type)
+const HELP_CATEGORIES=[
+  {id:'chat',       title:'Chatting',              blurb:'Actions, colors, GIFs and what you are listening to'},
+  {id:'channels',   title:'Channels',              blurb:'Join, leave, topics, channel lists and keys'},
+  {id:'pm',         title:'Private messages',      blurb:'Direct messages, CTCP requests and PM protection'},
+  {id:'encryption', title:'Encryption',            blurb:'End-to-end encryption with /encrypt'},
+  {id:'moderation', title:'Moderation & ops',      blurb:'Kick, ban, modes, mass changes and ignoring people'},
+  {id:'network',    title:'Network & connection',  blurb:'Your nick, away status, services and the connection'},
+  {id:'display',    title:'Display & app',         blurb:'Clearing chats, split view, quiet hours and this device'},
+  {id:'bots',       title:'Lookups & bots',        blurb:'Weather, dictionary, AI, quotes, reminders and notes'},
+  {id:'fun',        title:'Fun & emotes',          blurb:'Text faces, rainbow text and ASCII art'},
+  {id:'oper',       title:'Admin & IRC operators', blurb:'Server operator commands (only for IRC operators)'},
+];
+const _HELP_DATA=[
+  // ── Chatting ──
+  {name:'me', args:'<action>', cat:'chat', top:5, desc:'Send an action, shown as "* yournick waves"',
+    examples:['/me waves hello'], keys:'emote action'},
+  {name:'say', args:'<text>', cat:'chat', desc:'Send text to this chat as a normal message, even text that starts with /',
+    examples:['/say /help shows every command']},
+  {name:'color', args:'<color>[,<background>] | prism | off', cat:'chat', desc:'Color every message you send',
+    detail:'Colors are mIRC numbers 0–15 or names such as red, blue, green, orange, purple, pink or grey. "/color prism" makes every message rainbow, "/color off" goes back to normal.',
+    examples:['/color red','/color 0,1','/color off'], keys:'colour mirc'},
+  {name:'gif', aliases:['giphy'], args:'<search> | key <api key> | rating <g|pg|pg-13|r>', cat:'chat', desc:'Send a GIF; type "/gif " with a space for a live picker',
+    detail:'"/gif cat" sends the top match. Type "/gif " and keep typing to pick one from a live list. "/gif" alone shows the provider and whether a key is set. Some servers need your own free Giphy or Tenor key: "/gif key <key>".',
+    examples:['/gif happy dance','/gif rating pg'], keys:'giphy tenor animation image'},
+  {name:'np', aliases:['nowplaying'], args:'[last.fm user] | set <last.fm user> | clear', cat:'chat', desc:'Share the song you are listening to (Last.fm)',
+    detail:'Set your Last.fm user once with "/np set <user>". Then "/np" posts what you are playing to this chat, and "/np <user>" posts what someone else is playing. "/np clear" forgets your user.',
+    examples:['/np set mylastfm','/np'], keys:'music song lastfm now playing'},
+  // ── Channels ──
+  {name:'join', aliases:['j'], args:'<#channel>[,#more] [key]', cat:'channels', top:1, desc:'Join a channel (the # is added if you leave it out)',
+    detail:'Join several channels at once with commas. A key you type is saved for the next time you join.',
+    examples:['/join #linux','/join #a,#b','/join #private secretkey'], keys:'enter channel room'},
+  {name:'part', aliases:['leave'], args:'[#channel]', cat:'channels', top:2, desc:'Leave this channel, or the one you name',
+    examples:['/part','/part #linux'], keys:'exit quit channel'},
+  {name:'cycle', aliases:['rejoin'], args:'[#channel]', cat:'channels', desc:'Leave and rejoin a channel (its saved key is kept)'},
+  {name:'topic', args:'[new topic]', cat:'channels', top:8, desc:'Show this channel\'s topic, or set a new one',
+    detail:'Topics are never encrypted. In an encrypted channel CryptIRC asks before setting one.',
+    examples:['/topic','/topic Welcome! Be nice.']},
+  {name:'list', args:'[filter]', cat:'channels', top:11, desc:'Browse and search the channels on this server',
+    examples:['/list','/list linux'], keys:'channels browse find search'},
+  {name:'names', args:'[#channel]', cat:'channels', desc:'Refresh the list of people in the channel', keys:'users nicklist'},
+  {name:'who', args:'[#channel | nick]', cat:'channels', desc:'Ask the server who is in a channel (WHO)'},
+  {name:'invite', args:'<nick> [#channel]', cat:'channels', desc:'Invite someone to this channel, or the one you name',
+    examples:['/invite alice','/invite alice #private']},
+  {name:'key', aliases:['chankey'], args:'<#channel> [key]', cat:'channels', desc:'Save a channel password (+k) for joining, or forget it',
+    detail:'Saved keys are sent when you join and sync to your other devices. Leave out the key to forget it.',
+    examples:['/key #private secretkey','/key #private'], keys:'password chanpass'},
+  {name:'chanstats', args:'', cat:'channels', desc:'Show this channel\'s statistics (top talkers)', keys:'stats statistics'},
+  {name:'close', aliases:['wc'], args:'[#channel | nick]', cat:'channels', desc:'Close this window: leaves a channel, or closes a private chat',
+    detail:'A closed private chat keeps its history; it comes back when you open it again.', keys:'window tab'},
+  // ── Private messages ──
+  {name:'msg', aliases:['privmsg'], args:'<nick> <message>', cat:'pm', top:3, desc:'Send someone a private message (opens a chat with them)',
+    detail:'Also works for a channel: /msg #channel text. Name several people with commas. In an encrypted chat the message is encrypted.',
+    examples:['/msg alice hi there','/msg alice,bob meeting at 5'], keys:'dm pm private message whisper tell'},
+  {name:'query', args:'<nick> [message]', cat:'pm', top:4, desc:'Open a private chat window, optionally with a first message',
+    examples:['/query alice','/query alice hey!'], keys:'dm pm private chat open'},
+  {name:'notice', args:'<nick | #channel> <message>', cat:'pm', desc:'Send a notice (a message that should not get automatic replies)'},
+  {name:'ctcp', args:'<nick> [command] [text]', cat:'pm', desc:'Send a CTCP request, such as VERSION, PING or TIME (VERSION if left out)',
+    examples:['/ctcp alice VERSION','/ctcp alice TIME']},
+  {name:'ping', args:'[nick]', cat:'pm', desc:'Measure the lag to someone (CTCP PING; this chat if no nick)', keys:'lag latency'},
+  {name:'version', args:'[nick]', cat:'pm', desc:'Ask which IRC client someone uses (CTCP VERSION)'},
+  {name:'time', args:'[nick]', cat:'pm', desc:'Ask for someone\'s local time (CTCP TIME). For a city\'s time use /wtime'},
+  {name:'pmallow', aliases:['pmadd'], args:'<nick>', cat:'pm', desc:'Let someone\'s private messages through PM protection', keys:'whitelist allow'},
+  {name:'pmremove', aliases:['pmdel'], args:'<nick>', cat:'pm', desc:'Remove someone from the PM allow list'},
+  {name:'pmallowlist', aliases:['pmlist'], args:'', cat:'pm', desc:'Show the PM allow list'},
+  {name:'pmprotection', aliases:['pmsettings'], args:'', cat:'pm', desc:'Open the private message protection settings', keys:'spam'},
+  // ── Encryption ──
+  {name:'encrypt', aliases:['e2e'], args:'<subcommand>', cat:'encryption', desc:'Manage end-to-end encryption for this chat',
+    detail:'Private chats use the Signal Protocol; channels use a shared key that every member adds. "/encrypt" alone lists the subcommands in the chat.',
+    keys:'e2ee secure security signal privacy', subs:[
+    {name:'on', aliases:['start'], args:'[nick]', top:12, desc:'Encrypt this private chat (Signal Protocol)',
+      detail:'Asks their CryptIRC for keys and sets up an encrypted session. Works on every IRC network, with anyone who uses CryptIRC. In a private chat you can leave out the nick.',
+      examples:['/encrypt on','/encrypt on alice']},
+    {name:'off', aliases:['stop'], args:'[nick]', top:13, desc:'Stop encrypting this private chat, or remove this channel\'s shared key',
+      detail:'In a private chat, messages are then sent normally. In a channel it removes the shared key from your account.'},
+    {name:'verify', args:'[nick]', top:14, desc:'Show the safety phrase to compare with your contact',
+      detail:'Both of you see the same 26 words. Compare them by voice or in person. If they match, run /encrypt trust <nick>.',
+      examples:['/encrypt verify alice'], keys:'safety phrase fingerprint check'},
+    {name:'trust', args:'[nick]', desc:'Mark a contact as verified, after comparing the safety phrase'},
+    {name:'status', args:'[nick | #channel]', desc:'Show whether a chat is encrypted, and how'},
+    {name:'restart', args:'[nick]', desc:'Set up a fresh encrypted session, keeping encryption on',
+      detail:'Also adds post-quantum protection when the other side\'s CryptIRC supports it.'},
+    {name:'accept', args:'[nick]', desc:'Accept a contact\'s changed identity key',
+      detail:'Only accept after confirming the new fingerprint with them by voice or in person. An unexpected change can be an attack.'},
+    {name:'reject', args:'[nick]', desc:'Refuse a contact\'s changed key and keep the saved one'},
+    {name:'keygen', args:'', desc:'Create a shared key for this channel (or private chat)',
+      detail:'Shows the key as a code of 32 words. Give it to every member; they add it with /encrypt add.', keys:'psk channel key'},
+    {name:'add', args:'<32 words> [scope:code]', desc:'Add a shared key someone gave you (paste the whole code)', keys:'import psk key'},
+    {name:'share', args:'', desc:'Show this chat\'s shared key code again, to give it to someone'},
+    {name:'rotate', args:'', desc:'Replace this channel\'s shared key with a new one',
+      detail:'Give the new code to every member. Until they add it, their messages still use the old key.'},
+    {name:'scope', args:'[#channel]', desc:'Tie an older shared key to this connection only'},
+    {name:'send-anyway', args:'[#channel]', desc:'Start sending with a shared key this browser could not check yet'},
+    {name:'clock-reset', args:'', desc:'After this browser\'s clock was ahead: check shared-key messages by its clock again (asks first)'},
+    {name:'fingerprint', aliases:['fp'], args:'', desc:'Show your own identity fingerprint'},
+    {name:'unlock', args:'', desc:'Unlock encrypted chats on this device'},
+    {name:'enable', args:'', desc:'Encrypt private messages with other CryptIRC users automatically (whole account)'},
+    {name:'disable', args:'', desc:'Stop encrypting private messages automatically (whole account)'},
+    {name:'confirm-new', args:'on | off', desc:'Choose whether you confirm each new encrypted contact yourself (this device)'},
+    {name:'classic', args:'<nick>', desc:'When asked: set up this chat without post-quantum protection, this once'},
+    {name:'peer-off', args:'<nick>', desc:'Confirm that your contact keeps encryption off, and send to them normally'},
+    {name:'suggest-signal', args:'', desc:'In a private chat with a shared key: ask the other person to use Signal instead'},
+    {name:'use-signal', args:'', desc:'In a private chat with a shared key: use Signal for new messages'},
+    {name:'use-shared-key', args:'', desc:'In a private chat with Signal: use the saved shared key for new messages'},
+    {name:'devices', args:'', desc:'List the browsers that remember your encrypted chats'},
+    {name:'forget-device', args:'<id> | all', desc:'Make a browser (or all the others) forget your encrypted chats',
+      examples:['/encrypt forget-device all']},
+    {name:'new-recovery-code', aliases:['change-recovery-code','rekey'], args:'', desc:'Replace your recovery code and encryption key',
+      detail:'Use it if someone may have seen your recovery code, or a device that remembered encryption was lost.'},
+    {name:'reset-identity', args:'', desc:'Create a new encryption identity (every contact sees a key-change warning)'},
+  ]},
+  // ── Moderation & ops ──
+  {name:'kick', args:'<nick> [reason]', cat:'moderation', desc:'Remove someone from this channel',
+    examples:['/kick spammer Please stop flooding'], keys:'remove boot'},
+  {name:'ban', args:'<nick | mask>', cat:'moderation', desc:'Ban someone from this channel (a nick becomes nick!*@*)',
+    examples:['/ban spammer','/ban *!*@bad.example']},
+  {name:'unban', args:'<nick | mask>', cat:'moderation', desc:'Remove a ban'},
+  {name:'kickban', aliases:['kb'], args:'<nick> [reason]', cat:'moderation', desc:'Ban someone, then kick them'},
+  {name:'tban', aliases:['tempban'], args:'<nick> <seconds> [reason]', cat:'moderation', desc:'Ban and kick someone for a while, then lift the ban (24 hours at most)',
+    detail:'This browser tab lifts the ban when the time is up. If you close or reload it first, the ban stays.',
+    examples:['/tban spammer 300 Cool down'], keys:'temporary timeout'},
+  {name:'banlist', aliases:['bans'], args:'[#channel]', cat:'moderation', desc:'Show the channel\'s ban list'},
+  {name:'unbanall', args:'[#channel]', cat:'moderation', desc:'Remove every ban from the channel'},
+  {name:'unexemptall', aliases:['removeexempt','clearexempt'], args:'[#channel]', cat:'moderation', desc:'Remove every ban exception (+e) from the channel'},
+  {name:'mode', args:'[#channel | nick] [+/-modes] [arguments]', cat:'moderation', desc:'Show or change channel modes (or your own user modes)',
+    detail:'With no modes it shows the channel\'s current modes. In a private chat or the server window, modes apply to your own nick.',
+    examples:['/mode','/mode +m','/mode #linux +o alice']},
+  {name:'op', args:'<nick> [nick…]', cat:'moderation', desc:'Give operator status (+o)'},
+  {name:'deop', args:'<nick> [nick…]', cat:'moderation', desc:'Take operator status away (-o)'},
+  {name:'voice', aliases:['v'], args:'<nick> [nick…]', cat:'moderation', desc:'Give voice (+v)'},
+  {name:'devoice', aliases:['dv'], args:'<nick> [nick…]', cat:'moderation', desc:'Take voice away (-v)'},
+  {name:'halfop', aliases:['hop'], args:'<nick> [nick…]', cat:'moderation', desc:'Give half-operator status (+h)'},
+  {name:'dehalfop', aliases:['dehop'], args:'<nick> [nick…]', cat:'moderation', desc:'Take half-operator status away (-h)'},
+  {name:'protect', aliases:['admin'], args:'<nick> [nick…]', cat:'moderation', desc:'Give admin/protected status (+a)'},
+  {name:'deprotect', aliases:['deadmin'], args:'<nick> [nick…]', cat:'moderation', desc:'Take admin/protected status away (-a)'},
+  {name:'owner', args:'<nick> [nick…]', cat:'moderation', desc:'Give owner status (+q)'},
+  {name:'deowner', args:'<nick> [nick…]', cat:'moderation', desc:'Take owner status away (-q)'},
+  {name:'opall', args:'', cat:'moderation', desc:'Op everyone in the channel who is not an op'},
+  {name:'deopall', args:'', cat:'moderation', desc:'Take op away from every op except you'},
+  {name:'voiceall', args:'', cat:'moderation', desc:'Voice everyone who has no voice'},
+  {name:'devoiceall', args:'', cat:'moderation', desc:'Take voice away from everyone who has it'},
+  {name:'massvoice', aliases:['mvall'], args:'', cat:'moderation', desc:'Voice everyone in the channel, ops included'},
+  {name:'drop', aliases:['mdop','massdeop'], args:'', cat:'moderation', desc:'Take every status (~ & @ % +) away from everyone except you'},
+  {name:'kickall', args:'[reason]', cat:'moderation', desc:'Kick everyone except you (100 people at most)'},
+  {name:'ignore', args:'<nick | mask>', cat:'moderation', top:15, desc:'Hide everything someone says (on all your devices)',
+    examples:['/ignore troll','/ignore *!*@spam.example'], keys:'block mute hide'},
+  {name:'unignore', args:'<nick | mask>', cat:'moderation', desc:'Stop ignoring someone', keys:'unblock unmute'},
+  {name:'ignorelist', aliases:['ignores'], args:'', cat:'moderation', desc:'Show who you are ignoring', keys:'blocked'},
+  // ── Network & connection ──
+  {name:'nick', args:'<new nick>', cat:'network', top:6, desc:'Change your nickname', examples:['/nick coolname'], keys:'name rename nickname'},
+  {name:'away', args:'[message]', cat:'network', top:9, desc:'Mark yourself as away, with an optional message',
+    detail:'Away messages are not encrypted. If you are in encrypted chats, CryptIRC asks before sending one.',
+    examples:['/away','/away Back in 10 minutes'], keys:'afk brb'},
+  {name:'back', aliases:['unaway'], args:'', cat:'network', top:10, desc:'Clear your away status'},
+  {name:'setname', args:'<real name>', cat:'network', desc:'Change your real name, if the server supports it', keys:'realname gecos'},
+  {name:'whois', args:'<nick>', cat:'network', top:7, desc:'Look up information about someone', examples:['/whois alice'], keys:'info lookup user who is'},
+  {name:'whowas', args:'<nick>', cat:'network', desc:'Look up someone who has left the network'},
+  {name:'monitor', aliases:['watch'], args:'<nick>', cat:'network', desc:'Get told when someone comes online or goes offline', keys:'notify online friend'},
+  {name:'unmonitor', aliases:['unwatch'], args:'<nick>', cat:'network', desc:'Stop watching someone'},
+  {name:'keepnick', args:'[nick] | stop [nick]', cat:'network', desc:'Keep a nick: CryptIRC takes it back when it becomes free',
+    examples:['/keepnick','/keepnick stop']},
+  {name:'unkeepnick', aliases:['unkeep'], args:'[nick]', cat:'network', desc:'Stop keeping a nick'},
+  {name:'listnick', aliases:['listnicks','keepnicks'], args:'', cat:'network', desc:'List the nicks you keep, on every network'},
+  {name:'connect', args:'', cat:'network', desc:'Connect to this network'},
+  {name:'disconnect', args:'', cat:'network', desc:'Disconnect from this network (with its usual quit message)'},
+  {name:'quit', args:'[message]', cat:'network', desc:'Disconnect with a quit message everyone can see',
+    detail:'You stay disconnected until you use /connect. Quit messages are not encrypted; CryptIRC asks first if they would show in an encrypted channel.'},
+  {name:'links', args:'[server]', cat:'network', desc:'Show the servers linked to this network'},
+  {name:'quote', aliases:['raw'], args:'<raw IRC line>', cat:'network', desc:'Send a line to the IRC server exactly as typed',
+    detail:'Any command CryptIRC does not know is also sent to the server as typed, for example /motd, /lusers or /stats u.',
+    examples:['/quote MOTD','/raw LUSERS'], keys:'raw motd lusers stats'},
+  {name:'ns', aliases:['nickserv'], args:'<command>', cat:'network', desc:'Send a command to NickServ', examples:['/ns info alice'], keys:'services'},
+  {name:'cs', aliases:['chanserv'], args:'<command>', cat:'network', desc:'Send a command to ChanServ', examples:['/cs op #linux alice'], keys:'services'},
+  {name:'identify', aliases:['id'], args:'[account] <password>', cat:'network', desc:'Log in to your registered nick (NickServ IDENTIFY)', keys:'login password services'},
+  {name:'register', args:'<password> <email>', cat:'network', desc:'Register your current nick with NickServ', keys:'services account'},
+  {name:'ghost', args:'<nick> [password]', cat:'network', desc:'Disconnect someone using your registered nick (NickServ GHOST)', keys:'services'},
+  {name:'regain', aliases:['recover'], args:'<nick> [password]', cat:'network', desc:'Take your registered nick back (NickServ REGAIN)', keys:'services'},
+  // ── Display & app ──
+  {name:'clear', args:'', cat:'display', top:16, desc:'Delete this chat\'s history for good',
+    detail:'Removes the saved history of this chat from the server, so it does not come back after a reload or on your other devices. Other chats are not touched.',
+    keys:'erase wipe history delete'},
+  {name:'clearall', args:'', cat:'display', desc:'Empty every chat window on this device (saved history is kept)'},
+  {name:'help', args:'[command]', cat:'display', desc:'List commands, or show help for one command', examples:['/help','/help kick']},
+  {name:'split', aliases:['splitview'], args:'', cat:'display', desc:'Show two chats side by side (again to turn off)'},
+  {name:'uploads', aliases:['upload'], args:'', cat:'display', desc:'Open the Uploads window', keys:'files'},
+  {name:'dnd', args:'[on | off | schedule <start> <end> | unschedule]', cat:'display', desc:'Do Not Disturb: silence notifications, now or on a schedule',
+    examples:['/dnd on','/dnd schedule 23:00 07:00','/dnd off'], keys:'quiet mute notifications'},
+  {name:'ratelimit', args:'[milliseconds]', cat:'display', desc:'Set the pause between messages you send (default 500, 100–10000)', keys:'flood'},
+  {name:'expire', aliases:['msgexpiry'], args:'[hours]', cat:'display', desc:'Hide messages older than this many hours on this device (0 = off)',
+    detail:'The history on the server is kept. To delete a chat\'s history, use /clear.'},
+  {name:'autolock', args:'[minutes]', cat:'display', desc:'Lock this device after so many idle minutes (0 = off)', keys:'vault lock security'},
+  // ── Lookups & bots ──  (replies to these are shown only to you, unless the line says otherwise)
+  {name:'weather', aliases:['w'], args:'<city or zip>', cat:'bots', desc:'Weather for a place (only you see the answer)', examples:['/w London','/weather 90210']},
+  {name:'wiki', args:'<topic>', cat:'bots', desc:'Look up a Wikipedia summary (only you see it)', keys:'wikipedia'},
+  {name:'define', aliases:['dict'], args:'<word>', cat:'bots', desc:'Dictionary definition (only you see it)', keys:'dictionary meaning'},
+  {name:'ud', aliases:['urban'], args:'<word>', cat:'bots', desc:'Urban Dictionary definition, posted to this chat', keys:'slang'},
+  {name:'crypto', aliases:['price'], args:'<coin>', cat:'bots', desc:'Cryptocurrency price (only you see it)', examples:['/crypto btc'], keys:'bitcoin coin'},
+  {name:'wtime', args:'<place>', cat:'bots', desc:'Current time in a city or country (only you see it)', examples:['/wtime tokyo'], keys:'clock timezone'},
+  {name:'cc', aliases:['currency'], args:'<amount> <from> <to>', cat:'bots', desc:'Convert money between currencies (only you see it)', examples:['/cc 100 usd eur'], keys:'exchange convert'},
+  {name:'ai', args:'<message>', cat:'bots', desc:'Ask the AI assistant privately (needs an AI provider set up)', keys:'chatgpt assistant bot'},
+  {name:'aido', args:'<what to do>', cat:'bots', desc:'Ask the AI to act in this channel; its reply and actions go to the channel'},
+  {name:'joke', args:'', cat:'bots', desc:'A random joke (only you see it)'},
+  {name:'qotd', args:'', cat:'bots', desc:'Quote of the day (only you see it)'},
+  {name:'fact', args:'', cat:'bots', desc:'A random fact (only you see it)'},
+  {name:'coin', aliases:['flip'], args:'', cat:'bots', desc:'Flip a coin (only you see it)'},
+  {name:'8ball', args:'[question]', cat:'bots', desc:'Ask the magic 8-ball (only you see it)'},
+  {name:'roll', args:'[NdM]', cat:'bots', desc:'Roll dice, e.g. 2d6 (1d6 if left out; only you see it)', examples:['/roll','/roll 2d20'], keys:'dice random'},
+  {name:'q', aliases:['quotedb'], args:'[number] | add <text> | del <id> | count', cat:'bots', desc:'This channel\'s quote book: a random quote, a numbered one, or add one',
+    examples:['/q','/q add <alice> that was easy','/q 3']},
+  {name:'seen', args:'<nick>', cat:'bots', desc:'When someone was last seen, and where (only you see it)'},
+  {name:'tell', args:'<nick> <message>', cat:'bots', desc:'Leave a message, said in this channel when they are next active',
+    examples:['/tell alice the build is fixed'], keys:'remind later offline'},
+  {name:'note', aliases:['notes'], args:'[text] | del <number>', cat:'bots', desc:'Your private notes: save one, list them, or delete one',
+    examples:['/note buy milk','/notes','/note del 1'], keys:'memo todo'},
+  {name:'shorten', args:'<url>', cat:'bots', desc:'Make a short link and put it in the message box', keys:'url link shortener'},
+  // ── Fun & emotes ──
+  {name:'slap', args:'[nick]', cat:'fun', desc:'Slap someone around a bit with a large trout'},
+  {name:'hug', args:'[nick]', cat:'fun', desc:'(づ｡◕‿‿◕｡)づ nick'},
+  {name:'shrug', args:'[text]', cat:'fun', desc:'¯\\_(ツ)_/¯'},
+  {name:'tableflip', args:'[text]', cat:'fun', desc:'(╯°□°)╯︵ ┻━┻'},
+  {name:'unflip', aliases:['unfliptable'], args:'[text]', cat:'fun', desc:'┬─┬ノ( º _ ºノ)'},
+  {name:'lenny', args:'[text]', cat:'fun', desc:'( ͡° ͜ʖ ͡°)'},
+  {name:'disapprove', aliases:['look'], args:'[text]', cat:'fun', desc:'ಠ_ಠ'},
+  {name:'rage', args:'[text]', cat:'fun', desc:'(ノಠ益ಠ)ノ彡┻━┻'},
+  {name:'bear', args:'[text]', cat:'fun', desc:'ʕ•ᴥ•ʔ'},
+  {name:'sparkle', aliases:['sparkles'], args:'<text>', cat:'fun', desc:'✧･ﾟ: *✧･ﾟ:* text *:･ﾟ✧*:･ﾟ✧'},
+  {name:'finger', aliases:['middlefinger'], args:'[text]', cat:'fun', desc:'╭∩╮(︶︿︶)╭∩╮'},
+  {name:'dance', args:'[text]', cat:'fun', desc:'♪┏(・o・)┛♪┗(・o・)┓♪'},
+  {name:'rip', args:'<name>', cat:'fun', desc:'⚰️ R.I.P. name ⚰️'},
+  {name:'prism', aliases:['rainbow'], args:'<text> | on | off', cat:'fun', desc:'Send one message in rainbow colors ("on" or "off" for all messages)',
+    examples:['/prism hello everyone','/prism on']},
+  {name:'ascii', aliases:['figlet'], args:'<text>', cat:'fun', desc:'Send text as big ASCII block letters', examples:['/ascii hi']},
+  {name:'advertise', aliases:['ad'], args:'', cat:'fun', desc:'Tell this chat about CryptIRC (one line with a link)'},
+  // ── Admin & IRC operators ──
+  {name:'oper', args:'<name> <password>', cat:'oper', desc:'Log in as an IRC operator', keys:'ircop'},
+  {name:'kill', args:'<nick> [reason]', cat:'oper', desc:'Disconnect someone from the network'},
+  {name:'shun', args:'<mask | nick> <duration> <reason>', cat:'oper', desc:'Shun someone (they stay connected but cannot talk)'},
+  {name:'gline', args:'<user@host> <duration> <reason>', cat:'oper', desc:'Ban a host from the whole network (G-line)'},
+  {name:'zline', args:'<ip mask> <duration> <reason>', cat:'oper', desc:'Ban an IP address (Z-line)'},
+  {name:'kline', args:'<user@host> <duration> <reason>', cat:'oper', desc:'Ban a host from this server (K-line)'},
+  {name:'rehash', args:'', cat:'oper', desc:'Reload the IRC server\'s configuration'},
+  {name:'restart', args:'', cat:'oper', desc:'Restart the IRC server'},
+  {name:'die', args:'', cat:'oper', desc:'Shut down the IRC server'},
+  {name:'squit', args:'<server> [reason]', cat:'oper', desc:'Disconnect a linked server from the network'},
+];
+// Flattened: every /encrypt subcommand is its own entry ("encrypt on"), with `parent`.
+const HELP_COMMANDS=(()=>{
+  const out=[];
+  for(const c of _HELP_DATA){
+    const {subs,...cmd}=c;
+    out.push(Object.freeze({...cmd,aliases:cmd.aliases||[],id:cmd.name}));
+    for(const s of subs||[]) out.push(Object.freeze({...s,aliases:s.aliases||[],cat:cmd.cat,parent:cmd.name,
+      parentAliases:cmd.aliases||[],sub:s.name,name:cmd.name+' '+s.name,id:cmd.name+' '+s.name}));
+  }
+  return Object.freeze(out);
+})();
+const HELP_MOST_USED=HELP_COMMANDS.filter(c=>c.top).sort((a,b)=>a.top-b.top);
 
-const HELP_TEXT = {
-  // Navigation
-  join:        '/join <channel> [key]         — Join a channel',
-  part:        '/part [channel]               — Leave a channel',
-  cycle:       '/cycle                        — Part and rejoin current channel',
-  query:       '/query <nick> [message]       — Open a DM buffer',
-  list:        '/list [pattern]               — List channels on server',
-  // Identity
-  nick:        '/nick <newnick>               — Change your nickname',
-  away:        '/away [message]               — Set away status',
-  back:        '/back                         — Clear away status',
-  setname:     '/setname <real name>          — Change your real name (if the server supports it)',
-  // Messaging
-  me:          '/me <action>                  — Send an action (/me waves)',
-  say:         '/say <text>                   — Send message (bypasses / detection)',
-  msg:         '/msg <target> <text>          — Send private message',
-  notice:      '/notice <target> <text>       — Send a NOTICE',
-  ctcp:        '/ctcp <nick> <command>        — Send CTCP query (VERSION, PING, TIME)',
-  ping:        '/ping [nick]                  — CTCP ping a user',
-  version:     '/version [nick]               — CTCP version query',
-  slap:        '/slap [nick]                  — Classic trout slap',
-  // Channel info
-  topic:       '/topic [new topic]            — Get or set channel topic',
-  names:       '/names [channel]              — Refresh nick list',
-  who:         '/who [channel]                — WHO query',
-  whois:       '/whois <nick>                 — WHOIS a user',
-  banlist:     '/banlist [channel]            — Show ban list',
-  unbanall:    '/unbanall [channel]           — Remove every ban in the ban list',
-  // Mode shortcuts
-  op:          '/op <nick> [nick2...]         — Give op (+o)',
-  deop:        '/deop <nick> [nick2...]       — Remove op (-o)',
-  voice:       '/voice <nick> [nick2...]      — Give voice (+v)',
-  devoice:     '/devoice <nick> [nick2...]    — Remove voice (-v)',
-  halfop:      '/halfop <nick> [nick2...]     — Give halfop (+h)',
-  protect:     '/protect <nick>              — Give protect (+a)',
-  owner:       '/owner <nick>                — Give owner (+q)',
-  mode:        '/mode <modes>                — Raw MODE command',
-  // Mass operations
-  voiceall:    '/voiceall                    — Voice all unvoiced users',
-  devoiceall:  '/devoiceall                  — Remove voice from all voiced users',
-  opall:       '/opall                       — Op all non-op users',
-  deopall:     '/deopall                     — Deop all ops',
-  kickall:     '/kickall [reason]            — Kick everyone except yourself',
-  mdop:        '/mdop                       — Mass deop all ops except yourself',
-  massdeop:    '/massdeop                   — Same as /mdop',
-  drop:        '/drop                       — Strip ALL status (~&@%+) from everyone except yourself',
-  unexemptall: '/unexemptall [channel]      — Remove all ban exempts (+e) from the channel',
-  clearexempt: '/clearexempt [channel]      — Same as /unexemptall',
-  // Kick/Ban
-  kick:        '/kick <nick> [reason]        — Kick a user',
-  ban:         '/ban <nick|mask>             — Ban a user',
-  unban:       '/unban <nick|mask>           — Remove a ban',
-  kickban:     '/kickban <nick> [reason]     — Kick and ban (alias: /kb)',
-  tban:        '/tban <nick> <seconds>       — Temporary ban',
-  invite:      '/invite <nick> [channel]     — Invite a user to a channel',
-  // Ignore
-  ignore:      '/ignore <nick>              — Ignore a user (client-side)',
-  unignore:    '/unignore <nick>            — Stop ignoring a user',
-  ignorelist:  '/ignorelist                 — Show ignore list',
-  // PM protection
-  pmallow:      '/pmallow <nick>             — Allow PMs from user (bypass protection)',
-  pmremove:     '/pmremove <nick>            — Remove user from PM allow list',
-  pmallowlist:  '/pmallowlist                — Show PM allow list',
-  pmprotection: '/pmprotection               — Open PM protection settings',
-  // Services
-  ns:          '/ns <command>               — Send to NickServ',
-  cs:          '/cs <command>               — Send to ChanServ',
-  identify:    '/identify [nick] <password> — Identify with NickServ',
-  ghost:       '/ghost <nick> [password]    — Reclaim nick via NickServ GHOST',
-  regain:      '/regain <nick> [password]   — Reclaim nick via NickServ REGAIN',
-  // Oper
-  oper:        '/oper <user> <password>     — Authenticate as IRC operator',
-  kill:        '/kill <nick> [reason]       — KILL a user (oper only)',
-  shun:        '/shun <mask> <duration>:r   — SHUN a user (UnrealIRCd oper)',
-  gline:       '/gline <mask> <duration>:r  — G-LINE a user (oper)',
-  kline:       '/kline <mask>               — K-LINE a user (oper)',
-  rehash:      '/rehash                     — Rehash server config (oper)',
-  // Encryption
-  encrypt:     '/encrypt on|off|keygen|add  — Manage E2E encryption for channel or DM',
-  // Fun
-  prism:       '/prism <message>            — Send text in rainbow mIRC colors',
-  rainbow:     '/rainbow <message>          — Same as /prism',
-  shrug:       '/shrug [text]               — ¯\\_(ツ)_/¯',
-  tableflip:   '/tableflip [text]           — (╯°□°)╯︵ ┻━┻',
-  unflip:      '/unflip [text]              — ┬─┬ノ( º _ ºノ)',
-  lenny:       '/lenny [text]               — ( ͡° ͜ʖ ͡°)',
-  disapprove:  '/disapprove [text]          — ಠ_ಠ',
-  rage:        '/rage [text]                — (ノಠ益ಠ)ノ彡┻━┻',
-  bear:        '/bear [text]                — ʕ•ᴥ•ʔ',
-  sparkle:     '/sparkle <text>             — ✧･ﾟ: *✧･ﾟ:* text *:･ﾟ✧*:･ﾟ✧',
-  finger:      '/finger [text]              — ╭∩╮(︶︿︶)╭∩╮',
-  dance:       '/dance [text]               — ♪┏(・o・)┛♪┗(・o・)┓♪',
-  rip:         '/rip <name>                 — ⚰️ R.I.P. name ⚰️',
-  hug:         '/hug [nick]                 — (づ｡◕‿‿◕｡)づ nick',
-  // Utility
-  quote:       '/quote <raw command>        — Send raw IRC (alias: /raw)',
-  links:       '/links                      — Show server links',
-  clear:       '/clear                      — Clear current buffer',
-  clearall:    '/clearall                   — Clear all buffers',
-  help:        '/help [command]             — Show this help or help for a command',
-};
+function _helpNorm(s){ return String(s==null?'':s).toLowerCase().replace(/\s+/g,' ').trim().replace(/^\/+\s*/,''); }
+// Every way of typing an entry: "join"; "msg", "privmsg"; "encrypt on", "e2e start", …
+function _helpNames(c){
+  if(!c.parent) return [c.name,...c.aliases];
+  const out=[];
+  for(const p of [c.parent,...c.parentAliases]) for(const s of [c.sub,...c.aliases]) out.push(p+' '+s);
+  return out;
+}
+function helpSyntax(c){ return '/'+c.name+(c.args?' '+c.args:''); }
+function helpCategory(id){ return HELP_CATEGORIES.find(cat=>cat.id===id)||null; }
+// "/help kick", "/help /J"… → the entry, or null. Subcommands: "encrypt on", "e2e fp".
+function helpFind(spec){
+  const q=_helpNorm(spec);
+  if(!q) return null;
+  return HELP_COMMANDS.find(c=>_helpNames(c).includes(q))||null;
+}
+const _helpWordCache=new WeakMap();
+function _helpWords(c){
+  let words=_helpWordCache.get(c);
+  if(!words){
+    const cat=helpCategory(c.cat);
+    const text=[..._helpNames(c),c.args,c.desc,cat&&cat.title,c.keys].join(' ').toLowerCase();
+    words=text.split(/[^a-z0-9\u00c0-\uffff]+/).filter(Boolean);
+    _helpWordCache.set(c,words);
+  }
+  return words;
+}
+// Instant search: names and aliases first (exact, then prefix, then contained), then
+// entries whose words (description, category, keywords) start with every typed word.
+function helpSearch(query){
+  const q=_helpNorm(query);
+  if(!q) return [];
+  const words=q.split(/[^a-z0-9\u00c0-\uffff]+/).filter(Boolean);
+  const hits=[];
+  HELP_COMMANDS.forEach((c,i)=>{
+    const names=_helpNames(c), subs=c.parent?[c.sub,...c.aliases]:[];
+    let score=0;
+    if(names.includes(q)) score=100;
+    else if(subs.includes(q)) score=90;
+    else if(names.some(n=>n.startsWith(q))||subs.some(n=>n.startsWith(q))) score=80;
+    else if(names.some(n=>n.includes(q))) score=60;
+    else if(words.length&&words.every(w=>_helpWords(c).some(t=>t.startsWith(w)))) score=c.desc.toLowerCase().includes(q)?40:20;
+    if(score) hits.push({c,score,i});
+  });
+  hits.sort((a,b)=>b.score-a.score||(a.c.parent?1:0)-(b.c.parent?1:0)||a.i-b.i);
+  return hits.map(h=>h.c);
+}
+// The text lines of "/help <command>" (also used for the parent /encrypt).
+function helpLines(c){
+  const lines=[helpSyntax(c)+' — '+c.desc];
+  const also=c.parent?c.aliases.map(a=>'/'+c.parent+' '+a):c.aliases.map(a=>'/'+a);
+  if(also.length) lines.push('  Also: '+also.join(', '));
+  if(c.detail) lines.push('  '+c.detail);
+  if(c.examples&&c.examples.length) lines.push('  Example'+(c.examples.length>1?'s':'')+': '+c.examples.join('   '));
+  if(!c.parent){
+    const subs=HELP_COMMANDS.filter(s=>s.parent===c.name);
+    if(subs.length){
+      lines.push('  Subcommands:');
+      for(const s of subs) lines.push('    '+helpSyntax(s)+' — '+s.desc);
+    }
+  }
+  return lines;
+}
+// The "/" autocomplete above the message box: one row per command, most used first.
+function helpSlashCommands(){
+  const seen=new Set(), out=[];
+  const add=c=>{ if(c.parent) c=helpFind(c.parent); if(!c||seen.has(c.name)) return; seen.add(c.name);
+    out.push({cmd:c.name,desc:c.desc,usage:helpSyntax(c)}); };
+  HELP_MOST_USED.forEach(add);
+  for(const cat of HELP_CATEGORIES) HELP_COMMANDS.filter(c=>c.cat===cat.id).forEach(add);
+  return out;
+}
+
+function showHelp(conn_id, target, specific) {
+  if (specific && !_helpNorm(specific)) specific = '';   // "/help /" = "/help"
+  if (specific) {
+    const c = helpFind(specific);
+    if (c) { for (const line of helpLines(c)) sysMsg(conn_id, target, line, 'system'); return; }
+    const like = helpSearch(specific).slice(0, 5);
+    sysMsg(conn_id, target, like.length
+      ? `No command /${_helpNorm(specific)}. Did you mean: ${like.map(m => '/' + m.name).join(', ')}?`
+      : `No help for /${_helpNorm(specific)}. Type /help to list every command.`, 'system');
+    return;
+  }
+  sysMsg(conn_id, target, '─── CryptIRC commands ───────────────────────', 'system');
+  sysMsg(conn_id, target, `Most used: ${HELP_MOST_USED.map(c => '/' + c.name).join('  ')}`, 'system');
+  for (const cat of HELP_CATEGORIES) {
+    const top = HELP_COMMANDS.filter(c => c.cat === cat.id && !c.parent);
+    const subs = HELP_COMMANDS.filter(c => c.cat === cat.id && c.parent);
+    const names = top.map(c => '/' + c.name).join('  ') + (subs.length ? ' ' + subs.map(c => c.sub).join(' ') : '');
+    sysMsg(conn_id, target, `${cat.title}: ${names}`, 'system');
+  }
+  sysMsg(conn_id, target, 'Type /help <command> for details, e.g. /help kick. Settings → Help has a searchable list.', 'system');
+  sysMsg(conn_id, target, 'Any other /command is sent to the IRC server as typed (e.g. /motd, /lusers).', 'system');
+}
+
+// ─── Help panel (Settings → Help) ──────────────────────────────────────────────
+// Built with createElement/textContent only. Clicks go through bindControls.
+let _helpView={mode:'home',detail:null,from:'home'};
+function _helpEl(tag,cls,text){
+  const el=document.createElement(tag);
+  if(cls) el.className=cls;
+  if(text!=null) el.textContent=text;
+  return el;
+}
+function _helpSyntaxEl(c,cls='help-syn'){
+  const code=_helpEl('code',cls);
+  code.appendChild(_helpEl('span','help-syn-name','/'+c.name));
+  if(c.args) code.appendChild(_helpEl('span','help-syn-args',' '+c.args));
+  return code;
+}
+function _helpRow(c){
+  const row=_helpEl('button','help-row');
+  row.type='button';
+  row.dataset.cryptircClick='helpOpenCommand';
+  row.dataset.helpId=c.id;
+  row.appendChild(_helpSyntaxEl(c));
+  const desc=_helpEl('span','help-row-desc',c.desc);
+  row.appendChild(desc);
+  return row;
+}
+function _helpSection(title,cls){
+  const sec=_helpEl('section','help-sec'+(cls?' '+cls:''));
+  sec.appendChild(_helpEl('h3','help-h',title));
+  return sec;
+}
+function _helpBind(body){
+  bindControls(body,{click:{
+    helpOpenCommand:function(){ _helpShowDetail(this.dataset.helpId); },
+    helpBack:()=>_helpBack(),
+    helpUseCommand:function(){ helpUseCommand(this.dataset.helpId); },
+    helpTrySearch:function(){ _helpSetQuery(this.dataset.helpQuery); },
+  }});
+}
+function _helpRenderHome(body){
+  const intro=_helpEl('p','help-intro','Type / in the message box to see commands as you type. Tap a command here for details and examples.');
+  body.appendChild(intro);
+  const top=_helpSection('Most used','help-top');
+  const grid=_helpEl('div','help-grid');
+  HELP_MOST_USED.forEach(c=>grid.appendChild(_helpRow(c)));
+  top.appendChild(grid);
+  body.appendChild(top);
+
+  const all=_helpSection('All commands');
+  for(const cat of HELP_CATEGORIES){
+    const cmds=HELP_COMMANDS.filter(c=>c.cat===cat.id);
+    const det=_helpEl('details','help-cat');
+    det.dataset.helpCat=cat.id;
+    const sum=_helpEl('summary','help-cat-sum');
+    const head=_helpEl('span','help-cat-head');
+    head.appendChild(_helpEl('span','help-cat-title',cat.title));
+    head.appendChild(_helpEl('span','help-cat-blurb',cat.blurb));
+    sum.appendChild(head);
+    sum.appendChild(_helpEl('span','help-count',String(cmds.length)));
+    det.appendChild(sum);
+    const list=_helpEl('div','help-list');
+    cmds.forEach(c=>list.appendChild(_helpRow(c)));
+    det.appendChild(list);
+    all.appendChild(det);
+  }
+  all.appendChild(_helpEl('p','help-note','Any other /command is sent to the IRC server as typed, for example /motd, /lusers or /stats u.'));
+  body.appendChild(all);
+  _helpRenderReference(body);
+}
+// Shortcuts, features and the about box (the panel's non-command content).
+function _helpRenderReference(body){
+  const more=_helpSection('More');
+  const table=(title,rows)=>{
+    const det=_helpEl('details','help-cat');
+    const sum=_helpEl('summary','help-cat-sum');
+    const head=_helpEl('span','help-cat-head');
+    head.appendChild(_helpEl('span','help-cat-title',title));
+    sum.appendChild(head);
+    sum.appendChild(_helpEl('span','help-count',String(rows.length)));
+    det.appendChild(sum);
+    const dl=_helpEl('dl','help-kv');
+    for(const [k,v] of rows){ dl.appendChild(_helpEl('dt',null,k)); dl.appendChild(_helpEl('dd',null,v)); }
+    det.appendChild(dl);
+    more.appendChild(det);
+  };
+  table('Keyboard shortcuts',[
+    ['Enter','Send message'],
+    ['↑ / ↓','Scroll through input history'],
+    ['Tab','Nick tab completion'],
+    ['@ (at sign)','Nick autocomplete dropdown'],
+    ['# (hash)','Channel autocomplete dropdown'],
+    [': (colon)','Emoji autocomplete (:wave: style)'],
+    ['/ (slash)','Command autocomplete — shows all commands'],
+    ['Ctrl+K','mIRC color picker (16 colors, fg+bg)'],
+    ['Ctrl+B','Bold text formatting'],
+    ['Ctrl+U','Underline text formatting'],
+    ['Ctrl+I','Italic text formatting'],
+    ['Ctrl+O','Reset all formatting'],
+    ['Escape','Close autocomplete / overlays (in Help: clear the search, then close)'],
+  ]);
+  table('Features',[
+    ['257 themes','64 animated (canvas effects) + 193 static — hit ✎ on any theme card to customize it'],
+    ['140 fonts','Monospace, sans-serif, serif, display, handwriting'],
+    ['E2E encryption','Signal protocol for DMs + AES-256-GCM for channels'],
+    ['Encrypted vault','Argon2id KDF — all data encrypted at rest'],
+    ['Auto-identify','NickServ IDENTIFY on connect (network settings)'],
+    ['Auto-rejoin','Rejoin channels automatically after being kicked'],
+    ['Channel keys','Saved +k keys auto-sent on join (/key to manage)'],
+    ['KeepNick','CryptIRC remembers and reclaims your nick after reconnecting'],
+    ['Smart paste','Multi-line paste auto-offers pastebin creation, with an expiry choice'],
+    ['Read markers','"New messages" divider when switching channels'],
+    ['Split view','View two channels side by side (/split)'],
+    ['User notes','Private notes on nicks (right-click → Note)'],
+    ['DND mode','Suppress notifications with scheduled quiet hours'],
+    ['URL shortener','Built-in /shorten command creates short links'],
+    ['Channel stats','Top talkers dashboard (/chanstats)'],
+    ['Link previews','Images, YouTube cards, and metadata previews'],
+    ['Pastebin','Share text snippets with password & expiration'],
+    ['File uploads','Drag-and-drop or paperclip button'],
+    ['Encrypted notepad','Private auto-saving notes (vault encrypted)'],
+    ['Push notifications','Desktop & mobile push for DMs and mentions'],
+    ['Nick monitoring','Track when users come online/offline'],
+    ['Multi-device sync','Settings, themes, unread sync across devices'],
+    ['Typing indicators','See when someone is typing (IRCv3)'],
+    ['Client TLS certs','ECDSA P-256 certs for SASL EXTERNAL'],
+    ['ZNC playback','Detects and batches ZNC buffer playback'],
+    ['Audio player','Inline playback for mp3/ogg/flac/wav links'],
+    ['Image lightbox','Click images to zoom — pinch/scroll/double-tap'],
+    ['Message expiry','Auto-delete old messages (/expire hours)'],
+    ['Session manager','View and revoke active sessions (Settings → Sessions)'],
+    ['Vault auto-lock','Auto-lock vault after idle (/autolock minutes)'],
+    ['Seen database','Track when nicks were last active (/seen nick)'],
+    ['Rate limiter','Client-side flood protection (/ratelimit ms)'],
+    ['Metadata stripping','EXIF/GPS auto-removed from every uploaded image and video format'],
+  ]);
+  body.appendChild(more);
+
+  const about=_helpEl('section','help-about');
+  about.appendChild(_helpEl('div','help-about-name','CryptIRC'));
+  about.appendChild(_helpEl('div','help-about-sub','End-to-end encrypted IRC client'));
+  const credits=_helpEl('div','help-about-credits');
+  credits.append('Designed & developed by ',_helpEl('strong','help-accent','gh0st'),document.createElement('br'),
+    _helpEl('strong',null,'Hallucinate'),' — co-designer, QA testing & feature ideas');
+  about.appendChild(credits);
+  const sup=_helpEl('div','help-support');
+  sup.appendChild(_helpEl('div','help-support-title','💬 Need help?'));
+  const st=_helpEl('div','help-support-text');
+  st.append('Join us on ',_helpEl('span','help-support-server','irc.twistednet.org'),document.createElement('br'),
+    'Channels: ',_helpEl('span','help-support-chan','#dev'),' and ',_helpEl('span','help-support-chan','#twisted'),
+    document.createElement('br'),_helpEl('span','help-support-small','Support, feedback, and development chat'));
+  sup.appendChild(st);
+  about.appendChild(sup);
+  about.appendChild(_helpEl('div','help-support-small','CryptIRC v'+CRYPTIRC_VERSION+' — Created by gh0st with Hallucinate'));
+  body.appendChild(about);
+}
+function _helpRenderResults(body,query){
+  const hits=helpSearch(query);
+  const q=_helpNorm(query);
+  const status=_helpEl('p','help-result-count',hits.length?`${hits.length} command${hits.length===1?'':'s'} for “${q}”`:'');
+  status.setAttribute('role','status');
+  body.appendChild(status);
+  if(!hits.length){
+    const none=_helpEl('div','help-empty');
+    none.appendChild(_helpEl('div','help-empty-title',`No commands match “${q}”`));
+    none.appendChild(_helpEl('div','help-empty-text','Try another word, for example:'));
+    const tries=_helpEl('div','help-chips');
+    for(const t of ['join','ban','private','encrypt','nick','away']){
+      const b=_helpEl('button','help-chip',t);
+      b.type='button'; b.dataset.cryptircClick='helpTrySearch'; b.dataset.helpQuery=t;
+      tries.appendChild(b);
+    }
+    none.appendChild(tries);
+    body.appendChild(none);
+    return;
+  }
+  const list=_helpEl('div','help-list help-results');
+  for(const c of hits){
+    const row=_helpRow(c);
+    const meta=_helpEl('span','help-row-meta',helpCategory(c.cat)?.title||'');
+    const also=c.parent?c.aliases.map(a=>'/'+c.parent+' '+a):c.aliases.map(a=>'/'+a);
+    if(also.length) meta.textContent+=' · also '+also.join(', ');
+    row.appendChild(meta);
+    list.appendChild(row);
+  }
+  body.appendChild(list);
+}
+function _helpRenderDetail(body,c){
+  const back=_helpEl('button','help-back',_helpView.from==='search'?'← Back to results':'← All commands');
+  back.type='button'; back.dataset.cryptircClick='helpBack';
+  body.appendChild(back);
+  const card=_helpEl('article','help-detail');
+  card.appendChild(_helpSyntaxEl(c,'help-detail-syn'));
+  const meta=_helpEl('div','help-detail-meta');
+  meta.appendChild(_helpEl('span','help-tag',helpCategory(c.cat)?.title||''));
+  const also=c.parent?c.aliases.map(a=>'/'+c.parent+' '+a):c.aliases.map(a=>'/'+a);
+  for(const a of also) meta.appendChild(_helpEl('span','help-tag help-tag-alias','also '+a));
+  card.appendChild(meta);
+  card.appendChild(_helpEl('p','help-detail-desc',c.desc));
+  if(c.detail) card.appendChild(_helpEl('p','help-detail-text',c.detail));
+  if(c.args) card.appendChild(_helpEl('p','help-detail-legend','<…> is needed, […] is optional, a | b means one of them.'));
+  if(c.examples&&c.examples.length){
+    card.appendChild(_helpEl('h4','help-detail-h','Example'+(c.examples.length>1?'s':'')));
+    const ex=_helpEl('div','help-examples');
+    for(const e of c.examples) ex.appendChild(_helpEl('code','help-example',e));
+    card.appendChild(ex);
+  }
+  const subs=c.parent?[]:HELP_COMMANDS.filter(s=>s.parent===c.name);
+  if(subs.length){
+    card.appendChild(_helpEl('h4','help-detail-h','Subcommands'));
+    const list=_helpEl('div','help-list');
+    subs.forEach(s=>list.appendChild(_helpRow(s)));
+    card.appendChild(list);
+  }
+  const use=_helpEl('button','help-use');
+  use.type='button'; use.dataset.cryptircClick='helpUseCommand'; use.dataset.helpId=c.id;
+  use.append('Type ',_helpEl('code',null,'/'+c.name),' in the message box');
+  card.appendChild(use);
+  card.appendChild(_helpEl('p','help-use-note','Nothing is sent until you press Enter.'));
+  body.appendChild(card);
+}
+function _helpRender(){
+  const body=document.getElementById('help-body');
+  if(!body) return;
+  body.replaceChildren();
+  const q=document.getElementById('help-search')?.value||'';
+  if(_helpView.mode==='detail'&&_helpView.detail) _helpRenderDetail(body,_helpView.detail);
+  else if(_helpNorm(q)) _helpRenderResults(body,q);
+  else _helpRenderHome(body);
+  _helpBind(body);
+  body.scrollTop=0;
+}
+function _helpShowDetail(id){
+  const c=HELP_COMMANDS.find(x=>x.id===id);
+  if(!c) return;
+  const q=document.getElementById('help-search')?.value||'';
+  _helpView={mode:'detail',detail:c,from:_helpView.mode==='detail'?_helpView.from:(_helpNorm(q)?'search':'home')};
+  _helpRender();
+  // Keyboard users land on "Back"; on a phone, moving focus only draws a ring.
+  if(!_helpTouch()) document.querySelector('#help-body .help-back')?.focus({preventScroll:true});
+}
+function _helpBack(){
+  _helpView={mode:'home',detail:null,from:'home'};
+  _helpRender();
+  // The Back button is gone now: keyboard focus goes back to the search box, not <body>.
+  if(!_helpTouch()) document.getElementById('help-search')?.focus({preventScroll:true});
+}
+function _helpSetQuery(q){
+  const inp=document.getElementById('help-search');
+  if(inp) inp.value=q;
+  helpSearchInput(q);
+}
+function helpSearchInput(){
+  _helpView={mode:'home',detail:null,from:'home'};
+  _helpRender();
+}
+function helpSearchKey(event){
+  if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229&&_helpNorm(event.target?.value||'')){
+    const first=document.querySelector('#help-body .help-row');
+    if(first){ event.preventDefault(); first.click(); }
+  }
+}
+// Fills the message box with "/cmd " and closes Help. Never sends anything.
+function helpUseCommand(id){
+  const c=HELP_COMMANDS.find(x=>x.id===id);
+  const inp=document.getElementById('msg-input');
+  if(!c||!inp) return;
+  closeHelpPanel();
+  // A draft in the message box is kept: the command goes in front of it.
+  const draft=String(inp.value||'');
+  _setComposerText(inp,'/'+c.name+' '+(draft.trim()?draft.replace(/^\s+/,''):''));
+  try{ inp.focus(); const at=draft.trim()?c.name.length+2:inp.value.length; inp.setSelectionRange(at,at); }catch(_){}
+}
+function _helpTouch(){ return isMobileView()||window.matchMedia('(pointer: coarse)').matches; }
+function _helpOpen(){ return !!document.getElementById('help-overlay')?.classList.contains('show'); }
+// A press that starts inside the panel and ends on the backdrop (a text selection drag) is not
+// a backdrop click: only one that also started there closes Help.
+document.addEventListener('pointerdown',e=>{ if(_helpOpen()) window._helpDownOnBackdrop=e.target?.id==='help-overlay'; },true);
+// Escape: leave a command's detail, then clear the search, then close the panel.
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||e.defaultPrevented||!_helpOpen()||_overlayStack.at(-1)?.name!=='helpPanel') return;
+  // A confirm or text prompt shown over Help (e.g. an encryption question) takes Escape itself.
+  if((typeof _confirmDialogs!=='undefined'&&_confirmDialogs.length)||document.getElementById('custom-prompt-overlay')?.classList.contains('open')) return;
+  e.preventDefault(); e.stopPropagation();
+  const inp=document.getElementById('help-search');
+  if(_helpView.mode==='detail'){ _helpBack(); inp?.focus({preventScroll:true}); }
+  else if(inp&&inp.value){ inp.value=''; helpSearchInput(); inp.focus({preventScroll:true}); }
+  else closeHelpPanel();
+},true);
 
 function showHelpPanel(){
-  const body=document.getElementById('help-body');
-  body.innerHTML='';
-  // ── About / TwistedNet header ──
-  const about=document.createElement('div');about.className='help-section';
-  about.innerHTML=`<div style="text-align:center;padding:12px 0 16px">
-    <div style="font-size:22px;font-weight:700;background:linear-gradient(135deg,var(--accent),var(--accent2));-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin-bottom:4px">CryptIRC</div>
-    <div style="font-size:11px;color:var(--text3);margin-bottom:2px">End-to-end encrypted IRC client</div>
-    <div style="font-size:11px;color:var(--text3);line-height:1.8;margin-top:6px">
-      Designed &amp; developed by <span style="color:var(--accent);font-weight:600">gh0st</span><br>
-      <span style="color:var(--text2);font-weight:500">Hallucinate</span> <span style="color:var(--text3)">— co-designer, QA testing &amp; feature ideas</span>
-    </div>
-    <div style="margin-top:12px;padding:10px 14px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;font-size:11px;color:var(--text3);line-height:1.7">
-      <span style="color:var(--accent);font-weight:600">irc.twistednet.org</span><br>
-      <span style="color:var(--accent2);font-weight:500">#dev</span> · <span style="color:var(--accent2);font-weight:500">#twisted</span><br>
-      <span style="font-size:10px">Join us — support, feedback, and development chat</span>
-    </div>
-  </div>`;
-  body.appendChild(about);
-
-  const sections=[
-    ['Channel',
-      'join #channel [key] — Join a channel (auto-adds # if missing)',
-      'part [#channel] [reason] — Leave a channel',
-      'cycle — Part and rejoin current channel',
-      'topic [text] — View or set channel topic',
-      'list — List all channels on the server',
-      'links — Show server links',
-      'invite nick — Invite user to current channel',
-      'names — Refresh the nick list',
-      'key #channel [key] — Save or clear a channel key (+k)',
-    ],
-    ['Messaging',
-      'msg nick text — Send a private message',
-      'query nick [text] — Open a DM window',
-      'me text — Send an action (/me waves)',
-      'say text — Send raw text to current target',
-      'notice nick text — Send a notice',
-      'ctcp nick command — Send a CTCP command',
-      'slap nick — Slap someone with a large trout',
-    ],
-    ['Identity &amp; Info',
-      'nick newnick — Change your nickname',
-      'away [message] — Set away status',
-      'back — Remove away status',
-      'whois nick — Look up user info',
-      'whowas nick — Look up offline user',
-      'who #channel — List users in a channel',
-    ],
-    ['User Modes',
-      'mode +mode [args] — Set channel or user mode',
-      'op nick — Give operator (+o)',
-      'deop nick — Remove operator (-o)',
-      'voice nick — Give voice (+v)',
-      'devoice nick — Remove voice (-v)',
-      'halfop nick — Give half-op (+h)',
-      'dehalfop nick — Remove half-op (-h)',
-      'admin nick — Give admin/protect (+a)',
-      'deadmin nick — Remove admin (-a)',
-      'owner nick — Give owner (+q)',
-      'deowner nick — Remove owner (-q)',
-    ],
-    ['Mass Operations',
-      'opall — Op everyone in the channel',
-      'deopall — Deop everyone',
-      'mdop — Mass deop all except yourself',
-      'drop — Strip ALL status (~&amp;@%+) from everyone except you',
-      'voiceall — Voice everyone',
-      'devoiceall — Devoice everyone',
-      'kickall — Kick everyone except yourself',
-    ],
-    ['Moderation',
-      'kick nick [reason] — Kick a user',
-      'ban nick — Ban a user (nick!*@*)',
-      'unban mask — Remove a ban',
-      'kickban nick [reason] — Kick and ban',
-      'tban nick seconds [reason] — Temporary ban with auto-unban',
-      'banlist — View the ban list',
-      'unbanall — Remove ALL bans from channel',
-      'unexemptall — Remove all ban exempts (+e)',
-      'ignore nick|mask — Ignore a user (supports wildcard masks)',
-      'unignore nick|mask — Stop ignoring a user',
-      'ignorelist — Show your ignore list',
-    ],
-    ['Services',
-      'ns command — Send to NickServ',
-      'cs command — Send to ChanServ',
-      'identify password — Identify with NickServ',
-      'register password email — Register with NickServ',
-      'ghost nick [pass] — Ghost a nick',
-      'regain nick [pass] — Recover/regain a nick',
-    ],
-    ['IRCOp',
-      'oper login password — Authenticate as IRCOp',
-      'kill nick reason — Kill a user from the network',
-      'shun mask duration reason — Shun a user',
-      'gline mask duration reason — G-line (network ban)',
-      'zline mask duration reason — Z-line (IP ban)',
-      'kline mask duration reason — K-line (server ban)',
-      'rehash — Reload server configuration',
-      'squit server reason — Disconnect a linked server',
-    ],
-    ['Connection',
-      'connect — Connect to the current server',
-      'disconnect — Disconnect from the current server',
-      'quote text — Send a raw IRC command',
-    ],
-    ['Encryption (E2E)',
-      'encrypt keygen — Generate Signal protocol identity',
-      'encrypt on — Enable E2E for current DM',
-      'encrypt off — Disable E2E for current DM',
-      'encrypt add #channel — Set a channel encryption key',
-      'encrypt rotate — Rotate your E2E keys',
-      'encrypt scope — Tie an older channel key to this connection',
-      'encrypt send-anyway — Send with a channel key this device could not check yet',
-    ],
-    ['Client',
-      'close — Close the current DM or channel tab',
-      'clear — Clear current chat history',
-      'clearall — Clear ALL chat buffers',
-      'help — Show this help panel',
-      'ping nick — CTCP ping a user',
-      'version nick — CTCP version a user',
-      'time nick — CTCP time a user',
-      'monitor nick — Monitor a nick for online/offline',
-      'unmonitor nick — Stop monitoring a nick',
-    ],
-    ['Tools',
-      'ascii text — Generate ASCII block-letter art',
-      'ud word — Urban Dictionary lookup (sends to channel)',
-      'shorten url — Shorten a URL with built-in shortener',
-      'stats — Channel statistics dashboard (top talkers)',
-      'note nick [text] — Set or view private notes on a nick',
-      'dnd on|off — Toggle Do Not Disturb mode',
-      'dnd schedule HH:MM HH:MM — Schedule quiet hours',
-      'split — Toggle split view (two channels side by side)',
-      'seen nick — When a nick was last seen and where',
-      'ratelimit ms — Set message send rate (default 500ms, like irssi)',
-      'expire hours — Auto-delete old messages (0 = off)',
-      'autolock minutes — Vault auto-lock after inactivity (0 = off)',
-      'keepnick [nick] — Remember and reclaim a nick on this network',
-      'keepnick stop [nick] or unkeepnick [nick] — Stop keeping the nick',
-      'listnick — List all kept nicks with active/inactive status',
-    ],
-    ['Fun &amp; Emotes',
-      'prism text — Rainbow mIRC colored text',
-      'shrug [text] — ¯\\_(ツ)_/¯',
-      'tableflip [text] — (╯°□°)╯︵ ┻━┻',
-      'unflip [text] — ┬─┬ノ( º _ ºノ)',
-      'lenny [text] — ( ͡° ͜ʖ ͡°)',
-      'disapprove [text] — ಠ_ಠ',
-      'rage [text] — (ノಠ益ಠ)ノ彡┻━┻',
-      'bear [text] — ʕ•ᴥ•ʔ',
-      'sparkle text — ✧･ﾟ: *✧ text ✧*:･ﾟ✧',
-      'finger [text] — ╭∩╮(︶︿︶)╭∩╮',
-      'dance [text] — ♪┏(・o・)┛♪┗(・o・)┓♪',
-      'rip name — ⚰️ R.I.P. name ⚰️',
-      'hug nick — (づ｡◕‿‿◕｡)づ nick',
-    ],
-  ];
-  for(const[title,...cmds] of sections){
-    const sec=document.createElement('div');sec.className='help-section';
-    sec.innerHTML=`<div class="help-section-title">${title}</div>`;
-    for(const cmd of cmds){
-      const sep=cmd.indexOf(' — ');
-      const name=sep>=0?cmd.slice(0,sep):cmd;
-      const desc=sep>=0?cmd.slice(sep+3):'';
-      sec.innerHTML+=`<div class="help-cmd"><span class="help-cmd-name">/${name}</span><span class="help-cmd-desc">${desc}</span></div>`;
-    }
-    body.appendChild(sec);
-  }
-  // Features section
-  const feat=document.createElement('div');feat.className='help-section';
-  feat.innerHTML=`<div class="help-section-title">Features</div>
-    <div class="help-cmd"><span class="help-cmd-name">257 themes</span><span class="help-cmd-desc">64 animated (canvas effects) + 193 static — hit ✎ on any theme card to customize it</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">140 fonts</span><span class="help-cmd-desc">Monospace, sans-serif, serif, display, handwriting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">E2E encryption</span><span class="help-cmd-desc">Signal protocol for DMs + AES-256-GCM for channels</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Encrypted vault</span><span class="help-cmd-desc">Argon2id KDF — all data encrypted at rest</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Auto-identify</span><span class="help-cmd-desc">NickServ IDENTIFY on connect (network settings)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Auto-rejoin</span><span class="help-cmd-desc">Rejoin channels automatically after being kicked</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Channel keys</span><span class="help-cmd-desc">Saved +k keys auto-sent on join (/key to manage)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">KeepNick</span><span class="help-cmd-desc">CryptIRC remembers and reclaims your nick after reconnecting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Smart paste</span><span class="help-cmd-desc">Multi-line paste auto-offers pastebin creation, with an expiry choice</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Read markers</span><span class="help-cmd-desc">"New messages" divider when switching channels</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Split view</span><span class="help-cmd-desc">View two channels side by side (/split)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">User notes</span><span class="help-cmd-desc">Private notes on nicks (right-click → Note)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">DND mode</span><span class="help-cmd-desc">Suppress notifications with scheduled quiet hours</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">URL shortener</span><span class="help-cmd-desc">Built-in /shorten command creates short links</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Channel stats</span><span class="help-cmd-desc">Top talkers dashboard (/chanstats)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Link previews</span><span class="help-cmd-desc">Images, YouTube cards, and metadata previews</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Pastebin</span><span class="help-cmd-desc">Share text snippets with password &amp; expiration</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">File uploads</span><span class="help-cmd-desc">Drag-and-drop or paperclip button</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Encrypted notepad</span><span class="help-cmd-desc">Private auto-saving notes (vault encrypted)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Push notifications</span><span class="help-cmd-desc">Desktop &amp; mobile push for DMs and mentions</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Nick monitoring</span><span class="help-cmd-desc">Track when users come online/offline</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Multi-device sync</span><span class="help-cmd-desc">Settings, themes, unread sync across devices</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Typing indicators</span><span class="help-cmd-desc">See when someone is typing (IRCv3)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Client TLS certs</span><span class="help-cmd-desc">ECDSA P-256 certs for SASL EXTERNAL</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">ZNC playback</span><span class="help-cmd-desc">Detects and batches ZNC buffer playback</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Audio player</span><span class="help-cmd-desc">Inline playback for mp3/ogg/flac/wav links</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Image lightbox</span><span class="help-cmd-desc">Click images to zoom — pinch/scroll/double-tap</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Message expiry</span><span class="help-cmd-desc">Auto-delete old messages (/expire hours)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Session manager</span><span class="help-cmd-desc">View and revoke active sessions (Settings → Sessions)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Vault auto-lock</span><span class="help-cmd-desc">Auto-lock vault after idle (/autolock minutes)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Seen database</span><span class="help-cmd-desc">Track when nicks were last active (/seen nick)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Rate limiter</span><span class="help-cmd-desc">Client-side flood protection (/ratelimit ms)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Metadata stripping</span><span class="help-cmd-desc">EXIF/GPS auto-removed from every uploaded image and video format</span></div>`;
-  body.appendChild(feat);
-  // Keyboard shortcuts
-  const kb=document.createElement('div');kb.className='help-section';
-  kb.innerHTML=`<div class="help-section-title">Keyboard Shortcuts</div>
-    <div class="help-cmd"><span class="help-cmd-name">Enter</span><span class="help-cmd-desc">Send message</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">↑ / ↓</span><span class="help-cmd-desc">Scroll through input history</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Tab</span><span class="help-cmd-desc">Nick tab completion</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">@ (at sign)</span><span class="help-cmd-desc">Nick autocomplete dropdown</span></div>
-    <div class="help-cmd"><span class="help-cmd-name"># (hash)</span><span class="help-cmd-desc">Channel autocomplete dropdown</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">: (colon)</span><span class="help-cmd-desc">Emoji autocomplete (:wave: style)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">/ (slash)</span><span class="help-cmd-desc">Command autocomplete — shows all commands</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Ctrl+K</span><span class="help-cmd-desc">mIRC color picker (16 colors, fg+bg)</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Ctrl+B</span><span class="help-cmd-desc">Bold text formatting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Ctrl+U</span><span class="help-cmd-desc">Underline text formatting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Ctrl+I</span><span class="help-cmd-desc">Italic text formatting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Ctrl+O</span><span class="help-cmd-desc">Reset all formatting</span></div>
-    <div class="help-cmd"><span class="help-cmd-name">Escape</span><span class="help-cmd-desc">Close autocomplete / overlays</span></div>`;
-  body.appendChild(kb);
-  // Support section
-  const sup=document.createElement('div');sup.className='help-support';
-  sup.innerHTML=`<div class="help-support-title">💬 Need Help?</div>
-    <div class="help-support-text">
-      Join us on <span class="help-support-server">irc.twistednet.org</span><br>
-      Channels: <span class="help-support-chan">#dev</span> and <span class="help-support-chan">#twisted</span><br><br>
-      <span style="font-size:11px;color:var(--text3)">CryptIRC v${CRYPTIRC_VERSION} — Created by gh0st with Hallucinate</span>
-    </div>`;
-  body.appendChild(sup);
+  const inp=document.getElementById('help-search');
+  if(inp) inp.value='';
+  _helpView={mode:'home',detail:null,from:'home'};
+  _helpRender();
   var _hvp=document.getElementById('help-ver-pill'); if(_hvp) _hvp.textContent=_verLabel();
   document.getElementById('help-overlay').classList.add('show');
   _overlayOpen('helpPanel', closeHelpPanel);
+  // Desktop: ready to type. Phones: no keyboard popping up over the list.
+  if(inp&&!_helpTouch()) setTimeout(()=>{ if(_helpOpen()) inp.focus({preventScroll:true}); },30);
 }
 function closeHelpPanel(){_overlayClose('helpPanel');document.getElementById('help-overlay').classList.remove('show');}
+// ─── Help: end ─────────────────────────────────────────────────────────────────
 
 // ─── What's New / changelog ────────────────────────────────────────────────
 // Derived from Cargo.toml's [package].version — the ONLY human-edited version
@@ -25038,7 +25869,9 @@ function _saveUnsentQueue(){
     const list=rows.slice(-50).map(({m,p})=>{
       const target=m._tgt||(_queuedChatMatch(p)?.[2]||'');
       const r={c:p.conn_id,g:String(target),k:m.kind==='action'||m.kind==='notice'?m.kind:'privmsg',ts:m.ts||0};
-      if(m.encrypted) r.e=1; else r.v=String(m.text||'').slice(0,4000);
+      // FBL-6-5: also not the text of a line that waits unencrypted for a chat that is
+      // encrypted, or whose encryption cannot be told yet (it may still be refused).
+      if(m.encrypted) r.e=1; else if(String(target).split(',').some(t=>_typedTextProtected(p.conn_id,t))) r.e=2; else r.v=String(m.text||'').slice(0,4000);
       return r;
     });
     sessionStorage.setItem(UNSENT_QUEUE_KEY,JSON.stringify({u:_unsentUserHash.hash,t:Date.now(),rows:list}));
@@ -25060,8 +25893,9 @@ async function _restoreUnsentQueue(){
     const kind=r.k==='action'||r.k==='notice'?r.k:'privmsg';
     const plain=!r.e&&typeof r.v==='string';
     const row={ts:Number.isSafeInteger(r.ts)&&r.ts>0?r.ts:Date.now()/1000|0,from:getNick(r.c),kind:plain?kind:'privmsg',
-      text:plain?r.v:'🔒 An encrypted message you typed here was not sent: the page was closed or reloaded while it waited. Its text was not kept.',
-      encrypted:!plain,sendState:'failed',_sendNote:'NOT sent: this page was closed or reloaded while the line was still waiting in its send queue.'};
+      text:plain?r.v:r.e===2?'🔒 A message you typed here was not sent: the page was closed or reloaded while it waited. Its text was not kept, because this chat is encrypted or its encryption could not be checked yet.'
+        :'🔒 An encrypted message you typed here was not sent: the page was closed or reloaded while it waited. Its text was not kept.',
+      encrypted:!plain&&r.e!==2,sendState:'failed',_sendNote:'NOT sent: this page was closed or reloaded while the line was still waiting in its send queue.'};
     if(plain) _unsentPlainDrafts.set(row,{user,connId:r.c,target:_dmTarget(r.g)});
     addMessage(r.c,r.g,row);
     const key=r.c+'\n'+r.g; perConv.set(key,{c:r.c,g:r.g,n:(perConv.get(key)?.n||0)+1});
@@ -25102,7 +25936,7 @@ function _reloadAskText(o){
   if(o.np) it.push('a notepad change couldn’t be saved (not connected)');
   if(o.npu) it.push('the notepad has text that hasn’t been saved (its saved notes never loaded, so it is not sent)');
   if(o.draft&&o.cross) it.push(`the reply you are typing for ${o.cross} can’t be kept`);
-  if(o.draft&&!o.cross&&o.noStore) it.push('the text you are typing can’t be kept (the browser refused to store it)');
+  if(o.draft&&!o.cross&&o.noStore) it.push(o.noStore==='locked'?'the text you are typing for an encrypted chat can’t be kept (encryption is locked here, so it can’t be stored safely)':'the text you are typing can’t be kept (the browser refused to store it)');
   if(!it.length) return 'Reload now? The text you are typing is kept.';
   return `${it.join(' and ')} — reloading now loses ${(o.n>1||it.length>1)?'them':'it'}.${o.draft&&!o.cross&&!o.noStore?' Your typed text is kept.':''}`;
 }
@@ -25122,6 +25956,7 @@ async function _reloadForUpdate(force,acc){
   // Each question is built fresh and "Reload anyway" accepts exactly the losses it names.
   const ask=(extra)=>{ const bb=document.getElementById('update-banner'); if(!bb) return false;
     const o=Object.assign({n:_pendingSendCount(),pw:pwDirty(),np:npFailed(),npu:npUnloaded(),draft:draftOf(),cross:crossReply()},extra||{});
+    if(o.draft&&!o.cross&&!o.noStore&&_reloadDraftLocked()) o.noStore='locked';   // FBL-6-5
     const next={notepad:!!(o.np||o.npu),draftLost:!!(o.draft&&!o.cross&&o.noStore)};
     _ubFill(bb,_reloadAskText(o),[['Reload anyway',()=>_reloadForUpdate(true,next),1],['Wait',()=>_showUpdateBanner(),0]]); return true; };
   const n=_pendingSendCount(), pw=pwDirty();
@@ -25153,7 +25988,7 @@ async function _reloadForUpdate(force,acc){
   const draft=draftOf();
   if(draft&&active&&!crossReply()&&!acc.draftLost){
     try{ await _saveReloadDraft(active,draft); }
-    catch(_){ abort({noStore:true}); return; }   // e.g. storage full: the text would be lost
+    catch(e){ abort({noStore:e&&e.message===_RELOAD_DRAFT_LOCKED?'locked':true}); return; }   // e.g. storage full: the text would be lost
   }
   window._updateReloading=true;   // a detached window does not say "bye" to the main window for this reload
   // A detached window's own URL (?detached=1&conn=…&target=…) is cleaned right after it
@@ -25167,11 +26002,39 @@ async function _reloadForUpdate(force,acc){
 // conversation (never another one), when that input is empty — on startup or when the
 // conversation is opened (_restoreReloadDraft). Older than a day: dropped.
 var _reloadDraft=null;
+// FBL-6-5: the draft of an encrypted chat (or of one whose encryption cannot be told yet) is
+// stored sealed under the account's E2E key ({s} instead of {v}), never in clear. Without
+// that key here (encryption locked) it is not stored: the Reload question says so first.
+const _RELOAD_DRAFT_LOCKED='reload-draft-locked';
+function _reloadDraftView(view){
+  const held=_heldSignalDraft?.user===currentUser?_heldSignalDraft:null;
+  return {held,c:held?.connId??view.conn_id,g:held?.target??view.target};
+}
+// FB2-6-5: also a draft typed in another window that names an encrypted chat (/msg bob …).
+function _reloadDraftProtected(c,g,draft){
+  if(_typedTextProtected(c,g,true)) return true;
+  const d=typeof draft==='string'?draft.trim():'';
+  if(!d.startsWith('/')) return false;
+  try{ return [..._histTargetsOf(d,null),..._gateTargetsOf(d)].some(t=>_typedTextProtected(c,t,true)||_rawProtectedTarget(c,t)!==null); }catch(_){ return true; }
+}
+function _reloadDraftLocked(){
+  try{
+    if(!active) return false;
+    const {held,c,g}=_reloadDraftView(active), draft=document.getElementById('msg-input')?.value;
+    return (!!held||_reloadDraftProtected(c,g,draft))&&!_sealKey();
+  }
+  catch(_){ return true; }
+}
 async function _saveReloadDraft(view,draft){
   // The same input element follows the user between views. A held message
   // belongs to its original conversation even when the update starts elsewhere.
-  const held=_heldSignalDraft?.user===currentUser?_heldSignalDraft:null;
-  const record={c:held?.connId??view.conn_id,g:held?.target??view.target,v:draft,t:Date.now()};
+  const {held,c,g}=_reloadDraftView(view);
+  const record={c,g,t:Date.now()};
+  if(held||_reloadDraftProtected(c,g,draft)){
+    const sealed=await _sealText('reload-draft',draft);
+    if(sealed===null) throw new Error(_RELOAD_DRAFT_LOCKED);
+    record.s=sealed;
+  } else record.v=draft;
   // Keep the protection alongside the one draft already saved by this tab.
   if(held){
     record.heldFor=await _e2eSha256Hex(held.user);
@@ -25183,7 +26046,7 @@ try{
   const _rd=sessionStorage.getItem('cryptirc_reload_draft');
   // r11: only {c, g} records; one saved by an earlier build ({k: bk()}, Unicode lowercase)
   // cannot tell which conversation it was typed in (#Ä / #ä, K / k) — discarded, never shown.
-  if(_rd){ const d=JSON.parse(_rd); if(d&&typeof d.c==='string'&&typeof d.g==='string'&&typeof d.v==='string'&&!(Date.now()-(+d.t||0)>86400000)) _reloadDraft=d; else sessionStorage.removeItem('cryptirc_reload_draft'); }
+  if(_rd){ const d=JSON.parse(_rd); if(d&&typeof d.c==='string'&&typeof d.g==='string'&&(typeof d.v==='string'||typeof d.s==='string')&&!(Date.now()-(+d.t||0)>86400000)) _reloadDraft=d; else sessionStorage.removeItem('cryptirc_reload_draft'); }
 }catch(_){ _reloadDraft=null; }
 function _restoreReloadDraft(conn_id,target){
   const d=_reloadDraft; if(!d||typeof d.c!=='string'||typeof d.g!=='string') return;
@@ -25194,15 +26057,27 @@ function _restoreReloadDraft(conn_id,target){
     _reloadDraft=null;
     try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){}
   };
-  if(!d.heldFor){ i.value=d.v; remove(); return; }
+  const put=text=>{
+    if(!d.heldFor){ i.value=text; remove(); return; }
+    const user=currentUser;
+    if(user&&typeof _e2eSha256Hex==='function') void _e2eSha256Hex(user).then(hash=>{
+      if(_reloadDraft!==d||currentUser!==user||window._cryptircWiping) return;
+      if(hash!==d.heldFor){ remove(); return; }
+      if(i.value||!active||!sameView(conn_id,target,active.conn_id,active.target)) return;
+      _heldSignalDraft={user,connId:conn_id,target};
+      i.value=text;
+      remove();
+    }).catch(()=>{});
+  };
+  if(typeof d.s!=='string'){ put(d.v); return; }
+  // Sealed: opened once encryption is unlocked here (_sealRestoreAll tries again then).
+  if(!_sealKey()) return;
   const user=currentUser;
-  if(user&&typeof _e2eSha256Hex==='function') void _e2eSha256Hex(user).then(hash=>{
+  void _unsealText('reload-draft',d.s).then(text=>{
     if(_reloadDraft!==d||currentUser!==user||window._cryptircWiping) return;
-    if(hash!==d.heldFor){ remove(); return; }
+    if(text===null){ if(_sealKey()) remove(); return; }   // not this account's key: it can never open here
     if(i.value||!active||!sameView(conn_id,target,active.conn_id,active.target)) return;
-    _heldSignalDraft={user,connId:conn_id,target};
-    i.value=d.v;
-    remove();
+    put(text);
   }).catch(()=>{});
 }
 // Newest release first; each item tagged new|fix|sec. Add new releases on top.
@@ -25476,7 +26351,8 @@ function _updateNewsDot(){
   ['settings-gear-btn','news-menu-btn'].forEach(function(id){
     var el=document.getElementById(id); if(!el) return;
     var dot=el.querySelector('.news-dot');
-    if(unseen && !dot){ dot=document.createElement('span'); dot.className='news-dot'; dot.style.cssText='display:inline-block;width:7px;height:7px;border-radius:50%;background:#ff4d4f;margin-left:6px;vertical-align:middle'; el.appendChild(dot); }
+    // Styled by .news-dot in index.html (a badge on the footer's Settings icon).
+    if(unseen && !dot){ dot=document.createElement('span'); dot.className='news-dot'; dot.setAttribute('aria-hidden','true'); el.appendChild(dot); }
     else if(!unseen && dot){ dot.remove(); }
   });
 }
@@ -25796,7 +26672,7 @@ function showUserDetail(uname){
     ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:1100;display:none;align-items:center;justify-content:center;padding:16px';
     ov.addEventListener('click',e=>{ if(e.target===ov) closeUserDetail(); });
     document.addEventListener('keydown',e=>{ if(e.key==='Escape'){ const o=document.getElementById('admin-detail-overlay'); if(o&&o.classList.contains('show')){ e.stopPropagation(); closeUserDetail(); } } });
-    ov.innerHTML='<div style="background:var(--bg1);border:1px solid var(--border);border-radius:16px;width:min(420px,94vw);max-height:min(90vh,90dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.65)"><div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0"><span style="font-family:var(--sans);font-weight:700;font-size:13px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em">User</span><span class="admin-detail-close" style="cursor:pointer;color:var(--text3);font-size:18px;line-height:1">✕</span></div><div id="admin-detail-body" style="padding:18px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div></div>';
+    ov.innerHTML='<div style="background:var(--bg1);border:1px solid var(--border);border-radius:16px;width:min(420px,94vw);max-height:min(90vh,90dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.65)"><div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0"><span style="font-family:var(--sans);font-weight:700;font-size:13px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em">User</span><button type="button" class="ui-close admin-detail-close" aria-label="Close"></button></div><div id="admin-detail-body" style="padding:18px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div></div>';
     ov.querySelector('.admin-detail-close').onclick=()=>closeUserDetail();
     document.body.appendChild(ov);
     // Delegated action handler — username on the body dataset, fixed data-act on buttons (#10).
@@ -26070,7 +26946,10 @@ function markLiveTranslation(connId,target,msg){
   }
 }
 function translationProtected(ctx){
-  return ctx.protected||!_e2eKnown()||_isE2eConversation(ctx.target,ctx.connId,ctx.outgoing===true);
+  // FB2-6-3: typed text for a chat encrypted on purpose that has no session yet, or for a
+  // held nick, is protected too (the send path alone reads such a chat as not encrypted).
+  return ctx.protected||!_e2eKnown()||_isE2eConversation(ctx.target,ctx.connId,ctx.outgoing===true)||
+    (ctx.outgoing===true&&typeof _e2eChatHeld==='function'&&_e2eChatHeld(ctx.connId,ctx.target));
 }
 // DSE-6-2: lookups (/gif, /ud, /w, /wiki, /define, /crypto, /wtime, /cc, /ai, /aido)
 // hand what was typed to an outside service, from the browser or through this server,
@@ -26083,13 +26962,215 @@ function _lookupProtected(conn_id,target){
 async function _lookupConfirmed(conn_id,target,service){
   if(!_lookupProtected(conn_id,target)) return true;
   if(!_e2eKnown()){ sysMsg(conn_id,target,'Still checking whether this chat is encrypted. Nothing was looked up; try again in a moment.','error'); return false; }
-  const ok=await customConfirm(`This chat is end-to-end encrypted, but a lookup is not: what you typed goes unencrypted to ${service}. Look it up anyway?`,'Look up','Cancel');
+  const ok=await customConfirm(`This chat is end-to-end encrypted, but a lookup is not: what you typed goes unencrypted to ${service}. Look it up anyway?`,'Look up','Cancel',true);
   if(!ok) sysMsg(conn_id,target,'Lookup canceled. Nothing was sent.','system');
   return !!ok;
 }
 function _gifLookupService(){
   const prov=_gifProviderLabel();
   return _giphyKey()?prov:`your CryptIRC server and ${prov}`;
+}
+// ── FBL-6-1 / FBL-4-5 / FBL-6-3: typed commands whose text would leave in clear ──────
+// In an encrypted chat nothing typed leaves the browser unencrypted without a deliberate
+// yes, whatever command carries it. Every `case` of handleInput's switch is in exactly one
+// of the two lists below (scripts/test-e2e-fbl-E.mjs checks it), so a new command has to be
+// placed; a word in neither is an unknown command, which goes to IRC as a raw line.
+// _CMD_KEEPS_TEXT: nothing typed leaves in clear. The command sends names, modes, masks or
+// numbers only, stays in the browser, sends through the encryption path, drops the text
+// (a kick reason), or has its own question (topic, away, quit, real name, lookups).
+const _CMD_KEEPS_TEXT=new Set(('JOIN J PART LEAVE CYCLE REJOIN QUERY LIST LINKS NICK AWAY SETNAME BACK UNAWAY QUIT ME SAY MSG PRIVMSG NOTICE '+
+  'TOPIC NAMES WHO WHOIS WHOWAS BANLIST BANS UNBANALL UNEXEMPTALL REMOVEEXEMPT CLEAREXEMPT OP DEOP VOICE V DEVOICE DV HALFOP HOP '+
+  'DEHALFOP DEHOP PROTECT ADMIN DEPROTECT DEADMIN OWNER DEOWNER OPALL DEOPALL MDOP MASSDEOP DROP VOICEALL DEVOICEALL KICKALL MASSVOICE '+
+  'MVALL KICK BAN UNBAN KICKBAN KB TBAN TEMPBAN INVITE IGNORE UNIGNORE IGNORELIST IGNORES PMALLOW PMADD PMREMOVE PMDEL PMALLOWLIST '+
+  'PMLIST PMPROTECTION PMSETTINGS REHASH RESTART DIE CONNECT DISCONNECT CLOSE WC CLEAR CLEARALL UPLOAD UPLOADS PING VERSION TIME SLAP '+
+  'MONITOR WATCH UNMONITOR UNWATCH HELP SHRUG ADVERTISE AD NP NOWPLAYING GIPHY GIF TABLEFLIP UNFLIP UNFLIPTABLE LENNY DISAPPROVE LOOK '+
+  'RAGE BEAR SPARKLE SPARKLES FINGER MIDDLEFINGER DANCE RIP HUG COLOR PRISM RAINBOW ENCRYPT E2E ASCII FIGLET UD URBAN W WEATHER WIKI '+
+  'DEFINE DICT CRYPTO PRICE WTIME CC CURRENCY AI AIDO JOKE QOTD FACT COIN FLIP CHANSTATS DND SPLIT SPLITVIEW RATELIMIT EXPIRE MSGEXPIRY '+
+  'AUTOLOCK KEEPNICK UNKEEPNICK UNKEEP LISTNICK LISTNICKS KEEPNICKS CHANKEY KEY '+
+  // Commands to the network's services and operator commands: what is typed after them is
+  // addressed to NickServ, ChanServ or the IRC server by the command itself, never to the
+  // open chat, so there is nothing to mistake (no question, wherever they are typed).
+  'NS NICKSERV IDENTIFY ID REGISTER GHOST REGAIN RECOVER CS CHANSERV OPER SHUN GLINE ZLINE KLINE KILL SQUIT').split(' '));
+// _CMD_CLEAR_TEXT: what is typed after the command goes out as typed, unencrypted: where to.
+const _CLEAR_TO_IRC='the IRC network, through your CryptIRC server', _CLEAR_TO_SERVER='your CryptIRC server';
+const _CMD_CLEAR_TEXT=new Map([
+  ['QUOTE',_CLEAR_TO_IRC],['RAW',_CLEAR_TO_IRC],['CTCP',_CLEAR_TO_IRC],
+  ['8BALL',_CLEAR_TO_SERVER],['ROLL',_CLEAR_TO_SERVER],['SEEN',_CLEAR_TO_SERVER],
+  ['Q',_CLEAR_TO_SERVER+', which keeps quotes unencrypted'],['QUOTEDB',_CLEAR_TO_SERVER+', which keeps quotes unencrypted'],
+  ['TELL',_CLEAR_TO_SERVER+', which keeps it unencrypted and says it in a channel later'],
+  ['NOTE',_CLEAR_TO_SERVER+', which keeps notes unencrypted'],['NOTES',_CLEAR_TO_SERVER+', which keeps notes unencrypted'],
+  ['SHORTEN',_CLEAR_TO_SERVER+', which makes a public short link of it'],
+  // FB2-6-4: /mode sends every word typed after it. A mode change or question (flags,
+  // names, masks, numbers) goes out as before; other words ask (see _modeTextFree).
+  ['MODE',_CLEAR_TO_IRC],
+]);
+// FB2-6-4: a /mode line that only names a target and sets or lists modes: an optional
+// target, then mode letters with a + or - (without one, only a list request such as "b"),
+// then at most one name, mask, key or number per mode letter. Anything else is free text.
+function _modeTextFree(words){
+  const w=words.filter(Boolean), signed=s=>/^[+-][A-Za-z+-]*$/.test(s);
+  const i=w.length&&signed(w[0])?0:1;   // no target typed: the modes come first
+  if(i>=w.length) return w.length<=1;   // nothing, or a target alone (a question)
+  if(!signed(w[i])) return /^[A-Za-z]{1,4}$/.test(w[i])&&w.length===i+1;
+  return w.length-i-1<=(w[i].match(/[A-Za-z]/g)||[]).length;
+}
+// The forms of those commands that carry no text of the user's (a number, a nick, a dice
+// roll, a list or delete request): no question.
+function _cmdTextFree(cmd,args){
+  const a=args.filter(Boolean), j=a.join(' ');
+  if(!a.length) return true;
+  switch(cmd){
+    case 'ROLL': return /^[0-9dD+\-]{1,16}$/.test(j);
+    case 'SEEN': return a.length===1;
+    case 'Q': case 'QUOTEDB': return /^(?:\d{1,9}|count|rand|random|del \d{1,9})$/i.test(j);
+    case 'NOTE': case 'NOTES': return /^(?:list|del \d{1,9})$/i.test(j);
+    case 'CTCP': return a.length<=2||_ctcpDiscoveryText(`\x01${a[1].toUpperCase()} ${a.slice(2).join(' ')}\x01`);   // /ctcp <nick> [COMMAND], /ctcp <nick> PING <number>
+    case 'MODE': return _modeTextFree(a);
+  }
+  return false;
+}
+// The commands with their own clear-text question: will it be asked for this line? When
+// not (the window is an encrypted private chat, or no shared-key channel is involved),
+// _typedClearGate asks instead.
+function _cmdOwnQuestion(cmd,conn_id,target){
+  try{
+    if(cmd==='TOPIC'||_CMD_KICK_REASON.has(cmd)) return !!_clearTextProtected(conn_id,[target]);   // (a kick reason is dropped there)
+    if(cmd==='SETNAME'||cmd==='QUIT') return !!_clearTextProtected(conn_id,_joinedChannelNames(conn_id));
+    if(cmd==='AWAY') return !!_clearTextProtected(conn_id,_joinedChannelNames(conn_id))||
+      (typeof e2eDmPartnersEncrypted==='function'&&!!e2eDmPartnersEncrypted(conn_id));
+  }catch(_){}
+  return false;
+}
+const _CMD_KICK_REASON=new Map([['KICK',1],['KICKBAN',1],['KB',1],['TBAN',2],['TEMPBAN',2],['KICKALL',0]]);   // words before the reason
+const _CMD_OWN_QUESTION=new Map([['TOPIC','the IRC network: a topic is never encrypted'],['SETNAME','the IRC network: a real name is public'],
+  ['QUIT','the IRC network: a quit message is shown in your channels'],['AWAY','the IRC network: an away message is shown to everyone who messages you'],
+  ...[..._CMD_KICK_REASON.keys()].map(c=>[c,'the IRC network: a kick reason is never encrypted'])]);
+// A raw IRC line as the server reads it (src/main.rs e2e_chat_line): the chat verbs that
+// deliver text to their first parameter. null: not a chat line.
+const _RAW_CHAT_VERBS=new Set(['PRIVMSG','NOTICE','TAGMSG','CPRIVMSG','CNOTICE','SQUERY','WALLCHOPS','WALLVOICES','KNOCK']);
+function _rawToken(s){ s=s.replace(/^ +/,''); const i=s.indexOf(' '); return i<0?[s,'']:[s.slice(0,i),s.slice(i).replace(/^ +/,'')]; }
+function _rawChatLine(line){
+  let rest=String(line||'').replace(/^[ \t]+/,'');
+  if(rest.startsWith('@')) rest=_rawToken(rest)[1];
+  if(rest.startsWith(':')) rest=_rawToken(rest)[1];
+  let verb,targets,tail;
+  [verb,rest]=_rawToken(rest); verb=verb.toUpperCase();
+  if(!_RAW_CHAT_VERBS.has(verb)) return null;
+  [targets,tail]=_rawToken(rest);
+  if(verb==='CPRIVMSG'||verb==='CNOTICE') tail=_rawToken(tail)[1];
+  if(verb==='TAGMSG'&&targets.startsWith(':')) targets=targets.slice(1);
+  if(!targets) return null;
+  return {verb,targets,text:verb==='TAGMSG'?'':(tail.startsWith(':')?tail.slice(1):tail)};
+}
+// The same line may go to an encrypted chat: no text at all, or a CTCP request that
+// carries none (what the server lets through as well).
+function _ctcpDiscoveryText(text){
+  const m=/^\x01([^\x01]*)\x01$/.exec(text||''); if(!m) return false;
+  return /^(?:VERSION|TIME|CLIENTINFO|SOURCE|PING|PING \d{1,20})$/.test(m[1]);
+}
+function _rawChatTextFree(chat){
+  if(chat.verb==='KNOCK'||chat.verb==='PRIVMSG'||chat.verb==='NOTICE') return !chat.text||(chat.verb==='PRIVMSG'&&_ctcpDiscoveryText(chat.text));
+  return false;
+}
+// A raw line that only names things (a query such as WHOIS, STATS, MODE): no trailing
+// text and few words. Such a line typed in an encrypted chat is sent as before.
+const _RAW_NAMES_ONLY=new Set(('WHOIS WHO WHOWAS NAMES LIST LUSERS MOTD VERSION TIME ADMIN INFO STATS LINKS MAP TRACE USERHOST USERIP ISON '+
+  'CAP PING PONG MODE JOIN PART NICK INVITE MONITOR WATCH ACCEPT SILENCE RULES HELP HELPOP USERS CHATHISTORY').split(' '));
+function _rawNamesOnly(line,maxWords){
+  const w=String(line||'').trim().split(/ +/);
+  if(!w[0]||w[0].startsWith('@')||w[0].startsWith(':')||w.slice(1).some(x=>x.startsWith(':'))) return false;
+  if(w[0].toUpperCase()==='MODE') return _modeTextFree(w.slice(1));   // FB2-6-4: as /mode
+  return _RAW_NAMES_ONLY.has(w[0].toUpperCase())&&w.length-1<=maxWords;
+}
+// The first of a raw line's targets (a comma list; also the channel behind @#chan and the
+// nick of nick!user@host) that is an encrypted chat for this page, or null. Also the
+// states only the browser knows: a chat encrypted on purpose that has no session yet, a
+// nick that is held, a nick linked to a contact's chat. Unsure counts as encrypted.
+function _rawProtectedTarget(conn_id,targets){
+  if(typeof e2eTargetState!=='function') return null;   // no engine: wsend refuses chat lines
+  for(const raw of String(targets||'').split(',')){
+    if(!raw) continue;
+    const t=_dmTarget(raw);
+    try{
+      if(_isE2eConversation(t,conn_id,true)) return raw;
+      if(typeof e2eExplicitPending==='function'){
+        const names=[t,...(typeof _e2eAliasesOf==='function'?_e2eAliasesOf(String(_e2eRealTarget(t)),conn_id||null):[])];
+        if(names.some(n=>n&&!/^[#&+!]/.test(n)&&e2eExplicitPending(n,conn_id))) return raw;
+      }
+    }catch(_){ return raw; }
+  }
+  return null;
+}
+// FB2-6-2 / FB2-6-5: the targets the gate below reads in a typed line beyond those of
+// _histTargetsOf: those of any raw chat line (also behind "/ ", CPRIVMSG, KNOCK, SQUERY …),
+// and the first word of a command that asks or is unknown, unless it carries no text.
+function _gateTargetsOf(raw){
+  if(!raw.startsWith('/')) return [];
+  const parts=raw.slice(1).split(' '), cmd=parts[0].toUpperCase(), args=parts.slice(1);
+  const clear=_CMD_CLEAR_TEXT.has(cmd), known=clear||_CMD_KEEPS_TEXT.has(cmd);
+  const line=(cmd==='QUOTE'||cmd==='RAW')?args.join(' '):known?null:raw.slice(1);
+  const chat=line!==null?_rawChatLine(line):null, out=chat?chat.targets.split(','):[];
+  if((clear||!known)&&cmd!=='QUOTE'&&cmd!=='RAW'&&args[0]&&!(line!==null?_rawNamesOnly(line,3):_cmdTextFree(cmd,args))) out.push(args[0]);
+  return out.filter(Boolean);
+}
+// handleInput, before the command runs. true: go on. false: nothing was sent (the caller
+// keeps the typed line in the input box).
+async function _typedClearGate(conn_id,target,cmd,args,raw){
+  // A lone "/". (FB2-6-1: "/ text" has an empty command word too, but goes to IRC as a raw
+  // line with the text: it is an unknown command.)
+  if(!cmd&&!raw.slice(1).trim()) return true;
+  const clearTo=_CMD_CLEAR_TEXT.get(cmd), known=!!clearTo||_CMD_KEEPS_TEXT.has(cmd);
+  const line=(cmd==='QUOTE'||cmd==='RAW')?args.join(' '):known?null:raw.slice(1);
+  // 1. A raw chat line or a CTCP with text, aimed at an encrypted chat, from any window:
+  //    never. (The server refuses these for the chats it knows; the text reached it first,
+  //    and it does not know a chat that is being set up, held, or linked to another nick.)
+  const chat=line!==null?_rawChatLine(line):null;
+  const ctcpText=cmd==='CTCP'&&args[0]&&!_ctcpDiscoveryText(`\x01${(args[1]||'VERSION').toUpperCase()}${args.slice(2).join(' ')?' '+args.slice(2).join(' '):''}\x01`);
+  const aimed=chat&&!_rawChatTextFree(chat)?chat.targets:ctcpText?args[0]:null;
+  if(aimed){
+    const hit=_rawProtectedTarget(conn_id,aimed);
+    if(hit){
+      const shown=_e2eRealTarget(_dmTarget(hit));
+      if(!_e2eKnown()) sysMsg(conn_id,target,`Still checking whether ${shown} is encrypted. Nothing was sent; try again in a moment.`,'error');
+      else sysMsg(conn_id,target,`🔒 Not sent: ${shown} is end-to-end encrypted, and ${ctcpText?'a CTCP with text':'a raw IRC line'} is sent as typed, without encryption. Use /msg ${shown} <text> or /me to send it encrypted.${ctcpText?' /ctcp '+shown+' VERSION, TIME, PING and CLIENTINFO still work.':''}`,'error');
+      return false;
+    }
+  }
+  // 2. Typed in an encrypted chat (or naming one): text that would leave in clear needs a yes.
+  const ownQ=_CMD_OWN_QUESTION.get(cmd);
+  if(known&&!clearTo&&!ownQ) return true;
+  let here=_lookupProtected(conn_id,target)||_e2eChatHeld(conn_id,target), chatIs='This chat is end-to-end encrypted';
+  if(!here&&args[0]&&_e2eKnown()&&!ownQ&&cmd!=='QUOTE'&&cmd!=='RAW'){
+    const named=_rawProtectedTarget(conn_id,args[0]);
+    if(named){ here=true; chatIs=`Your chat with ${_e2eRealTarget(_dmTarget(named))} is end-to-end encrypted`; }
+  }
+  if(!here) return true;
+  if(ownQ){ if(args.filter(Boolean).length<=(_CMD_KICK_REASON.get(cmd)||0)||_cmdOwnQuestion(cmd,conn_id,target)) return true; }
+  else if(line!==null?_rawNamesOnly(line,3):_cmdTextFree(cmd,args)) return true;   // FB2-6-4: the same three-word limit for /quote, /raw and unknown commands
+  if(!_e2eEngineOk()){ _e2eEngineFailNotice(conn_id,target); return false; }
+  if(!_e2eKnown()){ sysMsg(conn_id,target,'Still checking whether this chat is encrypted. Nothing was sent; try again in a moment.','error'); return false; }
+  const word=cmd?'/'+raw.slice(1).split(' ',1)[0]:'/ '+raw.slice(1).trim().split(' ',1)[0];
+  const ok=await customConfirm(known
+    ?`${chatIs}, but ${word} is not: what you typed goes unencrypted to ${clearTo||ownQ}.\n\nSend it anyway?`
+    :`${word.length>40?word.slice(0,40)+'…':word} is not a CryptIRC command. ${chatIs}, but an unknown command is sent to the IRC server as typed, unencrypted, and your CryptIRC server sees it too. Nothing has been sent.\n\nSend it anyway?`,
+    'Send unencrypted','Cancel',true);
+  if(!ok) sysMsg(conn_id,target,'Nothing was sent. Your text is still in the message box.','system');
+  return !!ok;
+}
+// A raw line the user typed (an unknown command, /quote): the IRC server's "Unknown
+// command" answer to it is shown where it was typed instead of being dropped as noise.
+const _typedRawLines=[];
+function _noteTypedRaw(conn_id,win,line){
+  const verb=(/^\s*(?:@\S+ +)?(?::\S+ +)?(\S+)/.exec(String(line||''))||[])[1];
+  if(!verb) return;
+  const now=Date.now();
+  while(_typedRawLines.length&&(now-_typedRawLines[0].t>30000||_typedRawLines.length>=16)) _typedRawLines.shift();
+  _typedRawLines.push({conn_id,win,verb:verb.toUpperCase(),t:now});
+}
+function _takeTypedRaw(conn_id,text){
+  const now=Date.now(), first=String(text||'').split(' ',1)[0].toUpperCase();
+  const i=_typedRawLines.findIndex(x=>x.conn_id===conn_id&&now-x.t<=30000&&x.verb===first);
+  return i<0?null:_typedRawLines.splice(i,1)[0];
 }
 function translationPlainText(text){
   return String(text||'').replace(/\x03\d{0,2}(?:,\d{1,2})?|\x04(?:[\da-f]{6}(?:,[\da-f]{6})?)?/gi,'')
@@ -26199,7 +27280,7 @@ function mountTranslation(root,text,ctx,label){
     if(translationProtected(ctx)){
       if(!manual)return;
       if(!ctx.protected&&!_e2eKnown()){showToast('Wait for encryption settings to load.');return;}
-      const accepted=await customConfirm('Send this text from an encrypted conversation through your CryptIRC server to your translation provider?','Translate','Cancel');
+      const accepted=await customConfirm('Send this text from an encrypted conversation through your CryptIRC server to your translation provider?','Translate','Cancel',true);
       if(!accepted||generation!==translationGeneration||tweetVaultLocked()||!action.isConnected)return;
     }
     button.disabled=true;
@@ -26944,36 +28025,6 @@ async function adminDeleteUser(username){
   }catch(e){showToast(`Could not delete ${username} — network error`);}
 }
 
-function showHelp(conn_id, target, specific) {
-  if (specific) {
-    const key  = specific.toLowerCase().replace(/^\//, '');
-    const text = HELP_TEXT[key];
-    sysMsg(conn_id, target, text || `No help for /${specific}`, 'system');
-    return;
-  }
-  const categories = [
-    ['Navigation',     ['join','part','cycle','query','list']],
-    ['Identity',       ['nick','away','back','setname']],
-    ['Messaging',      ['me','say','msg','notice','ctcp','ping','slap']],
-    ['Channel info',   ['topic','names','who','whois','banlist']],
-    ['Mode shortcuts', ['op','deop','voice','devoice','halfop','protect','owner','mode']],
-    ['Mass ops',       ['voiceall','devoiceall','opall','deopall','mdop','drop','kickall']],
-    ['Kick/Ban',       ['kick','ban','unban','kickban','tban','invite','banlist','unbanall','unexemptall']],
-    ['Ignore',         ['ignore','unignore','ignorelist']],
-    ['PM Protection',  ['pmallow','pmremove','pmallowlist','pmprotection']],
-    ['Services',       ['ns','cs','identify','ghost','regain']],
-    ['Oper',           ['oper','kill','shun','gline','kline','rehash']],
-    ['Encryption',     ['encrypt']],
-    ['Fun',            ['prism','shrug','tableflip','unflip','lenny','disapprove','rage','bear','sparkle','finger','dance','rip','hug']],
-    ['Utility',        ['quote','clear','clearall','links','help']],
-  ];
-  sysMsg(conn_id, target, '─── CryptIRC Commands ───────────────────────', 'system');
-  for (const [cat, cmds] of categories) {
-    sysMsg(conn_id, target, `${cat}: ${cmds.map(c => '/'+c).join('  ')}`, 'system');
-  }
-  sysMsg(conn_id, target, 'Use /help <command> for details on any command', 'system');
-}
-
 // ─── Utils ────────────────────────────────────────────────────────────────────
 let _userScrolledAway=false;
 let _scrollForceTimers=[];
@@ -27540,7 +28591,7 @@ function _searchLocalOnly(target,conn_id){
   if(!_e2eEngineOk()) return 'noengine';
   if(target==='status') return '';   // status window = server output
   try{
-    if(_isE2eConversation(target)) return 'e2e';
+    if(_isE2eConversation(target)||_e2eChatHeld(conn_id,target)) return 'e2e';   // FB2-6-3: also a held / on-purpose chat
     const st=e2eTargetState(target,conn_id?{conn_id}:null);   // r3/e2e merge: this network's case rules
     return st&&st.mode!=='none' ? (/not known yet|still loading/i.test(st.reason||'')?'unknown':'e2e') : '';
   }catch(_){ return 'e2e'; }
@@ -28166,9 +29217,12 @@ function monitorViewMsg(nick){
   }
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px 20px;max-width:min(500px,90vw);max-height:min(60vh,60dvh);overflow-y:auto;word-break:break-word;';
-  box.innerHTML=`<div style="font-size:11px;color:var(--text3);margin-bottom:8px;text-transform:uppercase;letter-spacing:.05em">Last message from ${esc(nick)}</div>
+  box.style.position='relative';
+  // ✕ closes it like a tap anywhere on the overlay does (ov.remove(), wired below).
+  box.innerHTML=`<button type="button" class="ui-close ui-close-corner" aria-label="Close"></button><div style="font-size:11px;color:var(--text3);margin-bottom:8px;padding-right:36px;text-transform:uppercase;letter-spacing:.05em">Last message from ${esc(nick)}</div>
     <div style="color:var(--text);font-size:14px;line-height:1.6">${parseMircColors(e.lastMsg||'')}</div>
     ${e.channel?`<div style="font-size:10px;color:var(--text3);margin-top:10px">${esc(e.network||'')} / ${esc(e.channel)} · ${e.lastSeen?new Date(e.lastSeen).toLocaleString():''}</div>`:''}`;
+  box.querySelector('.ui-close').onclick=ev=>{ev.stopPropagation();ov.remove();};
   ov.innerHTML='';ov.appendChild(box);
 }
 function monitorOpenQuery(nick){

@@ -653,6 +653,12 @@ pub(crate) fn apply_session_registration(c: &mut irc::IrcConnection, facts: Opti
     replaced
 }
 
+/// One message from irc-core, as the reader loop handles it (for tests in other modules).
+#[cfg(test)]
+pub(crate) async fn handle_for_test(msg: IpcMessage, state: &AppState, out_tx: &mpsc::UnboundedSender<IpcMessage>) {
+    handle_message(msg, state, &HashSet::new(), &mut HashSet::new(), &mut HashSet::new(), false, out_tx).await;
+}
+
 async fn handle_message(
     msg: IpcMessage,
     state: &AppState,
@@ -683,6 +689,7 @@ async fn handle_message(
         IpcMessage::ConnStatus { conn_id, state: ConnLifecycle::Disconnected { mut reason } } => {
             // The daemon ended this session: nothing to identify any more (r4 C2-6).
             forget_dialed_endpoint(&conn_id);
+            crate::plain_guard::forget_dialed_perform(&conn_id);
             state.avatars.forget_session(&conn_id);
             let Some(username) = state.conn_owners.get(&conn_id).map(|r| r.clone()) else { return };
             // r4 R1: a Drop this web did not send, on a session it had — irc-core's own
@@ -752,6 +759,10 @@ async fn handle_message(
                         crate::e2e_bridge::abandon_lookups(state, &username, &mut c);
                         c.reset_irc_session();
                         state.avatar_remote.forget_conn(&conn_id);
+                        // FBL-7-4 (see Reconnecting): also at the start of an attempt, for a web
+                        // process that attached while irc-core was already waiting.
+                        crate::plain_guard::note_core_not_up(&conn_id);
+                        tokio::spawn(crate::plain_guard::redial_if_perform_stale(state.clone(), username.clone(), conn_id.clone()));
                         let server = c.dial_endpoint.as_ref().map_or_else(|| c.cfg.server.clone(), |(s, _)| s.clone());
                         ServerEvent::Connecting { conn_id: conn_id.clone(), server }
                     }
@@ -763,6 +774,13 @@ async fn handle_message(
                         crate::e2e_bridge::abandon_lookups(state, &username, &mut c);
                         c.reset_irc_session();
                         state.avatar_remote.forget_conn(&conn_id);
+                        // FBL-7-4: irc-core is about to reconnect by itself and would repeat the
+                        // perform list of its last Dial. If a command in it would now write into
+                        // an end-to-end encrypted conversation, the connection is dialled again
+                        // without it while it waits. Not on this reader task: it takes the
+                        // network's config lock.
+                        crate::plain_guard::note_core_not_up(&conn_id);
+                        tokio::spawn(crate::plain_guard::redial_if_perform_stale(state.clone(), username.clone(), conn_id.clone()));
                         ServerEvent::Reconnecting { conn_id: conn_id.clone(), attempt, delay_secs, reason }
                     }
                 };
@@ -804,6 +822,7 @@ async fn handle_message(
                 let mut resync: Vec<String> = Vec::new();
                 let resync_gen: u64;
                 let mut newly_registered = None;
+                let mut renamed_to: Option<String> = None;   // FBL-9-8
                 let mut deferred_stale: Option<Vec<String>> = None;
                 let reaction_change;
                 {
@@ -841,7 +860,10 @@ async fn handle_message(
                     // snapshot (a NICK line may have aged out of the ring meanwhile).
                     let adopt_identity = reports_endpoint || !registered || !c.registered || first_in_cycle;
                     if adopt_identity {
-                        if c.nick != nick { c.keepnick_retry.clear_pending(); }
+                        if c.nick != nick {
+                            c.keepnick_retry.clear_pending();
+                            if c.registered && registered { renamed_to = Some(nick.clone()); }
+                        }
                         c.nick = nick.clone();
                     }
                     // r8 (codex P2 ipc_client.rs:1101): the server's CHANMODES / PREFIX as the
@@ -1012,6 +1034,11 @@ async fn handle_message(
                 if let Some(stale) = deferred_stale {
                     tokio::spawn(deferred_membership_check(state.clone(), username.clone(), conn_id.clone(), conn.clone(), stale, resync_gen));
                 }
+                // FBL-9-8: this account now holds that nick: marks other accounts learned about
+                // its previous holder ("keeps encryption off") no longer apply.
+                if let Some(nick) = renamed_to.as_deref().or(newly_registered.as_ref().map(|(nick, _)| nick.as_str())) {
+                    crate::forget_plain_marks_on_holder(state, &username, nick);
+                }
                 if let Some((connected_nick, server)) = newly_registered {
                     state.send_to_user(&username, ServerEvent::Connected {
                         conn_id: conn_id.clone(), server, nick: connected_nick,
@@ -1158,11 +1185,9 @@ async fn handle_message(
                     continue;
                 }
                 let Some(username) = owner else { continue };
-                let reason = state
-                    .get_network_config(&conn_id, &username)
-                    .await
-                    .map(|cfg| crate::quit_reason_for(&cfg).to_string())
-                    .unwrap_or_else(|| crate::DEFAULT_QUIT_MESSAGE.to_string());
+                // FBL-7-4: the configured quit message, unless it would be shown in an
+                // end-to-end encrypted channel.
+                let (reason, _) = crate::plain_guard::configured_quit_reason(state, &username, &conn_id, false).await;
                 let _ = out_tx.send(IpcMessage::Drop { conn_id: conn_id.clone(), reason: crate::strip_crlf(&reason) });
             }
             // r5 (srv-b, codex P2 main.rs:8428): a fresh claim whose Connecting never reached
@@ -1510,6 +1535,7 @@ pub async fn dial(state: &AppState, username: &str, cfg: NetworkConfig, out_tx: 
     }
     let params = build_dial_params(state, username, &cfg).await;
     let endpoint = (params.server.clone(), params.port);
+    let performed = params.perform_commands.clone();
     let msg = IpcMessage::Dial { conn_id: conn_id.clone(), params: Box::new(params) };
     // write_frame silently drops any frame over MAX_FRAME_LEN, so an oversized Dial
     // (huge perform / auto-join / key lists) used to vanish: no connect, no error.
@@ -1526,6 +1552,9 @@ pub async fn dial(state: &AppState, username: &str, cfg: NetworkConfig, out_tx: 
     dialed_endpoints().insert(conn_id.clone(), endpoint.clone());
     persist_dialed_endpoints();
     daemon_stopped().remove(&conn_id);
+    // FBL-7-4: irc-core keeps this perform list until the next Dial and repeats it on its own
+    // reconnects; it is checked again then (plain_guard::redial_if_perform_stale).
+    crate::plain_guard::note_dialed_perform(&conn_id, username, &performed);
     let live = state.connections.get(&conn_id).map(|c| c.clone());
     if let Some(conn) = live {
         let mut c = conn.lock().await;
@@ -1543,6 +1572,7 @@ pub async fn send_drop(state: &AppState, conn_id: &str, reason: String) {
     let live = state.connections.get(conn_id).map(|c| c.clone());
     if let Some(conn) = live { conn.lock().await.avx.reset(); }
     forget_dialed_endpoint(conn_id);
+    crate::plain_guard::forget_dialed_perform(conn_id);
     daemon_stopped().remove(conn_id);
     // A re-cased alias session of this network (v-irc I1) goes with it. The entry is
     // forgotten even with the IPC link down: on the next Attach that session is then just
@@ -1679,6 +1709,14 @@ async fn build_dial_params(state: &AppState, username: &str, cfg: &NetworkConfig
         .collect();
     if perform_commands.len() != cfg.perform_commands.len() {
         warn!("[{}] {} perform command(s) still encrypted (vault locked) — omitting them from dial", cfg.id, cfg.perform_commands.len() - perform_commands.len());
+    }
+    // FBL-7-4: irc-core sends perform commands straight to IRC at every registration and
+    // knows nothing about encryption: one that would put text into an end-to-end encrypted
+    // conversation is held back here, and the owner is told.
+    let (perform_commands, refused) = crate::plain_guard::checked_perform(&state.e2e_store, username, cfg, perform_commands).await;
+    if !refused.is_empty() {
+        warn!("[{}] {} perform command(s) not sent: they write into an end-to-end encrypted conversation", cfg.id, refused.len());
+        state.send_to_user(username, crate::plain_guard::perform_refused_notice(&cfg.id, &refused));
     }
     let sasl_plain = cfg.sasl_plain.as_ref().and_then(|s: &SaslConfig| {
         if is_blob(&s.password) {

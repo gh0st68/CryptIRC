@@ -280,6 +280,9 @@ async function establishFixture() {
   e.run(`E2E.trustStore[${JSON.stringify(nk)}] = { fingerprint: 'fp-bob' }; E2E.state.dm[${JSON.stringify(nk)}] = { on: 1, n: 1 };`);
   const calls = [];
   e.context._e2eVerifyOffer = async () => true;
+  // FBL-1-2: an offer without a signed date is refused now; these synthetic offers carry no
+  // signatures at all, and the date is not what these tests are about.
+  e.context._e2eOfferTimeCheck = async () => '';
   e.context.computeIdentityFingerprint = async () => 'fp-bob';
   e.context.e2eCheckTrust = async () => ({ status: 'ok', pin: 'fp-bob' });
   e.context.x3dhRespond = async header => { calls.push(header.ephemeral_pub); throw new Error('REACHED x3dhRespond'); };

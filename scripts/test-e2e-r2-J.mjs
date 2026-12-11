@@ -90,7 +90,8 @@ test('/away asks once before the partners of an encrypted private chat see the t
   await p.run('AWAY', ['at', 'the', 'clinic']);
   assert.equal(p.asked.length, 1);
   assert.equal(p.asked[0][0], '🔒 People in your encrypted private chats will see this away message unencrypted. Set it anyway?');
-  assert.deepEqual(p.asked[0].slice(1), ['Set it anyway', 'Use “Away”']);
+  // (FBL-6-7: asked with explicit approval, the 4th argument: no Enter or key repeat confirms it.)
+  assert.deepEqual(p.asked[0].slice(1), ['Set it anyway', 'Use “Away”', true]);
   assert.deepEqual(p.sent, [{ type: 'send', conn_id: NET, raw: 'AWAY :at the clinic', e2e_clear_ok: true }]);
   // Declined: still away, with the neutral message.
   p = page({ dm: { carol: { on: 1 } } });
@@ -104,7 +105,7 @@ test('/away asks once before the partners of an encrypted private chat see the t
   assert.equal(p.asked.length, 1);
   assert.match(p.asked[0][0], /#ops is end-to-end encrypted, and so are some of your private chats/);
   assert.match(p.asked[0][0], /everyone in #ops and the people in your encrypted private chats can read it/);
-  assert.deepEqual(p.asked[0].slice(1), ['Set it anyway', 'Use “Away”']);
+  assert.deepEqual(p.asked[0].slice(1), ['Set it anyway', 'Use “Away”', true]);
   assert.deepEqual(p.sent, [{ type: 'send', conn_id: NET, raw: 'AWAY :brb', e2e_clear_ok: true }]);
   // Only the shared-key channel: its own question, as before.
   p = page({ sharedKey: '#ops' });

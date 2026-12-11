@@ -176,7 +176,14 @@ pub(crate) const GROUP_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// connection, and their bytes (per sender, per connection).
 const GROUPS_PER_SENDER: usize = 4;
 const GROUPS_PER_NICK: usize = 8;
-const GROUPS_PER_CONN: usize = 32;
+/// FB2-2-2: 128 (was 32). Every stranger holding one lone fragment refused all newcomers at
+/// the bound, so ~32 IRC nicks made every new long message arrive incomplete; the byte bound
+/// still limits memory, and a stalled message gives way (FRAG_STALL).
+const GROUPS_PER_CONN: usize = 128;
+/// FB2-2-2: a message that has had no new fragment for this long is not "still arriving"
+/// (one pacing gap is at most ~13 s): at the connection bounds it gives way to a newcomer or
+/// to a message that is arriving, instead of the newcomer being refused.
+const FRAG_STALL: Duration = Duration::from_secs(30);
 const BYTES_PER_NICK: usize = 96 * 1024;
 const BYTES_PER_CONN: usize = 256 * 1024;
 /// Messages refused at the connection bound (remembered so their later fragments are dropped
@@ -278,6 +285,7 @@ impl Group {
     fn complete(&self) -> bool { self.parts.iter().all(Option::is_some) }
     fn deadline(&self) -> Instant { (self.last + FRAG_IDLE).min(self.started + GROUP_LIFETIME) }
     fn expired(&self, now: Instant) -> bool { now >= self.deadline() }
+    fn stalled(&self, now: Instant) -> bool { now.saturating_duration_since(self.last) >= FRAG_STALL }
     fn have(&self) -> usize { self.parts.iter().filter(|p| p.is_some()).count() }
 }
 
@@ -331,10 +339,11 @@ impl Assembler {
     /// Bounds (REVIEW-R4-A 2, REVIEW-R4-B R4-6: fair, never another sender's message for a
     /// newcomer): a sender's own oldest message makes room for its next one (per conversation,
     /// and across conversations); at the connection bound an expired message goes first, then
-    /// the oldest message of the sender holding clearly the most — and when that is nobody
-    /// (everyone holds about as much as the newcomer), the NEW message is handed on at once as
-    /// incomplete and its later fragments are dropped, so a stranger with many nicks can never
-    /// push out a message that is still arriving.
+    /// the oldest message of the sender holding clearly the most, then (FB2-2-2) a message that
+    /// has stalled (no fragment for FRAG_STALL) — and when that is nobody (everyone holds about
+    /// as much as the newcomer, and every message is still arriving), the NEW message is handed
+    /// on at once as incomplete and its later fragments are dropped, so a stranger with many
+    /// nicks can never push out a message that is still arriving.
     pub(crate) fn add(&mut self, frag: &Fragment<'_>, a: Arrival<'_>, now: Instant) -> Step {
         let key = group_key(a.sender, a.conversation, frag.prefix, frag.id, frag.count);
         let mut out = Vec::new();
@@ -365,6 +374,8 @@ impl Assembler {
                         || if by_count { *n > mine_n + 1 } else { *b > mine_b + a.line.len() });
                     match victim {
                         Some((s, _, _)) => self.evict_oldest(|g| g.sender == s, &mut out),
+                        // FB2-2-2: a stalled message makes room before a newcomer is refused.
+                        None if self.groups.iter().any(|g| g.stalled(now)) => self.evict_oldest(|g| g.stalled(now), &mut out),
                         None => {
                             // Refused: handed on at once, incomplete (the browser says so).
                             if self.refused.len() >= REFUSED_MAX { self.refused.pop_front(); }
@@ -392,6 +403,12 @@ impl Assembler {
                 Some((s, _, _)) => {
                     let k = key.clone();
                     self.evict_oldest(|g| g.sender == s && g.key != k, &mut out);
+                    index = self.groups.iter().position(|g| g.key == key).unwrap_or(0);
+                }
+                // FB2-2-2: before this message (still arriving) is cut, a stalled one gives way.
+                None if self.groups.iter().any(|g| g.key != key && g.stalled(now)) => {
+                    let k = key.clone();
+                    self.evict_oldest(|g| g.key != k && g.stalled(now), &mut out);
                     index = self.groups.iter().position(|g| g.key == key).unwrap_or(0);
                 }
                 None => break,
@@ -875,7 +892,8 @@ mod tests {
             let _ = add_at(&mut b, "hog", &format!("#c{conv}"), &t, t0);
         } }
         assert!(b.held().0 <= GROUPS_PER_NICK, "one nick holds at most {GROUPS_PER_NICK}");
-        for nick in 0..3 { for k in 0..8 {
+        // (FB2-2-2: the bound is larger now; more nicks, 4 open messages each, fill it.)
+        for nick in 0..(GROUPS_PER_CONN - GROUPS_PER_NICK) / 4 { for k in 0..4 {
             let t = frag("sd8~", &format!("F{nick}K{k}xxxx")[..8], 0, 2, "QUJD");
             let _ = add_at(&mut b, &format!("f{nick}"), &format!("#d{k}"), &t, t0);
         } }
@@ -930,6 +948,69 @@ mod tests {
         let s = lane.push(&lines[..2], "bob", 1, "w", LaneKind::Plain, None, cost).unwrap();
         assert_eq!(lane.pop_line(cost(450)).as_deref(), Some(line.as_str()));
         assert_eq!(lane.queue.front().map(|m| (m.serial, m.sent(), m.total)), Some((s, 1, 2)));
+    }
+
+    /// FB2-2-2: a full table of strangers' lone fragments (one per nick, refreshed every two
+    /// minutes) used to refuse every newcomer: bob's long message was handed on with one
+    /// fragment and the rest dropped. Messages that have stalled now give way; strangers that
+    /// keep sending still cannot push out a message that is arriving.
+    #[test]
+    fn fb2_2_2_stalled_strangers_do_not_refuse_a_new_message() {
+        let mut a = Assembler::default();
+        let t0 = Instant::now();
+        for nick in 0..GROUPS_PER_CONN {
+            let t = frag("[e2edm2]", &format!("S{nick:03}xxxx")[..8], 0, 2, "QUJD");
+            assert!(add_at(&mut a, &format!("stray{nick}"), "me", &t, t0).held);
+        }
+        assert_eq!(a.held().0, GROUPS_PER_CONN, "the strangers fill the table");
+        let bob = test_group("[e2edm2]", "Bob00001", 3, 600);
+        let parts: Vec<&str> = bob.split(' ').collect();
+        let at = t0 + FRAG_STALL + Duration::from_secs(1);
+        let s = add_at(&mut a, "bob", "me", parts[0], at);
+        assert!(s.held, "bob's new message is held, not handed on incomplete");
+        assert!(s.ready.iter().all(|g| g.sender != "bob"));
+        assert!(add_at(&mut a, "bob", "me", parts[1], at).held, "its next fragment is not dropped");
+        let done = add_at(&mut a, "bob", "me", parts[2], at).ready;
+        assert!(done.iter().any(|g| g.sender == "bob" && g.complete()), "bob's message arrives whole");
+        // Strangers that keep their fragments fresh still cannot cut a message that is arriving.
+        let mut b = Assembler::default();
+        let carol = test_group("[e2edm2]", "Carol001", 3, 600);
+        let cparts: Vec<&str> = carol.split(' ').collect();
+        assert!(add_at(&mut b, "carol", "me", cparts[0], t0).held);
+        for nick in 0..GROUPS_PER_CONN * 2 {
+            let t = frag("[e2edm2]", &format!("T{nick:03}xxxx")[..8], 0, 2, "QUJD");
+            let s = add_at(&mut b, &format!("fresh{nick}"), "me", &t, t0 + Duration::from_secs(13));
+            assert!(s.ready.iter().all(|g| g.sender != "carol"), "carol's arriving message was pushed out");
+        }
+        assert!(add_at(&mut b, "carol", "me", cparts[1], t0 + Duration::from_secs(14)).held);
+        assert!(add_at(&mut b, "carol", "me", cparts[2], t0 + Duration::from_secs(15)).ready.iter().any(|g| g.sender == "carol" && g.complete()));
+    }
+
+    /// FB2-2-2 (byte variant): at the byte bound a message that is arriving is not cut while
+    /// another one has stalled.
+    #[test]
+    fn fb2_2_2_a_stalled_message_gives_way_at_the_byte_bound() {
+        let mut a = Assembler::default();
+        let t0 = Instant::now();
+        let chunk = "A".repeat(480);
+        // 31 nicks with about 8 kB each (16 fragments of one 64-part message), then quiet.
+        for nick in 0..31 {
+            for i in 0..16 {
+                let t = frag("sd8~", &format!("H{nick:02}xxxxx")[..8], i, 64, &chunk);
+                let _ = add_at(&mut a, &format!("hold{nick}"), "#c", &t, t0);
+            }
+        }
+        // dave's message arrives fragment by fragment, a few seconds apart, after they stalled.
+        let mut cut = false;
+        for i in 0..20 {
+            let t = frag("sd8~", "Dave0001", i, 21, &chunk);
+            let s = add_at(&mut a, "dave", "#c", &t, t0 + FRAG_STALL + Duration::from_secs(1 + i as u64));
+            cut |= s.ready.iter().any(|g| g.sender == "dave");
+            assert!(a.held().1 <= BYTES_PER_CONN);
+        }
+        assert!(!cut, "dave's message was cut although others had stalled");
+        let done = add_at(&mut a, "dave", "#c", &frag("sd8~", "Dave0001", 20, 21, &chunk), t0 + FRAG_STALL + Duration::from_secs(30));
+        assert!(done.ready.iter().any(|g| g.sender == "dave" && g.complete()));
     }
 
     #[test]

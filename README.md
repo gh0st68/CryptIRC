@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.49-00b894?style=flat-square" alt="Version 0.5.49"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.50-00b894?style=flat-square" alt="Version 0.5.50"></a>
   <a href="#post-quantum-encrypted-private-messages"><img src="https://img.shields.io/badge/E2E-post--quantum%20PQXDH-6c5ce7?style=flat-square" alt="Post-quantum end-to-end encryption (PQXDH)"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
@@ -33,16 +33,34 @@ CryptIRC keeps your IRC networks connected on your server while you move between
 </p>
 
 > [!TIP]
-> **New in v0.5.46:** encrypted private chats now start with **PQXDH**, the post-quantum handshake Signal uses. Every new chat between up-to-date CryptIRC apps mixes an **ML-KEM-768** (FIPS 203) secret into the classic X3DH key agreement, so conversations recorded today stay sealed even if someone builds a quantum computer later. No more *harvest now, decrypt later*.
+> **New in v0.5.50:** a security release. An independent audit of the end-to-end encryption found 64 issues, most of them about a CryptIRC server that lies to the browser, and a second audit of the release candidate confirmed 59 more. All were worked on, and what can only be partly fixed is listed under **Known limits** in the [changelog](docs/CHANGES.md). A new or signed-out browser now asks before it believes the server, an encrypted message is never sent again unencrypted by itself, the safety phrase has **26 words**, the keys that start new chats are replaced every week, and `/encrypt new-recovery-code` gives your account a new recovery code and storage key.
+>
+> **Since v0.5.47–0.5.49:** encrypted private chats and reactions work on **any IRC network, with no server module**, long encrypted messages are compact and can't be cut or swapped, and messages are paced to the IRC server's flood limits. Chats still start with **PQXDH**, the post-quantum handshake Signal uses: every new chat mixes an **ML-KEM-768** (FIPS 203) secret into the classic X3DH key agreement, so conversations recorded today stay sealed even if someone builds a quantum computer later. No more *harvest now, decrypt later*.
 
 <table>
 <tr>
 <td width="50%" valign="top">🔀 <strong>Hybrid by design</strong><br>The session key needs both the classic P-256 exchange <em>and</em> ML-KEM-768. Breaking one of them isn't enough.</td>
-<td width="50%" valign="top">✍️ <strong>Signed, not swappable</strong><br>Your identity key signs the post-quantum prekey, and the first message's signed header covers the post-quantum data. If a server strips it from a contact who had it, you're warned.</td>
+<td width="50%" valign="top">✍️ <strong>Signed, not swappable</strong><br>Your identity key signs the post-quantum prekey, and the first message's signed header covers the post-quantum data. If it goes missing on the way from someone whose CryptIRC supports it, nothing is set up until you choose, and a chat without it is marked.</td>
 </tr>
 <tr>
 <td width="50%" valign="top">🌐 <strong>Works across servers</strong><br>Key bundles travel between CryptIRC servers as hidden CTCP messages on any IRC network, with no server module, once you run <code>/encrypt on &lt;nick&gt;</code>. Nobody is probed by itself.</td>
-<td width="50%" valign="top">🔍 <strong>Audited</strong><br>Released after a full security audit of CryptIRC's encryption, server and IRC core, with every fix tested on a private IRC testnet.</td>
+<td width="50%" valign="top">🔍 <strong>Audited</strong><br>Independent audits of the end-to-end encryption found 40 issues before 0.5.47 (all fixed, a few with a stated limit, and re-audited) and 64 more in 0.5.49, then a second audit of the 0.5.50 release candidate confirmed 59 more. All of them were worked on in 0.5.50; what can only be partly fixed is listed as known limits in the changelog. Every release is tested live on 8 IRC server setups: UnrealIRCd, InspIRCd, Ergo, ircd-ratbox, Bahamut and Solanum.</td>
+</tr>
+<tr>
+<td width="50%" valign="top">🔒 <strong>No silent downgrade</strong><br>Your encryption choices are sealed with your own keys, so a forged "they keep encryption off" can't turn an encrypted chat back into plain text. An encrypted message is never sent again unencrypted by itself: CryptIRC asks first. A replayed key exchange is refused, and a replayed message shows as a copy, not as a new message.</td>
+<td width="50%" valign="top">🧩 <strong>Long messages, no floods</strong><br>A long message is encrypted once and split over as few IRC lines as fit, sealed together so nobody can cut or swap the pieces. Every line is paced to the IRC server's flood rules, so you don't get disconnected.</td>
+</tr>
+<tr>
+<td width="50%" valign="top">🙈 <strong>No answer for strangers</strong><br>With PM protection on, strangers' encryption requests get no answer at all: no keys, no "busy". (CTCP VERSION is still answered, like on any IRC client.)</td>
+<td width="50%" valign="top">⏱️ <strong>Fast setup you can see</strong><br>Between up-to-date CryptIRC apps the key exchange is packed tighter (5 IRC lines instead of 7, same keys and checks), and a progress bar shows how far setup is.</td>
+</tr>
+<tr>
+<td width="50%" valign="top">🧭 <strong>A new browser asks first</strong><br>A new or signed-out browser has only your recovery code. It no longer takes the server's word for the rest: it shows what it loaded, and asks before it uses old-format data, old settings or no settings at all. Unlock it before you write anything private.</td>
+<td width="50%" valign="top">🗝️ <strong>Keys that renew</strong><br>The keys others use to start a chat with you are replaced every week, and the old ones are deleted after 33 days. <code>/encrypt new-recovery-code</code> gives the account a new recovery code and storage key. The safety phrase you compare has 26 words, 13 from each side.</td>
+</tr>
+<tr>
+<td width="50%" valign="top">🔁 <strong>Nick changes stay encrypted</strong><br>A chat follows a contact to a new nick, encrypted with their keys. Only an encrypted message proves it is them, and when the link ends the nick is held: nothing goes to it in clear until it proves itself or you decide.</td>
+<td width="50%" valign="top">🚫 <strong>Nothing by the side door</strong><br>In an encrypted chat, a mistyped command or one whose text would go out unencrypted asks first (commands to services and operator commands excepted), unencrypted lines are marked live and in history, and the terminal client, MCP and bots (which can't encrypt) are kept out of encrypted chats.</td>
 </tr>
 </table>
 
@@ -57,9 +75,9 @@ sequenceDiagram
     participant B as Contact (CryptIRC)
     B->>N: Publish key bundle: identity key, signed prekey,<br/>signed ML-KEM-768 prekey, one-time prekeys
     A->>N: Ask for the contact's bundle
-    N->>A: Bundle (over IRC if they use another CryptIRC server)
+    N->>A: Bundle (as hidden CTCP lines if they use another CryptIRC server)
     Note over A: Check the signatures<br/>P-256 X3DH + ML-KEM-768 encapsulation
-    A->>B: First message + ML-KEM ciphertext in a signed header
+    A->>B: First message + ML-KEM ciphertext in a signed, dated header
     Note over B: Decapsulate: the same shared secret
     A-->>B: Double Ratchet for every message after that
 ```
@@ -74,6 +92,8 @@ sequenceDiagram
   <a href="screenshots/desktop.png">Desktop screenshot</a> &nbsp;·&nbsp;
   <a href="screenshots/mobile.png">Mobile screenshot</a>
 </p>
+
+Reactions work on any IRC network with no server module: they go out as a normal line other IRC users can read (`* alice hearted bob's "pizza tonight?"`), and CryptIRC shows them on the right message. In encrypted chats they are sent encrypted.
 
 <details>
 <summary>Watch a heart reaction on mobile</summary>
@@ -124,7 +144,7 @@ See the [installation guide](INSTALL.md) for requirements and manual setup, or f
 | “Show what's in my CryptIRC notepad.” | Read and update your notepad while the vault is unlocked. |
 | “Change this network’s quit message and turn on Do Not Disturb.” | Edit connection settings through `irc_network`, and manage synced preferences, notifications, and bots through `cryptirc_settings`. The same settings tool supports server and link-preview settings for CryptIRC administrators. Appearance has its own tool. |
 
-Network credentials are write-only. Supply replacements or clear saved credentials when switching the server, port, or TLS policy. Use the CryptIRC app for messages in end-to-end encrypted conversations. Keep your MCP token private and revoke it in Profile when you stop using it.
+Network credentials are write-only. Supply replacements or clear saved credentials when switching the server, port, or TLS policy. Use the CryptIRC app for messages in end-to-end encrypted conversations: MCP cannot encrypt, so it is refused for every chat and channel your browser treats as encrypted, and it cannot save a perform command that would write into one. Keep your MCP token private and revoke it in Profile when you stop using it.
 
 ### Connect your AI client
 
@@ -342,26 +362,50 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 | Protection | Scope |
 | --- | --- |
 | **Encrypted storage** | Per-user vaults protect chat logs, saved IRC credentials, and private notes with AES-256-GCM. Argon2id protects the vault master key. |
-| **End-to-end encrypted DMs** | Opt-in. Signal Protocol encryption: chats start with post-quantum **PQXDH** (ML-KEM-768 + X3DH) when both sides support it, classic X3DH with older apps, then the Double Ratchet. Turn it on for all private messages, or for one conversation with `/encrypt on <nick>`. |
+| **End-to-end encrypted DMs** | Opt-in. Signal Protocol encryption: chats start with post-quantum **PQXDH** (ML-KEM-768 + X3DH) when both sides support it, classic X3DH with older apps, then the Double Ratchet. Works between CryptIRC servers on any IRC network (keys travel as hidden CTCP lines; no server module). Start one with `/encrypt on <nick>`. Reactions in encrypted chats are encrypted too. You compare a contact with a 26-word safety phrase (`/encrypt verify <nick>`). |
 | **Shared channel encryption** | Optional AES-256-GCM encryption uses a shared channel key. |
 | **IRC connection security** | TLS and SASL PLAIN/EXTERNAL support, with client certificate management and a guard against sending SASL PLAIN over an unencrypted connection. |
-| **Account controls** | Vault locking, configurable auto-lock, session revocation, PM blocking, and administrative account controls. |
+| **Account controls** | Vault locking, configurable auto-lock, session revocation, revocable remembered browsers, PM blocking and PM protection, and administrative account controls. |
 
-**Long encrypted messages (v0.5.49).** An encrypted message that does not fit one IRC line is encrypted once and its ciphertext is split over as few lines as fit (wire format "f1": `<prefix>~f1.<id>.<index>.<count>.<base64url>`; the message id and the number of lines are sealed into the encryption, so a missing, swapped or foreign line makes the message fail or show as incomplete, never in part). The CryptIRC server joins the lines back into one message and sizes them for the `user@host` the IRC server shows for you once it has learned it. The chat lines you send (long or short, encrypted or not, reactions, key exchange) go at the pace the IRC server allows (byte-based fake lag on UnrealIRCd, Bahamut and any server CryptIRC does not recognise; line-based on ircd-ratbox, Solanum, InspIRCd and Ergo), so quick or long messages no longer cause flood disconnects. On byte-paced networks a long message takes about a minute per 3000 characters; it shows "sending… k of n parts" meanwhile, and only later lines on the same network wait for it. One encrypted message is at most 64 IRC lines (about 12–20 KB of text, depending on nick, channel name and address length). CryptIRC 0.5.48 and older cannot read these long messages: each IRC line shows as an invalid encrypted message (in a shared-key channel as a message that could not be opened), never as text; one-line messages work with every version, and long messages from older versions are still read.
+**Long encrypted messages (v0.5.49).** An encrypted message that does not fit one IRC line is encrypted once and its ciphertext is split over as few lines as fit (wire format "f1": `<prefix>~f1.<id>.<index>.<count>.<base64url>`; the message id and the number of lines are sealed into the encryption, so a missing, swapped or foreign line makes the message fail or show as incomplete, never in part). The CryptIRC server joins the lines back into one message and sizes them for the `user@host` the IRC server shows for you once it has learned it. The chat lines you send (long or short, encrypted or not, reactions, key exchange) go at the pace the IRC server allows (byte-based fake lag on UnrealIRCd, Bahamut and any server CryptIRC does not recognise; line-based on ircd-ratbox, Solanum, InspIRCd and Ergo), so quick or long messages no longer cause flood disconnects. On byte-paced networks a long message takes about a minute per 3000 characters; it shows "sending… k of n parts" meanwhile, and only later lines on the same network wait for it. One encrypted message is at most 64 IRC lines (about 12–20 KB of text, depending on nick, channel name and address length). CryptIRC 0.5.48 and older cannot read this compact format. CryptIRC learns from each contact's own encrypted messages whether they run an older version and then sends them long messages in the older format they can read (only messages that open with that contact's keys count, so nobody can force two up-to-date users onto it). Until it knows, an older version shows each line as an encrypted message it could not open, never as text. One-line messages work with every version, and long messages from older versions are still read.
 
 The server handles ordinary IRC traffic and unlocks the storage vault, so run CryptIRC on a server you trust. Encrypted storage does **not** make ordinary IRC traffic end-to-end encrypted or make the server unable to read unlocked data. AI providers, GIF services, and link previews are optional external integrations.
 
-Encryption for private messages is off until you turn it on. A private chat is encrypted automatically when both people have it on (new contacts are trusted on first use, like Signal; you are warned if an identity changes, and `/encrypt confirm-new on` asks you first on that device). If either person keeps it off, the chat is ordinary IRC in both directions. On the first login after upgrading to v0.5.43, each account is asked once whether to encrypt its private messages; closing the question counts as no. While it is off, private messages work like ordinary IRC with nothing to set up, and peers send to you unencrypted. Turn it on later with the **Encrypt private messages** switch in the encryption panel or `/encrypt enable`, or encrypt a single conversation with `/encrypt on <nick>`, which stays encrypted either way. Turning it off keeps saved sessions, and turning it on again resumes them.
+Encryption for private messages is off until you turn it on. To encrypt a chat, run `/encrypt on <nick>` or use the lock in the chat: your CryptIRC asks theirs for its keys over hidden CTCP messages, on any IRC network. Nobody is ever probed by itself, so people without CryptIRC never see anything. If they use CryptIRC with encryption off, they get one **wants to encrypt this chat — Turn on / Not now** prompt; if they don't use CryptIRC, you are told, and nothing is sent unencrypted behind your back. Accounts on the same CryptIRC server, and contacts already known to use CryptIRC, encrypt automatically when both have encryption on (with PM protection on, only people you know: anyone else is answered as on IRC, that is not at all). The **Encrypt private messages** switch in the encryption panel (or `/encrypt enable`) means: accept encryption requests automatically. New contacts are trusted on first use, like Signal: the safety phrase is shown when a chat becomes encrypted, and you are warned if an identity changes (`/encrypt confirm-new on` asks you first on that device). Turning encryption off keeps saved sessions, and turning it on again resumes them.
+
+**Compare the safety phrase.** `/encrypt verify <nick>` shows 26 words: 13 from your keys and 13 from theirs, the same on both sides. Read them to each other by voice or in person, then mark the contact with `/encrypt trust <nick>`. If your contact sees only 12 words, their CryptIRC is 0.5.49 or older; `/encrypt verify` shows that phrase too, marked as the weaker check. A first contact that nobody compares is trusted on first use.
+
+**Post-quantum protection is never dropped silently.** If someone's keys arrive without the post-quantum part although their CryptIRC supports it, nothing is set up and CryptIRC asks you: try again, or set this chat up without it once (`/encrypt classic <nick>`). The same when someone sets up a chat with you without it. Where a contact really has no post-quantum key yet, the chat works, says so on every setup, and its lock shows a `!` until the session is restarted with it.
+
+While a new encrypted chat is being set up, the composer shows **🔐 Setting up encryption… ~N s** with a bar that fills as the keys arrive and the key exchange goes out, then **Encrypted ✓**. Between two CryptIRC 0.5.49 or newer, the key exchange takes 5 IRC lines instead of 7 (the same keys, post-quantum part and signatures, packed tighter).
+
+**No silent downgrade.** Which chats you encrypted, your own on/off choice and contacts confirmed as keeping encryption off are stored sealed with your own keys, so a forged "they keep encryption off" from a server or a nick squatter is ignored. An encrypted message is never sent again without encryption by itself: if the other side seems to have turned encryption off, the message is marked **not sent** with **Restore draft**, and it goes out unencrypted only after your own `/encrypt off <nick>` or `/encrypt peer-off <nick>`. Key exchanges must carry a signed date: one without it, one older than 30 days, or one already used is refused, also under another nick, during a simultaneous start and across reconnects. An encrypted message that is sent or logged a second time shows as "Copy of an encrypted message you already received", never as a new message.
+
+**Nick changes.** When a contact changes nick (bob → bob|away), the chat follows: what you type to the new nick is encrypted with your contact's keys, so only they can read it, and the chat says "seems to be bob under another nick" until they write back encrypted. Only that proves it is them. When the nick quits, changes again, is taken by someone else, or stays silent for a week, it is held: nothing goes to it unencrypted until it proves itself or you decide (`/encrypt on <nick>` or `/encrypt off <nick>`). An encryption request under that nick from a different identity is refused with a warning.
+
+**A new or signed-out browser asks first.** A browser with no saved CryptIRC data (a new browser, a private window, or any browser after you signed out) has only your recovery code, and the code proves only the key. Such a browser no longer takes the server's word for the rest. It loads encryption data in an old storage format only after a warning that you accept, it prints what it loaded and when your settings were last saved, and it asks before it uses settings older than 30 days or starts with none. Signing in as another account on a browser that holds an account's data asks before that data is removed, and an "account deleted" message the page did not ask for signs you out without removing anything. Before its first unlock, such a browser holds the chats your server lists as encrypted and follows the server for the rest; the chat says when a message went out unencrypted that way. What it cannot notice is a real copy of your settings that is up to 30 days old: if a contact, chat or channel you know as encrypted is missing on a new browser, do not write anything private from it and check on a device you already use. After updating to 0.5.50, unlock once on a browser you already use, before you use a new one, and unlock before you write anything private on a new browser.
+
+**PM protection** (`/pmprotection`) keeps your keys from strangers: someone not on your allow list gets no answer to an encryption request (no keys, no "busy", nothing), and it never counts as their one allowed first message. When you start encryption yourself with protection on, that person is added to your allow list (`/pmremove <nick>` undoes it). While your vault is locked and the server has no record of this setting yet, it counts as on: strangers get no answer, people you know are answered as before. PM protection does not hide that you use CryptIRC: CTCP VERSION is answered as on any IRC client, and the automatic reply PM protection sends to a stranger names CryptIRC.
+
+Your encryption identity is one per account, the same on every network. With **Encrypt private messages** on and PM protection off, anyone on IRC can ask for it with one request (CryptIRC tells you in the status window when a stranger did). That lets them tell that your nicks on different networks, or before and after a nick change, belong to one account. To answer only people you know, turn on PM protection, or keep the account setting off and encrypt chats on purpose.
+
+**Nothing leaks from encrypted chats by the side door.** Lookups (`/gif`, `/w`, `/wiki` and similar) ask before your search goes to an outside service; in encrypted channels a topic with text and `/setname` ask first, and kick, part and quit reasons are not sent; `/away` with a message asks first when people in your encrypted chats would see it. A command typed in an encrypted chat whose text would leave unencrypted asks first and keeps your text: a mistyped command such as `/mee …` (IRC would get it as a raw line), `/quote`, `/note`, `/tell`, `/q`, `/seen`, `/8ball`, `/roll`, `/shorten`, `/mode` with words that are not modes, and a line that starts with "/ ". A raw line or a CTCP with text aimed at an encrypted chat is refused in the browser. Commands to services and operator commands (`/ns`, `/cs`, `/identify`, `/oper`, `/kill` and the like) name their own addressee and do not ask; what you type after them is not end-to-end encrypted, as on any IRC client. These questions open with Cancel selected and ignore a quick or held Enter. A line that arrives unencrypted in an encrypted chat is marked **NOT ENCRYPTED**, live and when it is read from history. Typed history and other message text kept in the browser is sealed, the draft of an encrypted chat is kept sealed across a reload (or not at all while encryption is locked), push notifications for encrypted messages carry no ciphertext, and the AI bot never receives encrypted messages.
+
+**Clients that can't encrypt are kept out.** The terminal client, MCP tools, bots and perform commands cannot encrypt. The server refuses their text for every chat and channel that it knows, or that your unlocked browser reports, as encrypted, including a contact who changed nick and a chat you encrypted on purpose that has no session yet. The terminal client says so ("Not sent: bob is end-to-end encrypted in CryptIRC, and this client cannot encrypt"). A network's configured quit message is not shown in an encrypted channel. This guard works from a list kept on the server: it prevents accidents, it is not a protection against the server.
 
 When an encryption problem comes up between you and someone else, CryptIRC shows a pop-up with plain next steps for both of you, with the exact commands (Run and Copy for yours). When the other person has to act, they automatically get a short notice with their command. If they keep encryption off in a chat you encrypt on purpose, their CryptIRC shows them a **Turn on / Not now** prompt instead; no notice is sent for that. The chat keeps a **How to fix** button next to the problem.
 
-Use `/encrypt unlock` or **Unlock encrypted chats** in the encryption panel to set up E2E. Save the generated recovery code. You’ll need it on another device or after clearing browser data. The client sends only the wrapped E2E keyring to the server. Changing your vault passphrase leaves the recovery code valid. Existing E2E accounts are prompted to upgrade and keep their existing identities and conversation keys.
+Use `/encrypt unlock` or **Unlock encrypted chats** in the encryption panel to set up E2E. Save the generated recovery code. You’ll need it on another device, after clearing browser data, and once to let a browser remember encrypted chats. The client sends only the wrapped E2E keyring to the server. Changing your vault passphrase leaves the recovery code valid. Accounts on an older keyring upgrade with their recovery code at the next unlock and keep their identities and conversation keys; if the upgrade question appears for an account that already has a recovery code, or for a new account, or one that never used encrypted chats before, do not continue (the server is then not telling the truth). `/encrypt devices` lists the browsers that remember encrypted chats and shows which are locked (a locked browser asks for your vault passphrase), and `/encrypt forget-device <id|all>` makes one (or all others) forget the saved key; the server enforces it. Signing out also takes that browser off the list. Unlocking over plain `http://` asks first, once per browser.
 
-The web client still trusts the code served by your CryptIRC host. Upgrading replaces the old storage key, and previously exposed identity keys or channel keys require their own rotation.
+**Replace your recovery code.** `/encrypt new-recovery-code` (or **Change recovery code** in the encryption panel) gives the account a new recovery code and locks everything it stores on the server again with a new key. Use it when someone may have seen your code, or when a device that remembered encryption was lost. You need your current code. Once the change has started, keep both codes until the app says Done: from then on it can complete even if the page closes. Afterwards the old code stops working, your other devices ask for the new one (check each of them: your server passes the change on, and `/encrypt fingerprint` shows the same number of code changes on every device that has the new code), and browsers that remembered encryption forget it. Your contacts notice nothing. It cannot take back what is already out: someone who had your old code and a copy of the server's data keeps what was in that copy, so in that case also run `/encrypt reset-identity`, `/encrypt rotate` and compare safety phrases with `/encrypt verify`.
+
+**Keys renew by themselves.** The keys other people use to start a chat with you (the signed prekey and the post-quantum prekey) are replaced every week while a browser has encryption unlocked. A replaced pair is kept for 33 days, so a chat started with it still opens, and is then deleted. A new vault passphrase needs at least 10 characters; an existing vault keeps opening with the passphrase it has.
+
+The web client still trusts the code served by your CryptIRC host: the protections above are against a server that lies in its answers, not against one that changes the app's code. Upgrading from an old storage format replaces the old storage key, and previously exposed identity keys or channel keys require their own rotation (`/encrypt reset-identity`, `/encrypt rotate`). What each protection does not cover is listed under **Known limits** in the [changelog](docs/CHANGES.md).
 
 Encrypted chats send text over IRC. File uploads and server-hosted pastes are unavailable there because those features store the original content on the host.
 
-Shared channel keys are tied to the connection they are created, rotated or added on. To use one key on another connection too, show it with `/encrypt share` and add it there with `/encrypt add`. Keys from earlier versions keep working on all your connections until you tie them with `/encrypt scope`; after that, the channel on your other connections holds your messages (never sends them unencrypted) until you add the key there too. A browser that gets a channel key only from the server (a new or cleared browser) reads the channel right away but holds your messages until another member writes with that key, or until you choose **Send anyway** (`/encrypt send-anyway`). Messages from your own nicks, on any of your connections, never count. This stops a server from making a new browser send with an old key that a removed member still knows. It cannot stop a removed member who works together with the server: for that, add the key code you get from a member (`/encrypt add`), or rotate the key (`/encrypt rotate`).
+Shared channel keys are tied to the connection they are created, rotated or added on. To use one key on another connection too, show it with `/encrypt share` and add it there with `/encrypt add`. Keys from earlier versions keep working on all your connections until you tie them with `/encrypt scope`; after that, the channel on your other connections holds your messages (never sends them unencrypted) until you add the key there too. A browser that gets a channel key only from the server (a new or cleared browser, or another of your devices) reads the channel right away but holds your messages. For a key that was made or rotated with CryptIRC 0.5.50 or later, sending starts when another member writes with that key, or when you choose **Send anyway** (`/encrypt send-anyway`). Messages from your own nicks, on any of your connections, never count. A member's message shows that the key is in use, so a server cannot make a new browser send with an old key that nobody writes with any more. It does not show that the key is the newest one: after a key change, a removed member who works together with the server, or a member who has not added the new key yet, can still write with the old one. To rule that out, add the key code you get from a member (`/encrypt add`), or rotate the key (`/encrypt rotate`). For every older key, messages from others do not start it, because a server that could once read your stored keys could write such a message itself: choose **Send anyway**, add the key code, or rotate the key. Rotating gives the channel a key of the new kind; adding an old key's code again does not. A browser that already sends in a channel holds your messages too when the channel's key is changed and nothing shows that one of your own devices changed it; the chat then says "The shared key for #chan was changed (key generation N), but this browser cannot confirm that one of your own devices did it." That is normal after you changed the key on a device or in a tab that still runs CryptIRC 0.5.49 or older: choose **Send anyway** once on each of your other devices. If you did not change the key, do not send: add the key code a member gives you (`/encrypt add`) or rotate the key (`/encrypt rotate`). A channel where others write with a shared key this browser does not have holds your messages too, until you add the key or run `/encrypt off` there to allow plain text. After `/encrypt rotate`, give the new key code to every member: until they add it, their messages still use the old key, and anyone who has the old key can read them.
 
 ## Commands and shortcuts
 
@@ -481,15 +525,38 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 
 | Command | Description |
 |---------|-------------|
-| `/encrypt keygen` | Generate Signal protocol identity |
-| `/encrypt enable` / `/encrypt disable` | Turn encryption on or off for all private messages |
+| `/encrypt unlock` | Set up or unlock encrypted chats on this device (a locked browser that remembers encryption asks for your vault passphrase first) |
+| `/encrypt on <nick>` | Encrypt this private chat (asks their CryptIRC for keys, on any IRC network) |
+| `/encrypt off [nick]` | End the encrypted session (in a channel: remove the channel key, or allow plain text where you don't have the key) |
+| `/encrypt restart [nick]` | Set up a fresh session while keeping encryption on |
+| `/encrypt classic <nick>` | When asked: set this chat up without post-quantum protection (counts for that one setup only) |
+| `/encrypt peer-off <nick>` | Confirm that a contact really turned encryption off (not for a nick that only seems to be them) |
+| `/encrypt enable` / `/encrypt disable` | Accept encrypted private chats from other CryptIRC users automatically (or not) |
 | `/encrypt confirm-new on\|off` | Confirm each new encrypted contact yourself on this device |
-| `/encrypt on` | Enable E2E for current DM (stays encrypted when encryption is off for the account) |
-| `/encrypt off` | Disable E2E for current DM |
-| `/encrypt add #channel` | Set a channel encryption key |
-| `/encrypt rotate` | Rotate your E2E keys |
+| `/encrypt status [target]` | Show the encryption status |
+| `/encrypt verify <nick>` / `/encrypt trust <nick>` | Show the 26-word safety phrase / mark the contact as verified |
+| `/encrypt accept <nick>` / `/encrypt reject <nick>` | Accept a changed identity key (run it again if it says your keys did not load in time) / keep the pinned one |
+| `/encrypt fingerprint` | Show your key fingerprint and how many times the recovery code was changed |
+| `/encrypt reset-identity` | Create a new identity (contacts see a key change) |
+| `/encrypt new-recovery-code` | Replace your recovery code and encryption key |
+| `/encrypt devices` | List browsers that remember encrypted chats, and which of them are locked |
+| `/encrypt forget-device <id\|all>` | Make a browser (or all others) forget the saved key |
+| `/encrypt keygen` | Generate a shared channel key (in a channel) |
+| `/encrypt add <32 words>` | Add a shared channel key from its code |
+| `/encrypt share` | Show the channel key as words |
+| `/encrypt rotate` | Rotate the channel key (every member must add the new key code) |
 | `/encrypt scope` | Tie an older channel key to this connection only |
-| `/encrypt send-anyway` | Send with a channel key this browser could not check yet |
+| `/encrypt send-anyway` | Send with a channel key this browser could not check: one that came only from the server, or a changed key it cannot confirm one of your devices made |
+| `/encrypt clock-reset` | After this browser's clock was set ahead and is right again: check shared-key messages by the current clock again (asked first) |
+
+**PM protection:**
+
+| Command | Description |
+|---------|-------------|
+| `/pmprotection` | Open PM protection settings (with it on, strangers' encryption requests get no answer) |
+| `/pmallow <nick>` | Allow private messages (and encryption requests) from a user |
+| `/pmremove <nick>` | Remove a user from the allow list |
+| `/pmallowlist` | Show the allow list |
 
 **Tools:**
 
@@ -591,7 +658,7 @@ Accessible from the sidebar gear menu:
 | Ignored Users | Manage ignore list (nick and wildcard mask support) |
 | My Uploads | View, manage, and delete uploaded files with thumbnails |
 | Sessions | View and revoke active sessions across devices |
-| Vault Password | Change vault passphrase (re-wraps the vault key; the data keeps its key, so a backup made before the change still opens with the old passphrase) |
+| Vault Password | Change vault passphrase (at least 10 characters; re-wraps the vault key; the data keeps its key, so a backup made before the change still opens with the old passphrase) |
 | Help | Complete command reference, features list, keyboard shortcuts |
 | Admin | User management, registration settings, link-preview mode (off/whitelist/all), GIF picker (provider/mode/keys), max upload size |
 

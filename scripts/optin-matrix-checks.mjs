@@ -70,7 +70,7 @@ export async function checkOptInMatrix(h) {
         block:E2E.lastBlockReason,keyReady:E2E.keyReady,policy:E2E.dmPolicy,pending:E2E._dmPolicyPending&&E2E._dmPolicyPending.change,
         mode:e2eTargetState(${q(to.nick)},{conn_id:${q(from.cid)}}),gated:_e2eDmGated(_e2eDmKey(${q(to.nick)},${q(from.cid)})),
         fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,
-        rows:getBuf(${q(from.cid)},_dmTarget(${q(to.nick)})).slice(-4).map(m=>[m.from,m.text,m.sendState||''])})`).catch(e => String(e))),
+        rows:getBuf(${q(from.cid)},_dmTarget(${q(to.nick)})).slice(-4).map(m=>[m.from,m.text,m.sendState||'']),t3w:window.__t3w||null})`).catch(e => String(e))),
         JSON.stringify(to.ws.events.filter(e => e.type === 'irc_message' && e.from === from.nick).slice(-3).map(e => e.text.slice(0, 60))));
       console.log('MATRIX-RECIPIENT', JSON.stringify(await to.page.evaluate(`(()=>{const rows=getBuf(${q(to.cid)},_dmTarget(${q(from.nick)})).slice(-6).map(m=>[m.from,String(m.text).slice(0,140),m.kind]);
         const sys=Object.keys(typeof queryBufs!=='undefined'&&queryBufs[${q(to.cid)}]?Object.fromEntries(queryBufs[${q(to.cid)}]):{});
@@ -121,6 +121,15 @@ export async function checkOptInMatrix(h) {
   };
 
   const alice = await account('ma', base, hub, 'on');
+  // Diagnostics (T3): when alice's page re-checks its encryption settings (with where that
+  // started), its web connection, and its pin-record saves, for the failure messages below.
+  await alice.page.evaluate(`(()=>{window.__t3w=[];const T0=Date.now();const log=(...a)=>window.__t3w.length<200&&window.__t3w.push([((Date.now()-T0)/1000).toFixed(1),...a].join(' '));
+    let v=E2E._resyncPending;Object.defineProperty(E2E,'_resyncPending',{configurable:true,get:()=>v,set:x=>{if(!!x!==!!v)log('resync',x,x?String(new Error().stack).split('\\n').slice(2,5).map(l=>l.trim().replace(/\\(.*\\//,'(')).join(' < '):'');v=x;}});
+    const W=window.WebSocket;window.WebSocket=function(...a){const w=new W(...a);log('ws-new');w.addEventListener('close',e=>log('ws-close',e.code,e.reason||'',e.wasClean));return w;};window.WebSocket.prototype=W.prototype;Object.assign(window.WebSocket,{OPEN:1,CLOSED:3,CONNECTING:0,CLOSING:2});
+    document.addEventListener('visibilitychange',()=>log('vis',document.visibilityState));
+    const ps=window._e2eSaveKeyringPinEx;window._e2eSaveKeyringPinEx=async function(...a){const r=await ps.apply(this,a);log('pinsave',r,a[3]?String(a[3].seq??JSON.stringify(a[3]).slice(0,40)):'-');return r;};
+    const pl=window._e2ePinSaveLater;window._e2ePinSaveLater=function(...a){log('pinlater',a[5]||1);return pl.apply(this,a);};
+  })()`);
   const bob = await account('mb', base, leaf, 'on');
   const carol = await account('mc', base, hub, 'off');
   const erin = await account('me', remoteBase, leaf, 'on');
@@ -149,7 +158,7 @@ export async function checkOptInMatrix(h) {
   const firstContactPhrase = (user, peer) => user.page.evaluate(`(getBuf(${q(user.cid)},_dmTarget(${q(peer.nick)})).map(m=>String(m.text)).find(t=>t.startsWith(${q(`🔐 Messages with ${peer.nick} are now end-to-end encrypted. Safety phrase: `)})&&t.includes(${q(`/encrypt verify ${peer.nick}`)}))||'').replace(/^.*Safety phrase: (.*?) —.*$/,'$1')`);
   const bobSees = await firstContactPhrase(bob, alice);
   check('they are told once, in plain words, that the chat is encrypted, with the safety phrase to compare',
-    !!bobSees && bobSees.split(' ').length === 12 && bobSees === await firstContactPhrase(alice, bob));
+    !!bobSees && bobSees.split(' ').length === 26 && bobSees === await firstContactPhrase(alice, bob));   // FBL-1-1: 26 words, 13 per identity
   // PQXDH: on one CryptIRC server both bundles carry the post-quantum prekey, so the session
   // is set up with ML-KEM-768 mixed in; its first-contact header says so and verifies.
   const pqOf = (user, peer) => user.page.evaluate(`E2E.dmSessions[_e2eDmKey(${q(peer.nick)},${q(user.cid)})]?.pqxdh===1`);
@@ -307,11 +316,22 @@ export async function checkOptInMatrix(h) {
   check('alice is told frank uses CryptIRC with encryption off and was asked', true);
   await alice.page.evaluate("document.getElementById('e2e-fix-dialog')?.remove()");
   const held = 'on purpose to frank ' + stamp;
+  const frankFrames = alice.page.frames.length, frankEvents = alice.ws.events.length, frankT0 = Date.now();
   await compose(alice.page, alice.cid, frank.nick, held);
   await waitFor(() => alice.page.evaluate(`!_sendLock&&document.getElementById('msg-input').value===${q(held)}&&(E2E.lastBlockReason||'').includes(${q(asked)})`),
     'the message is held with that line', 90000).catch(async error => { // under full-matrix load the send step can take >30 s
     console.log('MATRIX-FRANK', JSON.stringify(await alice.page.evaluate(`({block:E2E.lastBlockReason,input:document.getElementById('msg-input').value,
-      fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,rows:getBuf(${q(alice.cid)},_dmTarget(${q(frank.nick)})).slice(-4).map(m=>String(m.text).slice(0,140))})`)));
+      fix:document.querySelector('#e2e-fix-dialog .modal-title')?.textContent||null,rows:getBuf(${q(alice.cid)},_dmTarget(${q(frank.nick)})).slice(-4).map(m=>String(m.text).slice(0,140)),
+      sendLock:_sendLock,presses:_sendPresses.size,status:document.getElementById('composer-encryption-status-text')?.textContent||null,
+      pendingOn:Object.keys(E2E._pendingOn||{}),held:_e2eHeldAnswer(_e2eChatProbeKey(${q(alice.cid)},_e2eDmKey(${q(frank.nick)},${q(alice.cid)}))),
+      onPurpose:_e2eDmOnPurpose(_e2eDmKey(${q(frank.nick)},${q(alice.cid)})),attempt:_composerSendAttempt&&{phase:_composerSendAttempt.phase,draft:_composerSendAttempt.draft},
+      pendingSends:_pendingComposerSends.size,resync:!!E2E._resyncPending,boot:E2E._bootPhase,keyReady:E2E.keyReady,pol:!!E2E._dmPolicyPending,ws:ws&&ws.readyState,authed:_wsAuthed,
+      mode:e2eTargetState(${q(frank.nick)},{conn_id:${q(alice.cid)}}),gated:_e2eDmGated(_e2eDmKey(${q(frank.nick)},${q(alice.cid)})),txq:E2E._txq.length,
+      waiters:Object.fromEntries(Object.entries(E2E._waiters||{}).map(([k,v])=>[k,v.length]).filter(([,n])=>n)),errors:(window.__pageErrors||[]).slice(-3)})`).catch(e => String(e))));
+    console.log('MATRIX-T3W', JSON.stringify(await alice.page.evaluate('window.__t3w').catch(e => String(e))));
+    console.log('MATRIX-FRANK-WIRE', JSON.stringify({ms: Date.now() - frankT0,
+      frames: alice.page.frames.slice(frankFrames).map(f => { try { const j = JSON.parse(f); return j.type + (j.wait_for_peer ? ' wait' : '') + (j.raw ? ' ' + String(j.raw).slice(0, 30) : ''); } catch (_) { return '?'; } }).filter(t => !/^(ping|idle|active)/.test(t)).slice(0, 20),
+      events: alice.ws.events.slice(frankEvents).filter(e => /^e2e_/.test(e.type)).map(e => e.type + ' ' + String(e.reason || e.nick || '')).slice(0, 20)}));
     throw error;
   });
   check('the held message did not go out, and stays in alice\'s composer', !frank.ws.events.slice(frankNotices).some(e => e.type === 'irc_message' && e.text === held));

@@ -437,6 +437,7 @@ test('M5 source: evidence only from authenticated live receives; offer form foll
     const line = incoming.slice(incoming.lastIndexOf('\n', m.index), incoming.indexOf('\n', m.index));
     assert.match(line, /if \(liveReceive\) \{ _e2eNoteAuthHost/, 'Signal: next to the authenticated live receive only');
   }
-  // 0.5.49: or (the compact f1 offer) when the contact's key answer said its CryptIRC reads f1.
-  assert.match(body('e2eEncryptOutgoing'), /_e2eSendHeader\(target,session,cid,\(frag && readsF1 === 'new'\) \|\| _e2eOfferReadsF1\(k,session\) \? 'f1' : 'legacy'\)/);
+  // 0.5.49: or (the compact f1 offer) when the contact's key answer said its CryptIRC reads f1,
+  // unless (FB2-5-4) the contact's own messages showed an older CryptIRC.
+  assert.match(body('e2eEncryptOutgoing'), /_e2eSendHeader\(target,session,cid,\(frag && readsF1 === 'new'\) \|\| \(knownFmt !== 'old' && _e2eOfferReadsF1\(k,session\)\) \? 'f1' : 'legacy'\)/);
 });

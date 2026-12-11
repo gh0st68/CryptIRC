@@ -411,3 +411,4 @@ unset PASSWORD
 [[ $RC -eq 0 ]] || exit "$RC"
 
 echo "User '$USERNAME' created and verified. They can log in immediately."
+echo "At their first sign-in, CryptIRC asks them to choose a vault passphrase (it protects their saved networks, passwords and logs; nobody can recover it)."

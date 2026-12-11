@@ -121,8 +121,10 @@ test('the date is covered by the identity signature: changing or stripping half 
 test('an identity that sent a dated offer is pinned as dating them; its undated offers are refused', async () => {
   const { e, nk, calls, establish } = receiver();
   const bob = await contact();
-  // Today's behaviour for contacts never seen dating offers: undated offers work.
-  await assert.rejects(establish(await offer(e, bob)), /REACHED/);
+  // FBL-1-2: an undated offer is refused from anyone, also a contact never seen dating its
+  // offers (the date could simply be removed from a recording).
+  assert.equal((await establish(await offer(e, bob))).why, 'untimed');
+  await assert.rejects(establish(await offer(e, bob, { ts: now() })), /REACHED/);
   // A dated offer that sets up a session marks the pin (like pq:1).
   e.context.x3dhRespond = async () => ({ sharedSecret: new Uint8Array(64), identityAD: b64(rand(64)), consumedOtpkId: null,
     selectedSpk: { pub: 'SPK', priv: {} } });
@@ -142,9 +144,11 @@ test('an identity that sent a dated offer is pinned as dating them; its undated 
     /^🔐 \[ignored: an old Signal key exchange from bob .*Your encrypted chat is unchanged\]$/);
   e.context.__r = { why: 'stale' };
   assert.match(e.run(`_e2eRefusedResult(${JSON.stringify(nk)}, __r, {}, {}, 'bob', {})`).plaintext, /more than 30 days old/);
-  // A different (changed, accepted) identity is not bound by the old pin's flag.
+  // A different (changed, accepted) identity: its dated offers work, its undated ones do not.
   e.run(`E2E.state.trust[${JSON.stringify(nk)}] = { fp: 'fp-new', to: 1, n: 5 }`);
-  await assert.rejects(establish(await offer(e, await contact())), /REACHED/);
+  const other = await contact();
+  assert.equal((await establish(await offer(e, other))).why, 'untimed');
+  await assert.rejects(establish(await offer(e, other, { ts: now() })), /REACHED/);
 });
 
 test('the "dates its offers" flag survives settings merges and trust rewrites for the same identity', () => {

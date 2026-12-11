@@ -369,7 +369,7 @@ with no way back in) unless you add `--force`.
 
 ### Step 9: Visit Your Instance
 
-Open `https://yourdomain.com` in a browser. Log in with the user you created. Unlock your vault with a passphrase (this encrypts all your data).
+Open `https://yourdomain.com` in a browser. Log in with the user you created. At the first sign-in CryptIRC asks you to choose a vault passphrase (typed twice). The vault encrypts your saved networks, passwords, logs and settings on the server. The passphrase can be your login password, but a different one is safer, and nobody can recover it if you forget it. Later sign-ins ask for it to unlock the vault.
 
 ---
 

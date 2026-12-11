@@ -2464,6 +2464,8 @@ async fn dispatch_line_inner(
             if !replayed {
                 let mut c = conn.lock().await;
                 c.note_live_registration();
+                // FB2-5-7: a bouncer plays back old lines now (key requests among them).
+                crate::e2e_bridge::note_live_registration(&mut c, received);
                 crate::avatar::remote::request_meta2(&mut c).await;
             }
         }
@@ -2512,9 +2514,13 @@ async fn dispatch_line_inner(
             let text   = p.params.get(1).cloned().unwrap_or_default();
             // CryptIRC's key exchange over CTCP (e2e_bridge): handled there, never shown,
             // logged or counted, and never answered with an "unknown CTCP" error.
-            if crate::e2e_bridge::is_ctcp_line(&text) {
-                let live = !replayed && !p.tags.contains_key("batch") && ts >= received - 60;
-                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, false, live).await;
+            // FBL-5-7: only a well-formed key-exchange line between this user and one other
+            // person. Anything else that merely starts with the CTCP name (text for a
+            // channel, free text after the name) is handled like every other line below.
+            if crate::e2e_bridge::is_ctcp_line(&text) && crate::e2e_bridge::swallows_ctcp(&*conn.lock().await, &from, &target, &text, false, replayed) {
+                // FB2-5-7: the tag's age is judged there (an IRC server's clock may be off).
+                let live = !replayed && !p.tags.contains_key("batch");
+                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, false, live, received - ts, received).await;
                 return Ok(());
             }
             // On replay, the nick we had when the line arrived (IrcConnection::echo_nick).
@@ -2760,9 +2766,10 @@ async fn dispatch_line_inner(
             debug!("[{}] NOTICE: from={} target={} ({} chars)", conn_id, from, target, text.chars().count());
             let in_batch = p.tags.contains_key("batch");
             // Answers in CryptIRC's key exchange over CTCP (and "unknown CTCP" replies to it).
-            if crate::e2e_bridge::is_ctcp_line(&text) {
-                let live = !replayed && !in_batch && ts >= received - 60;
-                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, true, live).await;
+            // (FBL-5-7: see PRIVMSG.)
+            if crate::e2e_bridge::is_ctcp_line(&text) && crate::e2e_bridge::swallows_ctcp(&*conn.lock().await, &from, &target, &text, true, replayed) {
+                let live = !replayed && !in_batch;
+                crate::e2e_bridge::receive_ctcp(state, username, conn, &p, true, live, received - ts, received).await;
                 return Ok(());
             }
             // Remote avatars: a CTCP AVATAR answer counts only from the nick we just asked
@@ -3067,6 +3074,18 @@ async fn dispatch_line_inner(
                 }
                 chans
             };
+            // FBL-7-1: the nick links that keep a renamed contact's chat encrypted live only
+            // in the browser. Senders that cannot encrypt (terminal client, MCP, bots) are
+            // kept from a protected contact's new nick by the server's own view of the
+            // rename (e2e_guard.rs). Someone else's nick, seen for the first time.
+            if !ours && first_seen {
+                match state.e2e_store.note_nick_follow(username, conn_id, &old, &new, ts.max(0) as u64).await {
+                    // FBL-7-4: a perform command irc-core holds may write to the new nick.
+                    Ok(true) => { tokio::spawn(crate::plain_guard::guard_grew(state.clone(), username.to_string())); }
+                    Ok(false) => {}
+                    Err(error) => tracing::debug!("[E2E] nick change not noted for the send guard: {error}"),
+                }
+            }
             let nick_text = format!("• {} is now known as {}", old, new);
             if affected.is_empty() {
                 if first_seen { let _ = log_line(state, &username, &conn_id, "status", ts, &new, &nick_text, "nick").await; }
@@ -3075,6 +3094,9 @@ async fn dispatch_line_inner(
                     if first_seen { let _ = log_line(state, &username, &conn_id, ch, ts, &new, &nick_text, "nick").await; }
                 }
             }
+            // FBL-9-8: our own nick changed: marks other accounts learned about the nick's
+            // previous holder no longer apply (see forget_plain_marks_on_holder).
+            if ours { crate::forget_plain_marks_on_holder(state, username, &new); }
             send(ServerEvent::IrcNick { conn_id: conn_id.to_string(), old, new, ts, userhost: src_userhost });
             if ours { crate::avatar::remote::reannounce(state, username, conn, conn_id).await; }
         }
@@ -5680,4 +5702,28 @@ mod tests {
         assert!(pos("after the long one").unwrap() > all.iter().rposition(|l| l.contains("~f1.")).unwrap(), "{all:?}");
         assert!(pos("TAGMSG").is_none(), "the typing notice behind a waiting line is dropped");
     }
+
+    // FBL group F. fbl_f_guard / fbl_f_keys: the audit's failures reproduced (these two
+    // files also run against the release before the fix, where they fail); *_fix: what only
+    // exists with the fix.
+    mod fbl_f_guard;
+    mod fbl_f_guard_fix;
+    mod fbl_f_keys;
+    mod fbl_f_keys_fix;
+    // FBL group H: perform commands on irc-core's own reconnects (the rest of FBL-7-4).
+    // fbl_h_perform reproduces the failure (it also runs against the tree before the fix).
+    mod fbl_h_perform;
+    mod fbl_h_perform_fix;
+    // Second Fable audit, area 5 (key requests). fb2_m reproduces the failures (it also runs
+    // against the tree before the fix); fb2_m_fix: what only exists with the fix.
+    mod fb2_m;
+    mod fb2_m_fix;
+    // Round 2 of area 5 (after the review of the first fix); also runs against the tree before it.
+    mod fb2_m2;
+    // Second E2E audit, area 7 (fixer O). fb2_o_guard reproduces the failures (it also runs
+    // against the tree before the fix); fb2_o_guard_fix: what only exists with the fix.
+    mod fb2_o_guard;
+    mod fb2_o_guard_fix;
+    // Live-test triage after round 2 (T2): a "ready" overtook the answer it follows.
+    mod fb2_t2;
 }

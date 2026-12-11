@@ -308,7 +308,7 @@ test('the boot hands the raw key to the re-remember step only once ready, and ze
   f.run(`globalThis.__calls = [];
     _e2eOpenKeys = async () => ({ keys: { k: __mk }, pin: null, next: { digest: ${JSON.stringify(f.pin.digest)}, previous: false },
       remember: { held: __held, prior: { v: 4, optIn: true, pending: true } } });
-    _e2eLoadState = async () => { E2E.state = {}; return true; }; _e2eXLock = async (_n, fn) => fn(); _e2eSaveKeyringPin = async () => true;
+    _e2eLoadState = async () => { E2E.state = { idfp: 'own' }; return true; }; _e2eXLock = async (_n, fn) => fn(); _e2eSaveKeyringPin = async () => true;
     _e2eRetireUnconsentedKey = async () => true; _e2eLoadIdentity = async () => { E2E.identityReady = true; };
     _e2eRestoreSessions = async () => {}; e2eEnsureOTPKs = async () => {}; _e2eStartPqPublication = () => {};
     _e2eWs = async () => true; _e2eReleaseLockedHold = () => {};

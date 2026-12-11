@@ -219,6 +219,57 @@ Restore vault.salt from a backup; your passphrase is not the problem.")
 
 impl std::error::Error for MissingVaultSalt {}
 
+// ─── FBL-3-7: a minimum for new vault passphrases ─────────────────────────────
+// Any non-empty string used to create a vault or become its new passphrase. Argon2id only
+// slows each guess; it does not rescue a short or common passphrase against someone who
+// holds the data directory. A NEW vault and a passphrase CHANGE now need a passphrase that
+// passes `vault_passphrase_problem`. An existing vault always opens with the passphrase it
+// has (nobody is locked out); the browser only advises to change a weak one.
+
+/// The fewest characters a new vault passphrase may have.
+pub const VAULT_PASSPHRASE_MIN_CHARS: usize = 10;
+/// Long enough to pass the length rule, and among the first guesses of any attacker.
+/// (The browser has the same list: static/app.js _VAULT_COMMON_PASSPHRASES.)
+const COMMON_VAULT_PASSPHRASES: &[&str] = &[
+    "1234567890", "0123456789", "12345678910", "1234567891", "0987654321", "9876543210", "123456789a",
+    "1q2w3e4r5t", "1qaz2wsx3edc", "qwertyuiop", "qwerty12345", "qwerty123456", "qwertyuiop123",
+    "password123", "password1234", "password12345", "passwordpassword", "iloveyou123", "letmein123",
+    "abcdefghij", "abcdefghijk", "abc1234567", "administrator", "changeme123", "welcome123",
+    "trustno1trustno1", "correcthorsebatterystaple", "correct horse battery staple",
+];
+
+/// Why `passphrase` may not become a vault passphrase (None = it may): shorter than
+/// VAULT_PASSPHRASE_MIN_CHARS, fewer than five different characters, a well-known password,
+/// or the account name itself.
+pub fn vault_passphrase_problem(passphrase: &str, username: &str) -> Option<WeakPassphrase> {
+    if passphrase.chars().count() < VAULT_PASSPHRASE_MIN_CHARS { return Some(WeakPassphrase::TooShort); }
+    let lower = passphrase.to_lowercase();
+    let distinct = passphrase.chars().collect::<std::collections::HashSet<char>>().len();
+    if distinct < 5 || COMMON_VAULT_PASSPHRASES.contains(&lower.as_str())
+        || (!username.is_empty() && lower == username.to_lowercase()) {
+        return Some(WeakPassphrase::Guessable);
+    }
+    None
+}
+
+/// The passphrase offered for a new vault, or as the new one in a change, was refused
+/// (nothing was written). Typed so the unlock screen shows the reason instead of
+/// "Incorrect passphrase".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeakPassphrase { TooShort, Guessable }
+
+impl std::fmt::Display for WeakPassphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WeakPassphrase::TooShort => write!(f, "Use at least {} characters for the vault passphrase. A few words work well.", VAULT_PASSPHRASE_MIN_CHARS),
+            WeakPassphrase::Guessable => write!(f, "That vault passphrase is too easy to guess. Use at least {} characters that are not a common password, \
+a repeated pattern or your user name.", VAULT_PASSPHRASE_MIN_CHARS),
+        }
+    }
+}
+
+impl std::error::Error for WeakPassphrase {}
+
 impl CryptoManager {
     pub fn new(data_dir: &str) -> Result<Self> {
         Ok(Self {
@@ -316,6 +367,19 @@ impl CryptoManager {
         self.vault_dir(username).join("vault.mkey.required")
     }
 
+    /// The account has no vault yet: its first unlock creates one with the passphrase it is
+    /// given, so the browser asks the user to choose (and confirm) one instead of "unlock".
+    /// False whenever that is not certain (a vault file exists, or one could not be looked at).
+    pub async fn vault_is_new(&self, username: &str) -> bool {
+        for path in [self.mkey_path(username), self.canary_path(username), self.mkey_required_path(username)] {
+            match tokio::fs::metadata(&path).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     async fn note_mkey_required(&self, username: &str) {
         let marker = self.mkey_required_path(username);
         if tokio::fs::metadata(&marker).await.is_err() { let _ = write_secret(&marker, b"1").await; }
@@ -330,14 +394,23 @@ impl CryptoManager {
 
     // ─── Vault operations ─────────────────────────────────────────────────────
 
+    /// Unlock without the FBL-3-7 minimum for a NEW vault: for fixtures and tools that set
+    /// up a vault themselves. Everything a client can reach goes through `unlock_since`.
     pub async fn unlock(&self, username: &str, passphrase: &str) -> Result<()> {
         let since = self.lock_epoch(username);
-        self.unlock_since(username, passphrase, since).await
+        self.unlock_inner(username, passphrase, since, false).await
     }
 
     /// unlock(), refusing (Err(LockedMeanwhile), nothing installed) when the vault was
     /// locked after `since` (= lock_epoch() taken when the unlock was requested) — r4 C1-4.
+    /// FBL-3-7: a vault that does not exist yet is created only with a passphrase that
+    /// passes `vault_passphrase_problem` (Err(WeakPassphrase), nothing written). An existing
+    /// vault opens with whatever passphrase it has.
     pub async fn unlock_since(&self, username: &str, passphrase: &str, since: u64) -> Result<()> {
+        self.unlock_inner(username, passphrase, since, true).await
+    }
+
+    async fn unlock_inner(&self, username: &str, passphrase: &str, since: u64, new_vault_minimum: bool) -> Result<()> {
         // Serialize with change_passphrase (and concurrent unlocks) for this user, so the
         // legacy-migration write_master_bundle below can't interleave with a concurrent
         // passphrase change and commit a stale wrapped-master bundle. Bind the Arc to a
@@ -378,6 +451,11 @@ impl CryptoManager {
 
         // ── Legacy vault (no mkey yet) ───────────────────────────────────────
         self.refuse_if_mkey_required(username).await?;
+        // FBL-3-7: no key file and no canary = this unlock would CREATE the vault. Checked
+        // before anything is written or derived.
+        if new_vault_minimum && tokio::fs::metadata(self.canary_path(username)).await.is_err() {
+            if let Some(weak) = vault_passphrase_problem(passphrase, username) { return Err(weak.into()); }
+        }
         // Verify the passphrase against the existing canary, then adopt the
         // passphrase-derived KDF key as the master key so every blob existing
         // users already wrapped under it stays decryptable. Materialize the
@@ -518,9 +596,11 @@ impl CryptoManager {
         self.keys.contains_key(username)
     }
 
+    /// Change without the FBL-3-7 minimum for the new passphrase (fixtures and tools; see
+    /// `unlock`). Everything a client can reach goes through `change_passphrase_since`.
     pub async fn change_passphrase(&self, username: &str, old: &str, new: &str) -> Result<()> {
         let since = self.lock_epoch(username);
-        self.change_passphrase_since(username, old, new, since).await
+        self.change_passphrase_inner(username, old, new, since).await
     }
 
     /// change_passphrase(), honouring a vault lock that happened after `since` (= lock_epoch()
@@ -528,7 +608,14 @@ impl CryptoManager {
     /// change is abandoned (Err(LockedMeanwhile{committed:false}), nothing changed); after it,
     /// the new passphrase stands but the master key is not re-installed
     /// (Err(LockedMeanwhile{committed:true})) — the vault stays locked.
+    /// FBL-3-7: the NEW passphrase has to pass `vault_passphrase_problem`
+    /// (Err(WeakPassphrase), nothing changed; checked before any key is derived).
     pub async fn change_passphrase_since(&self, username: &str, old: &str, new: &str, since: u64) -> Result<()> {
+        if let Some(weak) = vault_passphrase_problem(new, username) { return Err(weak.into()); }
+        self.change_passphrase_inner(username, old, new, since).await
+    }
+
+    async fn change_passphrase_inner(&self, username: &str, old: &str, new: &str, since: u64) -> Result<()> {
         // Serialize with unlock (and concurrent passphrase changes) for this user — both
         // write vault.mkey; interleaving could commit a bundle wrapped under the wrong KDF.
         // Bind the Arc to a local first so it outlives the guard (E0716).
@@ -1660,6 +1747,22 @@ mod kdf_param_tests {
     }
 
     #[tokio::test]
+    async fn a_vault_is_new_only_until_its_first_unlock() {
+        let d = std::env::temp_dir().join(format!("cryptirc-vault-new-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let cm = CryptoManager::new(&d.to_string_lossy()).unwrap();
+        assert!(cm.vault_is_new("alice").await, "no vault before the first unlock");
+        cm.unlock("alice", "correct horse battery").await.unwrap();
+        cm.lock("alice").await;
+        assert!(!cm.vault_is_new("alice").await, "the first unlock created it");
+        assert!(cm.vault_is_new("bob").await, "per account");
+        // A vault that lost its key file is not new (it must not be offered to be created again).
+        std::fs::remove_file(cm.mkey_path("alice")).unwrap();
+        assert!(!cm.vault_is_new("alice").await);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn tampered_vault_mkey_cost_is_refused_quickly() {
         let d = std::env::temp_dir().join(format!("cryptirc-kdf-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -2265,3 +2368,97 @@ mod dse_d_rekey_tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 }
+
+#[cfg(test)]
+mod fbl_d_passphrase_tests {
+    //! FBL-3-7: a new vault and a passphrase change need a passphrase that passes the
+    //! minimum; an existing vault with a weak passphrase keeps opening.
+    use super::*;
+
+    fn mgr(tag: &str) -> (CryptoManager, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("cryptirc-fbl-d-pass-{}-{}", tag, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        (CryptoManager::new(&d.to_string_lossy()).unwrap(), d)
+    }
+
+    #[test]
+    fn the_minimum_for_new_vault_passphrases() {
+        for weak in ["", "a", "secret", "hunter2", "123456789", "ninechars"] {
+            assert_eq!(vault_passphrase_problem(weak, "alice"), Some(WeakPassphrase::TooShort), "{weak}");
+        }
+        for weak in ["aaaaaaaaaaaa", "abababababab", "1234567890", "Password123", "qwertyuiop", "correct horse battery staple", "AliceInChains", "aliceinchains"] {
+            assert_eq!(vault_passphrase_problem(weak, "aliceinchains"), Some(WeakPassphrase::Guessable), "{weak}");
+        }
+        for fine in ["correct horse", "vault pass for alice", "TestOnly-Vault-92!", "blau-Tisch-47", "ünïcödé pässwörd"] {
+            assert_eq!(vault_passphrase_problem(fine, "alice"), None, "{fine}");
+        }
+        // Characters are counted, not bytes: nine letters are too short whatever their encoding.
+        assert_eq!(vault_passphrase_problem("äöüäöüßäö", "alice"), Some(WeakPassphrase::TooShort));
+        assert!(WeakPassphrase::TooShort.to_string().contains("at least 10 characters"));
+    }
+
+    /// The audit's case: any non-empty string created a vault. On the base tree this test
+    /// fails at the first assert (the vault is created with "a").
+    #[tokio::test]
+    async fn a_new_vault_is_not_created_with_a_weak_passphrase() {
+        let (cm, d) = mgr("new");
+        for weak in ["a", "secret", "1234567890", "alice"] {
+            let since = cm.lock_epoch("alice");
+            let e = cm.unlock_since("alice", weak, since).await.expect_err("a weak passphrase must not create a vault");
+            assert!(e.downcast_ref::<WeakPassphrase>().is_some(), "{weak}: {e}");
+            assert!(!cm.is_unlocked("alice").await);
+        }
+        assert!(!cm.vault_dir("alice").exists() || std::fs::read_dir(cm.vault_dir("alice")).unwrap().next().is_none(),
+            "a refused passphrase writes nothing (no salt, no canary, no key file)");
+        let since = cm.lock_epoch("alice");
+        cm.unlock_since("alice", "correct horse", since).await.unwrap();
+        assert!(cm.is_unlocked("alice").await);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Nobody is locked out: a vault that already has a weak passphrase opens with it, and
+    /// only a CHANGE has to meet the minimum.
+    #[tokio::test]
+    async fn an_existing_vault_with_a_weak_passphrase_still_opens_and_can_be_changed_to_a_strong_one() {
+        let (cm, d) = mgr("old");
+        cm.unlock("alice", "pw").await.unwrap();   // as created before the minimum existed
+        let sealed = cm.encrypt("alice", b"kept").await.unwrap();
+        cm.lock("alice").await;
+        let since = cm.lock_epoch("alice");
+        cm.unlock_since("alice", "pw", since).await.unwrap();
+        assert_eq!(cm.decrypt("alice", &sealed).await.unwrap(), b"kept");
+        for weak in ["x", "secret", "aaaaaaaaaaaa", "alice"] {
+            let since = cm.lock_epoch("alice");
+            let e = cm.change_passphrase_since("alice", "pw", weak, since).await.expect_err("weak new passphrase");
+            assert!(e.downcast_ref::<WeakPassphrase>().is_some(), "{weak}: {e}");
+        }
+        // Still the old passphrase, and the data is readable.
+        cm.lock("alice").await;
+        let since = cm.lock_epoch("alice");
+        cm.unlock_since("alice", "pw", since).await.unwrap();
+        let since = cm.lock_epoch("alice");
+        cm.change_passphrase_since("alice", "pw", "a much better passphrase", since).await.unwrap();
+        cm.lock("alice").await;
+        let since = cm.lock_epoch("alice");
+        assert!(cm.unlock_since("alice", "pw", since).await.is_err());
+        cm.unlock_since("alice", "a much better passphrase", since).await.unwrap();
+        assert_eq!(cm.decrypt("alice", &sealed).await.unwrap(), b"kept");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// An account from before the key file existed (salt + canary only) is an existing
+    /// vault too: its weak passphrase keeps working.
+    #[tokio::test]
+    async fn a_legacy_vault_without_key_file_is_not_treated_as_new() {
+        let (cm, d) = mgr("legacy");
+        cm.unlock("alice", "pw").await.unwrap();
+        cm.lock("alice").await;
+        std::fs::remove_file(cm.mkey_path("alice")).unwrap();
+        let _ = std::fs::remove_file(cm.mkey_required_path("alice"));
+        let since = cm.lock_epoch("alice");
+        let r = cm.unlock_since("alice", "pw", since).await;
+        assert!(r.as_ref().err().and_then(|e| e.downcast_ref::<WeakPassphrase>()).is_none(), "not refused as too weak: {r:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+

@@ -311,7 +311,7 @@ async function run() {
       await waitFor(() => desktop.evaluate(`document.getElementById('auth-screen').style.display==='flex'`).catch(() => false), 'desktop signed out', 30000);
       await login(desktop, acct.nick, password, waitFor, {encryption: null});
       await waitFor(() => desktop.evaluate(`document.getElementById('vault-overlay').classList.contains('show')`).catch(() => false), 'desktop vault prompt', 30000);
-      await desktop.evaluate(`document.getElementById('vault-pass').value=${q(vault)};doUnlock()`);
+      await desktop.evaluate(`document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=${q(vault)};doUnlock()`);
       await ready(desktop);
       const {data} = await request('/auth/login', {username: acct.nick, password});
       acct.token = data.token; acct.obs = await observer(data.token);

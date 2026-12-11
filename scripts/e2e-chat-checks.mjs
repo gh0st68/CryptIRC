@@ -29,7 +29,7 @@ const waitPrompt = (browser, waitFor, text) => waitFor(
   () => browser.evaluate(promptOpen + '&&' + promptText + '.includes(' + q(text) + ')'), text);
 
 export async function unlockVault(browser, vault) {
-  await browser.evaluate("document.getElementById('vault-pass').value=" + q(vault) + ';doUnlock()');
+  await browser.evaluate("document.getElementById('vault-pass').value=(document.getElementById('vault-pass2')||{}).value=" + q(vault) + ';doUnlock()');
 }
 
 export async function login(browser, user, password, waitFor, {encryption = true, confirmNew = null} = {}) {
@@ -1311,15 +1311,22 @@ export async function checkE2eChat({
   check('Signal history is encrypted on disk, scoped to one conversation, and clearable',await browser.evaluate(`(async()=>{
     const cid=${q(networkA)}, target='local-history-fixture', peer='fixture';
     const wire='[e2edm2]archive-fixture', privateText='fixture local DM only';
-    const lines=[{from:peer,text:wire}];
+    // A log row as the page presents it: with its log id and logged time. A remembered text
+    // belongs to one such row (FBL-2-4); a line without a logged time never gets it.
+    const lines=[{id:7001,ts:Math.floor(Date.now()/1000)-60,from:peer,text:wire}];
+    const otherRow=[{...lines[0],id:7002,ts:lines[0].ts+30}], noRow=[{from:peer,text:wire}];
     await e2eRememberDmHistory(cid,target,peer,wire,privateText);
     const key=await _e2eHistoryKey(_e2eUser(),E2E.e2eEncKey);
     const id=await _e2eHistoryId(key,['message',_e2eHistoryScope(cid,target),peer,wire]);
     const record=await _e2eIdbGet(['dm-history',_e2eUser(),id]);
     const index=JSON.stringify(await _e2eIdbGet(['dm-history-index',_e2eUser()]));
     const right=(await e2eReadDmHistory(cid,target,lines)).get(lines[0])===privateText;
+    const again=(await e2eReadDmHistory(cid,target,lines)).get(lines[0])===privateText;
+    const copies=new Set();
+    const oneRow=(await e2eReadDmHistory(cid,target,otherRow,{copies})).size===0&&copies.has(otherRow[0])&&
+      (await e2eReadDmHistory(cid,target,noRow)).size===0;
     const wrongNetwork=(await e2eReadDmHistory('other-network',target,lines)).size===0;
-    const wrongSender=(await e2eReadDmHistory(cid,target,[{from:'other',text:wire}])).size===0;
+    const wrongSender=(await e2eReadDmHistory(cid,target,[{...lines[0],from:'other'}])).size===0;
     const oldWrite=e2eRememberDmHistory(cid,target,peer,wire,privateText);
     const otherWrite=e2eRememberDmHistory(cid,'other-fixture',peer,wire,privateText);
     await Promise.all([oldWrite,otherWrite,e2eClearDmHistory(cid,target)]);
@@ -1327,7 +1334,7 @@ export async function checkE2eChat({
     const retained=(await e2eReadDmHistory(cid,'other-fixture',lines)).get(lines[0])===privateText;
     await e2eClearDmHistory(cid,'other-fixture');
     return record instanceof Uint8Array&&!new TextDecoder().decode(record).includes(privateText)&&
-      !index.includes(cid)&&!index.includes(target)&&right&&wrongNetwork&&wrongSender&&cleared&&retained;
+      !index.includes(cid)&&!index.includes(target)&&right&&again&&oneRow&&wrongNetwork&&wrongSender&&cleared&&retained;
   })()`));
   check('older Signal ciphertext without a local copy appears as an unavailable message',await browser.evaluate(`(async()=>{
     const x=await _decryptLogLines(${q(other)},[{from:${q(other)},text:'[e2edm2]prior'}],${q(networkA)});
@@ -1360,7 +1367,7 @@ export async function checkE2eChat({
   })()`));
   check('an obsolete wrapped history index key is replaced on first use',await browser.evaluate(`(async()=>{
     const cid=${q(networkA)}, target='history-index-reset-fixture', user=_e2eUser();
-    const lines=[{from:'fixture',text:'[e2edm2]replacement-index'}];
+    const lines=[{id:7101,ts:Math.floor(Date.now()/1000)-60,from:'fixture',text:'[e2edm2]replacement-index'}];   // a log row (FBL-2-4)
     const stale=crypto.getRandomValues(new Uint8Array(60));
     if(!await _e2eIdbPut(['dm-history-id-key',user],stale)) return false;
     _e2eHistoryKeys.delete(E2E.e2eEncKey);
@@ -2209,7 +2216,10 @@ export async function checkE2eChat({
     await freshDevice.evaluate('e2eTargetState(' + q(channel) + ').mode==="blocked"') &&
     !freshDevice.frames.slice(sentBefore).some(frame => frame.includes('"type":"e2e_delete_channel_key"')));
   ownerWs.send({type:'send',conn_id:networkA,raw:'NOTICE '+channel+' :'+blocked});
-  await ownerWs.wait(ev => ev.type === 'irc_message' && ev.text?.includes(channel) && ev.text?.includes('blocked'), 'server plaintext backstop');
+  // FBL-7: this test socket is not a CryptIRC page (no Origin header, no current E2E protocol), so
+  // the server refuses it as a client that cannot encrypt, with the notice such a client gets.
+  await ownerWs.wait(ev => ev.type === 'irc_message' && ev.text?.includes(channel) &&
+    /Not sent: .* is end-to-end encrypted in CryptIRC, and this client cannot encrypt/.test(ev.text), 'server plaintext backstop');
   check('server blocks a plaintext send to a stored encrypted target',
     !otherWs.events.some(ev => ev.text?.includes(blocked)));
   check('encryption browsers had no unhandled exceptions', [browser,peer,freshDevice].every(b=>b.errors.length===0));
@@ -2628,10 +2638,12 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
       sent()===0&&arrived()===0&&refusal.provider===0&&refusal.help&&(queued?refusal.failed:refusal.kept));
     await compose(source,conn,target,'/encrypt unlock');await waitPrompt(source,waitFor,unlockText);await fillPrompt(source,code);
     // Round 2 (DSE-4-2): this new browser got the sibling's key only from the server, so
-    // sending with it waits until a member writes with it or the user chooses Send anyway.
+    // sending with it waits until the user chooses Send anyway (or, for a key whose record carries group H's mark, a member writes with it).
     await waitFor(()=>source.evaluate(`E2E.identityReady&&e2eTargetState(${q(target)},{conn_id:${q(conn)}}).readiness==='psk-unconfirmed'`),'unlocking loads the sibling’s real shared key, held for sending here');
     await source.evaluate(`void (window.testSendAnyway=e2ePskSendAnyway(${q(target)},${q(conn)}))`);
-    await waitPrompt(source,waitFor,'came from the server');await source.evaluate(acceptPrompt);
+    // FBL-6-7: the question is an explicit-approval dialog (Cancel focused); a click on its button answers it.
+    const sendAnywayButton=`[...document.querySelectorAll('[role=alertdialog] button')].find(button=>button.textContent==='Send anyway')`;
+    await waitFor(()=>source.evaluate(`!!(${sendAnywayButton})`),'the Send anyway question');await source.evaluate(`(${sendAnywayButton}).click()`);
     check('Send anyway lets this browser send with the sibling’s key',await source.evaluate('window.testSendAnyway')===true&&
       await source.evaluate(`e2eTargetState(${q(target)},{conn_id:${q(conn)}}).mode==='psk'`));
     const offset=ordinaryLines.length;
@@ -3265,9 +3277,13 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     await browser.evaluate(`(async()=>{const key=await generateChannelKey();await storeChannelKey(${q(peerSlot)},key.key,key.keyB64);})()`);
     await waitFor(()=>browser.evaluate(`_e2eReq({type:'e2e_load_keyring'},'e2e_keyring').then(ev=>ev?.channels?.includes(${q(peerSlot)}))`),
       'a shared key now protects the same contact');
-    const stale='ordinary reply with stale authorization '+stamp;
+    const stale='ordinary reply with stale authorization '+stamp, staleAt=ownerWs.events.length;
     ownerWs.send({type:'send',conn_id:networkA,raw:`PRIVMSG ${ordinary} :${stale}`,e2e_plain_revision:revision});
-    await ownerWs.wait(e=>e.type==='irc_delivery_warning'&&e.target===ordinary&&e.unsent_wire===stale,
+    // FB2-7-4: this test socket is not a CryptIRC page (no Origin header, e2e:2), so the server
+    // does not take a page's revision from it: the line gets the check for clients that cannot
+    // encrypt and is refused with that check's notice. A page gets the delivery warning.
+    await waitFor(()=>ownerWs.events.slice(staleAt).find(e=>(e.type==='irc_delivery_warning'&&e.target===ordinary&&e.unsent_wire===stale)||
+      (e.type==='irc_message'&&String(e.target).toLowerCase()===ordinary.toLowerCase()&&/is end-to-end encrypted/.test(e.text||''))),
       'the web server rejects the stale plaintext authorization');
     check('a stale ordinary-reply authorization sends zero plaintext to the protected IRC peer',
       !ordinaryLines.some(line=>line.endsWith(' :'+stale)));
@@ -3702,17 +3718,31 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     const plainDm='ordinary-independent-'+stamp;
     const plainEvents=ownerWs.events.length, plainStart=performance.now();
     await compose(browser,otherA,remote,plainDm);
-    await waitFor(()=>records(remoteWs,count,otherB,owner).some(e=>e.text===plainDm),'an ordinary DM arrives on an IRCd without the bridge');
-    const plainMs=Math.round(performance.now()-plainStart);
+    // FB2-9-3 (round 2): the owner has an encrypted chat with the same nick on networkA, and
+    // the browser can't check which IRC network an entry reaches (the server names them), so
+    // the first line to that nick here asks once: "Is the <nick> here someone else?".
+    // "Send unencrypted" (sealed, like /encrypt off <nick> here) sends it.
+    const movedQ="document.getElementById('e2e-moved-dialog')";
+    await waitFor(()=>browser.evaluate('!!'+movedQ),'question: is the same nick on the other connection someone else');
+    const askMs=Math.round(performance.now()-plainStart);
     // R1-01: an IRC server without the cryptirc-e2e module is known from its CAP list at
     // connect, so the lookup is answered "unsupported" at once: no first-contact wait.
-    check('an IRCd without the module sends plaintext at once, without the first-contact wait',
-      plainMs<2500&&!ownerWs.events.slice(plainEvents).some(e=>e.type==='e2e_bundle_missing'&&e.conn_id===otherA&&e.reason!=='unsupported'));
-    console.log('NO-MODULE PLAIN DM '+plainMs+' ms');
-    check('plaintext without a bridge sends once on its own network with no dialog',
+    check('an IRCd without the module asks at once, without the first-contact wait, and sends nothing before the answer',
+      askMs<2500&&!ownerWs.events.slice(plainEvents).some(e=>e.type==='e2e_bundle_missing'&&e.conn_id===otherA&&e.reason!=='unsupported')&&
+      !records(remoteWs,count,otherB,owner).some(e=>e.text===plainDm)&&
+      await browser.evaluate(movedQ+'.textContent.includes('+q(remote+' has an end-to-end encrypted chat on')+')'));
+    console.log('NO-MODULE QUESTION '+askMs+' ms');
+    await browser.evaluate("[...document.querySelectorAll('#e2e-moved-dialog button')].find(b=>b.textContent==='Send unencrypted').click()");
+    await waitFor(()=>records(remoteWs,count,otherB,owner).some(e=>e.text===plainDm),'an ordinary DM arrives on an IRCd without the bridge');
+    const plainDm2='ordinary-independent-2-'+stamp;
+    await compose(browser,otherA,remote,plainDm2);
+    await waitFor(()=>records(remoteWs,count,otherB,owner).some(e=>e.text===plainDm2),'a later ordinary DM goes without asking');
+    check('plaintext without a bridge sends once on its own network, and later lines go without a dialog',
       records(remoteWs,count,otherB,owner).filter(e=>e.text===plainDm).length===1&&
-      !records(remoteWs,count,remoteNetwork,owner).some(e=>e.text===plainDm)&&
-      !await browser.evaluate(`!!(${plainPrompt})`));
+      records(remoteWs,count,otherB,owner).filter(e=>e.text===plainDm2).length===1&&
+      ![plainDm,plainDm2].some(t=>records(remoteWs,count,remoteNetwork,owner).some(e=>e.text===t))&&
+      !await browser.evaluate(`!!(${plainPrompt})||!!${movedQ}`)&&
+      await browser.evaluate(`E2E.state.dm[_e2eDmKey(${q(remote)},${q(otherA)})]?.on===0`)&&await selected(browser,networkA,remote)==='dm');
     const code=await shareKey(browser,waitFor,'keygen',otherA,remote);
     await peer.evaluate('handleEncryptCommand('+q(['add',...code.split(' ')])+','+q(otherB)+','+q(owner)+')');
     await waitFor(async()=>await selected(peer,otherB,owner)==='psk'&&await selected(browser,otherA,remote)==='psk','both browsers share a private DM key on independent network');

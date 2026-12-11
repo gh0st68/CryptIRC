@@ -9,9 +9,13 @@
 //! derives from a local non-extractable key AND a per-browser secret kept here. The server
 //! releases the secret only to a session of the same account, with the vault unlocked, for
 //! a registered id. Revoking a browser (or "all others", the vault-lock forget, account
-//! deletion) deletes its secret, so a revoked browser can no longer open its saved copy,
-//! even with developer tools. Neither the secret alone (server) nor the browser's storage
-//! alone opens it. Secrets are never logged and never part of the device list.
+//! deletion) deletes its secret, so a saved copy whose page had not fetched the secret yet
+//! can no longer open, even with developer tools. (Every automatic open hands the secret to
+//! that page: whoever controlled the page before the revocation can have kept it.) The
+//! server alone does not open a copy. The browser's storage holds the session token as well,
+//! so a copy of it opens the saved key while that session is alive and the vault unlocked,
+//! unless the browser's own lock is on (FB2-3-3: `locked`). Secrets are never logged and
+//! never part of the device list.
 //!
 //! The record lives in e2e/<user>/remembered_devices.json (0600), deleted with the
 //! account's E2E data.
@@ -38,6 +42,10 @@ pub struct RememberedDevice {
     pub created: i64,
     #[serde(default)]
     pub last_seen: i64,
+    /// K2: in the device list only (`list`): this browser's lock is on, so its secret is
+    /// held back until the vault passphrase is entered on it. Never true in the saved file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 // No Debug: the record holds the per-browser secrets.
@@ -54,6 +62,12 @@ struct Record {
     /// r2: device id -> base64 of 32 random bytes, only for ids in `devices`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     secrets: BTreeMap<String, String>,
+    /// FB2-3-3: listed browsers whose own lock (the auto-lock "device lock") is on. Their
+    /// secret is given to nobody, and a registration of the id does not hand it out either,
+    /// until the vault passphrase is proven in an unlock that names the id. Older builds
+    /// ignore the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    locked: Vec<String>,
 }
 
 impl Record {
@@ -65,6 +79,7 @@ impl Record {
             if !keep { v.zeroize(); }
             keep
         });
+        self.locked.retain(|id| devices.iter().any(|d| &d.id == id));
     }
 }
 
@@ -90,6 +105,10 @@ pub enum Release {
     Unknown,
     /// Vault locked, rate limited, or storage error: try again later.
     Unavailable,
+    /// FB2-3-3 / K2: listed, but that browser's own lock is on: its copy is kept, and the
+    /// vault passphrase entered on it (an unlock that names the id) opens it again. Its own
+    /// answer, so the browser can say so and ask for the passphrase instead of "try again".
+    Locked,
 }
 
 /// What the registry says about one id (`lookup`).
@@ -97,7 +116,17 @@ enum Lookup {
     Secret(Zeroizing<String>),
     Revoked,
     Unknown,
+    /// FB2-3-3: listed, but that browser's own lock is on.
+    Locked,
 }
+
+/// FB2-3-3: a registration of an id whose browser is locked (no secret is handed out).
+#[derive(Debug)]
+pub struct DeviceLocked;
+impl std::fmt::Display for DeviceLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("this browser is locked") }
+}
+impl std::error::Error for DeviceLocked {}
 
 /// Answer to an older client's e2e_device_check.
 #[derive(Debug, PartialEq)]
@@ -129,6 +158,19 @@ fn clean_label(label: &str) -> String {
 
 fn now() -> i64 { chrono::Utc::now().timestamp() }
 
+/// Make a rename (or delete) inside `dir` durable. Counted in tests.
+async fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    tokio::fs::File::open(dir).await?.sync_all().await?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    #[cfg(test)]
+    DIR_SYNCS.with(|n| n.set(n.get() + 1));
+    Ok(())
+}
+#[cfg(test)]
+thread_local! { static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Add `id` to the list, or touch it (relabel). At the cap the longest unused browser goes
 /// (revoked: it must enter the recovery code again), with its secret.
 fn list_device(rec: &mut Record, id: &str, label: &str) {
@@ -143,7 +185,7 @@ fn list_device(rec: &mut Record, id: &str, label: &str) {
                 rec.revoked.push(old.id);
             }
         }
-        rec.devices.push(RememberedDevice { id: id.to_string(), label: clean_label(label), created: t, last_seen: t });
+        rec.devices.push(RememberedDevice { id: id.to_string(), label: clean_label(label), created: t, last_seen: t, locked: false });
     }
     let excess = rec.revoked.len().saturating_sub(MAX_REVOKED);
     rec.revoked.drain(..excess);
@@ -196,11 +238,18 @@ impl DeviceRegistry {
             tokio::fs::rename(&tmp, &path).await?;
             Ok::<(), anyhow::Error>(())
         }.await;
-        if res.is_err() { let _ = tokio::fs::remove_file(&tmp).await; }
-        res
+        if res.is_err() { let _ = tokio::fs::remove_file(&tmp).await; return res; }
+        // FBL-3-8: the rename itself has to reach the disk. Without this a power loss right
+        // after a revocation could bring back the previous file, with the revoked browser
+        // listed and its secret in it. A failure is a failed save: the caller (a revoke, a
+        // registration) reports it instead of promising something that may not hold.
+        sync_dir(&dir).await?;
+        Ok(())
     }
 
-    /// A browser chose to remember the key. false = this id was revoked (never reused).
+    /// A browser chose to remember the key. false = this id was revoked. (FB2-3-5: an id stays
+    /// refused while it is among the last MAX_REVOKED revoked ones; a registration after that
+    /// gets a new secret, which the id's old saved copy does not open.)
     #[cfg(test)]
     pub async fn register(&self, username: &str, id: &str, label: &str) -> Result<bool> {
         Ok(self.register_secret(username, id, label, false).await?.is_some())
@@ -214,6 +263,7 @@ impl DeviceRegistry {
         let _g = lock.lock().await;
         let mut rec = self.load(username).await?;
         if rec.revoked.iter().any(|r| r == id) { return Ok(None); }
+        if rec.locked.iter().any(|l| l == id) { return Err(anyhow::Error::new(DeviceLocked)); }
         // A browser re-saving a key from before the list existed: refused once the owner
         // made every other browser forget (it chose "remember" before that).
         if legacy && rec.revoked_all_at.is_some() && !rec.devices.iter().any(|d| d.id == id) { return Ok(None); }
@@ -242,6 +292,7 @@ impl DeviceRegistry {
         if rec.revoked.iter().any(|r| r == id) { return Ok(Lookup::Revoked); }
         let t = now();
         let Some(d) = rec.devices.iter_mut().find(|d| d.id == id) else { return Ok(Lookup::Unknown) };
+        if rec.locked.iter().any(|l| l == id) { return Ok(Lookup::Locked); }
         let stale = t - d.last_seen >= 3600;   // touch at most hourly (every page load asks)
         if stale { d.last_seen = t; }
         let Some(secret) = rec.secrets.get(id).map(|s| Zeroizing::new(s.clone())) else { return Ok(Lookup::Unknown) };
@@ -258,6 +309,9 @@ impl DeviceRegistry {
             Ok(Lookup::Secret(s)) => Release::Secret(s),
             Ok(Lookup::Revoked) => Release::NotListed,
             Ok(Lookup::Unknown) => Release::Unknown,
+            // FB2-3-3: "can't open now": the browser keeps its copy, and its own unlock (the
+            // vault passphrase) lifts the lock. K2: told as such (the page asks for it).
+            Ok(Lookup::Locked) => Release::Locked,
             Err(e) => { tracing::warn!("[E2E] remembered-browser registry for {}: {}", username, e); Release::Unavailable }
         }
     }
@@ -290,8 +344,29 @@ impl DeviceRegistry {
         Ok(CheckAnswer::Listed)
     }
 
+    /// FB2-3-3: that browser's own lock is on (`on`), or the vault passphrase was proven in an
+    /// unlock that names it (`!on`). Only a listed id is locked; anything else is ignored
+    /// (it has no secret to hold back). Saved before it returns.
+    pub async fn set_device_lock(&self, username: &str, id: &str, on: bool) -> Result<()> {
+        if !valid_device_id(id) { return Ok(()); }
+        let lock = self.lock(username);
+        let _g = lock.lock().await;
+        let mut rec = self.load(username).await?;
+        let listed = rec.devices.iter().any(|d| d.id == id);
+        let is_locked = rec.locked.iter().any(|l| l == id);
+        if on && listed && !is_locked { rec.locked.push(id.to_string()); }
+        else if !on && is_locked { rec.locked.retain(|l| l != id); }
+        else { return Ok(()); }
+        self.save(username, &rec).await
+    }
+
+    /// K2: a locked browser shows as such (any session of the account can lock one; the
+    /// owner sees which, and the browser itself asks for the vault passphrase).
     pub async fn list(&self, username: &str) -> Result<Vec<RememberedDevice>> {
-        Ok(std::mem::take(&mut self.load(username).await?.devices))
+        let mut rec = self.load(username).await?;
+        let mut devices = std::mem::take(&mut rec.devices);
+        for d in &mut devices { d.locked = rec.locked.contains(&d.id); }
+        Ok(devices)
     }
 
     /// Revoke one browser (`id`), or every one except `keep` (None). Returns how many.
@@ -306,7 +381,11 @@ impl DeviceRegistry {
             if drop { gone.push(d.id.clone()); }
             !drop
         });
-        if let Some(one) = id { if valid_device_id(one) && !gone.iter().any(|g| g == one) { gone.push(one.to_string()); } }
+        // FB2-3-5: only a browser that was listed enters the revoked list. An id the list did
+        // not hold has no secret to delete, and any session of the account (no vault needed)
+        // could otherwise push the earlier revoked ids out of the last MAX_REVOKED with made-up
+        // ones: such an id then read as "unknown" again and could register anew.
+        if id.is_some() && gone.is_empty() { return Ok(0); }   // nothing listed: nothing to change
         if id.is_none() { rec.revoked_all_at = Some(now()); }
         for g in gone { if !rec.revoked.contains(&g) { rec.revoked.push(g); } }
         let excess = rec.revoked.len().saturating_sub(MAX_REVOKED);
@@ -522,4 +601,129 @@ mod tests {
         assert!(matches!(r.release("alice", "short", true, true).await, Release::NotListed), "an id that can never be valid");
         let _ = std::fs::remove_dir_all(d);
     }
+
+    /// FBL-3-8: every change of the registry is made durable (the directory is synced after
+    /// the rename) before the caller answers: a power loss right after "this browser was
+    /// forgotten" cannot bring back the file that still lists it with its secret.
+    #[tokio::test]
+    async fn a_revocation_is_synced_to_disk_before_it_is_reported() {
+        let (r, dir) = reg("durable");
+        let id = "A".repeat(22);
+        let syncs = || DIR_SYNCS.with(|n| n.get());
+        let before = syncs();
+        assert!(r.register_secret("alice", &id, "Firefox on Linux", false).await.unwrap().is_some());
+        assert!(syncs() > before, "a registration is synced");
+        let before = syncs();
+        assert_eq!(r.revoke("alice", Some(&id), None).await.unwrap(), 1);
+        assert!(syncs() > before, "a revocation is synced");
+        let stored = std::fs::read_to_string(dir.join("e2e/alice").join(FILE)).unwrap();
+        assert!(!stored.contains("\"secrets\""), "the revoked browser's secret is gone from the file: {stored}");
+        assert!(matches!(r.lookup("alice", &id).await.unwrap(), Lookup::Revoked));
+        // The sync is part of the save: when it cannot be done, the save fails.
+        assert!(sync_dir(&dir.join("missing")).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FB2-3-3: this browser's own lock (auto-lock) used to be invisible to the server, which
+    /// kept releasing the browser's secret to any session of the account, so someone at the
+    /// locked browser with developer tools could open its remembered key. While the lock is
+    /// on, the secret is released to nobody and a re-registration of the id does not hand it
+    /// out either; the passphrase-proven unlock that names the id lifts it, and the saved copy
+    /// opens again with the same secret.
+    #[tokio::test]
+    async fn fb2_3_3_a_locked_browser_gets_its_secret_only_after_the_passphrase() {
+        let (r, d) = reg("fb2-lock");
+        let a = r.register_secret("alice", A, "Laptop", false).await.unwrap().unwrap();
+        let b = r.register_secret("alice", B, "Phone", false).await.unwrap().unwrap();
+        r.set_device_lock("alice", A, true).await.unwrap();
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Locked), "locked: no secret, copy kept");
+        let again = r.register_secret("alice", A, "", false).await;
+        assert!(again.as_ref().is_err_and(|e| e.is::<DeviceLocked>()), "a registration of the id hands nothing out");
+        assert!(matches!(r.release("alice", B, true, true).await, Release::Secret(s) if *s == *b), "the other browser is not affected");
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Locked), "still locked (nothing lifted it)");
+        // Another account, and an id that is not listed, cannot be used to lock or unlock.
+        r.set_device_lock("bob", A, false).await.unwrap();
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Locked), "per account");
+        r.set_device_lock("alice", C, true).await.unwrap();
+        assert!(!file_text(&d, "alice").contains(C), "an id that is not listed is not recorded");
+        assert!(matches!(r.release("alice", C, true, true).await, Release::Unknown));
+        // The passphrase-proven unlock names the id: the same secret again.
+        r.set_device_lock("alice", A, false).await.unwrap();
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Secret(s) if *s == *a));
+        assert_eq!(*r.register_secret("alice", A, "", false).await.unwrap().unwrap(), *a);
+        assert!(!file_text(&d, "alice").contains("locked"), "nothing locked: the field is not written");
+        // A revoked (or evicted) browser leaves the lock list with its secret.
+        r.set_device_lock("alice", A, true).await.unwrap();
+        assert!(file_text(&d, "alice").contains("locked"));
+        r.revoke("alice", Some(A), None).await.unwrap();
+        assert!(!file_text(&d, "alice").contains("locked"));
+        assert!(matches!(r.release("alice", A, true, true).await, Release::NotListed));
+        // A file written by an older build (no such field) still reads; one written with it
+        // keeps every other field for an older build.
+        let path = d.join("e2e").join("alice").join(FILE);
+        r.set_device_lock("alice", B, true).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["locked"], serde_json::json!([B]));
+        assert!(v["secrets"][B].is_string() && v["devices"].as_array().unwrap().len() == 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// K2 (review of FB2-3-3, K-R1): a locked browser got the same "can't tell now" answer as a
+    /// locked vault or a storage error, so a browser whose own lock flag was gone (an unlock that
+    /// did not name it, another tab re-locking it, another session locking it) was told to
+    /// reload, which never helped, and nothing showed the lock. Now the answer says "locked"
+    /// (the page asks for the vault passphrase), and the device list shows it. The secret
+    /// still goes to nobody until the passphrase-proven unlock lifts the lock.
+    #[tokio::test]
+    async fn k2_a_locked_browser_is_told_so_and_shows_as_locked_in_the_list() {
+        let (r, d) = reg("k2-locked");
+        let a = r.register_secret("alice", A, "Laptop", false).await.unwrap().unwrap();
+        r.register_secret("alice", B, "Phone", false).await.unwrap().unwrap();
+        r.set_device_lock("alice", A, true).await.unwrap();
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Locked), "its own answer, no secret");
+        // Vault locked or no budget left: still "can't tell now" (nothing about the lock leaks).
+        assert!(matches!(r.release("alice", A, false, true).await, Release::Unavailable));
+        assert!(matches!(r.release("alice", A, true, false).await, Release::Unavailable));
+        let list = r.list("alice").await.unwrap();
+        assert_eq!(list.iter().map(|d| (d.id.as_str(), d.locked)).collect::<Vec<_>>(), vec![(A, true), (B, false)]);
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(json.matches("\"locked\":true").count(), 1, "shown for the locked one only: {json}");
+        assert!(!json.contains("\"locked\":false"), "an older page sees the same list as before for the others");
+        // The saved file keeps the lock in its own list, never in the device entries.
+        let path = d.join("e2e").join("alice").join(FILE);
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["devices"].as_array().unwrap().iter().all(|d| d.get("locked").is_none()));
+        assert_eq!(v["locked"], serde_json::json!([A]));
+        // The passphrase-proven unlock lifts it: the same secret, and the list says so.
+        r.set_device_lock("alice", A, false).await.unwrap();
+        assert!(matches!(r.release("alice", A, true, true).await, Release::Secret(s) if *s == *a));
+        assert!(r.list("alice").await.unwrap().iter().all(|d| !d.locked));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// FB2-3-5: any session of the account (no vault needed) could revoke 256 made-up ids and
+    /// push an earlier revoked browser out of the list of revoked ids: it then read as
+    /// "unknown" again (its dead copy was kept) and its id could register anew. Only listed
+    /// browsers enter the list now.
+    #[tokio::test]
+    async fn fb2_3_5_made_up_revocations_do_not_push_a_revoked_browser_out() {
+        let (r, d) = reg("fb2-fifo");
+        r.register_secret("alice", A, "", false).await.unwrap().unwrap();
+        assert_eq!(r.revoke("alice", Some(A), None).await.unwrap(), 1);
+        assert!(matches!(r.release("alice", A, true, true).await, Release::NotListed));
+        for i in 0..(MAX_REVOKED + 44) {
+            assert_eq!(r.revoke("alice", Some(&format!("{:0>22}", i)), None).await.unwrap(), 0);
+        }
+        assert!(matches!(r.release("alice", A, true, true).await, Release::NotListed), "still revoked");
+        assert!(r.register_secret("alice", A, "", false).await.unwrap().is_none(), "and not registered again");
+        assert!(!file_text(&d, "alice").contains(&format!("{:0>22}", 7)), "made-up ids are not stored");
+        // Listed browsers still enter it, and "forget all others" too.
+        r.register_secret("alice", B, "", false).await.unwrap().unwrap();
+        r.register_secret("alice", C, "", false).await.unwrap().unwrap();
+        assert_eq!(r.revoke("alice", None, Some(C)).await.unwrap(), 1);
+        assert!(matches!(r.release("alice", B, true, true).await, Release::NotListed));
+        assert!(r.register_secret("alice", B, "", false).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
+
