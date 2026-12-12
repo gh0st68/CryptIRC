@@ -967,6 +967,33 @@ await load();
   r.shown&&!r.doneBetween&&r.seen.every((v,i)=>!i||v>=r.seen[i-1])&&r.end,r);
 }
 
+// ── Vault screen: "Type it again" only when the vault is created, never at an ordinary unlock
+// (.auth-field's display:flex used to beat the [hidden] attribute, so every unlock asked twice).
+{
+ const destination='http://127.0.0.1:'+port+'/cryptirc/?vault='+ ++loadNumber;
+ await send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:2,mobile:true});
+ await send('Page.navigate',{url:destination});
+ for(let i=0;i<80;i++){ await sleep(100); if(await ev(`location.href===${JSON.stringify(destination)} && typeof _applyVaultMode==='function' && document.readyState==='complete'`))break; }
+ const r=await ev(`(()=>{
+  document.getElementById('auth-screen').style.display='none';
+  document.getElementById('boot-splash')?.remove();
+  document.getElementById('vault-overlay').classList.add('show');
+  const shown=id=>{const e=document.getElementById(id);return !!e&&getComputedStyle(e).display!=='none'&&e.getClientRects().length>0;};
+  const state=()=>({title:document.getElementById('vault-title').textContent,first:shown('vault-pass'),second:shown('vault-pass2-field')});
+  const initial=state();
+  // Anywhere on the page: an element marked hidden whose own style still shows it.
+  const leaks=[...document.querySelectorAll('[hidden]')].filter(e=>getComputedStyle(e).display!=='none')
+   .map(e=>e.id||e.tagName.toLowerCase()+'.'+[...e.classList].join('.'));
+  initial.leaks=leaks;
+  _vaultIsNew=true; _applyVaultMode(); const create=state();
+  _vaultIsNew=false; _applyVaultMode(); const unlock=state();
+  return {initial,create,unlock};
+ })()`);
+ ok('Vault screen: an ordinary unlock asks for the passphrase once',r.initial.first&&!r.initial.second&&r.unlock.first&&!r.unlock.second,r);
+ ok('Page: no element marked hidden is shown by its own style',r.initial.leaks.length===0,r.initial.leaks);
+ ok('Vault screen: creating the vault asks for it twice',/Create your vault/.test(r.create.title)&&r.create.first&&r.create.second,r);
+}
+
 ok('no runtime exceptions',errors.length===0,errors.map(e=>e.exception?.description||e.text));
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass)};
 console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;

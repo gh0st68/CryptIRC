@@ -9964,7 +9964,7 @@ async fn handle_command(
                                         let kind = if matches!(kind, MessageKind::Action) { "action" } else { "privmsg" };
                                         let text_ref = reactions::text_reference(&c.casemapping.fold(&nick), kind, &clean);
                                         reactions::remember(&mut c, &display_target, &text_ref, false,
-                                            Some(reactions::Said { from: &nick, text: &clean, ts, id: msg_id }));
+                                            Some(reactions::Said { from: &nick, text: &clean, kind, ts, id: msg_id }));
                                     }
                                     drop(c);
                                     if let Some(r) = reference {

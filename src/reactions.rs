@@ -62,6 +62,9 @@ struct Anchor {
     encrypted: bool,
     /// `message_key` of who wrote it and its excerpt (0: not known, never matched).
     key: u64,
+    /// `text_id` of the message's CryptIRC text reference (0: not known): which message this
+    /// is, whether a browser names it by its msgid or by its text reference.
+    text: u64,
     /// (IRC time, log id): the newest matching message wins.
     order: (i64, u64),
 }
@@ -85,6 +88,8 @@ pub(crate) struct Said<'a> {
     pub(crate) from: &'a str,
     /// The text as shown (an ACTION's body without the CTCP framing).
     pub(crate) text: &'a str,
+    /// "privmsg" or "action" (part of its text reference).
+    pub(crate) kind: &'a str,
     pub(crate) ts: i64,
     pub(crate) id: u64,
 }
@@ -261,12 +266,21 @@ fn message_key(author_folded: &str, excerpt: &str) -> u64 {
 /// Remember a message of `target` (by its IRC msgid or CryptIRC text reference) so reactions
 /// to it are accepted, and, with `said`, so reaction lines quoting it are recognised.
 pub(crate) fn remember(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool, said: Option<Said>) {
-    let key = said.as_ref().filter(|_| !encrypted).map_or(0, |said| {
+    let (key, text) = said.as_ref().filter(|_| !encrypted).map_or((0, 0), |said| {
+        let from = c.casemapping.fold(said.from);
         let excerpt = fallback_excerpt(said.text);
-        if excerpt.is_empty() { 0 } else { message_key(&c.casemapping.fold(said.from), &excerpt) }
+        let key = if excerpt.is_empty() { 0 } else { message_key(&from, &excerpt) };
+        (key, text_id(&text_reference(&from, said.kind, said.text)))
     });
     let order = said.as_ref().map_or_else(|| (chrono::Utc::now().timestamp(), 0), |said| (said.ts, said.id));
-    keep_anchor(c, target, reference, encrypted, key, order);
+    keep_anchor(c, target, reference, encrypted, key, text, order);
+}
+
+/// A CryptIRC text reference as a number, for `Anchor::text` (never 0).
+fn text_id(reference: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(reference.as_bytes());
+    u64::from_le_bytes(digest[..8].try_into().unwrap_or_default()).max(1)
 }
 
 /// A plaintext message from further back (a "load older" page, a search result, a message
@@ -275,10 +289,10 @@ pub(crate) fn remember(c: &mut IrcConnection, target: &str, reference: &str, enc
 /// pushes a newer message out (`order` is where it belongs; older than everything kept in a
 /// full list, it is not kept).
 pub(crate) fn remember_older(c: &mut IrcConnection, target: &str, reference: &str, order: (i64, u64)) {
-    keep_anchor(c, target, reference, false, 0, order);
+    keep_anchor(c, target, reference, false, 0, 0, order);
 }
 
-fn keep_anchor(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool, key: u64, order: (i64, u64)) {
+fn keep_anchor(c: &mut IrcConnection, target: &str, reference: &str, encrypted: bool, key: u64, text: u64, order: (i64, u64)) {
     // Callers supply a real IRC message target, including users nicknamed status.
     if !valid_reference(reference) {
         return;
@@ -293,7 +307,7 @@ fn keep_anchor(c: &mut IrcConnection, target: &str, reference: &str, encrypted: 
         .unwrap_or(TargetAnchors { name: target, anchors: VecDeque::new(), primed: false });
     match entry.anchors.iter_mut().find(|a| a.reference == reference) {
         // Learnt again from history or the log: keep it, adding what it said.
-        Some(known) => if known.key == 0 && key != 0 { known.key = key; known.order = order; },
+        Some(known) => if known.key == 0 && key != 0 { known.key = key; known.text = text; known.order = order; },
         None => {
             // Full: the OLDEST message goes, by when it was said, not by when it was learnt
             // (a history page or search result loaded now is old news).
@@ -302,9 +316,9 @@ fn keep_anchor(c: &mut IrcConnection, target: &str, reference: &str, encrypted: 
                 Some((_, oldest)) if entry.anchors.len() >= MAX_TARGET_ANCHORS && order < oldest => {}
                 Some((at, _)) if entry.anchors.len() >= MAX_TARGET_ANCHORS => {
                     entry.anchors.remove(at);
-                    entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, order });
+                    entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, text, order });
                 }
-                _ => entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, order }),
+                _ => entry.anchors.push_back(Anchor { reference: reference.into(), encrypted, key, text, order }),
             }
         }
     }
@@ -326,7 +340,7 @@ pub(crate) fn learn_history(c: &mut IrcConnection, target: &str, lines: &[crate:
     for line in lines {
         // Plaintext only: encrypted rows react through the sealed path, never an IRC anchor.
         if !matches!(line.kind.as_str(), "privmsg" | "action") || line.from == "*" { continue; }
-        let said = Some(Said { from: &line.from, text: &line.text, ts: line.ts, id: line.id });
+        let said = Some(Said { from: &line.from, text: &line.text, kind: &line.kind, ts: line.ts, id: line.id });
         let Some((reference, encrypted)) = stored.get(&line.id) else {
             // No msgid: what it said still lets a reaction line be matched to it. (Reacting to
             // it needs no anchor: its text reference is accepted as it is.)
@@ -347,12 +361,31 @@ pub(crate) fn learn_history(c: &mut IrcConnection, target: &str, lines: &[crate:
 /// The message of `target` a reaction line by author and quote is about: the newest one by
 /// that author whose excerpt is that quote, or None.
 fn recognize(c: &IrcConnection, target: &str, author: &str, quote: &str) -> Option<String> {
+    newest_quoted(c, target, author, quote).map(|a| a.reference.clone())
+}
+
+fn newest_quoted<'a>(c: &'a IrcConnection, target: &str, author: &str, quote: &str) -> Option<&'a Anchor> {
     let key = message_key(&c.casemapping.fold(author), quote);
     target_anchors(c, target)?.anchors.iter()
         .filter(|a| !a.encrypted && a.key == key)
         // max_by_key keeps the last of equal orders: the later one learnt.
         .max_by_key(|a| a.order)
-        .map(|a| a.reference.clone())
+}
+
+/// Whether a browser reacting to `reference` reacts to the message `newest` is about. One
+/// message can be known by two references: its IRC msgid, and its CryptIRC text reference,
+/// which a browser uses when it does not have the msgid (it arrived while the vault was locked,
+/// or the browser forgot it) and which the server learns from the log when no msgid was
+/// stored for that line. Both name the same message when they say the same thing and were
+/// said at the same time (within 2 seconds: our own line is logged when sent, and its echo
+/// carries the IRC server's time).
+fn same_message(c: &IrcConnection, target: &str, reference: &str, newest: &Anchor) -> bool {
+    if newest.reference == reference { return true; }
+    if newest.text == 0 { return false; }
+    // A text reference names the newest message with that author and text, on every CryptIRC.
+    if is_text_reference(reference) { return text_id(reference) == newest.text; }
+    target_anchors(c, target).is_some_and(|entry| entry.anchors.iter().any(|a| !a.encrypted
+        && a.reference == reference && a.text == newest.text && a.order.0.abs_diff(newest.order.0) <= 2))
 }
 
 fn primed(c: &IrcConnection, target: &str) -> bool {
@@ -374,7 +407,7 @@ async fn prime_from_logs(state: &AppState, username: &str, conn: &tokio::sync::M
             Some((reference, false)) => reference.clone(),
             None => text_reference(&c.casemapping.fold(&line.from), &line.kind, &line.text),
         };
-        remember(&mut c, target, &reference, false, Some(Said { from: &line.from, text: &line.text, ts: line.ts, id: line.id }));
+        remember(&mut c, target, &reference, false, Some(Said { from: &line.from, text: &line.text, kind: &line.kind, ts: line.ts, id: line.id }));
     }
     let folded = c.casemapping.fold(target);
     match c.reactions.anchors.iter_mut().find(|entry| entry.name == folded) {
@@ -1197,7 +1230,7 @@ mod receipt_tests {
     }
 
     fn said<'a>(from: &'a str, text: &'a str, ts: i64) -> Option<Said<'a>> {
-        Some(Said { from, text, ts, id: ts as u64 })
+        Some(Said { from, text, kind: "privmsg", ts, id: ts as u64 })
     }
 
     #[test]
@@ -1359,6 +1392,49 @@ mod receipt_tests {
         assert_eq!(recognize(&paged, "#c", "bob", "lol"), None, "an older page alone is never matched by quote");
     }
 
+    /// "The same words were sent again later" on a message said once. One message can be
+    /// known by its msgid and by its text reference (a browser without the msgid, or the log
+    /// when no msgid was stored for the line); either names it. A real repeat still does not.
+    #[test]
+    fn a_message_by_msgid_or_text_reference_is_the_same_message() {
+        let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
+        let same = |c: &IrcConnection, reference: &str| {
+            newest_quoted(c, "#c", "peggy", "sure, on it").is_some_and(|newest| same_message(c, "#c", reference, newest))
+        };
+        let by_text = text_reference("peggy", "privmsg", "sure, on it");
+        remember(&mut c, "#c", "M1", false, said("peggy", "sure, on it", 100));
+        assert!(same(&c, "M1") && same(&c, &by_text), "by its msgid or by its text reference");
+        assert!(!same(&c, &text_reference("peggy", "action", "sure, on it")), "a /me with those words is another message");
+        // Learnt again from the log, where no msgid was stored for it: still one message.
+        learn_history(&mut c, "#c", &[log_line(100, "peggy", "sure, on it")], &Default::default(), true);
+        assert_eq!(recognize(&c, "#c", "peggy", "sure, on it").as_deref(), Some(by_text.as_str()));
+        assert!(same(&c, "M1") && same(&c, &by_text));
+        // Said again: the first one is another, older message.
+        remember(&mut c, "#c", "M2", false, said("peggy", "sure, on it", 200));
+        assert!(!same(&c, "M1") && same(&c, "M2"));
+        // Its text reference names the newest copy on every CryptIRC (the page stops a
+        // reaction to an older copy: reactions.js newerCopyOf).
+        assert!(same(&c, &by_text));
+        // Learnt from an older page or a stored anchor only (nothing known of what it said).
+        remember_older(&mut c, "#c", "M0", (50, 50));
+        assert!(!same(&c, "M0"));
+        // Our own line: its echo (with the msgid) carries the IRC server's time, the log the
+        // time it was sent, a second later here; no msgid was stored for it.
+        remember(&mut c, "#c", "E1", false, Some(Said { from: "Alice", text: "brb", kind: "privmsg", ts: 500, id: 0 }));
+        learn_history(&mut c, "#c", &[log_line(501, "Alice", "brb")], &Default::default(), true);
+        let newest = newest_quoted(&c, "#c", "alice", "brb").unwrap();
+        assert!(is_text_reference(&newest.reference) && same_message(&c, "#c", "E1", newest));
+        // The same first 60 characters, other words: another message.
+        let long = |end: &str| format!("{} {end}", "the quick brown fox jumps over the lazy dog".repeat(2));
+        remember(&mut c, "#c", "L1", false, said("peggy", &long("first"), 300));
+        remember(&mut c, "#c", "L2", false, said("peggy", &long("second"), 301));
+        let newest = newest_quoted(&c, "#c", "peggy", &fallback_excerpt(&long("first"))).map(|a| a.reference.clone());
+        assert_eq!(newest.as_deref(), Some("L2"));
+        let newest = newest_quoted(&c, "#c", "peggy", &fallback_excerpt(&long("first"))).unwrap();
+        assert!(!same_message(&c, "#c", &text_reference("peggy", "privmsg", &long("first")), newest));
+        assert!(same_message(&c, "#c", &text_reference("peggy", "privmsg", &long("second")), newest));
+    }
+
     /// R2-B M2: the longest encrypted reaction (the longest emoji the picker offers is 28
     /// bytes; 32 is allowed) fits one IRC line with a 30-character nick, an unknown or long
     /// user@host and a 50-character channel or 30-character nick as target, in a Signal chat
@@ -1461,7 +1537,7 @@ mod receipt_tests {
         conn.echo_message_enabled = true;
         let delay = ECHO_LIFETIME + Duration::from_secs(1);
 
-        let said = |text| Said { from: "Alice", text, ts: 1, id: 0 };
+        let said = |text| Said { from: "Alice", text, kind: "privmsg", ts: 1, id: 0 };
         assert_eq!(own_local(&mut conn, "#Room", first, 7), None);
         conn.reactions.local_echoes[0].sent_at -= delay;
         assert_eq!(own_wire(&mut conn, "#else", first, "other-room", said(first)), None);
@@ -1621,7 +1697,7 @@ pub(crate) async fn send(
             if excerpt.is_empty() { return Err("This message has no text to react to."); }
             // Every CryptIRC puts the chip on the NEWEST message by this author with this
             // quote, so an older message with the same words cannot be reacted to.
-            if recognize(&c, target, &author, &excerpt).is_some_and(|newest| newest != reference) {
+            if newest_quoted(&c, target, &author, &excerpt).is_some_and(|newest| !same_message(&c, target, &reference, newest)) {
                 return Err("The same words were sent again later. React to the newer message.");
             }
             (format!("\x01ACTION {}\x01", reaction_text(&emoji, remove, &author, &excerpt)),

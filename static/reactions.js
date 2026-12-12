@@ -68,6 +68,8 @@ const reactionLabel = emoji => CHAT_REACTIONS.get(emoji) || emojiPickerName(emoj
 const reactionFold = (id, target) => _chanKeyFold(id)(target);
 const reactionKey = (id, target, reference, encrypted) => JSON.stringify([id, reactionFold(id,target), reference, encrypted]);
 const reactionAnchorKey = (id, msgId) => `${id}/${msgId}`;
+// IRC msgids kept per chat: the newest messages', plus a few history pages.
+const REACTION_ANCHORS_PER_CHAT = 1024;
 // Older messages have no IRC msgid to react to. Every CryptIRC client derives the same
 // reference from the sender and text instead: "CRt" + 19 base62 characters, the shape of a
 // msgid so the IRC server relays it in +reply (src/reactions.rs is_text_reference).
@@ -229,8 +231,13 @@ function rememberReactionAnchor({conn_id, target, msg_id, reference}) {
     for (const id of oldGroup.ids.values()) reactionAnchors.delete(reactionAnchorKey(oldGroup.connId,id));
     refreshReactionRows(oldGroup.connId,oldGroup.target);
   }
-  if (!group.ids.has(reference) && group.ids.size >= 256) {
-    const [oldReference, oldId] = group.ids.entries().next().value;
+  // Full: the OLDEST message goes (log ids grow with time), not the one learnt first. An older
+  // history page used to push out the newest messages' msgids; reacting to one of those then
+  // named it by its text reference, which the server could take for a different message.
+  if (!group.ids.has(reference) && group.ids.size >= REACTION_ANCHORS_PER_CHAT) {
+    let oldReference = null, oldId = Infinity;
+    for (const [ref, id] of group.ids) if (id < oldId) { oldReference = ref; oldId = id; }
+    if (msg_id < oldId) return;
     group.ids.delete(oldReference);
     reactionAnchors.delete(reactionAnchorKey(conn_id,oldId));
     refreshReactionRows(conn_id,target,null,oldId);
@@ -1180,12 +1187,31 @@ function messageReactionFor(row) {
   return {connId,target,reference,encrypted,counts};
 }
 
+// A later message in this chat with the same author, kind and text as `message`, or null.
+function newerCopyOf(connId,target,message) {
+  const reference = textReactionRef(connId,message);
+  if (!reference) return null;
+  const rows = getBuf(connId,target), at = rows.indexOf(message);
+  if (at < 0) return null;
+  for (let i = rows.length - 1; i > at; i--) {
+    const m = rows[i];
+    if (m.id && m.id !== message.id && textReactionRef(connId,m) === reference) return m;
+  }
+  return null;
+}
+
 function reactToMessage(row,emoji) {
   emoji = canonicalReactionEmoji(emoji);
   const reaction = messageReactionFor(row);
   if (!reaction) return;
   const {connId,target,reference,encrypted,counts} = reaction;
   const message = row._chatReaction.message;
+  // Every CryptIRC puts a reaction line on the NEWEST message by its author with those words,
+  // so a reaction to an older copy of the very same line would show on the newer one.
+  if (!encrypted && newerCopyOf(connId,target,message)) {
+    showToast('The same words were sent again later. React to the newer message.');
+    return;
+  }
   // So our own echo (and the saved history) finds this message by its text reference.
   if (!encrypted && isTextReactionRef(reference) && !reactionAnchors.has(reactionAnchorKey(connId,message.id)))
     rememberReactionAnchor({conn_id:connId,target,msg_id:message.id,reference});

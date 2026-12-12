@@ -108,3 +108,41 @@ test('the text reference is the one the server computes (src/reactions.rs text_r
   assert.equal(ref('gh0st', 'action', 'waves 👋 at everyone'), 'CRtrG0GRKPlss5zqCHPZyP');
   assert.equal(ref('alice', 'privmsg', '日本語 ok'), 'CRtJDZrjAvBotjAO0nixUm');
 });
+
+// "The same words were sent again later" on a message said once: the msgids of the newest
+// messages were pushed out by an older history page (the first learnt went first), so the
+// newest messages were reacted to by their text reference.
+test('an older history page never pushes the newest messages\' msgids out', () => {
+  const f = fixture();
+  const kept = f.run(`(() => {
+    const add = (id, ref) => rememberReactionAnchor({conn_id: ${JSON.stringify(NET)}, target: '#pizza', msg_id: id, reference: ref});
+    const cap = typeof REACTION_ANCHORS_PER_CHAT === "number" ? REACTION_ANCHORS_PER_CHAT : 256;
+    for (let i = 0; i < cap; i++) add(5000 + i, "new" + i);
+    for (let i = 1; i <= 300; i++) add(i, 'old' + i);        // "load older": 300 lines from before
+    const has = id => reactionAnchors.has(reactionAnchorKey(${JSON.stringify(NET)}, id));
+    const newest = Array.from({length: cap}, (_, i) => has(5000 + i)).every(Boolean);
+    add(9000, 'newer');                                      // a new line: the oldest one goes
+    return [newest, has(1), has(9000), has(5000), has(5001)];
+  })()`);
+  assert.deepEqual(JSON.parse(JSON.stringify(kept)), [true, false, true, false, true]);
+});
+
+test('a reaction to an older copy of the very same line is stopped in the page', async () => {
+  const f = fixture();
+  const first = { id: 5, from: 'peggy', text: 'sure, on it', kind: 'privmsg' };
+  const again = { id: 9, from: 'peggy', text: 'sure, on it', kind: 'privmsg' };
+  const other = { id: 7, from: 'bob', text: 'sure, on it', kind: 'privmsg' };
+  f.context.getBuf = () => [first, other, again];
+  f.context.__row = row(first);
+  f.run('reactToMessage(__row, "👍")');
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.frames.length, 0);
+  assert.deepEqual(f.toasts, ['The same words were sent again later. React to the newer message.']);
+  for (const [n, message] of [again, other].entries()) {
+    f.context.__row = row(message);
+    f.run('reactToMessage(__row, "👍")');
+    for (let i = 0; i < 40 && f.frames.length < n + 1; i++) await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(f.frames.map(frame => frame.reaction.author), ['peggy', 'bob'], 'the newest copy, and another author');
+  assert.equal(f.toasts.length, 1);
+});

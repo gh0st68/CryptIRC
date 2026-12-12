@@ -186,6 +186,8 @@ body > style, body > script { visibility:hidden; }
 }
 .auth-tab.active { background:var(--bg1); color:var(--text); box-shadow:0 1px 4px rgba(0,0,0,.4); }
 .auth-field { display:flex; flex-direction:column; gap:5px; margin-bottom:14px; }
+/* The vault screen's "Type it again" field shows only when the vault is created (display:flex above beat [hidden]). */
+.auth-field[hidden] { display:none; }
 .auth-label { font-size:11px; color:var(--text2); letter-spacing:.07em; text-transform:uppercase; }
 .auth-input {
   background:var(--bg3); border:1px solid var(--border); border-radius:6px;

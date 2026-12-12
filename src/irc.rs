@@ -2622,7 +2622,7 @@ async fn dispatch_line_inner(
                     }
                 }
                 let clean = action.unwrap_or(&text);
-                let said = crate::reactions::Said { from: &from, text: clean, ts, id: 0 };
+                let said = crate::reactions::Said { from: &from, text: clean, kind: if action.is_some() { "action" } else { "privmsg" }, ts, id: 0 };
                 if let Some(reference) = p.tags.get("msgid") {
                     let mut c = conn.lock().await;
                     if !restricted {
@@ -2703,7 +2703,7 @@ async fn dispatch_line_inner(
             send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: from.clone(), target: display_target.clone(), text: clean.clone(), ts, kind, msg_id, prefix: p.prefix.clone() });
             if (first_seen || replayed) && !in_batch && !is_statusmsg && !from.contains('.') && from != "*" && crate::reactions::anchorable_wire(&clean) {
                 let mut c = conn.lock().await;
-                let said = crate::reactions::Said { from: &from, text: &clean, ts, id: msg_id };
+                let said = crate::reactions::Said { from: &from, text: &clean, kind: kind_name, ts, id: msg_id };
                 if let Some(reference) = p.tags.get("msgid") {
                     crate::reactions::remember(&mut c, &display_target, reference, crate::reactions::encrypted_wire(&clean), Some(said));
                     if let Some(event) = crate::reactions::anchor_event(conn_id, &display_target, msg_id, reference) {
@@ -4850,7 +4850,7 @@ mod tests {
             c.echo_message_enabled = true;
             c.reactions.labeled_response = true;
             crate::reactions::remember(&mut c, "bob", reference, false,
-                Some(crate::reactions::Said { from: "bob", text: "pizza tonight?", ts: chrono::Utc::now().timestamp() - 5, id: 3 }));
+                Some(crate::reactions::Said { from: "bob", text: "pizza tonight?", kind: "privmsg", ts: chrono::Utc::now().timestamp() - 5, id: 3 }));
         }
         let mut rx = state.user_subscribe(user);
         let pending = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("reaction-pending.json");
@@ -5726,4 +5726,6 @@ mod tests {
     mod fb2_o_guard_fix;
     // Live-test triage after round 2 (T2): a "ready" overtook the answer it follows.
     mod fb2_t2;
+    // A reaction to a message said once refused as "The same words were sent again later".
+    mod same_words;
 }
