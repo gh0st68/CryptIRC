@@ -637,7 +637,9 @@ pub enum ClientMessage {
     // r2: `e2e` = the E2E protocol generation the browser client speaks (current
     // app.js sends 2; older app.js and the TUI send nothing). Used to protect a stale
     // cached app.js from silently sending cleartext (see e2e_send_blocked).
-    Auth             { token: String, #[serde(default)] e2e: u32 },
+    /// `catch_up`: the page catches up encrypted reactions from history (this version's
+    /// pages); an older page (0.5.49) leaves it out (codex-rx25, sealed_event_for).
+    Auth             { token: String, #[serde(default)] e2e: u32, #[serde(default)] catch_up: u32 },
     /// FB2-3-3: `device` = the id of this browser's remembered E2E key: a proven passphrase
     /// lifts that browser's device lock (e2e_devices.rs `locked`).
     UnlockVault      { passphrase: String, #[serde(default)] device: Option<String> },
@@ -681,11 +683,29 @@ pub enum ClientMessage {
     // return just the server's own output or just the DMs of a user nicked `status`
     // (they share one log). Absent = both, as before. See logs::StatusView.
     RecentPrivateThreads { conn_id: String },
-    GetLogs          { conn_id: String, target: String, limit: Option<usize>, before: Option<i64>, #[serde(default)] before_id: Option<u64>, #[serde(default)] status_view: Option<String> },
+    // `sealed` (optional, additive): this browser opens encrypted reactions from history. The
+    // answer then also carries the hidden rows (logs.rs hidden_rows: encrypted reactions and
+    // results) among its lines, in log order, and goes to the asking socket only.
+    GetLogs          { conn_id: String, target: String, limit: Option<usize>, before: Option<i64>, #[serde(default)] before_id: Option<u64>, #[serde(default)] status_view: Option<String>,
+                       #[serde(default)] sealed: bool,
+                       /// The newest page: this browser's own position in the hidden rows, saved from an
+                       /// earlier visit (the rows after it come with the page when they fit, codex-rx10).
+                       #[serde(default)] hidden_after: Option<u64>,
+                       /// The request's own id, echoed in its answer (LogLines `req`): a browser tells
+                       /// an inbox preview's answer from its full history's (codex-rx13).
+                       #[serde(default)] req: Option<String> },
     SearchLogs       { conn_id: String, target: String, query: String, limit: Option<usize> },
     Sync             { conn_id: String, target: String, after_id: u64, #[serde(default)] status_view: Option<String>,
                        /// Newest reaction (timestamp) this browser has from the reaction log.
-                       #[serde(default)] reactions_after: Option<i64> },
+                       #[serde(default)] reactions_after: Option<i64>,
+                       #[serde(default)] sealed: bool,
+                       /// With `sealed`: this browser's position in the hidden rows (its own,
+                       /// apart from the messages'); absent = `after_id`.
+                       #[serde(default)] hidden_after: Option<u64>,
+                       /// The request's own id, echoed in its answer (SyncLines `req`): only the
+                       /// answer to a browser's current catch-up moves where its messages are
+                       /// caught up to (codex-rx26).
+                       #[serde(default)] req: Option<String> },
     GetState         {},
     // Certificate management
     GenerateCert     { conn_id: String },
@@ -768,7 +788,10 @@ pub enum ClientMessage {
                         // r2 (NEW-7): sending device id + "this save follows a send".
                         #[serde(default)] dv: Option<String>, #[serde(default)] snd: bool,
                         #[serde(default)] req: Option<String>, #[serde(default)] id_hash: Option<String>,
-                        #[serde(default)] expect: Option<String> },
+                        #[serde(default)] expect: Option<String>,
+                        // An `__rx_` record's write: the clear mark it is based on (e2e.rs
+                        // clear_reaction_records).
+                        #[serde(default)] rx_clear: Option<u64> },
     #[serde(rename = "e2e_commit_session")]
     E2ECommitSession  { partner: String, blob: String, expect: String, req: String, dv: String,
                         #[serde(default)] snd: bool, #[serde(default)] create: bool, #[serde(default)] floor_expect: Option<String>,
@@ -849,18 +872,20 @@ pub enum ClientMessage {
     #[serde(rename = "e2e_device_lock")]
     E2EDeviceLock     { id: String },
     // Appearance
-    SaveAppearance    { settings: String },
+    SaveAppearance    { settings: String, #[serde(default)] req: Option<u64> },
     LoadAppearance    {},
     SavePreferences   { prefs: String, #[serde(default)] base: Option<u64> },
     LoadPreferences   {},
     /// Save/replace this user's server-side bot config (JSON of bots::BotConfig).
-    SaveBotConfig     { config: String },
+    /// `req`: the browser's id for this save, echoed in the BotConfig that confirms it.
+    SaveBotConfig     { config: String, #[serde(default)] req: Option<u64> },
     LoadBotConfig     {},
     /// Owner's private bot lookup (e.g. /w, /ud, /ai) — result returns only to them.
     /// `conn_id` (optional) is the active connection, so /ai can build IRC awareness.
     BotQuery          { bot: String, query: String, #[serde(default)] conn_id: String, #[serde(default)] channel: String },
     /// Save/remove the AI bot's API key for one provider (vault-encrypted at rest).
-    SaveAiKey         { provider: String, key: String },
+    /// `req`: the browser's id for this save, echoed (to the asking socket) once it is stored.
+    SaveAiKey         { provider: String, key: String, #[serde(default)] req: Option<u64> },
     /// Owner directs the AI to act in a channel (/aido) — it may run its safe IRC
     /// actions there (when commands are enabled) and posts its reply to the channel.
     AiDo              { conn_id: String, target: String, query: String },
@@ -871,7 +896,8 @@ pub enum ClientMessage {
     // Monitor push
     MonitorPush       { nick: String, status: String },
     // Notepad (encrypted per-user)
-    SaveNotepad       { content: String },
+    /// `req`: the browser's number for this save, given back in NotepadSaved.
+    SaveNotepad       { content: String, #[serde(default)] req: Option<u64> },
     LoadNotepad       {},
     // Channel stats (encrypted)
     SaveStats         { data: String },
@@ -929,7 +955,11 @@ pub enum ServerEvent {
     /// Stamped centrally by `dispatch_line`'s `send` closure. `#[serde(default)]`
     /// so it's absent-safe. `skip_serializing_if` keeps live traffic byte-identical
     /// on the wire (the common case emits nothing).
-    IrcMessage       { conn_id: String, from: String, target: String, text: String, ts: i64, kind: MessageKind, msg_id: u64, #[serde(skip_serializing_if = "Option::is_none")] prefix: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] replayed: bool },
+    IrcMessage       { conn_id: String, from: String, target: String, text: String, ts: i64, kind: MessageKind, msg_id: u64, #[serde(skip_serializing_if = "Option::is_none")] prefix: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] replayed: bool,
+        /// A line of a history batch (chathistory / a bouncer's playback) or of the daemon's
+        /// backlog: shown as usual, but never read out to a screen reader as new. Stamped by
+        /// `dispatch_line`'s `send` closure, like `replayed`; absent (false) on live traffic.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] history: bool },
     /// Echo of user's own sent message — for multi-device sync
     IrcEcho          { conn_id: String, from: String, target: String, text: String, ts: i64, kind: MessageKind, msg_id: u64 },
     /// R4: the length of the user@host the IRC server relays our lines with on this
@@ -1010,8 +1040,26 @@ pub enum ServerEvent {
     ReactionReceipts { conn_id: String, receipts: Vec<reactions::ReactionReceipt>, #[serde(skip_serializing_if = "Option::is_none")] retry_after_ms: Option<u32> },
     IrcReaction      { conn_id: String, target: String, reference: String, from: String, prefix: Option<String>, emoji: String, remove: bool, own: bool,
         #[serde(skip_serializing_if = "Option::is_none")] receipt: Option<reactions::ReactionReceipt> },
+    /// `msg_id` / `ts`: someone else's, kept as a hidden row of its conversation (logs.rs
+    /// SEALED_REACTION_KIND): its log id and logged time (0: not kept, or held while the vault
+    /// is locked). A browser that opens it puts what it says in the account's record of the
+    /// chat's reactions (static/reactions.js).
     SealedReaction   { conn_id: String, target: String, from: String, prefix: Option<String>, body: String, own: bool,
-        #[serde(skip_serializing_if = "Option::is_none")] receipt: Option<reactions::ReactionReceipt> },
+        #[serde(skip_serializing_if = "Option::is_none")] receipt: Option<reactions::ReactionReceipt>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")] msg_id: u64,
+        #[serde(default, skip_serializing_if = "is_zero_i64")] ts: i64,
+        /// From an IRC playback (a history batch, a bouncer's or the core's replay), not live:
+        /// a browser admits it as history, never under the live rules.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] history: bool,
+        /// A private one: the nick it was addressed to on IRC — ours then, which may not be ours
+        /// now (a shared-key reaction is opened with it, codex-rx16).
+        #[serde(default, skip_serializing_if = "Option::is_none")] irc_recipient: Option<String> },
+    /// The account's record of encrypted-reaction state for one chat (an E2E key record whose
+    /// name starts with `__rx_`, static/reactions.js) was replaced: its browsers read it again.
+    /// (`rev`: the SHA-256 of what it holds now, "" when it was removed: a browser that holds
+    /// exactly that, with a clear mark at least `clear`, does not read it again.)
+    #[serde(rename = "e2e_rx_changed")]
+    E2ERxChanged     { partner: String, rev: String, #[serde(default)] clear: u64 },
     SaslStatus       { conn_id: String, success: bool, message: String },
     Connected        { conn_id: String, server: String, nick: String },
     Disconnected     { conn_id: String, reason: String },
@@ -1019,9 +1067,53 @@ pub enum ServerEvent {
     Reconnecting     { conn_id: String, attempt: u32, delay_secs: u64, reason: String },
     State            { networks: Vec<NetworkState>, vault_unlocked: bool },
     RecentPrivateThreads { conn_id: String, threads: Vec<PrivateThread> },
-    LogLines         { conn_id: String, target: String, lines: Vec<LogLine> },
+    /// `covered` / `more` (answers with hidden rows only, see GetLogs / Sync `sealed`): the
+    /// answer holds everything of the conversation up to `covered` (a committed position:
+    /// written and on disk); `more`: there is more after it, ask from there.
+    LogLines         { conn_id: String, target: String, lines: Vec<LogLine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] covered: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] more: bool,
+        /// The newest page whose hidden rows start before its oldest line (at the browser's saved
+        /// position, GetLogs `hidden_after`): where they start.
+        #[serde(default, skip_serializing_if = "Option::is_none")] hidden_after: Option<u64>,
+        /// The "status" log's answers: which of its two windows asked ("query": the private chat
+        /// with the user named "status"; "server": the network's console).
+        #[serde(default, skip_serializing_if = "Option::is_none")] view: Option<String>,
+        /// An older page that holds hidden rows only: [ts, id] of its oldest row, where the next
+        /// older page is asked from (with_hidden_rows).
+        #[serde(default, skip_serializing_if = "Option::is_none")] older: Option<(i64, u64)>,
+        /// The GetLogs `req` this answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<String>,
+        /// The vault was locked while the request was read (by another device; perhaps unlocked
+        /// again since): it may have skipped lines, so it holds none and covers nothing — the
+        /// browser asks again, from where it was, once the vault is open (codex-rx33).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] interrupted: bool,
+        /// The server's time when it answered (Unix seconds): the browser judges the age of the
+        /// reaction rows it keeps (their times are the server's) by it, never by its own clock
+        /// (codex-rx39).
+        #[serde(default)] server_now: i64 },
     SearchResults    { conn_id: String, target: String, query: String, lines: Vec<LogLine> },
-    SyncLines        { conn_id: String, target: String, lines: Vec<LogLine> },
+    /// `after` (with `covered`): the position the catch-up was asked from — the answer covers
+    /// (after, covered], so a browser extends what it has only from a range it holds.
+    SyncLines        { conn_id: String, target: String, lines: Vec<LogLine>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] covered: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] after: Option<u64>,
+        /// Where its hidden rows start (the browser's own position in them, which can be behind
+        /// its messages'): the rows are in (hidden_after, covered], the messages in (after, covered].
+        #[serde(default, skip_serializing_if = "Option::is_none")] hidden_after: Option<u64>,
+        /// (As LogLines `view`.)
+        #[serde(default, skip_serializing_if = "Option::is_none")] view: Option<String>,
+        /// Its messages are the newest tail of a backlog past the read budget, not everything
+        /// after `after` (as every catch-up of such a backlog was): `covered` is the reactions'
+        /// only, and a continuation goes on with the messages from `after` (codex-rx12).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] tail: bool,
+        /// (As LogLines `req`: the request it answers.)
+        #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<String>,
+        /// (As LogLines `interrupted`.)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] interrupted: bool,
+        /// (As LogLines `server_now`.)
+        #[serde(default)] server_now: i64 },
     CertInfo         { conn_id: String, fingerprint: String, cert_pem: String },
     // ── E2E events — explicit renames because snake_case turns E2E into e2_e
     #[serde(rename = "e2e_bundle")]
@@ -1064,6 +1156,10 @@ pub enum ServerEvent {
     E2EHelpSent { conn_id: String, nick: String, code: String, sent: bool },
     #[serde(rename = "e2e_dm_policy")]
     E2EDmPolicy { enabled: Option<bool>, asked: bool, explicit: Vec<String>, plain: Vec<String>,
+        /// Chats the user turned off (/encrypt off), so a page can confirm its change was saved.
+        /// Always sent, also when empty: an absent field means a server from before it.
+        #[serde(default)]
+        off: Vec<String>,
         /// When learned `plain` marks expire (Unix seconds); the browser stops honouring them then.
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         plain_expires: std::collections::BTreeMap<String, u64>,
@@ -1094,7 +1190,9 @@ pub enum ServerEvent {
     E2ESession       { partner: String, blob: String, #[serde(skip_serializing_if = "Option::is_none")] req: Option<String>,
                        #[serde(skip_serializing_if = "Option::is_none")] floor_blob: Option<String>,
                        #[serde(skip_serializing_if = "Option::is_none")] resume_blob: Option<String>,
-                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] account_unconfigured: bool },
+                       #[serde(default, skip_serializing_if = "std::ops::Not::not")] account_unconfigured: bool,
+                       /// An `__rx_` record's clear mark (e2e.rs clear_reaction_records).
+                       #[serde(default, skip_serializing_if = "Option::is_none")] rx_clear: Option<u64> },
     #[serde(rename = "e2e_plain_reply_checked")]
     E2EPlainReplyChecked { req: String, settings: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] keyring: Option<String> },
     #[serde(rename = "e2e_channel_key")]
@@ -1153,7 +1251,9 @@ pub enum ServerEvent {
     #[serde(rename = "e2e_session_committed")]
     E2ESessionCommitted { partner: String, req: String, ok: bool, storage_retry: bool, identity_changed: bool,
         #[serde(skip_serializing_if = "Option::is_none")] conflict: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")] floor_blob: Option<String> },
+        #[serde(skip_serializing_if = "Option::is_none")] floor_blob: Option<String>,
+        /// An `__rx_` record's clear mark, with a refused write (e2e.rs clear_reaction_records).
+        #[serde(default, skip_serializing_if = "Option::is_none")] rx_clear: Option<u64> },
     #[serde(rename = "e2e_session_closed")]
     E2ESessionClosed { partner: String, req: String, ok: bool, identity_changed: bool, #[serde(skip_serializing_if = "Option::is_none")] conflict: Option<String>,
                        #[serde(skip_serializing_if = "Option::is_none")] floor_blob: Option<String> },
@@ -1223,18 +1323,34 @@ pub enum ServerEvent {
     Appearance       { settings: String },
     Preferences      { prefs: String },
     /// This user's current bot config (JSON) in response to LoadBotConfig.
-    BotConfig        { config: String },
+    /// `req`: set on the copy that confirms a save, to that save's own id (see SaveBotConfig).
+    /// `rev`: the config's generation on this server (bots::config_snapshot) — copies are taken in
+    /// that order, an older one arriving late is not applied over a newer one.
+    BotConfig        { config: String, #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<u64>,
+                       #[serde(default, skip_serializing_if = "Option::is_none")] rev: Option<u64> },
     /// Result of an owner's private /bot lookup, shown locally in their UI.
     BotResult        { bot: String, text: String },
     /// Which AI providers currently have a key stored (so the UI shows "key set"),
     /// sent on bot-config load and after SaveAiKey. Empty while the vault is locked.
-    AiKeysSet        { providers: Vec<String> },
+    /// `req`: on the copy for the socket that saved a key, that save's own id (its confirmation).
+    AiKeysSet        { providers: Vec<String>, #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<u64> },
     Notepad          { content: String },
+    /// The notepad text from the last SaveNotepad is written (the browser keeps it until then).
+    NotepadSaved { #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<u64> },
+    /// A Bots settings or AI key save the server refused (`what`: "bot_config" or "ai_key"),
+    /// sent to the socket that asked only, numbered with its request id: the browser matches a
+    /// refusal to its save by that id alone (the plain error with the same wording goes along).
+    SaveRefused { what: String, message: String, #[serde(default, skip_serializing_if = "Option::is_none")] req: Option<u64> },
     StatsData        { data: String },
     PasswordSafe     { data: String },
     AccountDeleted   {},
-    DataCleared      {},
-    TargetCleared    { conn_id: String, target: String },
+    /// (`mark`: the clear's log position: what is above it came after the clear and stays.)
+    DataCleared      { #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<u64> },
+    /// (`mark`: the clear's log position: what is above it came after the clear and stays.)
+    TargetCleared    { conn_id: String, target: String, #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<u64>,
+        /// The network's case rule the chat was cleared under (its CASEMAPPING token; none when
+        /// no rule is known): every window that is this chat under it is cleared (codex-rx13).
+        #[serde(default, skip_serializing_if = "Option::is_none")] casemapping: Option<String> },
     /// Initial seed of the user's persistent upload list. Sent on auth, and
     /// in response to `UploadListGet`.
     UploadState      { records: Vec<upload::UploadRecord> },
@@ -1398,6 +1514,242 @@ fn batch_reaction_anchors(events: Vec<ServerEvent>) -> Vec<ServerEvent> {
     out
 }
 
+/// Whether a socket gets an encrypted reaction event (SealedReaction) or a record change
+/// (E2ERxChanged): CryptIRC pages only. A reaction from history — an IRC batch, a replay, the
+/// core's backlog, a bouncer's playback, one older than the live hour — only to a page that
+/// catches reactions up from history (it announced `catch_up`): an older page (0.5.49) would
+/// open it as live, moving the chat's Signal session past it, and this account's updated
+/// browsers could not open it any more (codex-rx25). Those open it from its saved row; the older
+/// page gets every live one, as before.
+fn sealed_event_for(sealed_page: bool, catch_up_page: bool, evt: &ServerEvent) -> bool {
+    match evt {
+        ServerEvent::SealedReaction { history, .. } => sealed_page && (catch_up_page || !*history),
+        _ => sealed_page,
+    }
+}
+
+#[test]
+fn reactions_from_history_go_to_pages_that_catch_up_only() {
+    let reaction = |history: bool| ServerEvent::SealedReaction { conn_id: "c".into(), target: "bob".into(), from: "bob".into(), prefix: None,
+        body: "x".into(), own: false, receipt: None, msg_id: 1, ts: 1, history, irc_recipient: None };
+    assert!(sealed_event_for(true, true, &reaction(true)) && sealed_event_for(true, true, &reaction(false)), "an updated page: both");
+    assert!(!sealed_event_for(true, false, &reaction(true)), "an older page: never one from history");
+    assert!(sealed_event_for(true, false, &reaction(false)), "an older page: a live one, as before");
+    assert!(!sealed_event_for(false, true, &reaction(false)), "never a terminal client");
+    let src = include_str!("main.rs");
+    assert!(src.contains("if !sealed_event_for(sealed_page, catch_up_page, evt) => continue,"), "the event loop uses it");
+    let m: ClientMessage = serde_json::from_str(r#"{"type":"auth","token":"t","e2e":4,"catch_up":1}"#).unwrap();
+    assert!(matches!(m, ClientMessage::Auth { catch_up: 1, .. }));
+    let m: ClientMessage = serde_json::from_str(r#"{"type":"auth","token":"t","e2e":4}"#).unwrap();
+    assert!(matches!(m, ClientMessage::Auth { catch_up: 0, .. }));
+}
+
+/// Whether a socket whose event queue overran is closed rather than kept (it skipped events):
+/// a CryptIRC page, which reconnects and catches up (its encrypted reactions by their saved
+/// position, which a skipped one would be passed by, codex-rx18). Other clients keep the socket.
+fn lag_closes(sealed_page: bool) -> bool { sealed_page }
+
+#[test]
+fn a_page_that_skipped_events_is_closed_to_catch_up() {
+    assert!(lag_closes(true), "a CryptIRC page reconnects and catches up");
+    assert!(!lag_closes(false), "a terminal client keeps its socket, as before");
+    let src = include_str!("main.rs");
+    assert!(src.contains("Err(broadcast::error::RecvError::Lagged(n)) if lag_closes(sealed_page) => {"), "the event loop uses it");
+}
+
+/// The reaction record a Clear History of `chat` removes: named under the network's own case
+/// rule, as the browsers name it. A rule never announced: only the record named without IRC's
+/// punctuation folding — one another rule would name another chat's record is not touched
+/// (codex-rx12: an ASCII network offline since before this server kept rules).
+async fn cleared_record_names(state: &AppState, conn_id: &str, chat: &str) -> Vec<String> {
+    let mapping = crate::irc::casemapping_for(state, conn_id).await.unwrap_or(cryptirc::ircproto::CaseMapping::Ascii);
+    vec![e2e::E2EStore::reaction_record_name(conn_id, &e2e::record_fold(mapping, chat))]
+}
+
+/// Which window of the "status" log an answer is for (LogLines / SyncLines `view`).
+fn status_view_name(target: &str, view: Option<logs::StatusView>) -> Option<String> {
+    target.eq_ignore_ascii_case("status").then(|| if view == Some(logs::StatusView::Query) { "query" } else { "server" }.to_string())
+}
+
+/// A history page with its hidden rows: (lines, covered, more, older, hidden_after).
+type HiddenRowsPage = (Vec<LogLine>, Option<u64>, bool, Option<(i64, u64)>, Option<u64>);
+
+/// A history page with the conversation's hidden rows (logs.rs hidden_page: encrypted
+/// reactions and their results) from its oldest served line on, merged in log order. THE RULE
+/// (final review): the page's messages are exactly those it carried before reactions were kept —
+/// never deferred, split or reordered because of them; the reactions use the room left. The
+/// newest page (`cursor` None) covers reactions up to `upto` (a committed position); more hidden
+/// rows than a page: they cover up to the page's last one and say `more`, so the browser asks
+/// the rest — reactions only. An older page (`cursor`: the oldest line the browser shows) keeps every
+/// one of its messages, exactly as without reactions (codex-rx21: "Load older" pages by time
+/// and id, so a message left out by log id could be skipped by every older page); its hidden
+/// rows nearest the cursor come with it, and those beyond a page do not (accepted limit: a
+/// reaction that no device of the account opened shows then only from another page that holds
+/// it). Returns (lines, covered, more): `covered` for the newest page only.
+#[allow(clippy::too_many_arguments)]
+async fn with_hidden_rows(state: &AppState, username: &str, conn_id: &str, target: &str, mut lines: Vec<LogLine>,
+                          cursor: Option<u64>, upto: u64, view: Option<logs::StatusView>, from: Option<u64>) -> HiddenRowsPage {
+    let after = lines.iter().map(|l| l.id).filter(|&id| id > 0).min().map_or(0, |id| id - 1);
+    let keep = if cursor.is_some() { logs::KeepEnd::Newest } else { logs::KeepEnd::Oldest };
+    // The newest page, from this browser's saved position when the rows since then fit in one
+    // page: they come with it, before its lines, so the browser opens them in their place
+    // (codex-rx10). Otherwise from the page's oldest line, as before.
+    if let Some(from) = from.filter(|&f| cursor.is_none() && f < after) {
+        match state.logger.hidden_page(username, conn_id, target, from, upto.checked_add(1), view, logs::KeepEnd::Oldest).await {
+            // All of them, or the first page of them: the page's reactions cover up to its last row,
+            // and the rest of them — reactions only — come later; its messages are all sent (the
+            // final review's rule).
+            Ok(page) => {
+                let covered = page.cut.unwrap_or(upto);
+                let mut rows = page.rows;
+                drop_early_signal_rows(&mut rows, after);
+                lines.extend(rows);
+                lines.sort_by(|a, b| a.id.cmp(&b.id).then(a.ts.cmp(&b.ts)));
+                return (lines, Some(covered), page.cut.is_some(), None, Some(from));
+            }
+            Err(_) => return (lines, None, false, None, None),
+        }
+    }
+    // (No saved position — a first visit, or the first since this server kept them: the newest
+    // page of rows before the page's first line comes with it, codex-rx11; one already opened
+    // is known as such by the browser.)
+    let mut earlier: Option<(Vec<LogLine>, u64)> = None;
+    if cursor.is_none() && from.is_none() && after > 0 {
+        match state.logger.hidden_page(username, conn_id, target, 0, Some(after + 1), view, logs::KeepEnd::Newest).await {
+            Ok(page) if !page.rows.is_empty() => {
+                let start = page.cut.map_or(0, |low| low.saturating_sub(1));
+                let mut rows = page.rows;
+                drop_early_signal_rows(&mut rows, after);
+                earlier = Some((rows, start));
+            }
+            Ok(_) => {}
+            Err(_) => return (lines, None, false, None, None),
+        }
+    }
+    // (A read that failed covers nothing: never taken for "no rows", codex-rx10. An older page:
+    // the rows among its own messages first, codex-rx34.)
+    let read = match cursor {
+        Some(_) => {
+            let inner = lines.iter().map(|l| l.id).max().unwrap_or(0);
+            state.logger.hidden_page_around(username, conn_id, target, after, inner, upto, view).await
+        }
+        None => state.logger.hidden_page(username, conn_id, target, after, upto.checked_add(1), view, keep).await,
+    };
+    let Ok(page) = read else {
+        return (lines, None, false, None, None);
+    };
+    let (covered, more) = match cursor {
+        None => (Some(page.cut.unwrap_or(upto)), page.cut.is_some()),
+        Some(_) => (None, false),
+    };
+    lines.extend(page.rows);
+    // (The earlier rows go with the newest page — also one whose newer part goes on in a
+    // continuation: they all lie before its cut, codex-rx12.)
+    let mut start = None;
+    if let Some((rows, from)) = earlier { lines.extend(rows); start = Some(from); }
+    lines.sort_by(|a, b| a.id.cmp(&b.id).then(a.ts.cmp(&b.ts)));
+    (lines, covered, more, None, start)
+}
+
+/// An answer's ordinary lines only (its hidden rows — encrypted reactions — left out).
+fn without_hidden_rows(mut lines: Vec<LogLine>) -> Vec<LogLine> {
+    lines.retain(|l| !logs::is_hidden_kind(&l.kind));
+    lines
+}
+
+/// The newest page carries no Signal reaction from before its first message: the older messages
+/// around it are not in the page (nor checked for: the page holds the newest messages), and
+/// opening it first would move the chat's Signal session past them. It comes with the older page
+/// that holds them, when the user scrolls back (accepted limit: jumps and older pages). Shared-key
+/// ones keep no order and come (codex-rx36).
+fn drop_early_signal_rows(rows: &mut Vec<LogLine>, first_message_after: u64) {
+    rows.retain(|r| !(r.id <= first_message_after && r.kind == logs::SEALED_REACTION_KIND && r.text.starts_with("e2r1:")));
+}
+
+/// The newest page's end for its reactions, by log id. The page holds the newest messages by
+/// their IRC time, so a message logged among them but older by its IRC time (a bouncer's
+/// playback) can be left out of it. The reactions it carries stop before the oldest message it
+/// left out: a reaction is never opened ahead of a Signal message logged before it (codex-rx35);
+/// the page's messages are all sent, as before. None when that cannot be told (the read failed
+/// or stopped at its budget): no reactions, no coverage.
+async fn newest_page_end(state: &AppState, username: &str, conn_id: &str, target: &str, lines: &[LogLine], upto: u64,
+                         view: Option<logs::StatusView>) -> Option<u64> {
+    let after = lines.iter().map(|l| l.id).filter(|&id| id > 0).min()?.saturating_sub(1);
+    let (by_id, read_to) = state.logger.read_logs_after_view(username, conn_id, target, after, upto, SYNC_PAGE_LINES, view).await.ok()?;
+    let read_to = read_to?;
+    let held: std::collections::HashSet<u64> = lines.iter().map(|l| l.id).collect();
+    Some(match by_id.iter().map(|l| l.id).filter(|id| !held.contains(id)).min() {
+        Some(left_out) => left_out.saturating_sub(1).min(read_to),
+        None => read_to,
+    })
+}
+
+/// The record names (e2e reaction_record_name) of every chat with history on this server, under
+/// each case rule a network can have (the sweep keeps their records).
+/// None when a chat's name could not be known (logs conversations): nothing is swept then.
+async fn live_reaction_records(logger: &logs::EncryptedLogger) -> Option<std::collections::HashSet<String>> {
+    let mut live = std::collections::HashSet::new();
+    for (conn_id, chat) in logger.conversations().await? {
+        // (Every rule a network can have: keeping a record too many is safe here.)
+        for mapping in [cryptirc::ircproto::CaseMapping::Rfc1459, cryptirc::ircproto::CaseMapping::StrictRfc1459, cryptirc::ircproto::CaseMapping::Ascii] {
+            live.insert(e2e::E2EStore::reaction_record_name(&conn_id, &e2e::record_fold(mapping, &chat)));
+        }
+    }
+    Some(live)
+}
+
+/// Before a newest page or a catch-up chooses its range: the lines held while the vault was
+/// locked are written (or, while another browser's unlock is writing them, waited for), so
+/// none of them is passed by it — a newer live line would otherwise move the browser's catch-up
+/// past one written meanwhile (codex-rx23; the same race in 0.5.49). Nothing held: at once.
+/// A history request's view of the vault, taken before anything is read or the waiting lines
+/// are written: its lock count and whether it was open. The request was cut off when the vault
+/// was locked at any moment after (also one unlocked again since, and also in a request begun
+/// while it was locked — another device unlocked it, then locked it again): its reads may have
+/// skipped lines (a line that cannot be decrypted is passed over), so its answer holds none and
+/// covers nothing, and the browser asks again (codex-rx33/34). One begun and ended while the
+/// vault was locked reads nothing, as always.
+pub(crate) struct ReadWindow { epoch: u64, open: bool }
+impl ReadWindow {
+    pub(crate) async fn start(state: &AppState, username: &str) -> Self {
+        let epoch = state.crypto.lock_epoch(username);
+        ReadWindow { epoch, open: state.crypto.is_unlocked(username).await }
+    }
+    pub(crate) async fn cut_off(&self, state: &AppState, username: &str) -> bool {
+        state.crypto.lock_epoch(username) != self.epoch || (self.open && !state.crypto.is_unlocked(username).await)
+    }
+}
+
+async fn write_held_first(state: &AppState, username: &str) {
+    if state.crypto.is_unlocked(username).await { crate::irc::flush_held_logs(state, username).await; }
+}
+
+/// Lines a browser's catch-up (Sync) returns at most at once; it goes on from the last one.
+const SYNC_PAGE_LINES: usize = 2000;
+
+/// The spelling a conversation is logged with, under the network's case rules (`{bob}` is
+/// `[bob]` on most networks): `target` itself when it is logged so, or when nothing is. Only
+/// under the rule the network's server announced (now or before, kept across restarts): with
+/// none known, `target` itself (its ASCII-case variants are read with it, as always). A guessed
+/// rule never reads or clears another chat's directory (codex-rx13: on an ASCII network that
+/// was offline, `#a[b]` opened, and cleared, `#a{b}`'s history).
+async fn history_spelling(state: &AppState, conn_id: &str, target: &str) -> String {
+    let Some(mapping) = crate::irc::casemapping_for(state, conn_id).await else { return target.to_string() };
+    state.logger.logged_spelling_as(conn_id, target, |s: &str| mapping.fold(s)).await.unwrap_or_else(|| target.to_string())
+}
+
+/// Every spelling of the conversation Clear History clears: `target`, and those it is logged
+/// under that are the same chat under the network's announced case rule (none with no rule).
+async fn history_spellings(state: &AppState, conn_id: &str, target: &str) -> Vec<String> {
+    let mut all = vec![target.to_string()];
+    if let Some(mapping) = crate::irc::casemapping_for(state, conn_id).await {
+        for spelled in state.logger.logged_spellings_as(conn_id, target, |s: &str| mapping.fold(s), 64).await {
+            if !all.contains(&spelled) { all.push(spelled); }
+        }
+    }
+    all
+}
+
 /// History rows get the same Like/Heart anchors live rows get: re-adopt each served line's
 /// stored IRC msgid on the connection (so the server accepts the reaction) and hand the browser
 /// a ReactionAnchor for it. Without this, every message shown after a reload, reconnect or web
@@ -1440,6 +1792,9 @@ async fn restore_reactions(state: &AppState, username: &str, conn_id: &str, targ
     events
 }
 
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLine {
     pub id: u64, pub ts: i64, pub from: String, pub text: String, pub kind: String,
@@ -1465,7 +1820,7 @@ pub struct PrivateThread { nick: String, prefix: String, ts: i64 }
 #[derive(Deserialize)] struct ResetPasswordBody  { token: String, password: String }
 #[derive(Serialize)]   struct AuthOkBody   { token: String, username: String }
 #[derive(Serialize)]   struct LoginErr     { message: String, captcha_required: bool }
-#[derive(Serialize)]   struct MeOk         { username: String, email: String, admin: bool, lastfm_user: String, lastfm_enabled: bool, lastfm_own_key: bool }
+#[derive(Serialize)]   struct MeOk         { username: String, email: String, admin: bool, lastfm_user: String, lastfm_enabled: bool, lastfm_own_key: bool, listenbrainz_user: String }
 #[derive(Serialize)]   struct Msg          { message: String }
 
 /// S6: Maximum size of a single inbound WebSocket text message.
@@ -2026,6 +2381,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
     // message, so it can't be a per-message file read). Server-readable → 24/7.
     let bots = Arc::new(bots::load_all(&data_dir).await);
     info!("Loaded bot config for {} user(s)", bots.len());
+    crate::irc::load_known_casemappings(&data_dir);
     let avatars = Arc::new(avatar::AvatarStore::load(&data_dir, avatars_enabled).await);
     let user_events: UserEventMap = Arc::new(DashMap::new());
     let avatar_remote = Arc::new(avatar::remote::RemoteAvatars::new(&data_dir, preview_sem.clone(), user_events.clone(), &base_url));
@@ -2088,6 +2444,30 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         avatar_remote,
         outbox: Default::default(),
     };
+    // Pushes carry no message text while an account's vault is locked (also after a restart,
+    // until it is unlocked).
+    {
+        let crypto = state.crypto.clone();
+        notifications::set_vault_probe(Arc::new(move |u: &str| crypto.vault_locked(u)));
+    }
+    // Highlight-word pushes skip the chats this account encrypts (a readable line there too).
+    {
+        let st = state.clone();
+        notifications::set_protected_probe(Arc::new(move |u: String, conn: String, target: String| {
+            let st = st.clone();
+            Box::pin(async move {
+                let saved = match st.e2e_store.protected_names(&u).await {
+                    Ok((channels, peers)) => match_e2e_target(&target, &conn, channels, peers).is_some(),
+                    Err(_) => true,
+                };
+                // Also a private chat marked for encryption whose session is not saved yet.
+                saved || (!target.starts_with(['#', '&', '+', '!']) && match st.e2e_store.dm_policy_checked(&u).await {
+                    Ok(policy) => policy.explicit_for(&dm_peer_key(&conn, &target)),
+                    Err(_) => true,
+                })
+            })
+        }));
+    }
 
     // irc-core daemon split: AppState.connections/conn_owners are pure in-memory
     // DashMaps, wiped on every restart — including the ordinary web-code redeploy
@@ -2154,6 +2534,27 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
             let n = upload::sweep_stale_inprogress(&dd, std::time::Duration::from_secs(86400)).await;
             if n > 0 { info!("[upload] swept {} stale in-progress upload(s) at startup", n); }
         });
+    }
+
+    // Background: hidden rows (encrypted reactions) past their retention go from disk, also in
+    // conversations that stay quiet (logs.rs sweep_expired_rx; file names only, no vault).
+    { let logger = state.logger.clone();
+      let store = state.e2e_store.clone();
+      tokio::spawn(async move {
+          let mut every = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+          loop {
+              every.tick().await;
+              let n = logger.sweep_expired_rx().await;
+              if n > 0 { info!("[logs] removed {} expired hidden-row file(s)", n); }
+              // (And the shared records of chats with no history left, that no reaction was
+              // written for since: a chat whose messages are kept keeps its record.)
+              let n = match live_reaction_records(&logger).await {
+                  Some(live) => store.sweep_reaction_records(logs::RX_RETENTION_DAYS + 1, &live).await,
+                  None => 0,
+              };
+              if n > 0 { info!("[E2E] removed {} unused encrypted-reaction record(s)", n); }
+          }
+      });
     }
 
     // Background: purge expired sessions and stale user events hourly
@@ -2250,6 +2651,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/auth/captcha",          get(route_captcha))
         .route("/auth/set-email",        post(route_set_email).layer(DefaultBodyLimit::max(8_192)))
         .route("/auth/lastfm",           post(route_set_lastfm).layer(DefaultBodyLimit::max(4_096)))
+        .route("/auth/listenbrainz",     post(route_set_listenbrainz).layer(DefaultBodyLimit::max(4_096)))
         .route("/api/lastfm/np",         get(route_lastfm_np))
         // Avatars (avatar.rs): own avatar (body = the raw image, read after the session
         // check), discovery lookups, the pictures, and the admin remove.
@@ -4224,6 +4626,27 @@ async fn route_set_lastfm(State(state): State<AppState>, headers: HeaderMap, Jso
     }
 }
 
+#[derive(Deserialize)] struct ListenbrainzBody { #[serde(default)] user: String }
+
+/// POST /auth/listenbrainz — link/unlink the caller's ListenBrainz username (for /np).
+async fn route_set_listenbrainz(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<ListenbrainzBody>) -> impl IntoResponse {
+    let Some(user) = extract_session_user(&state, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let ip = client_ip(&headers);
+    if state.auth.check_ip_rate_limit("set_lastfm", ip.as_deref()).is_err()
+        || state.auth.check_user_create_rate_limit(&user, "set_lastfm").is_err() {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(Msg { message: "Too many changes — try again later.".into() })).into_response();
+    }
+    match state.auth.set_listenbrainz(&user, &body.user).await {
+        Ok(_) => {
+            let msg = if body.user.trim().is_empty() { "ListenBrainz disconnected." } else { "ListenBrainz username saved. Type /np to share what you are playing." };
+            (StatusCode::OK, Json(Msg { message: msg.into() })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(Msg { message: e.to_string() })).into_response(),
+    }
+}
+
 /// GET /api/lastfm/np?user=<lastfm-user> — server-side now-playing lookup. ?user overrides
 /// the caller's linked username. Key resolves: caller's own key -> server shared key.
 async fn route_lastfm_np(State(state): State<AppState>, headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>) -> impl IntoResponse {
@@ -4237,11 +4660,51 @@ async fn route_lastfm_np(State(state): State<AppState>, headers: HeaderMap, Quer
         return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"Too many requests — slow down"}))).into_response();
     }
     let me = state.auth.get_user(&user).await;
+    // ListenBrainz first (free, no key): the asked name, else the caller's linked one. When it
+    // has nothing (no such user, nothing played) Last.fm is tried, as before.
+    let asked = params.get("user").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let lb_name = asked.clone().or_else(|| me.as_ref().map(|u| u.listenbrainz_user.clone()).filter(|s| !s.is_empty()));
+    let lfm_linked = me.as_ref().is_some_and(|u| !u.lastfm_user.is_empty());
+    // Your own linked Last.fm name asked by name: that is the Last.fm account (a ListenBrainz
+    // user of the same name may be someone else).
+    let own_lfm_asked = asked.as_ref().is_some_and(|a| me.as_ref().is_some_and(|u| u.lastfm_user.eq_ignore_ascii_case(a)
+        && !u.listenbrainz_user.eq_ignore_ascii_case(a)));
+    // ?provider=lastfm (/np lfm <name>): Last.fm only; ?provider=listenbrainz: ListenBrainz only.
+    let provider = params.get("provider").map(|p| p.to_ascii_lowercase()).unwrap_or_default();
+    let mut lb_error = None;
+    if provider == "listenbrainz" {
+        let Some(name) = lb_name.clone().filter(|n| lastfm::valid_listenbrainz_user(n)) else {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Link your ListenBrainz name first: /np lb <name>"}))).into_response();
+        };
+        return match lastfm::listenbrainz_now_playing(&name).await {
+            Ok(t) => (StatusCode::OK, Json(serde_json::json!({"user": name, "artist": t.artist, "track": t.track, "album": t.album, "now_playing": t.now_playing, "source": "listenbrainz"}))).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        };
+    }
+    if let Some(name) = lb_name.filter(|n| lastfm::valid_listenbrainz_user(n) && !own_lfm_asked && provider != "lastfm") {
+        match lastfm::listenbrainz_now_playing(&name).await {
+            Ok(t) => return (StatusCode::OK, Json(serde_json::json!({
+                "user": name, "artist": t.artist, "track": t.track, "album": t.album, "now_playing": t.now_playing, "source": "listenbrainz"
+            }))).into_response(),
+            Err(e) => lb_error = Some(e.to_string()),
+        }
+        // Only ListenBrainz is linked (own /np): its answer is the answer.
+        if asked.is_none() && !lfm_linked {
+            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": lb_error.unwrap_or_default()}))).into_response();
+        }
+    }
+    // Someone else's name that ListenBrainz does not know, and no own Last.fm key to look them
+    // up there (the shared key only serves your own name): ListenBrainz's answer.
+    if let (Some(_), Some(err)) = (&asked, &lb_error) {
+        if me.as_ref().is_none_or(|u| u.lastfm_key.is_empty()) {
+            return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": err}))).into_response();
+        }
+    }
     // Whose now-playing? ?user= overrides; else the caller's own linked username.
     let target = params.get("user").map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         .or_else(|| me.as_ref().map(|u| u.lastfm_user.clone()).filter(|s| !s.is_empty()));
     let Some(target) = target else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Set your Last.fm username in Profile first, or use /np <lastfm-user>."}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Link your ListenBrainz (free) or Last.fm name first: /np lb <name> or /np set <name>, or in Profile."}))).into_response();
     };
     // Validate before it goes into the outbound API URL (reqwest encodes, but keep it clean).
     if target.len() > 32 || !target.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
@@ -4487,12 +4950,12 @@ async fn route_reset_password(State(state): State<AppState>, headers: HeaderMap,
 async fn route_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     match bearer_token(&headers).and_then(|t| state.auth.validate_session(&t)) {
         Some(u) => {
-            let (email, admin, lfm_user, lfm_own_key) = match state.auth.get_user(&u).await {
-                Some(usr) => (usr.email, usr.admin, usr.lastfm_user, !usr.lastfm_key.is_empty()),
-                None => (String::new(), false, String::new(), false),
+            let (email, admin, lfm_user, lfm_own_key, lb_user) = match state.auth.get_user(&u).await {
+                Some(usr) => (usr.email, usr.admin, usr.lastfm_user, !usr.lastfm_key.is_empty(), usr.listenbrainz_user),
+                None => (String::new(), false, String::new(), false, String::new()),
             };
             let lfm_enabled = *state.lastfm_enabled.read().await;
-            (StatusCode::OK, Json(MeOk { username: u, email, admin, lastfm_user: lfm_user, lastfm_enabled: lfm_enabled, lastfm_own_key: lfm_own_key })).into_response()
+            (StatusCode::OK, Json(MeOk { username: u, email, admin, lastfm_user: lfm_user, lastfm_enabled: lfm_enabled, lastfm_own_key: lfm_own_key, listenbrainz_user: lb_user })).into_response()
         }
         None => (StatusCode::UNAUTHORIZED, Json(Msg { message: "Not authenticated".into() })).into_response(),
     }
@@ -7146,15 +7609,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     // #5: retain the raw handshake token so each subsequent command can cheaply
     // re-validate the session. Validating only once at handshake left a
     // revoked/expired token with full access on an already-open socket.
-    let (username, session_token, client_e2e_proto) = match auth_msg {
+    let (username, session_token, client_e2e_proto, client_catch_up) = match auth_msg {
         // S6: bound the UNAUTHENTICATED handshake frame by the same WS_MAX_MSG_BYTES cap the
         // post-auth recv loop enforces — otherwise an anonymous client could send an up-to-
         // 64-MiB Text frame and force the allocation + serde_json parse before any auth.
         Ok(Some(Ok(Message::Text(txt)))) if txt.len() <= WS_MAX_MSG_BYTES => {
             match serde_json::from_str::<ClientMessage>(&txt) {
-                Ok(ClientMessage::Auth { token, e2e }) => {
+                Ok(ClientMessage::Auth { token, e2e, catch_up }) => {
                     match state.auth.validate_session(&token) {
-                        Some(u) => (u, token, e2e),
+                        Some(u) => (u, token, e2e, catch_up),
                         None => {
                             let _ = sender.send(Message::Text(serde_json::to_string(&ServerEvent::AuthFailed { message: "Invalid session".into() }).unwrap())).await;
                             return;
@@ -7302,6 +7765,8 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
     let user_sv  = username.clone();
     let token_sv = session_token.clone();
 
+    let sealed_page = page;
+    let catch_up_page = page && client_catch_up >= 1;
     let mut send_task = tokio::spawn(async move {
         // Re-validate roughly every 30s; this bounds post-revocation read exposure to
         // the interval. A non-mutating check (session_valid_for) is used so this polling
@@ -7342,6 +7807,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                 evt = event_rx.recv() => {
                     match evt {
                         Ok(ServerEvent::E2EHistorySync { .. }) if !supports_history_sync => continue,
+                        // Encrypted reactions (their ciphertext and where they were logged) and
+                        // the account's reaction records are for CryptIRC pages only, never the
+                        // terminal client or other non-browser sockets.
+                        Ok(ref evt @ (ServerEvent::SealedReaction { .. } | ServerEvent::E2ERxChanged { .. })) if !sealed_event_for(sealed_page, catch_up_page, evt) => continue,
                         // #103: serialize gracefully — a serialization regression in a
                         // future ServerEvent variant should skip that event, not panic
                         // and drop the socket.
@@ -7353,6 +7822,13 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                         // buffer gets Lagged(n) — skip the dropped events and keep the
                         // socket; the client's sync watchdog backfills what it missed.
                         // Only a genuinely closed channel tears the socket down.
+                        // A CryptIRC page is closed instead (codex-rx18): a skipped encrypted
+                        // reaction would be passed by its saved position as later ones come; the
+                        // page reconnects and catches up from its last complete position.
+                        Err(broadcast::error::RecvError::Lagged(n)) if lag_closes(sealed_page) => {
+                            warn!("[WS] closing a page of {} that fell {} events behind: it catches up when it reconnects", user_sv, n);
+                            break;
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed)    => break,
                     }
@@ -8127,7 +8603,7 @@ pub(crate) fn dm_peer_key(conn_id: &str, nick: &str) -> String {
 pub(crate) fn dm_policy_event(policy: e2e::DmPolicy) -> ServerEvent {
     let plain_expires = policy.plain_expires();
     let server_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain, plain_expires, server_now }
+    ServerEvent::E2EDmPolicy { enabled: policy.enabled, asked: policy.asked, explicit: policy.explicit, plain: policy.plain, off: policy.off, plain_expires, server_now }
 }
 
 /// Records that `peer` (on `conn_id`) does not accept encryption from `username`, unless the
@@ -8384,10 +8860,10 @@ async fn e2e_key_change_answer(store: &E2EStore, username: &str, cmd: &ClientMes
     let answer = match cmd {
         ClientMessage::E2ECommitSession { partner, req, .. } =>
             ServerEvent::E2ESessionCommitted { partner: partner.clone(), req: req.clone(), ok: false, storage_retry: false,
-                identity_changed: true, conflict: None, floor_blob: None },
+                identity_changed: true, conflict: None, floor_blob: None, rx_clear: None },
         ClientMessage::E2EStoreSession { partner, req: Some(req), .. } =>
             ServerEvent::E2ESessionCommitted { partner: partner.clone(), req: req.clone(), ok: false, storage_retry: false,
-                identity_changed: true, conflict: None, floor_blob: None },
+                identity_changed: true, conflict: None, floor_blob: None, rx_clear: None },
         ClientMessage::E2ECloseSession { partner, req, .. } =>
             ServerEvent::E2ESessionClosed { partner: partner.clone(), req: req.clone(), ok: false, identity_changed: true,
                 conflict: None, floor_blob: None },
@@ -8567,7 +9043,7 @@ fn e2e_blocked_notice(conn_id: &str, bare: String, outdated_browser: bool) -> Se
     } else {
         format!("🔒 Plaintext message to {shown} blocked. Unlock encrypted chat to send.")
     };
-    ServerEvent::IrcMessage {
+    ServerEvent::IrcMessage { history: false,
         replayed: false,
         conn_id: conn_id.to_owned(),
         from: "*".into(),
@@ -8696,7 +9172,7 @@ fn e2e_clear_text_notice(conn_id: &str, verb: &str, shown_in: String, refused: b
     } else {
         format!("🔒 The {what} was not sent: {shown} is end-to-end encrypted, and it would be visible there in clear.")
     };
-    ServerEvent::IrcMessage {
+    ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: shown, text,
         ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
     }
@@ -8704,7 +9180,7 @@ fn e2e_clear_text_notice(conn_id: &str, verb: &str, shown_in: String, refused: b
 
 /// The away message was replaced because encrypted private chats would show it.
 fn e2e_private_chats_away_notice(conn_id: &str) -> ServerEvent {
-    ServerEvent::IrcMessage {
+    ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(),
         text: "🔒 The away message was not sent: people in your encrypted private chats would see it unencrypted. You are away as “Away”. Set it from CryptIRC to confirm.".into(),
         ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
@@ -8925,7 +9401,7 @@ async fn edit_network(
                     info!("[{}] connection settings changed before it registered — re-dialing with them", network.id);
                     ipc_client::dial_current(state, username, fresh).await;
                 } else {
-                    send(ServerEvent::IrcMessage {
+                    send(ServerEvent::IrcMessage { history: false,
                         conn_id: network.id.clone(), from: "*".into(), target: "status".into(),
                         text: "Network settings saved. The new connection settings (server, port, TLS, nick, login, perform) take effect the next time this network connects: use Disconnect, then Connect, to apply them now.".into(),
                         ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None, replayed: false,
@@ -8941,6 +9417,27 @@ async fn edit_network(
     Ok(())
 }
 
+/// An account's preferences from before they were kept in the vault (users/<name>/…json, in
+/// clear): written into the vault and the clear file removed, at an unlock. Until then the
+/// server can still read it while the vault is locked (PM Protection does); afterwards only
+/// the vault copy exists. Nothing happens when the vault copy exists already (a save removes
+/// the old file too) or the old file is not a JSON object.
+async fn migrate_legacy_preferences(state: &AppState, username: &str) {
+    let lock = preferences_lock(username);
+    let _guard = lock.lock().await;
+    if !state.crypto.is_unlocked(username).await { return; }
+    let slot = UserSecretSlot::Preferences;
+    if !matches!(load_user_secret(state, username, slot).await, UserSecretLoad::Missing) { return; }
+    let path = user_secret_path(state, username, slot);
+    let legacy = path.with_extension("json");
+    let Ok(text) = tokio::fs::read(&legacy).await else { return };
+    if !serde_json::from_slice::<serde_json::Value>(&text).is_ok_and(|v| v.is_object()) { return; }
+    match write_vault_user_file(&state.crypto, username, slot, &path, &text).await {
+        Ok(()) => { let _ = tokio::fs::remove_file(&legacy).await; }
+        Err(e) => warn!("Could not move {}'s old preferences into the vault: {}", username, e),
+    }
+}
+
 fn preferences_lock(username: &str) -> Arc<tokio::sync::Mutex<()>> {
     network_config_lock(username, "\u{1}preferences")
 }
@@ -8950,6 +9447,8 @@ const PREFERENCES_VAULT_LOCKED: &str = "Unlock the vault in CryptIRC first.";
 async fn save_preferences(state: &AppState, username: &str, stored: preferences::Fields,
                           incoming: preferences::Fields, socket: Option<(&mut preferences::SocketBasis, Option<u64>)>)
                           -> Result<preferences::Fields, String> {
+    let epoch = state.crypto.lock_epoch(username);
+    let session = state.notifier.highlight_session(username);
     if !state.crypto.is_unlocked(username).await { return Err(PREFERENCES_VAULT_LOCKED.into()); }
     let merged = preferences::merge(stored, incoming, socket.as_ref().map(|(s, base)| (&**s, *base)));
     let prefs = preferences::browser_json(merged.fields.clone());
@@ -8963,6 +9462,11 @@ async fn save_preferences(state: &AppState, username: &str, stored: preferences:
     // PM protection as just saved, for key requests that arrive while the vault is locked
     // (e2e_bridge::pm_copies).
     state.notifier.note_synced_pm(username, notifications::pm_prefs_from_synced(&merged.fields)).await;
+    // Highlight words as just saved, for pushes (kept in memory only), unless a lock came
+    // meanwhile (also a lock and a new unlock).
+    if state.crypto.lock_epoch(username) == epoch && state.crypto.is_unlocked(username).await {
+        state.notifier.note_highlight_words(username, session, &merged.fields);
+    }
     if let Some((s, _)) = socket { merged.acknowledge(s); }
     send_bulk_to_user(username, ServerEvent::Preferences { prefs });
     Ok(merged.fields)
@@ -9089,6 +9593,9 @@ async fn handle_command(
                     state.reconnect_for_user(username).await;
                     // Chat lines that arrived while the vault was locked (irc.rs log_line).
                     crate::irc::flush_held_logs(&state, username).await;
+                    // An old unencrypted preferences file goes into the vault now, so it is
+                    // never read again while the vault is locked.
+                    migrate_legacy_preferences(&state, username).await;
                     // FBL-5-3: note whether PM protection is on while the settings are readable,
                     // so key requests are judged by it when the vault is locked again.
                     let _ = e2e_bridge::pm_copies(&state, username).await;
@@ -9099,6 +9606,8 @@ async fn handle_command(
         ClientMessage::LockVault {} => {
             info!("Vault locked for {}", username);
             state.crypto.lock(username).await;
+            // The highlight words read for pushes leave memory with the key.
+            state.notifier.forget_highlight_words(username);
             send(ServerEvent::VaultLocked {});
         }
         ClientMessage::ChangePassphrase { old, new } => {
@@ -9609,9 +10118,25 @@ async fn handle_command(
                         if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(target, username, &conn_id).await {
                             // FB2-5-1: never for someone the other account's PM protection treats as
                             // a stranger (it would tell them "encryption is off", with its keys).
-                            if peer_account != username && !me.is_empty() && !state.e2e_store.accepts_encryption_from(&peer_account, &dm_peer_key(&peer_conn, &me)).await
+                            // An established ratchet ([e2edm2]) is taken unless the chat was turned
+                            // off: a temporary "send normally" ends with their next encrypted
+                            // message, so it must reach their page. A new setup ([e2ex3dh]) needs
+                            // the account to accept encryption from us. Only a definite no stops
+                            // it (on "can't tell", nothing is claimed and no keys are attached).
+                            let peer_key = dm_peer_key(&peer_conn, &me);
+                            let admission = if wire.starts_with("[e2edm2]") { state.e2e_store.session_traffic_admission(&peer_account, &peer_key).await }
+                                else { state.e2e_store.encryption_admission(&peer_account, &peer_key).await };
+                            if peer_account != username && !me.is_empty() && admission == e2e::Admission::Declined
                                 && e2e_bridge::local_request_known(&state, &peer_account, &peer_conn, &me, &format!("local:{username}")).await.is_some() {
-                                let identity = state.e2e_store.bundle_identity_keys(&peer_account).await;
+                                // The identity keys go only with a refusal on an established session
+                                // (their page compares them with its own). A refused NEW setup carries
+                                // none: the nick may belong to someone else now, and the keys would
+                                // link the account's nicks.
+                                // (And only when the recipient really has an established session with
+                                // exactly this sender: the message format alone proves nothing.)
+                                let established = wire.starts_with("[e2edm2]") && state.e2e_store.session_peers(&peer_account).await
+                                    .is_ok_and(|sessions| sessions.iter().any(|p| p.eq_ignore_ascii_case(&peer_key)));
+                                let identity = if established { state.e2e_store.bundle_identity_keys(&peer_account).await } else { None };
                                 note_peer_plain(&state, username, &conn_id, target, Some(wire.to_string()), identity).await;
                                 return;
                             }
@@ -9869,7 +10394,7 @@ async fn handle_command(
                     } else {
                         "⚠ Not connected — your message was not sent (reconnecting…)"
                     };
-                    state.send_to_user(username, ServerEvent::IrcMessage {
+                    state.send_to_user(username, ServerEvent::IrcMessage { history: false,
                         replayed: false,
                         conn_id: conn_id.clone(),
                         from: "*".into(),
@@ -10050,7 +10575,7 @@ async fn handle_command(
             let safe_ch = strip_crlf(&channel);
             if safe_ch.is_empty() || !is_valid_channel(&safe_ch) { return; }
             if live_conn.is_none() {
-                send_self(ServerEvent::IrcMessage {
+                send_self(ServerEvent::IrcMessage { history: false,
                     conn_id: conn_id.clone(), from: "*".into(), target: "status".into(),
                     text: format!("Not connected — {} was added to this network's auto-join list and is joined when the network connects.", safe_ch),
                     ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None, replayed: false,
@@ -10166,26 +10691,88 @@ async fn handle_command(
                 }
             });
         }
-        ClientMessage::GetLogs { conn_id, target, limit, before, before_id, status_view } => {
+        ClientMessage::GetLogs { conn_id, target, limit, before, before_id, status_view, sealed, hidden_after, req } => {
             if !state.owns_network(username, &conn_id).await { return; }
+            // (Before anything is read or written: a lock from here on cuts the request off, codex-rx33/34.)
+            let window = ReadWindow::start(state, username).await;
+            if before.is_none() { write_held_first(state, username).await; }
+            let browser = matches!(source, CommandSource::WebSocket { browser: true, .. });
+            // (A short token of the browser's own, echoed as it is.)
+            let req = req.filter(|r| !r.is_empty() && r.len() <= 32 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
             let view = status_view_for(&target, status_view.as_deref());
+            // (The "status" log — the network's console, and the private chat with the user named
+            // "status" — has no reaction catch-up: rows and positions are for other chats, see Sync.)
+            let sealed = sealed && matches!(source, CommandSource::WebSocket { browser: true, .. })
+                && !target.eq_ignore_ascii_case("status");
             let lim = limit.unwrap_or(200).min(500);
+            // A browser's history: under the spelling the conversation is logged with, by the
+            // network's own case rules (`{bob}` is `[bob]` there).
+            let logged = if sealed { history_spelling(state, &conn_id, &target).await } else { target.clone() };
+            // The newest page's end is chosen before anything is read: every line and hidden row
+            // up to it is in the answer (or comes with its continuation), none after it.
+            let upto = if sealed && before.is_none() { state.logger.committed_upto(username, &conn_id, &logged).await } else { None };
             let lines = if let Some(ts) = before {
                 // Paging / jump-to-message: scan the FULL history so we can reach
                 // any depth (read_logs would cap the look-back to the last 10k and
                 // hide older messages — the bug behind "message no longer in
                 // history" when search finds something far back).
-                state.logger.read_logs_before_view(username, &conn_id, &target, ts, before_id, lim, view).await.unwrap_or_default()
+                state.logger.read_logs_before_view(username, &conn_id, &logged, ts, before_id, lim, view).await.unwrap_or_default()
             } else {
                 // Initial load: just the most-recent `lim` messages. r3 C1-3: ask the
                 // tail read for exactly those (it reads newest-first and stops) instead of
                 // materialising the newest 10,000 decrypted lines to keep the last `lim`.
-                state.logger.read_logs_view(username, &conn_id, &target, lim, view).await.unwrap_or_default()
+                state.logger.read_logs_view(username, &conn_id, &logged, lim, view).await.unwrap_or_default()
             };
             // Inbox previews (limit 1) carry no anchors: they must not crowd the open chat's.
-            let anchors = if lim >= 20 { restore_reaction_anchors(state, username, &conn_id, &target, &lines, before.is_none()).await } else { Vec::new() };
-            send(ServerEvent::LogLines { conn_id, target, lines });
-            for event in batch_reaction_anchors(anchors) { send(event); }
+            let anchors = if lim >= 20 { restore_reaction_anchors(state, username, &conn_id, &logged, &lines, before.is_none()).await } else { Vec::new() };
+            if sealed {
+                // The hidden rows among (and after, on the newest page) these lines: from the
+                // oldest line served up to the page's end (the cursor on an older page), one
+                // committed range for both (with_hidden_rows). No committed end (a file could
+                // not be synced): the lines only, covering nothing.
+                let (lines, covered, more, older, hidden_after) = match (before, before_id, upto) {
+                    (None, _, Some(upto)) if !lines.is_empty() => match newest_page_end(state, username, &conn_id, &logged, &lines, upto, view).await {
+                        // (Its reactions up to the first message it left out; the rest, reactions only, later.)
+                        Some(end) => {
+                            let (lines, covered, more, older, from) = with_hidden_rows(state, username, &conn_id, &logged, lines, None, end, view, hidden_after).await;
+                            (lines, covered, more || (covered.is_some() && end < upto), older, from)
+                        }
+                        // (What it holds could not be told: its messages only, covering nothing.)
+                        None => (lines, None, false, None, None),
+                    },
+                    (Some(_), Some(cursor), _) if cursor > 0 && !lines.is_empty() => {
+                        // (The reactions among the messages it returns, by their log ids: a
+                        // bouncer's late lines sort before the cursor by time but can be logged
+                        // after it, codex-rx33.)
+                        let newest = lines.iter().map(|l| l.id).max().unwrap_or(0);
+                        with_hidden_rows(state, username, &conn_id, &logged, lines, Some(cursor), (cursor - 1).max(newest), view, None).await
+                    }
+                    _ => (lines, None, false, None, None),
+                };
+                // Only the asking socket: another browser's position is its own.
+                let view = status_view_name(&target, view);
+                // (Read across a lock: its messages as they were read — as 0.5.49 answered — and none
+                // of its reactions, covering nothing, codex-rx33 / rule 0.)
+                if window.cut_off(state, username).await {
+                    send_self(ServerEvent::LogLines { conn_id, target, lines: without_hidden_rows(lines), covered: None, more: false, hidden_after: None, older: None, view, req, interrupted: true , server_now: chrono::Utc::now().timestamp() });
+                    for event in batch_reaction_anchors(anchors) { send_self(event); }
+                    return;
+                }
+                send_self(ServerEvent::LogLines { conn_id, target, lines, covered, more, hidden_after, older, view, req, interrupted: false , server_now: chrono::Utc::now().timestamp() });
+                for event in batch_reaction_anchors(anchors) { send_self(event); }
+                return;
+            }
+            // Every answer to the asking socket only (codex-rx13: another browser's inbox preview,
+            // broadcast, took the place of a page's own pending answer); the "status" log naming
+            // the window a page asked for (codex-rx12).
+            let view = if target.eq_ignore_ascii_case("status") && matches!(source, CommandSource::WebSocket { browser: true, .. }) {
+                status_view_name("status", view)
+            } else { None };
+            // (A browser's page read across a lock: said so — its messages as they were read, as in
+            // 0.5.49.)
+            let interrupted = browser && window.cut_off(state, username).await;
+            send_self(ServerEvent::LogLines { conn_id, target, lines, covered: None, more: false, hidden_after: None, older: None, view, req, interrupted , server_now: chrono::Utc::now().timestamp() });
+            for event in batch_reaction_anchors(anchors) { send_self(event); }
         }
         ClientMessage::SearchLogs { conn_id, target, query, limit } => {
             if !state.owns_network(username, &conn_id).await { return; }
@@ -10198,16 +10785,78 @@ async fn handle_command(
             send(ServerEvent::SearchResults { conn_id, target, query, lines });
             for event in batch_reaction_anchors(anchors) { send(event); }
         }
-        ClientMessage::Sync { conn_id, target, after_id, status_view, reactions_after } => {
+        ClientMessage::Sync { conn_id, target, after_id, status_view, reactions_after, sealed, hidden_after, req } => {
             if !state.owns_network(username, &conn_id).await { return; }
+            // (A short token of the browser's own, echoed as it is.)
+            let req = req.filter(|r| !r.is_empty() && r.len() <= 32 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            // (Before anything is read or written: a lock from here on cuts the request off, codex-rx33/34.)
+            let window = ReadWindow::start(state, username).await;
+            write_held_first(state, username).await;
             let view = status_view_for(&target, status_view.as_deref());
+            // (The "status" log has no reaction catch-up — the network's console has no encrypted
+            // reactions, and those of the private chat with the user named "status" are live only,
+            // as in 0.5.49 (accepted limit, codex-rx34): its answers carry no rows and no position.)
+            let sealed = sealed && matches!(source, CommandSource::WebSocket { browser: true, .. })
+                && !target.eq_ignore_ascii_case("status");
+            if sealed {
+                // THE RULE (final review): the messages are exactly those every catch-up gave before
+                // reactions were kept — the newest after the browser's position, as far as one read
+                // goes — never deferred, split or reordered because of reactions. The browser's
+                // encrypted reactions use the room left: its hidden rows after its own position up
+                // to a committed end chosen before either is read, a page at most; the rest wait for
+                // a later answer (`more`: reactions only). No committed end (a file could not be
+                // synced), or a read of them that failed: the messages only, covering nothing.
+                let logged = history_spelling(state, &conn_id, &target).await;
+                let upto = state.logger.committed_upto(username, &conn_id, &logged).await;
+                let mut lines = state.logger.read_logs_since_view(username, &conn_id, &logged, after_id, view).await.unwrap_or_default();
+                let since = reactions_after.filter(|after| state.logger.reactions_newer_than(&conn_id, &logged, *after))
+                    .map(|after| (after + 1).max(chrono::Utc::now().timestamp_millis() - 7 * 86_400_000));
+                let anchors = restore_reactions(state, username, &conn_id, &logged, &lines, since, true).await;
+                let hidden_from = hidden_after.unwrap_or(after_id);
+                let (covered, more) = match upto {
+                    Some(upto) => match state.logger.hidden_page(username, &conn_id, &logged, hidden_from, upto.checked_add(1), view, logs::KeepEnd::Oldest).await {
+                        Ok(page) => {
+                            let covered = page.cut.unwrap_or(upto);
+                            lines.extend(page.rows);
+                            lines.sort_by(|a, b| a.id.cmp(&b.id).then(a.ts.cmp(&b.ts)));
+                            (Some(covered), page.cut.is_some())
+                        }
+                        Err(_) => (None, false),
+                    },
+                    None => (None, false),
+                };
+                // To the asking socket only (its position is not another browser's).
+                let view = status_view_name(&target, view);
+                // (Read across a lock: its messages as they were read — as 0.5.49 answered — and none of
+                // its reactions, covering nothing, codex-rx33 / rule 0.)
+                if window.cut_off(state, username).await {
+                    send_self(ServerEvent::SyncLines { conn_id, target, lines: without_hidden_rows(lines), covered: None, more: false, after: None, hidden_after: None, view, tail: false, req, interrupted: true , server_now: chrono::Utc::now().timestamp() });
+                    for event in batch_reaction_anchors(anchors) { send_self(event); }
+                    return;
+                }
+                send_self(ServerEvent::SyncLines { conn_id, target, lines, covered, more, after: covered.map(|_| after_id), hidden_after: covered.map(|_| hidden_from),
+                    view, tail: false, req, interrupted: false , server_now: chrono::Utc::now().timestamp() });
+                for event in batch_reaction_anchors(anchors) { send_self(event); }
+                return;
+            }
             let lines = state.logger.read_logs_since_view(username, &conn_id, &target, after_id, view).await.unwrap_or_default();
             // Catching up: also reactions recorded since the browser's newest one, on messages
             // it loaded before (given on another device, or while this one was asleep).
             let since = reactions_after.filter(|after| state.logger.reactions_newer_than(&conn_id, &target, *after))
                 .map(|after| (after + 1).max(chrono::Utc::now().timestamp_millis() - 7 * 86_400_000));
             let anchors = restore_reactions(state, username, &conn_id, &target, &lines, since, true).await;
-            send(ServerEvent::SyncLines { conn_id, target, lines });
+            if target.eq_ignore_ascii_case("status") {
+                let browser = matches!(source, CommandSource::WebSocket { browser: true, .. });
+                let view = if browser { status_view_name("status", view) } else { None };
+                // (A browser's console: its request named; read across a lock, said so — its
+                // messages as they were read, as in 0.5.49.)
+                let req = if browser { req } else { None };
+                let interrupted = browser && window.cut_off(state, username).await;
+                send_self(ServerEvent::SyncLines { conn_id, target, lines, covered: None, more: false, after: None, hidden_after: None, view, tail: false, req, interrupted , server_now: chrono::Utc::now().timestamp() });
+                for event in batch_reaction_anchors(anchors) { send_self(event); }
+                return;
+            }
+            send(ServerEvent::SyncLines { conn_id, target, lines, covered: None, more: false, after: None, hidden_after: None, view: None, tail: false, req: None, interrupted: false , server_now: chrono::Utc::now().timestamp() });
             for event in batch_reaction_anchors(anchors) { send(event); }
         }
         ClientMessage::GetState {} => {
@@ -10537,8 +11186,9 @@ async fn handle_command(
             // Only a nick this connection really holds now (a connection still dialing keeps
             // the nick from its saved settings, which the account chose freely).
             let me = { let c = conn.lock().await; if !(c.connected && c.registered) { return; } c.nick.clone() };
-            // Only true when this account really does not accept encryption from them.
-            if state.e2e_store.accepts_encryption_from(username, &format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase())).await { return; }
+            // Only when this account definitely does not accept encryption from them (not when
+            // that can't be read: the signal carries the account's identity keys).
+            if state.e2e_store.encryption_admission(username, &format!("@{}:{}", conn_id.to_lowercase(), nick.to_lowercase())).await != e2e::Admission::Declined { return; }
             // Same CryptIRC server: tell their account directly (the server knows both).
             if let Ok(Some((peer_account, peer_conn))) = state.resolve_e2e_peer(&nick, username, &conn_id).await {
                 if peer_account != username {
@@ -10709,7 +11359,17 @@ async fn handle_command(
                 // (A caller whose connection is still connecting was answered above.)
                 // Their explicit entries name the chat on THEIR connection: the same nick on
                 // another network is another person.
-                let opted_out = resolved != username && !state.e2e_store.accepts_encryption_from(&resolved, &dm_peer_key(&peer_conn, &caller_nick)).await;
+                let admission = if resolved == username { e2e::Admission::Accepted }
+                    else { state.e2e_store.encryption_admission(&resolved, &dm_peer_key(&peer_conn, &caller_nick)).await };
+                // Their encryption settings can't be read now: no keys and no "keeps encryption
+                // off"; the caller's page holds the message and can retry.
+                if admission == e2e::Admission::Unavailable {
+                    if let (Some(cid), Some(req)) = (conn_id.clone(), req.clone()) {
+                        send_self(ServerEvent::E2EBundleMissing { conn_id: cid, req, reason: "unconfirmed-known" });
+                    }
+                    return;
+                }
+                let opted_out = admission == e2e::Admission::Declined;
                 needs_setup = needs_setup || opted_out;
                 // Remember it for this caller (so their sends go out normally without asking),
                 // unless they encrypt this chat on purpose.
@@ -10822,7 +11482,7 @@ async fn handle_command(
                     Err(error) => (false, None, None, error.is::<std::io::Error>(), error.is::<e2e::SessionIdentityChanged>()),
                 }
             } else { (false, None, None, false, false) };
-            send_self(ServerEvent::E2ESessionCommitted { partner: partner.clone(), req, ok, conflict, floor_blob, storage_retry, identity_changed });
+            send_self(ServerEvent::E2ESessionCommitted { partner: partner.clone(), req, ok, conflict, floor_blob, storage_retry, identity_changed, rx_clear: None });
             if ok && !previous.is_empty() && previous.len() <= WS_MAX_MSG_BYTES {
                 // This revision was already on this account's server. Deliver it
                 // only on the live account bus, without writing a history record.
@@ -10892,7 +11552,7 @@ async fn handle_command(
             } else { (false, None, None, false) };
             send_self(ServerEvent::E2ESessionClosed { partner, req, ok, conflict, floor_blob, identity_changed });
         }
-        ClientMessage::E2EStoreSession { partner, blob, dv, snd, req, id_hash, expect } => {
+        ClientMessage::E2EStoreSession { partner, blob, dv, snd, req, id_hash, expect, rx_clear } => {
             // #14: session blobs are only producible by an unlocked vault — reject writes
             // while locked, and reject empty/oversized blobs, to prevent self-DoS/corruption.
             if !state.crypto.is_unlocked(username).await {
@@ -10910,6 +11570,26 @@ async fn handle_command(
             let Some(permit) = state.e2e_store.write_permit(username, e2e_blob_version(&blob)).await else {
                 send_self(ServerEvent::Error { message: "E2E: this app version is out of date — reload the page".into() }); return;
             };
+            // The account's record of one chat's encrypted-reaction state (static/reactions.js):
+            // replaced only while it is still the revision the browser read (compare and swap
+            // under the write permit), and the account's open browsers are told.
+            if partner.starts_with("__rx_") && blob.starts_with("e2e3.") {
+                let (Some(req), Some(expect)) = (req.clone(), expect.as_deref()) else {
+                    send_self(ServerEvent::Error { message: "E2E: reload CryptIRC to save encrypted reactions.".into() }); return;
+                };
+                // (A refusal gives the record and its clear mark as they were under the lock.)
+                let (ok, conflict, storage_retry, rx_clear) = match state.e2e_store.store_session_cas(username, &partner, &blob, expect, rx_clear.unwrap_or(0), permit).await {
+                    Ok(None) => (true, None, false, None),
+                    Ok(Some((current, mark))) => (false, Some(current), false, Some(mark)),
+                    Err(error) => (false, None, error.is::<std::io::Error>(), None),
+                };
+                send_self(ServerEvent::E2ESessionCommitted { partner: partner.clone(), req, ok, storage_retry, identity_changed: false, conflict, floor_blob: None, rx_clear });
+                if ok {
+                    use sha2::{Digest, Sha256};
+                    state.send_to_user(username, ServerEvent::E2ERxChanged { partner, rev: format!("{:x}", Sha256::digest(blob.as_bytes())), clear: rx_clear.unwrap_or(0) });
+                }
+                return;
+            }
             if partner == "__state__" && blob.starts_with("e2e3.") {
                 let (ok, conflict, storage_retry, identity_changed) = match state.e2e_store
                     .store_account_state(username, &blob, expect.as_deref(), id_hash.as_deref(), permit).await {
@@ -10918,7 +11598,7 @@ async fn handle_command(
                     Err(error) => (false, None, error.is::<std::io::Error>(), error.is::<e2e::SessionIdentityChanged>()),
                 };
                 if let Some(req) = req {
-                    send_self(ServerEvent::E2ESessionCommitted { partner, req, ok, storage_retry,
+                    send_self(ServerEvent::E2ESessionCommitted { partner, req, ok, storage_retry, rx_clear: None,
                         identity_changed, conflict, floor_blob: None });
                 } else if !ok {
                     send_self(ServerEvent::Error { message: "Reload CryptIRC to synchronize your encryption settings.".into() });
@@ -10961,7 +11641,18 @@ async fn handle_command(
                         .filter(|blob| blob.starts_with("e2e3.") && blob.len() <= WS_MAX_MSG_BYTES)
                 } else { None }
             } else { None };
-            let (blob, floor_blob, account_unconfigured) = if with_floor {
+            // (An `__rx_` record: read with its clear mark under the account's lock, so a clear
+            // is seen whole or not at all.)
+            let rx_record = if partner.starts_with("__rx_") {
+                // (Its clear marks unreadable: no answer — the browser tries again — never a
+                // record without the clear it may have had, codex-rx12.)
+                match state.e2e_store.load_reaction_record(username, &partner).await {
+                    Ok(record) => Some(record),
+                    Err(error) => { warn!(%error, "could not read the encrypted-reaction clear marks"); return; }
+                }
+            } else { None };
+            let rx_mark = rx_record.as_ref().map(|(_, mark)| *mark);
+            let (blob, floor_blob, account_unconfigured) = if let Some((blob, _)) = rx_record { (blob, None, false) } else if with_floor {
                 if e2e::valid_peer_revision(&partner, "") && state.crypto.is_unlocked(username).await {
                     match state.e2e_store.load_session_with_floor(username, &partner).await {
                         Ok((blob, floor, unconfigured)) => (blob, Some(floor), unconfigured),
@@ -10977,7 +11668,8 @@ async fn handle_command(
                     }
                 }
             } else { (state.e2e_store.load_session(username, &partner).await.unwrap_or_default(), None, false) };
-            send_self(ServerEvent::E2ESession { partner, blob, req, floor_blob, resume_blob, account_unconfigured });
+            let rx_clear = rx_mark;
+            send_self(ServerEvent::E2ESession { partner, blob, req, floor_blob, resume_blob, account_unconfigured, rx_clear });
         }
         ClientMessage::E2ECheckPlainReply { conn_id, target, req, cold } => {
             let Some(req) = validate_uuid(&req) else { return; };
@@ -11476,18 +12168,33 @@ async fn handle_command(
         ClientMessage::E2ERekeyAbort { token } => {
             let _ = state.e2e_store.rekey_abort(username, &token).await;
         }
-        ClientMessage::SaveAppearance { settings } => {
+        ClientMessage::SaveAppearance { settings, req } => {
+            // A save that is not stored is told to the socket that asked only, numbered with its
+            // request id; nothing is sent to the account's sessions as if it were saved (the
+            // browser keeps the change waiting and sends it again after reconnecting).
+            let refuse = |message: String| {
+                send_self(ServerEvent::Error { message: message.clone() });
+                if req.is_some() { send_self(ServerEvent::SaveRefused { what: "appearance".into(), message, req }); }
+            };
             // Limit to 4KB to prevent abuse; require well-formed JSON that is also an
             // object AND passes a structural safety check (#51) before we persist it and
             // fan it out to every one of this user's sessions — this closes the untrusted-
             // data channel into the client theme sink without enumerating individual keys
             // (so custom themes + future settings keep syncing).
-            let parsed = if settings.len() <= 4096 {
+            let mut settings = settings;
+            let parsed = if settings.len() <= APPEARANCE_REST_MAX + APPEARANCE_SWITCHES_MAX {
                 serde_json::from_str::<serde_json::Value>(&settings).ok()
             } else {
                 None
             };
-            if parsed.as_ref().map_or(false, |v| v.is_object() && appearance_json_is_safe(v, 0)) {
+            // (Within the limits on its own — appearance_fits. Merged with what is stored, the
+            // other settings can still go over: then the switches alone are stored, below.)
+            if parsed.as_ref().map_or(false, |v| v.is_object() && appearance_json_is_safe(v, 0) && appearance_fits(v)) {
+                // One appearance save at a time per account: each reads, merges and writes the
+                // stored copy (and sends it out) in turn, so a save that finishes later never
+                // writes a copy read before an earlier one was stored (a switch it changed).
+                let lock = appearance_lock(username);
+                let _guard = lock.lock().await;
                 let dir = std::path::PathBuf::from(&state.data_dir)
                     .join("users").join(&safe_username(username));
                 let _ = tokio::fs::create_dir_all(&dir).await;
@@ -11495,22 +12202,70 @@ async fn handle_command(
                 // truncated appearance.json that fails to parse on next load —
                 // matches the rest of the persistence layer.
                 let dest = dir.join("appearance.json");
-                let tmp  = dir.join(format!("appearance.json.tmp.{}", Uuid::new_v4()));
-                if tokio::fs::write(&tmp, &settings).await.is_ok() {
-                    if tokio::fs::rename(&tmp, &dest).await.is_err() {
-                        let _ = tokio::fs::write(&dest, &settings).await;
-                        let _ = tokio::fs::remove_file(&tmp).await;
+                // A browser on an older CryptIRC saves without the switches it does not know:
+                // their stored values are kept (APPEARANCE_KEPT_KEYS), never dropped to defaults;
+                // a switch stored with a newer stamp is kept too. When that merge puts the other
+                // settings over their 4 KB (a link saved meanwhile on another device, say), the
+                // switch part of this save is still stored, on the stored copy (read-out turned
+                // off always reaches the server); only the other settings are refused, and the
+                // browser is told so (they stay waiting there).
+                let mut partly: Option<String> = None;
+                if let (Some(mut value), Ok(old)) = (parsed, tokio::fs::read_to_string(&dest).await) {
+                    if let Ok(old) = serde_json::from_str::<serde_json::Value>(&old) {
+                        let incoming = value.clone();
+                        if appearance_keep_stored(&mut value, &old) {
+                            match serde_json::to_string(&value) {
+                                Ok(merged) if appearance_fits(&value) && appearance_json_is_safe(&value, 0) => settings = merged,
+                                _ => {
+                                    let mut switches = old.clone();
+                                    if !appearance_take_switches(&mut switches, &incoming) || !appearance_json_is_safe(&switches, 0) {
+                                        refuse(APPEARANCE_TOO_LARGE_WITH_SWITCHES.into());
+                                        return;
+                                    }
+                                    match serde_json::to_string(&switches) {
+                                        Ok(js) => { settings = js; partly = Some(APPEARANCE_PARTLY_SAVED.into()); }
+                                        Err(_) => { refuse(APPEARANCE_TOO_LARGE_WITH_SWITCHES.into()); return; }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                // Broadcast to all sessions so other devices update instantly
+                let tmp  = dir.join(format!("appearance.json.tmp.{}", Uuid::new_v4()));
+                let stored = match tokio::fs::write(&tmp, &settings).await {
+                    Ok(()) => match tokio::fs::rename(&tmp, &dest).await {
+                        Ok(()) => Ok(()),
+                        Err(_) => {
+                            let direct = tokio::fs::write(&dest, &settings).await;
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            direct
+                        }
+                    },
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = stored {
+                    warn!("appearance: could not store the save of {}: {}", username, e);
+                    refuse(format!("Appearance not saved: the server could not store it ({e}). The change stays on this device and is sent again when you reconnect."));
+                    return;
+                }
+                // Stored: broadcast to all sessions so other devices update instantly (and the
+                // browser that saved sees its change confirmed — the switches' stamps).
                 state.send_to_user(username, ServerEvent::Appearance { settings });
+                if let Some(message) = partly { refuse(message); }
+            } else {
+                refuse("Appearance not saved: the settings are not valid or are over 4 KB.".into());
             }
         }
         ClientMessage::LoadAppearance {} => {
             let path = std::path::PathBuf::from(&state.data_dir)
                 .join("users").join(&safe_username(username)).join("appearance.json");
-            if let Ok(data) = tokio::fs::read_to_string(&path).await {
-                send(ServerEvent::Appearance { settings: data });
+            match tokio::fs::read_to_string(&path).await {
+                Ok(data) => send(ServerEvent::Appearance { settings: data }),
+                // Nothing saved: said so, to the socket that asked (an empty copy). A fresh browser
+                // waits for this, or the saved copy, before reading any message out: the read-out
+                // switch defaults to on, and a saved "off" must never lose that race.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => send_self(ServerEvent::Appearance { settings: String::new() }),
+                Err(_) => {}
             }
         }
         ClientMessage::SavePreferences { prefs, base } => {
@@ -11567,12 +12322,18 @@ async fn handle_command(
                 send_bulk_to_user(username, ServerEvent::Preferences { prefs: String::new() });
             }
         }
-        ClientMessage::SaveBotConfig { config } => {
+        ClientMessage::SaveBotConfig { config, req } => {
             // Bot config is deliberately NOT vault-encrypted (server-readable so the
             // bots run 24/7 while the vault is locked). Validate + size-cap, persist
             // to disk, and refresh the in-memory cache the trigger dispatch reads.
+            // A refusal is this socket's alone, numbered with its request id (another session
+            // with a save of its own waiting would take it for its own).
+            let refuse = |message: String| {
+                send_self(ServerEvent::Error { message: message.clone() });
+                if req.is_some() { send_self(ServerEvent::SaveRefused { what: "bot_config".into(), message, req }); }
+            };
             if config.len() > 65536 {
-                send(ServerEvent::Error { message: "Bot config too large".into() });
+                refuse("Bot config too large".into());
             } else {
                 info!("bots: save request from {} ({} bytes)", username, config.len());
                 match serde_json::from_str::<bots::BotConfig>(&config) {
@@ -11581,7 +12342,7 @@ async fn handle_command(
                         // its own optimistic "Bots saved" toast while the server threw
                         // the config away, so every toggle silently reverted on reload.
                         warn!("bots: save REJECTED for {} — malformed config: {}", username, e);
-                        send(ServerEvent::Error { message: format!("Bot config rejected: {}", e) });
+                        refuse(format!("Bot config rejected: {}", e));
                     }
                     Ok(cfg) => {
                         match bots::save(&state.data_dir, username, &cfg).await {
@@ -11591,16 +12352,22 @@ async fn handle_command(
                                 // queued under the previous config is discarded (bots::install_config).
                                 bots::install_config(&state.bots, username, cfg);
                                 // Echo the canonical stored form back to all of this
-                                // user's sessions so every device stays in sync.
-                                if let Some(c) = state.bots.get(username) {
-                                    if let Ok(js) = serde_json::to_string(&*c) {
-                                        state.send_to_user(username, ServerEvent::BotConfig { config: js });
+                                // user's sessions so every device stays in sync — the copy and its
+                                // generation read together (a save installed meanwhile is sent with
+                                // its own, newer, generation: browsers apply copies in that order).
+                                if let Some((c, gen)) = bots::config_snapshot(&state.bots, username) {
+                                    if let Ok(js) = serde_json::to_string(&c) {
+                                        // Every session gets the plain copy; the one that asked also gets
+                                        // it numbered with its own request id (its confirmation), so
+                                        // another tab or device never takes it for its own save.
+                                        state.send_to_user(username, ServerEvent::BotConfig { config: js.clone(), req: None, rev: Some(gen) });
+                                        if req.is_some() { let _ = socket_tx.try_send(ServerEvent::BotConfig { config: js, req, rev: Some(gen) }); }
                                     }
                                 }
                             }
                             Err(e) => {
                                 warn!("bots: DISK WRITE failed for {}: {}", username, e);
-                                send(ServerEvent::Error { message: format!("Bot config save failed: {}", e) });
+                                refuse(format!("Bot config save failed: {}", e));
                             }
                         }
                     }
@@ -11608,13 +12375,14 @@ async fn handle_command(
             }
         }
         ClientMessage::LoadBotConfig {} => {
-            let js = state.bots.get(username)
-                .and_then(|c| serde_json::to_string(&*c).ok())
+            let snap = bots::config_snapshot(&state.bots, username);
+            let rev = snap.as_ref().map(|(_, gen)| *gen);
+            let js = snap.and_then(|(c, _)| serde_json::to_string(&c).ok())
                 .unwrap_or_else(|| "{}".to_string());
-            send(ServerEvent::BotConfig { config: js });
+            send(ServerEvent::BotConfig { config: js, req: None, rev });
             // Tell the UI which AI providers already have a key (masked; no key value).
             let providers = bots::ai_providers_with_keys(&state, username).await;
-            send(ServerEvent::AiKeysSet { providers });
+            send(ServerEvent::AiKeysSet { providers, req: None });
         }
         ClientMessage::AiDo { conn_id, target, query } => {
             // IDOR guard: this account must OWN the connection it's driving. Without
@@ -11675,18 +12443,26 @@ async fn handle_command(
         ClientMessage::ClearAiHistory {} => {
             bots::ai_history_clear(username, None);
         }
-        ClientMessage::SaveAiKey { provider, key } => {
+        ClientMessage::SaveAiKey { provider, key, req } => {
             // 32 KB: a plain key is tiny, but the Codex "openai-codex" bundle is a JSON
             // blob with two JWTs (access + id token), so allow more headroom.
+            // A refusal is this socket's alone, numbered with its request id (as the confirmation).
+            let refuse = |message: String| {
+                send_self(ServerEvent::Error { message: message.clone() });
+                if req.is_some() { send_self(ServerEvent::SaveRefused { what: "ai_key".into(), message, req }); }
+            };
             if key.len() > 32768 {
-                send(ServerEvent::Error { message: "AI key/token too long".into() });
+                refuse("AI key/token too long".into());
             } else {
                 match bots::save_ai_key(&state, username, &provider, &key).await {
                     Ok(()) => {
                         let providers = bots::ai_providers_with_keys(&state, username).await;
-                        state.send_to_user(username, ServerEvent::AiKeysSet { providers });
+                        // Every session gets the list; the socket that saved also gets it
+                        // numbered with its request id: the confirmation of that very save.
+                        state.send_to_user(username, ServerEvent::AiKeysSet { providers: providers.clone(), req: None });
+                        if req.is_some() { let _ = socket_tx.try_send(ServerEvent::AiKeysSet { providers, req }); }
                     }
-                    Err(e) => send(ServerEvent::Error { message: format!("AI key: {}", e) }),
+                    Err(e) => refuse(format!("AI key: {}", e)),
                 }
             }
         }
@@ -11728,7 +12504,7 @@ async fn handle_command(
                 }
             }
         }
-        ClientMessage::SaveNotepad { content } => {
+        ClientMessage::SaveNotepad { content, req } => {
             if content.len() > 1_000_000 { send(ServerEvent::Error { message: "Notepad too large (max 1MB)".into() }); }
             else if state.crypto.is_unlocked(username).await {
                 let slot = UserSecretSlot::Notepad;
@@ -11736,6 +12512,10 @@ async fn handle_command(
                 if let Err(e) = write_vault_user_file(&state.crypto, username, slot, &path, content.as_bytes()).await {
                     warn!("{}: notepad.enc save failed: {}", username, e);
                     send(ServerEvent::Error { message: format!("Notepad save failed: {} — your previous copy is unchanged", e) });
+                } else {
+                    // Only to the socket that saved, with its number: another tab's (or an earlier)
+                    // save never confirms this one's text.
+                    send_self(ServerEvent::NotepadSaved { req });
                 }
             } else { send(ServerEvent::Error { message: "Vault locked".into() }); }
         }
@@ -11814,16 +12594,31 @@ async fn handle_command(
             info!("Clearing all data for user: {}", username);
             crate::irc::discard_held_logs(username, None, None).await;
             if let Err(error) = reactions::clear_receipts(state, username).await { warn!(%error, "could not clear reaction confirmations"); }
+            // One boundary for the logs and the shared records: the networks' config locks (in one
+            // order), then no line of the account is written (hold_appends) while the position is
+            // taken and both are cleared. Every line after it is written after the clear, and kept.
+            let mut ids = state.user_network_ids(username).await;
+            ids.sort();
+            ids.dedup();
+            let cfg_locks: Vec<_> = ids.iter().map(|id| network_config_lock(username, id)).collect();
+            let mut cfg_guards = Vec::with_capacity(cfg_locks.len());
+            for lock in &cfg_locks { cfg_guards.push(lock.lock().await); }
+            let appends = state.logger.hold_appends(username).await;
+            let position = state.logger.clear_position(username).await;
+            // The shared records first: when they cannot be cleared, nothing is (and it says so).
+            if let Err(error) = state.e2e_store.clear_reaction_records(username, None, position).await {
+                warn!(%error, "could not clear the encrypted-reaction records");
+                send(ServerEvent::Error { message: "Clear All Data failed: the encrypted reactions could not be cleared, so your history and logs were kept; lines that were waiting while encryption was locked were discarded. Try again.".into() });
+                return;
+            }
             // Delete logs for all this user's connections (F16: by config-file id, so a
             // config that fails to parse still has its logs cleared, plus F2 variants).
-            for id in state.user_network_ids(username).await {
-                // r3 C2-1: logs/<id>/ is keyed by the id alone — delete it only while this
-                // account is the id's sole owner (fresh check + delete under the per-config
-                // lock); a legacy id another account's config also names keeps its logs.
-                let _cfg_lock = network_config_lock(username, &id);
-                let _cfg_guard = _cfg_lock.lock().await;
-                match network_id_ownership(&state, username, &id).await {
-                    IdOwnership::Sole => { state.logger.delete_conn_logs(&id).await; }
+            // r3 C2-1: logs/<id>/ is keyed by the id alone — delete it only while this account
+            // is the id's sole owner (fresh check + delete under the per-config lock, held above);
+            // a legacy id another account's config also names keeps its logs.
+            for id in &ids {
+                match network_id_ownership(&state, username, id).await {
+                    IdOwnership::Sole => { state.logger.delete_conn_logs(id).await; }
                     IdOwnership::Shared => warn!("[{}] Clear All Data for {}: network id shared with another account — its logs are kept", id, username),
                     IdOwnership::Unverified => warn!("[{}] Clear All Data for {}: could not verify the network id's owners — its logs are kept", id, username),
                     IdOwnership::NotListed => {}
@@ -11865,8 +12660,12 @@ async fn handle_command(
             // channel stats, AI keys and bot data — the dialog now says so.
             bots::ai_history_clear(username, None);
             info!("All data cleared for user: {}", username);
-            // Broadcast to all user's sessions so other devices clear too
-            state.send_to_user(username, ServerEvent::DataCleared {});
+            // Broadcast to all user's sessions so other devices clear too — with the clear's
+            // position, before any write of the account goes on (codex-rx10: a message that
+            // arrives meanwhile is written, and shown, after this).
+            state.send_to_user(username, ServerEvent::DataCleared { mark: Some(position) });
+            drop(appends);
+            drop(cfg_guards);
         }
         ClientMessage::ClearTargetLogs { conn_id, target } => {
             if !state.owns_network(username, &conn_id).await { return; }
@@ -11887,16 +12686,65 @@ async fn handle_command(
                 send(ServerEvent::Error { message: "Clear failed: Vault locked".into() });
                 return;
             }
-            crate::irc::discard_held_logs(username, Some(&conn_id), Some(&target)).await;
-            match state.logger.delete_target(username, &conn_id, &target).await {
-                Ok(_) => {
-                    state.send_to_user(username, ServerEvent::TargetCleared {
-                        conn_id: conn_id.clone(),
-                        target:  target.clone(),
-                    });
+            // The private chat with the user named "status" (by its query window's name) clears its
+            // own lines of the shared "status" log, by the rule it reads them with
+            // (logs::StatusView::keeps); the network console's Clear History clears the whole log,
+            // as in 0.5.49.
+            let status_view = if target == "\u{200b}status" { Some(logs::StatusView::Query) } else { None };
+            let real = if status_view.is_some() { "status".to_string() } else { target.clone() };
+            // The history (with the lines still held while the vault is locked), and the clear's
+            // position, taken under the conversation's writer locks: every row at or below it is
+            // gone, every row after it came after the clear and is kept (also by the browsers).
+            let cleared = match status_view {
+                // (The log first; its held lines only when that succeeded, under the hold queue's
+                // lock: irc::clear_status_with_held, codex-rx31.)
+                Some(view) => crate::irc::clear_status_with_held(state, username, &conn_id, view).await,
+                None => {
+                    // (Also the conversation as it is logged under the network's case rules: `{bob}`
+                    // clears `[bob]`, whose hidden rows the browser reads as this chat's.)
+                    let spellings = history_spellings(state, &conn_id, &target).await;
+                    for spelled in &spellings { crate::irc::discard_held_logs(username, Some(&conn_id), Some(spelled)).await; }
+                    // (Its spellings are listed again under the writer lock they all take: one
+                    // made after the listing above is cleared too, codex-rx14.)
+                    let rule = crate::irc::casemapping_for(state, &conn_id).await;
+                    state.logger.clear_conversation(username, &conn_id, &[target.as_str()], rule).await
                 }
-                Err(e) => send(ServerEvent::Error { message: format!("Clear failed: {}", e) }),
+            };
+            // (The conversation's writer locks stay held until the browsers are told: nothing new
+            // is written to it, and no record write races the clear, until then.)
+            let held = match cleared {
+                Ok(held) => held,
+                Err(e) => { send(ServerEvent::Error { message: format!("Clear failed: {}", e) }); return; }
+            };
+            let position = held.position;
+            // Then the account's shared record of the chat's encrypted reactions, whatever any
+            // browser holds, with that position as its clear mark — beside the history's clear,
+            // never deciding its outcome (rule 0: Clear History reports what 0.5.49 reported: the
+            // history is cleared). Not for the "status" log: the network's own output has no
+            // encrypted reactions, and those of the private chat with the user named "status"
+            // are live only, with no shared record (codex-rx35).
+            if status_view.is_none() {
+                // (Under the network's own case rule, as the browsers name it — kept while it is
+                // disconnected; never another network's rule, which would name another chat's
+                // record, codex-rx11.)
+                let names = cleared_record_names(state, &conn_id, &real).await;
+                match state.e2e_store.clear_reaction_records(username, Some(&names), position).await {
+                    Ok(_) => for partner in names { state.send_to_user(username, ServerEvent::E2ERxChanged { partner, rev: String::new(), clear: position }); },
+                    // (The browsers still drop what they keep of the chat up to the clear's mark,
+                    // TargetCleared below; the record keeps its old entries — accepted limit.)
+                    Err(e) => warn!("Clear History of a chat of {}: its encrypted reactions' record was not cleared: {}", username, e),
+                }
             }
+            // (`mark`: what came after it, delivered before this, stays in the browsers.)
+            let casemapping = if status_view.is_some() { None }
+                else { crate::irc::casemapping_for(state, &conn_id).await.map(|m| m.token().to_string()) };
+            state.send_to_user(username, ServerEvent::TargetCleared {
+                conn_id: conn_id.clone(),
+                target:  target.clone(),
+                mark:    Some(position),
+                casemapping,
+            });
+            drop(held);
         }
         ClientMessage::UploadListGet {} => {
             let records = upload::list_all_records(&state.data_dir, username).await;
@@ -12589,6 +13437,105 @@ impl AppState {
 /// nesting, bounded member counts, no '<' / '>' / control chars in any string or key)
 /// rather than enumerating individual keys, so custom themes and future appearance
 /// settings keep syncing unchanged. Numeric ranges are clamped by the client at apply time.
+/// Switches in the appearance settings that a browser on an older CryptIRC does not write when it
+/// saves Appearance: the screen-reader read-out (`srAnnounce`) and the emoji button
+/// (`barEmojiD`, `barEmojiM`) are newer than it; the Notifications window's sound and pop-up
+/// switches (`soundPM`, `soundMention`, `desktopNotif`, `notifSound`, `notifSoundUrl`) it dropped
+/// on every Appearance save. Current browsers always write them all, so one missing from a save
+/// means "not known here": the stored value is kept (static/app.js `_APPEAR_KEPT_KEYS` does the
+/// same on the receiving side).
+const APPEARANCE_KEPT_KEYS: &[&str] = &[
+    "srAnnounce", "barEmojiD", "barEmojiM", "soundPM", "soundMention", "desktopNotif", "notifSound", "notifSoundUrl",
+];
+const APPEARANCE_TOO_LARGE_WITH_SWITCHES: &str = "Appearance not saved: it would be over 4 KB. Remove a custom theme or a long background link and try again.";
+const APPEARANCE_PARTLY_SAVED: &str = "Appearance partly saved: read-out, sounds and pop-ups were saved; the other settings would be over 4 KB together with what another device saved. Remove a custom theme or a long background link and try again.";
+/// Puts into `stored` the switches of `incoming` that are as new as the stored ones or newer
+/// (by their stamps, as appearance_keep_stored), where they fit (appearance_fits): each switch on
+/// its own, the sound choice together with its link (both or neither — never "Custom" without
+/// the link). Whether it changed anything.
+fn appearance_take_switches(stored: &mut serde_json::Value, incoming: &serde_json::Value) -> bool {
+    let (Some(_), Some(inc)) = (stored.as_object(), incoming.as_object()) else { return false };
+    let at = |o: &serde_json::Value, key: &str| o.get(APPEARANCE_KEY_STAMPS).and_then(|k| k.get(key)).and_then(|t| t.as_f64()).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+    let inc = inc.clone();
+    let mut changed = false;
+    let groups: Vec<Vec<&str>> = {
+        let mut g: Vec<Vec<&str>> = APPEARANCE_KEPT_KEYS.iter().filter(|k| **k != "notifSound" && **k != APPEARANCE_LINK_KEY).map(|k| vec![*k]).collect();
+        g.push(vec!["notifSound", APPEARANCE_LINK_KEY]);
+        g
+    };
+    for group in groups {
+        if !group.iter().any(|k| inc.contains_key(*k) && at(stored, k) <= at(incoming, k)) { continue; }
+        let before = stored.clone();
+        let Some(o) = stored.as_object_mut() else { return changed };
+        let mut stamps = o.get(APPEARANCE_KEY_STAMPS).and_then(|v| v.as_object()).cloned().unwrap_or_default();
+        for k in &group {
+            // (One the save does not carry — an older browser's — keeps its stored value.)
+            let Some(v) = inc.get(*k) else { continue };
+            o.insert((*k).to_string(), v.clone());
+            match incoming.get(APPEARANCE_KEY_STAMPS).and_then(|s| s.get(*k)) { Some(t) => { stamps.insert((*k).to_string(), t.clone()); } None => { stamps.remove(*k); } }
+        }
+        if stamps.is_empty() { o.remove(APPEARANCE_KEY_STAMPS); } else { o.insert(APPEARANCE_KEY_STAMPS.to_string(), serde_json::Value::Object(stamps)); }
+        if !appearance_fits(stored) { *stored = before; continue; }
+        if *stored != before { changed = true; }
+    }
+    changed
+}
+/// The size limits of the stored appearance settings: 4 KB for the settings apart from the
+/// switches — the custom sound link counts there too — and room of their own for the switches
+/// (read-out, sounds, pop-ups, the emoji button: small values) with all the stamps, so a switch
+/// change (read-out turned off) always fits, however full the rest is or however long the link.
+const APPEARANCE_REST_MAX: usize = 4096;
+const APPEARANCE_SWITCHES_MAX: usize = 1024;
+/// The kept key that is not a switch for the size limits: it counts with the other settings.
+const APPEARANCE_LINK_KEY: &str = "notifSoundUrl";
+/// Whether settings fit those limits (the rest, and the switches with their stamps, measured apart).
+pub(crate) fn appearance_fits(v: &serde_json::Value) -> bool {
+    let Some(o) = v.as_object() else { return false };
+    let (mut rest, mut switches) = (serde_json::Map::new(), serde_json::Map::new());
+    for (k, x) in o {
+        if (APPEARANCE_KEPT_KEYS.contains(&k.as_str()) && k != APPEARANCE_LINK_KEY) || k == APPEARANCE_KEY_STAMPS { switches.insert(k.clone(), x.clone()); }
+        else { rest.insert(k.clone(), x.clone()); }
+    }
+    let len = |m: serde_json::Map<String, serde_json::Value>| serde_json::to_string(&serde_json::Value::Object(m)).map(|s| s.len()).unwrap_or(usize::MAX);
+    len(rest) <= APPEARANCE_REST_MAX && len(switches) <= APPEARANCE_SWITCHES_MAX
+}
+/// The lock that makes one account's appearance saves read, merge and write in turn.
+fn appearance_lock(username: &str) -> Arc<tokio::sync::Mutex<()>> {
+    network_config_lock(username, "\u{1}appearance")
+}
+/// Each of those switches also carries its own change stamp (`_ks`: key → the browser's clock
+/// in ms when the switch itself was last changed), so a save that changes something else (the
+/// font, say) from a browser that has not seen a newer change of a switch never undoes it.
+const APPEARANCE_KEY_STAMPS: &str = "_ks";
+/// Keeps in `incoming`, from `stored`, each APPEARANCE_KEPT_KEYS value (with its stamp) that the
+/// save lacks or that is stored with a newer stamp than the save's; whether it changed anything.
+/// A save without stamps (an older browser) changes only switches stored without one.
+fn appearance_keep_stored(incoming: &mut serde_json::Value, stored: &serde_json::Value) -> bool {
+    let (Some(incoming), Some(stored)) = (incoming.as_object_mut(), stored.as_object()) else { return false };
+    fn stamp<'a>(settings: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a serde_json::Value> {
+        settings.get(APPEARANCE_KEY_STAMPS)?.as_object()?.get(key).filter(|v| v.as_f64().is_some_and(|t| t.is_finite() && t > 0.0))
+    }
+    let at = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mut stamps = incoming.get(APPEARANCE_KEY_STAMPS).and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    let mut kept = false;
+    for key in APPEARANCE_KEPT_KEYS {
+        let Some(value) = stored.get(*key) else { continue };
+        let stored_stamp = stamp(stored, key);
+        if incoming.contains_key(*key) && at(stored_stamp) <= at(stamp(incoming, key)) { continue; }
+        incoming.insert((*key).to_string(), value.clone());
+        match stored_stamp {
+            Some(t) => { stamps.insert((*key).to_string(), t.clone()); }
+            None => { stamps.remove(*key); }
+        }
+        kept = true;
+    }
+    if kept {
+        if stamps.is_empty() { incoming.remove(APPEARANCE_KEY_STAMPS); }
+        else { incoming.insert(APPEARANCE_KEY_STAMPS.to_string(), serde_json::Value::Object(stamps)); }
+    }
+    kept
+}
+
 fn appearance_json_is_safe(v: &serde_json::Value, depth: u32) -> bool {
     if depth > 12 {
         return false;
@@ -12828,6 +13775,7 @@ fn status_view_for(target: &str, v: Option<&str>) -> Option<logs::StatusView> {
     if !target.eq_ignore_ascii_case("status") { return None; }
     v.and_then(logs::StatusView::parse)
 }
+
 
 /// agy P2 main.rs:5264: drop a parted channel's auto-join entry and saved key under the
 /// spelling they were STORED with. Keys are stored by to_lowercase() of whatever
@@ -13905,6 +14853,22 @@ mod ws_fix_tests {
                              UserSecretLoad::Plain(text) if text == "second"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_locked_for_pushes_until_unlocked() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-lockreq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crypto = crate::crypto::CryptoManager::new(dir.to_str().unwrap()).unwrap();
+        // Not unlocked yet (as after a restart or an update): locked, no push text.
+        assert!(crypto.vault_locked("alice"));
+        crypto.unlock("alice", "correct horse battery").await.unwrap();
+        assert!(!crypto.vault_locked("alice"));
+        crypto.lock("alice").await;
+        assert!(crypto.vault_locked("alice"));
+        crypto.unlock("alice", "correct horse battery").await.unwrap();
+        assert!(!crypto.vault_locked("alice"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// DS-7-3 (re-check): the unlock prompt names a missing vault.salt instead of saying the
@@ -15457,9 +16421,12 @@ mod e2e_send_policy_tests {
                 assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, raw, strict, false).await.is_ok(), "{raw}");
             }
         }
-        // Turned off: the saved session no longer blocks ordinary messages; the shared-key
-        // channel stays protected; a chat encrypted on purpose stays protected.
+        // Auto-encrypt off: the saved session still blocks ordinary messages (it only decides
+        // how chats start); /encrypt off carol releases it; the shared-key channel stays
+        // protected; a chat encrypted on purpose stays protected.
         store.update_dm_policy("alice", e2e::DmPolicyChange { enabled: Some(false), ..Default::default() }).await.unwrap();
+        assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG carol :hi", false, false).await.is_err());
+        store.update_dm_policy("alice", e2e::DmPolicyChange { off_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
         assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG carol :hi", false, false).await.is_ok());
         assert!(e2e_ordinary_send_permit(&store, "alice", NET_A, "PRIVMSG #enc :hi", false, false).await.is_err());
         store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
@@ -15535,9 +16502,10 @@ mod e2e_send_policy_tests {
         };
         // No encrypted chat at all: as typed.
         assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
-        // A saved session the account's policy does not encrypt (private-message
-        // encryption off by default) is not an encrypted chat.
+        // A saved session the user turned off (/encrypt off) is not an encrypted chat. (With
+        // the session alone it is, whatever auto-encrypt says: see e2e::DmPolicy::keeps_session.)
         store.store_session("alice", "carol", "e2e3.session").await.unwrap();
+        store.update_dm_policy("alice", e2e::DmPolicyChange { off_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
         assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
         // Encrypted on purpose: the partner would see the away text in clear.
         store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
@@ -15549,8 +16517,10 @@ mod e2e_send_policy_tests {
         // QUIT / SETNAME are shown in channels only; a private chat does not see them.
         assert_eq!(check("QUIT :bye", NET_A, false).await, ClearTextOutcome::Send);
         assert_eq!(check("SETNAME :Jane", NET_A, false).await, ClearTextOutcome::Send);
-        // A chat scoped to one connection protects only that connection.
-        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_remove: vec!["carol".into()], ..Default::default() }).await.unwrap();
+        // A chat scoped to one connection protects only that connection. (/encrypt off carol:
+        // the "on purpose" mark goes and the chat is recorded as turned off, which releases
+        // its saved session.)
+        store.update_dm_policy("alice", e2e::DmPolicyChange { explicit_remove: vec!["carol".into()], off_add: vec!["carol".into()], ..Default::default() }).await.unwrap();
         assert_eq!(check("AWAY :at the clinic", NET_A, false).await, ClearTextOutcome::Send);
         let dave = format!("@{NET_B}:dave");
         store.store_session("alice", &dave, "e2e3.session").await.unwrap();

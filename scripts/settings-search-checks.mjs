@@ -68,15 +68,15 @@ export async function checkSettingsSearch({ev,cdp,check,waitFor,pause,network,gr
   })()`);
   check('Settings search covers each labeled static setting row (missing: '+missed.join(', ')+')',missed.length===0);
   for(const [text,label] of [
-    ['MCP','MCP access'],['model context protocol','MCP access'],['revoke bearer token','MCP access'],
-    ['where is the MCP config','MCP access'],['passkey settings','Passkeys'],
+    ['MCP','AI assistant access (MCP)'],['model context protocol','AI assistant access (MCP)'],['revoke bearer token','AI assistant access (MCP)'],
+    ['where is the MCP config','AI assistant access (MCP)'],['passkey settings','Passkeys'],
     ['pass key','Passkeys'],['Face ID','Passkeys'],['avatr','Avatar'],
     ['recovery email','Email address'],['change vault passphrase','Change vault passphrase'],
-    ['desktop popups','Desktop popups'],['font szie','Font Size'],
-    ['hide older messages','Message expiry'],['auto rejoin kick','Auto-rejoin on kick'],
+    ['desktop popups','Notification pop-ups'],['font szie','Font Size'],
+    ['hide older messages','Message expiry'],['auto rejoin kick','Rejoin automatically after a kick'],
     ['spell check','Spellcheck'],['url previews','Link previews'],
-    ['tls','TLS'],['self-signed','Accept Invalid TLS'],['nickname','Nickname'],
-    ['startup commands','Perform / On-connect commands'],['SASL auth','SASL authentication'],
+    ['tls','Secure connection (TLS)'],['self-signed','Allow unchecked certificates'],['nickname','Nickname'],
+    ['startup commands','Commands to run when connected'],['SASL auth','Sign in to your network account (SASL)'],
     ['bot master switch','Bot settings'],['ai provider','AI chatbot'],['weather','Weather'],
     ['bad word filter','Bad-word filter'],['Arctic','Arctic'],
     ['clear all data','Clear All Data'],

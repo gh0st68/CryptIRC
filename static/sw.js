@@ -24,26 +24,126 @@ function appClientUrl(client) {
 // only minimal opaque IDs (conn_id/target/from/ts) — no auth material (audit #75).
 const NOTIF_INTENT_CACHE = 'cryptirc-notif-intent';
 // DS-8-3: the page tells the worker while this device is locked (the per-device lock in
-// app.js). A push that arrives meanwhile keeps its title but shows no message text, like
-// the page's own notifications. Kept in the Cache API so a stopped worker still knows.
+// app.js) or the vault is. A push that arrives meanwhile keeps its title but shows no message
+// text, like the page's own notifications. Kept in the Cache API so a stopped worker still knows.
 const DEVICE_LOCK_CACHE = 'cryptirc-device-lock';
 const DEVICE_LOCK_KEY = '/cryptirc/__device-lock';
+const VAULT_LOCK_KEY = '/cryptirc/__vault-lock';
 const LOCKED_BODY = '\u{1F512} Unlock CryptIRC to read this message';
-async function setDeviceLocked(locked) {
+const ENCRYPTED_BODY_RE = /\u{1F512} Encrypted message$/u;
+// Every wait is bounded: nothing may hold a push up (iOS cancels the subscription of a site whose
+// pushes it does not show).
+function withTimeout(p, ms, fallback) {
+  return Promise.race([Promise.resolve(p).catch(() => fallback), new Promise(r => setTimeout(() => r(fallback), ms))]);
+}
+// What the page last told this worker, applied the moment it arrives (the stored copy follows; a
+// worker started later reads that). null = nothing heard yet.
+const mem = { locked: null, vault: null, mins: null };
+function lockedInMemory() { return mem.locked === true || mem.vault === true || (mem.mins != null && mem.mins > 0); }
+// Stored records carry a version (the time the page sent them): each is written on its own,
+// none waits for another, and a read takes the newest. An older write that lands late, or one
+// that stalls, can never undo a newer one.
+// A write that fails or does not finish in time is a failure (its clean-up then runs).
+function mustFinish(p, ms) {
+  return Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timed out')), ms))]);
+}
+// The newest version applied, per kind. A message older than that (another tab's, delivered
+// late) is stale and dropped: it can never undo a newer one.
+const seen = {};
+// (An older page sends none: then the order they arrive in.)
+function versionOf(v, type) { v = Number(v); return Number.isFinite(v) ? v : Math.max(Date.now(), (seen[type] || 0) + 1); }
+async function newestRecord(c, base) {
+  let best = null;
+  for (const r of await c.keys()) {
+    const path = new URL(r.url).pathname;
+    if (!path.startsWith(base + '/')) continue;
+    const v = Number(path.slice(base.length + 1));
+    if (Number.isFinite(v) && (!best || v > best.v)) best = { v, path };
+  }
+  if (!best) return null;
+  const res = await c.match(best.path);
+  return res ? { v: best.v, text: await res.text() } : null;
+}
+async function writeRecord(base, v, text) {
+  const c = await caches.open(DEVICE_LOCK_CACHE);
+  await c.put(base + '/' + v, new Response(text));
+  // (Older ones of this kind are no longer needed; best effort.)
   try {
-    if (locked) {
-      const c = await caches.open(DEVICE_LOCK_CACHE);
-      await c.put(DEVICE_LOCK_KEY, new Response('1'));
-    } else {
-      await caches.delete(DEVICE_LOCK_CACHE);
+    for (const r of await c.keys()) {
+      const path = new URL(r.url).pathname;
+      if (path.startsWith(base + '/') && Number(path.slice(base.length + 1)) < v) await c.delete(path);
+    }
+  } catch (err) {}
+}
+async function forgetActivity() {
+  // (A lock that could not be stored: without an activity record the state reads "not known",
+  // which shows no message text either.)
+  try {
+    const c = await caches.open(DEVICE_LOCK_CACHE);
+    for (const r of await c.keys()) { const path = new URL(r.url).pathname; if (path.startsWith(DEVICE_ACTIVITY_KEY + '/')) await c.delete(path); }
+  } catch (err) {}
+}
+async function storeFlag(key, on, v) {
+  try {
+    await mustFinish(writeRecord(key, v, on ? '1' : '0'), 4000);
+    if (!on && key === DEVICE_LOCK_KEY) { const c = await caches.open(DEVICE_LOCK_CACHE); await c.delete(DEVICE_LOCK_KEY); }   // (an older version's flag)
+  } catch (err) { if (on) await forgetActivity(); }
+}
+// Auto-lock is a timer in the page, which does not run while the app is closed or asleep: the
+// page also leaves its last activity and the auto-lock minutes here.
+const DEVICE_ACTIVITY_KEY = '/cryptirc/__device-activity';
+async function setDeviceActivity(at, mins, v) {
+  try {
+    // (mins 0 = auto-lock off: kept too, so "nothing known yet" can be told apart.)
+    if (Number.isFinite(at) && Number.isFinite(mins) && mins >= 0) await mustFinish(writeRecord(DEVICE_ACTIVITY_KEY, v, JSON.stringify({ at, mins })), 4000);
+  } catch (err) { if (mins > 0) await forgetActivity(); }
+}
+// Whether a notification shows message text: marked when shown; ones from before this version
+// carry no mark and are judged by their text. "Unlock CryptIRC…" and "Encrypted message" alerts
+// show none (and stay: still unread).
+function showsMessageText(n) {
+  const d = n.data || {};
+  if (typeof d.hasText === 'boolean') return d.hasText;
+  const body = String(n.body || '');
+  return body !== LOCKED_BODY && !ENCRYPTED_BODY_RE.test(body);
+}
+// Readable previews are swapped for the same alert without its text (quiet; still there to tap,
+// still unread), not just taken off.
+async function closeMessagePreviews() {
+  try {
+    const list = await withTimeout(self.registration.getNotifications(), 2000, []);
+    for (const n of list || []) {
+      if (!String(n.tag || '').startsWith('cryptirc:') || !showsMessageText(n)) continue;
+      n.close();
+      await withTimeout(self.registration.showNotification(n.title || 'CryptIRC', {
+        body: LOCKED_BODY, tag: n.tag, silent: true, renotify: false, data: { ...(n.data || {}), hasText: false },
+      }), 2000, undefined);
     }
   } catch (err) { /* non-fatal */ }
 }
+// A second look a little later: WebKit can ignore close() on a notification posted a moment ago.
+function sweepAgainSoon() {
+  return new Promise(r => setTimeout(r, 1500)).then(async () => {
+    if (await withTimeout(deviceLocked(), 2000, true)) await closeMessagePreviews();
+  });
+}
+// Locked (this device or the vault), auto-lock on, or not known not to be (the page has not
+// reported yet, the store cannot be read): a push then shows no message text. With auto-lock on
+// a preview is never shown: one posted before the auto-lock time would stay readable in
+// Notification Center after it (the app is asleep then and cannot take it off).
 async function deviceLocked() {
+  if (lockedInMemory()) return true;
   try {
     const c = await caches.open(DEVICE_LOCK_CACHE);
-    return !!(await c.match(DEVICE_LOCK_KEY));
-  } catch (err) { return false; }
+    const lock = await newestRecord(c, DEVICE_LOCK_KEY);
+    if (lock ? lock.text === '1' : !!(await c.match(DEVICE_LOCK_KEY))) return true;   // (no record yet: an older version's flag)
+    const vault = await newestRecord(c, VAULT_LOCK_KEY);
+    if (vault && vault.text === '1') return true;
+    const rec = await newestRecord(c, DEVICE_ACTIVITY_KEY);
+    let a = null; try { a = rec ? JSON.parse(rec.text) : null; } catch (err) {}
+    if (!a || !Number.isFinite(a.at) || !Number.isFinite(a.mins)) return true;
+    return a.mins > 0;
+  } catch (err) { return true; }
 }
 // push-resub bridge: when the browser rotates the push subscription in the
 // background (pushsubscriptionchange) with no app window open, the SW cannot reach
@@ -100,6 +200,7 @@ self.addEventListener('activate', e => {
       ))
       .then(() => pruneQueryEntries())
       .then(() => self.clients.claim())
+      .then(() => withTimeout((async () => { if (await withTimeout(deviceLocked(), 2000, true)) await closeMessagePreviews(); })(), 4000, undefined))
   );
 });
 
@@ -121,8 +222,54 @@ self.addEventListener('message', e => {
   if (e.data && e.data.type === 'clear_notif_intent') {
     e.waitUntil(Promise.all([caches.delete(NOTIF_INTENT_CACHE), pruneQueryEntries()]));
   }
-  if (e.data && e.data.type === 'device_lock') {
-    e.waitUntil(setDeviceLocked(e.data.locked === true));
+  // A lock counts the moment it arrives (a push being shown checks it again just before posting);
+  // readable previews go now and again a little later.
+  // A tightening (a lock, auto-lock on) counts at once; a loosening (unlock, auto-lock off) only
+  // once it is known to be the newest, here and in storage.
+  const kinds = { device_lock: DEVICE_LOCK_KEY, vault_lock: VAULT_LOCK_KEY, device_activity: DEVICE_ACTIVITY_KEY };
+  const type = e.data && e.data.type;
+  if (kinds[type]) {
+    const v = versionOf(e.data.v, type);
+    const mins = Number(e.data.mins);
+    const tight = type === 'device_activity' ? mins > 0 : e.data.locked === true;
+    // (A tightening always counts, even with an older or equal version, e.g. two tabs at the
+    // same moment: at worst no text until the next report. A loosening must be the newest.)
+    if (!tight && seen[type] != null && v <= seen[type]) return;   // stale
+    seen[type] = Math.max(seen[type] || 0, v);
+    const apply = () => {
+      if (type === 'device_lock') mem.locked = e.data.locked === true;
+      else if (type === 'vault_lock') mem.vault = e.data.locked === true;
+      else if (Number.isFinite(mins) && mins >= 0) mem.mins = mins;
+    };
+    const store = ver => type === 'device_activity'
+      ? setDeviceActivity(Number(e.data.at), mins, ver)
+      : storeFlag(kinds[type], e.data.locked === true, ver);
+    if (tight) {
+      apply();
+      // Stored under a version at least as new as anything stored or seen, so a restarted worker
+      // still reads it; only a newer loosening the page sends later can clear it.
+      e.waitUntil(Promise.all([(async () => {
+        let ver = Math.max(v, seen[type] || 0);
+        try {
+          const c = await caches.open(DEVICE_LOCK_CACHE);
+          const rec = await withTimeout(newestRecord(c, kinds[type]), 2000, null);
+          if (rec && rec.v >= ver) ver = rec.v + 1;
+        } catch (err) {}
+        seen[type] = Math.max(seen[type] || 0, ver);
+        await store(ver);
+      })(), closeMessagePreviews()]).then(() => sweepAgainSoon()));
+    } else {
+      e.waitUntil((async () => {
+        try {
+          const c = await caches.open(DEVICE_LOCK_CACHE);
+          const rec = await withTimeout(newestRecord(c, kinds[type]), 2000, null);
+          if (rec && v <= rec.v) return;   // stale against what is stored (a worker started since)
+        } catch (err) {}
+        if (seen[type] !== v) return;      // a newer message (or a tightening) came in meanwhile
+        apply();
+        await store(v);
+      })());
+    }
   }
 });
 
@@ -200,7 +347,9 @@ self.addEventListener('push', e => {
   const target  = clamp(payload.target,  200);
 
   const title   = clamp(payload.title || 'CryptIRC', 100);
-  const tag     = 'cryptirc:' + conn_id + ':' + target;
+  // (A push for no chat, e.g. Monitor "x is online": one per message, not all sharing one tag
+  // and replacing each other.)
+  const tag     = (conn_id || target) ? 'cryptirc:' + conn_id + ':' + target : 'cryptirc-note:' + clamp(payload.body || title, 80);
   const options = {
     body:              clamp(payload.body, 300),
     icon:              '/cryptirc/icon-192.png',
@@ -218,6 +367,7 @@ self.addEventListener('push', e => {
       target:  target,
       from:    clamp(payload.from, 200),
       ts:      payload.ts      || 0,
+      msg_id:  Number(payload.msg_id) || 0,   // (the line's id: a tap finds exactly that line)
       url:     self.location.origin + '/cryptirc/',
     },
     actions: [
@@ -226,19 +376,67 @@ self.addEventListener('push', e => {
     ],
   };
 
-  e.waitUntil(
-    // Only show notification if no client window is focused
-    Promise.all([
-      self.clients.matchAll({ type: 'window', includeUncontrolled: true }),
-      deviceLocked(),
-    ]).then(([clients, locked]) => {
-      const focused = clients.some(c => appClientUrl(c) && c.visibilityState === 'visible' && c.focused);
-      if (!focused) {
-        if (locked) options.body = LOCKED_BODY;   // DS-8-3
-        return self.registration.showNotification(title, options);
-      }
-    })
-  );
+  const chat = !!(conn_id || target);
+  // (The server says whether it is an end-to-end encrypted message; its text is not the test.)
+  const encrypted = typeof payload.encrypted === 'boolean' ? payload.encrypted : ENCRYPTED_BODY_RE.test(options.body);
+  e.waitUntil((async () => {
+    const [clients, storedLocked] = await Promise.all([
+      withTimeout(self.clients.matchAll({ type: 'window', includeUncontrolled: true }), 2000, []),
+      withTimeout(deviceLocked(), 2000, true),
+    ]);
+    // Every push is shown: iOS can cancel the subscription of a site whose pushes it receives
+    // without a notification. With the app focused it is quiet (no sound, no re-alert) and the
+    // page takes it off at once when it is for the chat on screen.
+    const focused = clients.some(c => appClientUrl(c) && c.visibilityState === 'visible' && c.focused);
+    if (focused) { options.silent = true; options.renotify = false; delete options.vibrate; }   // (Chromium refuses silent with vibrate)
+    // DS-8-3: a chat's text only while unlocked (Monitor and test pushes keep theirs). Decided
+    // right before posting, so a lock that came in meanwhile counts.
+    // (The server sends no text while the vault is locked on request: payload.locked.)
+    const locked = chat && (storedLocked || lockedInMemory() || payload.locked === true);
+    if (locked) options.body = LOCKED_BODY;
+    options.data.hasText = chat && !locked && !encrypted;
+    // The same alert without its text (a lock came in, or the first try failed or stalled).
+    // (quiet: a replacement of an alert already up makes no second sound. Text only, no icon:
+    // nothing to load that could hold it up; bounded too.)
+    const plain = (quiet, ownTag) => withTimeout(self.registration.showNotification(chat ? title : 'CryptIRC', {
+      body: chat ? LOCKED_BODY : 'New notification', tag: ownTag || tag,
+      silent: !!(quiet || options.silent), renotify: false, data: { ...options.data, hasText: false },
+    }), 4000, undefined);
+    // A newer alert for this chat already up (a later push that was quicker): left alone.
+    const newerUp = async () => {
+      const now = await withTimeout(self.registration.getNotifications({ tag }), 2000, []);
+      return (now || []).some(n => Number((n.data || {}).ts) > Number(options.data.ts));
+    };
+    // An older push that comes late does not replace a newer alert for the chat: its own tag.
+    if (chat && await newerUp()) options.tag = tag + ':' + options.data.ts;
+    // A lock that came in while the browser listed its notifications counts too: the first
+    // notification carries no text then either.
+    if (chat && !locked && lockedInMemory()) { options.body = LOCKED_BODY; options.data.hasText = false; }
+    let posted = false;
+    const first = self.registration.showNotification(title, options).then(() => { posted = true; }, () => {});
+    await withTimeout(first, 4000, undefined);
+    // Never nothing: a plain alert when the browser refused it or has not shown it in time.
+    // (A newer alert for this chat already up: the backup gets a tag of its own instead of
+    // replacing it, so this push still shows something.)
+    if (!posted) await plain(false, chat && await newerUp() ? tag + ':' + options.data.ts : null);
+    // An open page watches for a tap on it for a while: on an iPhone the tap's message to an
+    // open page can get lost (see notificationclick).
+    for (const c of clients) { try { if (appClientUrl(c)) c.postMessage({ type: 'notification_shown' }); } catch (_) {} }
+    if (options.data.hasText && (lockedInMemory() || !posted)) {
+      // A lock that came in while it was being posted (or a late first try): the alert stays,
+      // without its text, unless a newer one for that chat has replaced it.
+      if (lockedInMemory() && !(await newerUp())) await plain(true);
+      if (lockedInMemory()) { await closeMessagePreviews(); await sweepAgainSoon(); }
+    } else if (locked) {
+      // Readable previews still showing (an older version's, or from before the lock) go too.
+      await closeMessagePreviews();
+    }
+    // A first try that finishes late (after the plain alert went up) replaces it with the text:
+    // if a lock came in by then, the text goes again.
+    if (!posted) await withTimeout(first.then(async () => {
+      if (posted && options.data.hasText && lockedInMemory()) { if (!(await newerUp())) await plain(true); await closeMessagePreviews(); }
+    }), 20000, undefined);
+  })());
 });
 
 // ─── Notification click ───────────────────────────────────────────────────────
@@ -263,6 +461,7 @@ self.addEventListener('notificationclick', e => {
   if (data.target) openUrl.searchParams.set('target', data.target);
   if (data.ts) openUrl.searchParams.set('ts', data.ts);
   if (data.from) openUrl.searchParams.set('from', data.from);
+  if (Number(data.msg_id) > 0) openUrl.searchParams.set('mid', String(Number(data.msg_id)));
 
   // `t` tags this click: the page deletes the cache-bridge entry carrying the same
   // `t` once the postMessage arrives (extra field — older pages ignore it).
@@ -273,6 +472,7 @@ self.addEventListener('notificationclick', e => {
     target:  data.target,
     ts:      data.ts,
     from:    data.from,
+    msg_id:  Number(data.msg_id) || 0,
     t:       clickT,
   };
 
@@ -282,7 +482,8 @@ self.addEventListener('notificationclick', e => {
     try {
       const cache = await caches.open(NOTIF_INTENT_CACHE);
       const body = JSON.stringify({ ...payload, t: clickT });
-      await cache.put('/__notif_click__', new Response(body, {
+      // One record per tap (its own key): a newer tap never overwrites one the page is reading.
+      await cache.put('/__notif_click__/' + clickT, new Response(body, {
         headers: { 'Content-Type': 'application/json' },
       }));
     } catch (err) { /* non-fatal */ }
@@ -297,13 +498,20 @@ self.addEventListener('notificationclick', e => {
     // Try to focus an existing same-origin client. Compare parsed origins rather
     // than startsWith(origin), which could match a malicious lookalike origin
     // (e.g. https://evil.example.com.attacker.test) (audit #135).
+    // A second way to the open page (an iPhone can drop the postMessage to a page that was
+    // already open); the page follows one tap once (same `t`).
+    try { const bc = new BroadcastChannel('cryptirc-notif'); bc.postMessage(payload); bc.close(); } catch (err) {}
+    // The tap goes to the window that actually came to the front (a window that could not be
+    // focused gets nothing, so one tap never moves two windows).
     for (const client of clientsList) {
       const url = appClientUrl(client);
       if (url && url.searchParams.get('detached') !== '1') {
-        try { client.postMessage(payload); } catch (err) {}
+        let shown = client;
         if ('focus' in client) {
-          try { return await client.focus(); } catch (err) {}
+          try { const f = await client.focus(); if (f && typeof f.postMessage === 'function') shown = f; } catch (err) { continue; }
         }
+        try { shown.postMessage(payload); } catch (err) {}
+        return shown;
       }
     }
     // No existing client — open a new window at the URL with nav params

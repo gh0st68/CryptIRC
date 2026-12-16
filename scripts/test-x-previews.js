@@ -325,10 +325,12 @@ function testDisclosureAndAppearanceStorage(){
   assert.equal(api.normalizeXPolicy({version:2,load:'manual',conversations:{}}).load,'manual');
   assert.equal(api.normalizeXPolicy({version:1,load:'manual',conversations:{}}).load,'manual','an explicit v1 Manual choice survives the upgrade');
   const source=fs.readFileSync(path.join(root,'static/app.js'),'utf8'),wire=[];
-  const load=source.slice(source.indexOf('function loadAppearance(){'),source.indexOf('let _appearOversizeWarned='));
-  const save=source.slice(source.indexOf('function saveAppearance(cfg){'),source.indexOf('function applyAppearance(){'));
+  // (From the appearance storage helpers on: loadAppearance/saveAppearance keep settings in the page
+  // when storage refuses them — _appearMem, _appearRaw, _appearKeep — and track waiting changes.)
+  const load=source.slice(source.indexOf('let _appearMem=null'),source.indexOf('let _appearOversizeWarned='));
+  const save=source.slice(source.indexOf('let _appearOversizeWarned='),source.indexOf('function applyAppearance(){'));
   const context=vm.createContext({localStorage,Date,console,TextEncoder,wsend:value=>wire.push(value),showToast:()=>{}});
-  vm.runInContext("const APPEAR_DEFAULTS={xPreviewMode:'compact',other:'preserved'};let _appearCache=null,_appearCacheTs=0,_appearOversizeWarned=false;function _utf8Len(s){return new TextEncoder().encode(s).length;}"+load+save,context);
+  vm.runInContext("const APPEAR_DEFAULTS={xPreviewMode:'compact',other:'preserved'};let _appearCache=null,_appearCacheTs=0;"+load+save,context);
   context.saveAppearance({xPreviewMode:'expanded',other:'unchanged'});assert.equal(context.loadAppearance().xPreviewMode,'expanded');
   context.saveAppearance({xPreviewMode:'compact',other:'unchanged'});assert.equal(context.loadAppearance().xPreviewMode,'compact');
   context.saveAppearance({xPreviewMode:'invalid',other:'unchanged'});assert.equal(context.loadAppearance().xPreviewMode,'expanded');

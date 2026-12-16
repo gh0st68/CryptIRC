@@ -73,7 +73,7 @@ const STATIC_CLOSE = {
   'cert-modal-overlay': { action: 'closeCertModal', mirrors: 'Close' },
   'encrypt-overlay': { action: 'closeEncryptPanel' },
   'appearance-overlay': { action: 'closeAppearanceModal' },
-  'theme-editor-overlay': { action: 'closeThemeEditor' },
+  'theme-editor-overlay': { action: 'closeThemeEditor', fnName: 'requestCloseThemeEditor' },   // asks first when there are unsaved changes
   'newmsg-overlay': { action: 'closeNewMessageModal' },
   'links-overlay': { action: 'closeLinksOverlay' },
   'monitor-overlay': { action: 'closeMonitorPanel' },
@@ -255,7 +255,7 @@ test('(a) customPrompt: ✕ = Cancel when the button is a plain Cancel, hidden f
 // The rest are checked in their source: the ✕ is the shared button and runs the function the
 // panel already closes with (backdrop / Cancel / Escape), never a new path.
 const DYNAMIC = [
-  ['showNotepad', /class="ui-close notepad-close" aria-label="Close"/, /\.notepad-close'\)\.onclick=\(\)=>closeNotepad\(\);/],
+  ['showNotepad', /class="ui-close notepad-close" aria-label="Close"/, /\.notepad-close'\)\.onclick=\(\)=>void requestCloseNotepad\(\);/],   // asks first when notes are not saved
   ['showPasteModal', /class="ui-close paste-close" aria-label="Close"/, /\.paste-close'\)\.onclick=\(\)=>ov\.remove\(\);/],
   ['showProfilePanel', /class="ui-close profile-close" aria-label="Close"/, /\.profile-close'\)\.onclick=\(\)=>closeProfilePanel\(\);/],
   ['showPasswordPanel', /class="ui-close pwsafe-close" aria-label="Close"/, /\.pwsafe-close'\)\.onclick=/],
@@ -266,7 +266,8 @@ const DYNAMIC = [
   ['monitorViewMsg', /class="ui-close ui-close-corner" aria-label="Close"/, /querySelector\('\.ui-close'\)\.onclick=ev=>\{ev\.stopPropagation\(\);ov\.remove\(\);\};/],
   ['showNickMenu', /hdrX\.className='ui-close'; hdrX\.setAttribute\('aria-label','Close'\);/, /hdrX\.onclick=ev=>\{ev\.stopPropagation\(\);closeNickMenu\(\);\};/],
   ['_renderMsgColorPop', /id="mc-x" class="ui-close" aria-label="Close"/, /#mc-x'\)\.onclick=closeMsgColorPop;/],
-  ['showMircColorPicker', /class="ui-close" aria-label="Close" data-cryptirc-click="closeMircColors"/, /closeMircColors:\(\)=>picker\.remove\(\),/],
+  // (Its one close path, _closeMircColorPicker, also puts focus back in the message box.)
+  ['showMircColorPicker', /class="ui-close" aria-label="Close" data-cryptirc-click="closeMircColors"/, /closeMircColors:\(\)=>_closeMircColorPicker\(\),/],
 ];
 test('(a) the dialogs built in app.js have a ✕ that runs their existing close function', () => {
   for (const [name, markup, wiring] of DYNAMIC) {
@@ -275,8 +276,9 @@ test('(a) the dialogs built in app.js have a ✕ that runs their existing close 
     assert.match(src, wiring, `${name}: wired to its close path`);
   }
   // The other panels' backdrop runs that same function.
-  assert.match(fn('showNotepad'), /ov\.onclick=e=>\{if\(e\.target===ov\)closeNotepad\(\);\}|closeNotepad/);
+  assert.match(fn('showNotepad'), /ov\.onclick=e=>\{if\(e\.target===ov\)void requestCloseNotepad\(\);\}/);
   assert.match(fn('showNickMenu'), /overlay\.addEventListener\('click',\(\)=>\{if\(Date\.now\(\)-menu\._openedAt<400\)return;closeNickMenu\(\);\}\);/);
+  assert.match(fn('showMircColorPicker'), /if\(!e\.target\.closest\('#mirc-color-picker'\)\)\{_closeMircColorPicker\(\);/);
 });
 
 test('(a) e2eShowFix: the ✕ is the same close() as "Got it", the backdrop and Escape', () => {
@@ -292,7 +294,7 @@ test('(a) the decisions that must be answered have no ✕ (listed exceptions)', 
   // button is a deliberate security choice.
   assert.doesNotMatch(fn('_e2eIdentityDialog', e2e), /ui-close/);
   assert.doesNotMatch(fn('_e2eMovedQuestion', e2e), /ui-close/);
-  // The first-run "Encrypt your private messages?" question: Keep it off / Turn on.
+  // The first-run "Turn on auto-encrypt?" question: Keep it off / Turn on.
   assert.doesNotMatch(fn('_e2eShowDmPolicyQuestion', e2e), /ui-close/);
   // The vault unlock / create screen (also the device lock).
   assert.doesNotMatch(element('vault-overlay'), /ui-close/);
@@ -352,4 +354,29 @@ test('(b) the Settings news dot is still added to the gear button and removed on
   assert.equal(els['settings-gear-btn'].querySelector('.news-dot'), null, 'gone once read');
   assert.match(html, /\.news-dot \{ display:inline-block; width:7px; height:7px; border-radius:50%; background:#ff4d4f;/);
   assert.match(html, /\.sidebar-btn \.news-dot \{ position:absolute;/);
+});
+
+test('(a) the menus that had no ✕ have one, running their own close', () => {
+  const wired = [
+    ['sidebar-header', 'closeSidebarButton', 'closeSidebar'],            // the side menu (a drawer on phones)
+    ['settings-menu', 'closeSettingsMenuButton', 'closeSettingsMenu'],
+    ['nick-panel', 'closeNickPanelButton', 'closeNickPanelMobile'],      // the user list (phones)
+    ['smart-paste-dialog', 'smartPasteCancel', 'smartPasteCancel'],      // ✕ = cancel: nothing is pasted
+  ];
+  for (const [id, action, fnName] of wired) {
+    const x = buttons(element(id)).filter(b => hasClass(b, 'ui-close') && b['data-cryptirc-click'] === action);
+    assert.equal(x.length, 1, `#${id} has a ✕ running ${action}`);
+    assert.match(x[0]['aria-label'] || '', /^Close/, `#${id}: the ✕ is labelled`);
+    if (action !== fnName) assert.ok(actionRuns(action, fnName), `${action} runs ${fnName}()`);
+  }
+  const emoji = buttons(element('emoji-picker')).filter(b => hasClass(b, 'ui-close'));
+  assert.equal(emoji.length, 1, 'the composer emoji list has a ✕');
+  assert.equal(emoji[0]['data-cryptirc-click'], 'closeEmojiPicker');
+  assert.match(controls, /closeEmojiPicker: \(\)=>\{const p=document\.getElementById\('emoji-picker'\);if\(p\)p\.style\.display='none';/, 'it hides the emoji list');
+  // Built in code: the topic (⋮) menu and the message menu sheet.
+  assert.match(fn('showTopicMenu'), /topic-menu-head[\s\S]*ui-close[\s\S]*closeTopicMenu\(\)/, 'the ⋮ menu has a ✕ closing it');
+  const reactions = read('reactions.js');
+  assert.match(reactions, /class="ui-close ma-close" aria-label="Close"/, 'the message menu sheet has a ✕');
+  assert.match(reactions, /querySelector\('\.ma-close'\)\?\.addEventListener\('click',\(\) => closeChatMessageActions\(true\)\)/);
+  assert.match(reactions, /if \(event\.target\.closest\?\.\('\.ma-close'\)\) return;/, 'a tap on it is not taken for a drag of the sheet');
 });

@@ -840,7 +840,7 @@ async fn appearance(state: &AppState, user: &str, args: &Value) -> ToolResult {
     if let Some(settings) = args.get("settings") {
         let encoded = settings.to_string();
         if !settings.is_object()
-            || encoded.len() > 4096
+            || !crate::appearance_fits(settings)
             || !crate::appearance_json_is_safe(settings, 0)
         {
             return Err("Invalid appearance settings.".into());
@@ -848,7 +848,7 @@ async fn appearance(state: &AppState, user: &str, args: &Value) -> ToolResult {
         return dispatch(
             state,
             user,
-            ClientMessage::SaveAppearance { settings: encoded },
+            ClientMessage::SaveAppearance { settings: encoded, req: None },
         )
         .await;
     }
@@ -875,7 +875,7 @@ async fn notepad(state: &AppState, user: &str, args: &Value) -> ToolResult {
             .as_str()
             .ok_or("Notepad text must be a string.")?
             .to_owned();
-        return dispatch(state, user, ClientMessage::SaveNotepad { content }).await;
+        return dispatch(state, user, ClientMessage::SaveNotepad { content, req: None }).await;
     }
     use crate::UserSecretLoad::*;
     match crate::load_user_secret(state, user, crate::UserSecretSlot::Notepad).await {
@@ -901,6 +901,7 @@ async fn settings(state: &AppState, user: &str, args: &Value) -> ToolResult {
                     user,
                     ClientMessage::SaveBotConfig {
                         config: config.to_string(),
+                        req: None,
                     },
                 )
                 .await;

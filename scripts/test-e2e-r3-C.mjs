@@ -18,6 +18,7 @@ const NET = '0f7e3c1a-1111-4222-8333-944455556666';
 const key = nick => `@${NET}:${nick}`;
 const K = JSON.stringify;
 const HELD = 'Checking the saved Signal session with bob — message held. Try again when encryption is ready.';
+const HELD_FIRST = 'Checking the saved Signal session with bob — message held.';
 
 // A top-level function of app.js, by name ('' when this copy has none).
 function appFunction(name) {
@@ -83,7 +84,7 @@ function fixture({ draft = 'first message after the reload', target = 'bob' } = 
     function _isDMTarget(t){return typeof t==='string' && t!=='status' && !/^[#&+!]/.test(t);}
     function _sameConv(a,b){return String(a).toLowerCase()===String(b).toLowerCase();}
     var __doSend = 0, _sendLock = false; function doSend(){ __doSend++; }`);
-  for (const name of ['_sameConvAt', '_e2eBlocked', '_e2eBlockedWarn', '_clearComposerSendAttempt', '_composerSendCurrent',
+  for (const name of ['_sameConvAt', '_e2eBlocked', '_e2eBlockedWarn', '_notSentFirst', '_notSentNotice', '_clearComposerSendAttempt', '_composerSendCurrent',
     '_composerEncryptionReadiness', '_composerAutoReleasable', '_composerSignalReleasable', '_signalCheckNotSent',
     '_showComposerEncryptionStatus']) run(appFunction(name));
   element('msg-input').value = draft;
@@ -107,7 +108,7 @@ function fixture({ draft = 'first message after the reload', target = 'bob' } = 
     checkEnds: () => run(`delete E2E._pendingOn[${K(k)}]`),
     sent: () => run('__doSend'),
     status: () => element('composer-encryption-status-text').textContent,
-    notSent: () => notices.filter(n => n.text.startsWith('🔒 Message not sent')),
+    notSent: () => notices.filter(n => n.text.startsWith('🔒 Not sent.')),
   };
 }
 
@@ -164,8 +165,8 @@ test('1: a check that does not confirm the session keeps today\'s behaviour and 
     setup(f);
     f.poll();
     assert.equal(f.sent(), 0, name);
-    assert.deepEqual(f.notSent().map(n => n.text), ['🔒 Message not sent — ' + HELD], name + ': today\'s line');
-    assert.deepEqual(f.toasts, ['🔒 Not sent: ' + HELD], name + ': and toast');
+    assert.deepEqual(f.notSent().map(n => n.text), ['🔒 Not sent. ' + HELD_FIRST], name + ': today\'s line (its first sentence; the rest under Details)');
+    assert.deepEqual(f.toasts, [], name + ': no toast as well (the chat line is the one place it is said)');
     assert.equal(f.element('msg-input').value, 'first message after the reload', name + ': the draft stays');
     f.poll();
     assert.equal(f.notSent().length, 1, name + ': once');

@@ -1009,7 +1009,7 @@ test('FBL-4-4: a server that lies about this account\'s nick cannot pass a line 
 // ── FBL-4-6 ──────────────────────────────────────────────────────────────────────────
 test('FBL-4-6: rotating says what it does: every member must add the new key code', async () => {
   assert.ok(!/old key holders lose access/.test(app), 'the panel no longer promises that old key holders lose access');
-  assert.match(app, /Rotate Key<div class="encrypt-btn-sub">Make a new key\. Every member must add the new key code; until then their messages still use the old key<\/div>/);
+  assert.match(app, /Replace Key<div class="encrypt-btn-sub">Make a new key\. Every member must add the new key code; until then their messages still use the old key<\/div>/);
   const server = keyServer(), master = await masterKey();
   const d = await keyBrowser(server, master);
   await rotate(d);

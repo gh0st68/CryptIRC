@@ -1,5 +1,84 @@
 # CryptIRC changelog
 
+## v0.5.51 (December 2026)
+
+Everything the hosted client has gained since 0.5.50.
+
+### Encryption
+
+- "Encrypt private messages" is now "Auto-encrypt private messages", with /encrypt auto on|off (/encrypt enable and disable still work). Turning it off no longer turns off chats that are already encrypted.
+- The Encryption panel is organised into This chat, All private chats and This browser, and every button shows the /encrypt command it runs. Encryption is turned on or off only from the lock menu at the top of a chat or with /encrypt.
+- A message that could not be sent encrypted leaves a "Not sent" line in the chat (with Set up and Details) instead of a pop-up. Nothing on that line sends the text unencrypted.
+- /encrypt off <nick> typed in a channel now acts on that nick.
+
+### Security fixes from twelve rounds of independent review
+
+- The server keeps protecting a chat you have a saved encrypted session with. It goes back to plain text only when you turn encryption off for that person, and your "off" always wins.
+- When the server cannot tell whether you accept encryption from someone (no keys yet), it says so instead of guessing either way, on every path: key requests, CTCP and same-server chats.
+- A contact's "encryption off" is tied to the key it came with. A new key for that nick does not inherit it.
+- Turning encryption off for a contact checks who they are again after you confirm, and stops if their key changed meanwhile. An "off" is saved once for all your devices, and an old one is not sent again after a reconnect.
+- A refused same-server setup carries no identity keys.
+- Words written in an encrypted chat stay there: Up/Down recall, the GIF search and a set-aside draft never take them to another chat or to the GIF service unasked.
+
+### Private messages
+
+- PM Protection has "Turn off private messages" (off by default). With it on, a stranger's message gets one short notice in reply, at most once an hour per sender and 20 times an hour per account. People on your allow list still reach you.
+- Copy nickname in the nick menu. The New Message list puts the people you talk with most first.
+
+### Alerts and the lock screen
+
+- Pushes show no message text while your vault is locked, also after a server restart or update, until you unlock again. Auto-lock takes away readable previews already on screen.
+- Pushes for your own highlight words. The words leave the server's memory as soon as the vault locks.
+- Tapping an alert opens its conversation (also on iPhone, and when the app is already open), scrolls to the message and highlights it, also after the phone wakes.
+- No alerts for the chat you are looking at. "Notify me for" applies in the app too. A bouncer's playback is quiet and never pushes. A coloured nick counts as a mention.
+
+### Keyboard and screen reader
+
+- The chat list, menus, dialogs and emoji picker work from the keyboard and are named for screen readers. Arrow keys move, Enter opens, and Escape closes and puts focus back where it was. Alt+Up/Down moves between chats, Alt+Shift+Up/Down between chats with unread messages. New messages can be read out. The README has a shortcut table.
+
+### Message box
+
+- An emoji button in the message box.
+- Nick and other suggestions complete only the word you are typing. Load older is a button.
+- The GIF picker never sends a result of earlier search words.
+
+### Phones and screens
+
+- No zoom-in on fields on iPhone, every window and menu has a reachable close button, switches keep their shape, and narrow phones fit.
+- Plain words on every screen, with technical terms in small grey text. Escape and Back close the top question or window first. Theme edits ask before they are lost. Notepad confirms each save and asks before unsaved changes are lost.
+- Closing a window and opening the next one no longer leaves the app.
+
+### AI, translation and now playing
+
+- DeepSeek for Translation and the AI bots: V4 Pro (default), V4 Flash or another model name.
+- AI memory is kept per provider. Bot and key saves are confirmed one by one and survive a dropped connection.
+- /np reads ListenBrainz (/np lb) as well as Last.fm (/np lfm).
+
+### Encrypted reactions while you were away
+
+- Encrypted reactions made while all your browsers were closed now show when you come back, and your own reach your other browsers. What your browsers know of a chat's encrypted reactions is one record, sealed with your account key and padded to a fixed size; each reaction is padded too. Clear History removes that record.
+- Messages are opened exactly as in 0.5.50. Reactions are opened after them and never skip a key, so a reaction cannot make a message unreadable. A differential test checks this against 0.5.50 on random input.
+
+### Settings
+
+- Appearance saves from several browsers no longer undo each other: each switch keeps its newest change. A setting too large to sync stays on this device. A storage error never takes settings back to an older value.
+
+### Known limits of the reaction catch-up (none of them holds back or loses an ordinary message)
+
+- If someone reacts while all your browsers are closed and then sends more than 100 new encrypted messages before you open the chat, that reaction is lost.
+- After a jump from search or a notice, reactions on that page show once you scroll through it.
+- After a server restart, a bouncer's replay can bring back a cleared channel reaction.
+- A reaction in a brand-new encrypted chat that none of your devices has opened shows as an unreadable line, as before.
+- A reaction you made on a browser that closed before it could pass it on reaches your other browsers only when that browser is opened again.
+- Tabs from before the update can show reactions differently until they are reloaded.
+- A reaction missed while another device locks or unlocks the vault shows after the next reload or reconnect.
+- In a private chat with a user named "status", reactions are live only.
+- Rarely, a reaction waits for the next reconnect, unlock or reload.
+
+### README
+
+- Install steps come first, and the old release notes are out of the README.
+
 ## v0.5.50 (December 2026)
 
 Security release. An independent audit of the end-to-end encryption in v0.5.49 found 64 issues: 5 critical, 10 high, 13 medium, 27 low and 9 informational. Most of them are about a CryptIRC server that lies to the browser in its answers, without changing the app's code. All of them were worked on. A second independent audit of the release candidate then confirmed 59 more findings: none critical, 2 high, 17 medium, 34 low and 6 informational. All of them were worked on too: they are mostly the last items of each section, and some corrected the items above them. Where a problem can only be partly fixed, the item says what is still not protected, and **Known limits** at the end lists all of it in one place.

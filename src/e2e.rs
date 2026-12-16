@@ -297,6 +297,10 @@ fn unix_now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Whether an account takes encryption from someone (see E2EStore::encryption_admission).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission { Accepted, Declined, Unavailable }
+
 #[derive(Debug, Default)]
 pub struct DmPolicyChange {
     pub enabled: Option<bool>,
@@ -333,6 +337,31 @@ impl DmPolicy {
 
     /// The other person in this chat keeps encryption off (and it is not encrypted on purpose).
     pub fn peer_plain(&self, peer: &str) -> bool { Self::listed(&self.plain, peer) }
+
+    /// The user chose to send to `peer` normally because they keep encryption off
+    /// (/encrypt peer-off): a "keeps encryption off" mark the user confirmed, not one the
+    /// server learned (those expire and prove nothing about the other person's choice).
+    pub fn plain_confirmed(&self, peer: &str) -> bool {
+        self.plain.iter().any(|e| Self::released_by(std::slice::from_ref(e), peer) && self.plain_learned.get(e).copied().unwrap_or(0) == 0)
+    }
+
+    /// Whether an entry of `list` (an "off" or a confirmed "send normally") is about exactly
+    /// this chat: the same network-scoped key, or for an old nick-only session the same
+    /// nick-only entry. A nick-only entry (an old chat turned off) is not about a chat on a
+    /// known network, and one scoped to a network is not about an old nick-only session: the
+    /// same nick elsewhere may be another person, so neither releases the other.
+    fn released_by(list: &[String], peer: &str) -> bool {
+        let peer = peer.to_lowercase();
+        list.iter().any(|e| *e == peer)
+    }
+
+    /// A saved Signal session with `peer` keeps that chat encrypted whatever auto-encrypt
+    /// says (it only decides how chats start), until the user turns encryption off for that
+    /// person (/encrypt off) or chooses to send normally because they keep it off
+    /// (/encrypt peer-off).
+    pub fn keeps_session(&self, peer: &str) -> bool {
+        !Self::released_by(&self.off, peer) && !self.plain_confirmed(peer)
+    }
     /// The nick part of a policy key ("@<connection>:nick", or a bare "nick").
     pub fn key_nick(key: &str) -> &str {
         key.strip_prefix('@').and_then(|rest| rest.split_once(':')).map_or(key, |(_, nick)| nick)
@@ -680,8 +709,52 @@ impl E2EStore {
 
     /// Whether `username` accepts encryption from `peer` (a chat key or nick). A policy that
     /// can't be read counts as accepting: an error never turns encrypted chats plain.
+    /// A saved session with exactly this chat keeps it accepted when auto-encrypt is off
+    /// (see `DmPolicy::keeps_session`): its key requests are answered and its encrypted
+    /// messages are taken. Only a network-scoped session counts: an old nick-only session
+    /// would answer that nick on every network, and the same nick elsewhere may be someone
+    /// else.
     pub async fn accepts_encryption_from(&self, username: &str, peer: &str) -> bool {
-        self.dm_policy_checked(username).await.map_or(true, |policy| policy.allows_peer(peer))
+        self.encryption_admission(username, peer).await == Admission::Accepted
+    }
+
+    /// accepts_encryption_from with its third answer: Unavailable when the account's policy or
+    /// session list can't be read. Then nothing is handed out (no keys, and no "keeps
+    /// encryption off", which carries the identity keys too) and protection stays on
+    /// (protected_names fails closed).
+    pub async fn encryption_admission(&self, username: &str, peer: &str) -> Admission {
+        // Handing out the account's keys (a new setup) needs auto-encrypt or the chat encrypted
+        // on purpose. A saved session alone is not enough: the nick may belong to someone else
+        // now. Their CryptIRC is answered "setup" instead and the user is asked (Turn on / Not
+        // now); messages on the saved session still get through (session_traffic_admission).
+        let Ok(policy) = self.dm_policy_checked(username).await else { return Admission::Unavailable };
+        if policy.allows_peer(peer) { Admission::Accepted } else { Admission::Declined }
+    }
+
+    /// Messages on the saved session with exactly this chat (an established ratchet, not a new
+    /// setup): taken unless the user turned the chat off (/encrypt off). A temporary "send
+    /// normally" (/encrypt peer-off) does not stop them: their next encrypted message is how
+    /// the user's page learns they encrypt again and ends that choice.
+    pub async fn session_traffic_admission(&self, username: &str, peer: &str) -> Admission {
+        let Ok(policy) = self.dm_policy_checked(username).await else { return Admission::Unavailable };
+        if policy.allows_peer(peer) { return Admission::Accepted; }
+        let peer = peer.to_lowercase();
+        if !peer.starts_with('@') || DmPolicy::released_by(&policy.off, &peer) { return Admission::Declined; }
+        // Their nick may have changed since the session was saved: messages on an established
+        // session are let through to the user's page (which authenticates them or shows them as
+        // unreadable) when the account has any saved session on that network. Handing out keys
+        // still needs the exact chat (encryption_admission).
+        match self.session_peers(username).await {
+            Ok(sessions) => {
+                let net = peer.split_once(':').map_or("", |(n, _)| n);
+                let nick = DmPolicy::key_nick(&peer).to_string();
+                // (An old nick-only session with this nick counts too: its messages get through.)
+                if sessions.iter().any(|s| { let s = s.to_lowercase(); s == peer || s == nick || s.split_once(':').is_some_and(|(n, _)| n == net) }) {
+                    Admission::Accepted
+                } else { Admission::Declined }
+            }
+            Err(_) => Admission::Unavailable,
+        }
     }
 
     /// Adds `key` to the "they keep encryption off" list when the account encrypts
@@ -711,6 +784,11 @@ impl E2EStore {
             else { policy.explicit.retain(|e| e != &name); }
         }
         for name in change.off_add.iter().filter_map(|n| DmPolicy::clean_name(n)) {
+            // Turned off: no longer encrypted on purpose either, in the same save (a mark
+            // another device added meanwhile must not keep handing out keys for it). The same
+            // rule as explicit_remove; an explicit_add in this change (encrypted again) wins below.
+            if name.starts_with('@') { policy.explicit.retain(|e| !DmPolicy::listed(std::slice::from_ref(e), &name)); }
+            else { policy.explicit.retain(|e| e != &name); }
             if !policy.off.contains(&name) {
                 if policy.off.len() >= DmPolicy::MAX_EXPLICIT { policy.off.remove(0); }
                 policy.off.push(name);
@@ -1539,6 +1617,121 @@ impl E2EStore {
         Ok(None)
     }
 
+    /// (Kept beside reaction_record_name: see record_fold.)
+    /// The name of the account's record of one chat's encrypted reactions (static/reactions.js
+    /// sealedRecordName): "__rx_" + the first 16 bytes (hex) of SHA-256 of
+    /// `["rx-record-v1", <network id>, <chat folded under the network's case rules>]`. Not a
+    /// secret: the server removes the record with the chat's history (Clear History).
+    pub(crate) fn reaction_record_name(conn_id: &str, folded_chat: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let json = serde_json::to_string(&["rx-record-v1", conn_id, folded_chat]).unwrap_or_default();
+        let digest = Sha256::digest(json.as_bytes());
+        format!("__rx_{}", digest[..16].iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
+    /// Clear History of a chat (or Clear All Data, `names` None) at log position `position` (the
+    /// account's newest message id then): the chat's records of encrypted reactions are removed,
+    /// and the position is kept as the chat's clear mark, under the same lock as every record
+    /// write. From then on a write is taken only from a browser that knows this mark (it read
+    /// the record after the clear: store_session_cas), so nothing written before the clear,
+    /// and nothing a browser kept from before it, comes back. Not secret (log positions).
+    /// A mark that cannot be saved: nothing is removed (the caller says the clear failed).
+    pub(crate) async fn clear_reaction_records(&self, username: &str, names: Option<&[String]>, position: u64) -> Result<()> {
+        let _lock = self.slot_update_lock(username).await;
+        let mut marks = self.reaction_clears(username).await?;
+        match names {
+            Some(list) => for name in list {
+                let mark = marks.names.entry(name.clone()).or_default();
+                *mark = (*mark).max(position);
+            },
+            None => { marks.all = marks.all.max(position); marks.names.clear(); }
+        }
+        // (Bounded: the lowest marks give way.)
+        while marks.names.len() > 4096 {
+            let Some(lowest) = marks.names.iter().min_by_key(|(_, p)| **p).map(|(n, _)| n.clone()) else { break };
+            marks.names.remove(&lowest);
+        }
+        let dir = self.user_dir(username);
+        create_dir_secure(&dir).await?;
+        write_secret(&dir.join("rx_clears.json"), serde_json::to_vec(&marks)?).await?;
+        let all = self.list_sessions(username).await;
+        for name in all.iter().filter(|n| n.starts_with("__rx_") && names.map_or(true, |list| list.contains(n))) {
+            self.delete_session(username, name).await?;
+        }
+        Ok(())
+    }
+
+    /// An `__rx_` record and its clear mark, read together under the account's lock (the lock a
+    /// clear and every record write take): a clear is seen whole or not at all.
+    pub(crate) async fn load_reaction_record(&self, username: &str, name: &str) -> Result<(String, u64)> {
+        let _guard = self.slot_update_lock(username).await;
+        Ok((self.load_session(username, name).await.unwrap_or_default(), self.reaction_clear(username, name).await?))
+    }
+
+    /// (Only a missing file is "never cleared": one that cannot be read or understood is an
+    /// error, never taken for no clear at all, codex-rx12.)
+    async fn reaction_clears(&self, username: &str) -> Result<ReactionClears> {
+        match tokio::fs::read(self.user_dir(username).join("rx_clears.json")).await {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReactionClears::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The clear mark of the account's record `name` (0: never cleared).
+    pub(crate) async fn reaction_clear(&self, username: &str, name: &str) -> Result<u64> {
+        let marks = self.reaction_clears(username).await?;
+        Ok(marks.names.get(name).copied().unwrap_or(0).max(marks.all))
+    }
+
+    /// Records of encrypted reactions whose chat has no history on this server any more (`live`:
+    /// the names of every chat that has, main.rs) and that nobody wrote for `days`: removed, for
+    /// every account. A chat whose messages are still kept keeps its record. Returns how many.
+    pub(crate) async fn sweep_reaction_records(&self, days: i64, live: &std::collections::HashSet<String>) -> usize {
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs((days.max(1) as u64) * 86_400);
+        let mut removed = 0;
+        let Ok(mut users) = tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("e2e")).await else { return 0 };
+        while let Ok(Some(user)) = users.next_entry().await {
+            // Under the account's lock (as every record write and a recovery-code change take
+            // it), its age seen there: a record replaced meanwhile is new, not swept.
+            let Some(name) = user.file_name().to_str().map(str::to_string) else { continue };
+            if self.user_dir(&name) != user.path() { continue; }
+            let _guard = self.slot_update_lock(&name).await;
+            let Ok(mut files) = tokio::fs::read_dir(user.path().join("sessions")).await else { continue };
+            while let Ok(Some(f)) = files.next_entry().await {
+                let name = f.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with("__rx_") || !name.ends_with(".enc") || live.contains(name.trim_end_matches(".enc")) { continue; }
+                let old = f.metadata().await.ok().and_then(|m| m.modified().ok()).is_some_and(|t| t < cutoff);
+                if old && tokio::fs::remove_file(f.path()).await.is_ok() { removed += 1; }
+            }
+        }
+        removed
+    }
+
+    /// A key record replaced only while it is still the revision the browser read (compare
+    /// and swap under the account's write permit): the account's record of one chat's
+    /// encrypted reactions (`__rx_…`, static/reactions.js), which several browsers update.
+    /// Some(current) when it was not the one expected.
+    /// (`clear`: the clear mark the browser's write is based on; one older than the record's
+    /// is refused like a stale revision: clear_reaction_records.)
+    pub(crate) async fn store_session_cas(&self, username: &str, partner: &str, blob: &str, expected: &str, clear: u64,
+                                          _permit: tokio::sync::OwnedMutexGuard<()>) -> Result<Option<(String, u64)>> {
+        anyhow::ensure!(valid_session_revision(expected), "invalid record revision");
+        let dir = self.user_dir(username).join("sessions");
+        let current = read_session_revision(&dir, &slot_name(partner, partner_is_safe)).await?;
+        if current != blob {
+            let mark = self.reaction_clear(username, partner).await?;
+            if !session_revision_matches(&current, expected) || clear < mark {
+                return Ok(Some((current, mark)));
+            }
+            self.store_session(username, partner, blob).await?;
+        }
+        #[cfg(unix)]
+        sync_slot_directory(&dir).await?;
+        Ok(None)
+    }
+
     /// One acknowledged transition of a peer ratchet. The same per-user permit also
     /// serializes migration and deletion. Only an authenticated browser can open the blob.
     pub async fn commit_session(&self, username: &str, partner: &str, blob: &str, expected: &str, create: bool,
@@ -1764,13 +1957,17 @@ impl E2EStore {
     pub(crate) async fn protected_names(&self, username: &str) -> Result<(Vec<String>, Vec<String>)> {
         let dir = self.user_dir(username);
         let mut peers = self.protected_slots(dir.join("sessions"), partner_is_safe, MAX_SESSION_FILES).await?;
-        // Encryption for private messages is opt-in. Without it, only the chats the user
-        // encrypted on purpose (/encrypt on) stay protected; saved sessions of the others
-        // are kept (turning encryption on again resumes them) but no longer block
-        // ordinary messages. Internal slots ("__state__") are not chats and stay listed.
-        // An unreadable policy protects every saved session (fail closed).
+        // A saved session keeps its chat protected whatever auto-encrypt says (it only
+        // decides how chats start), until the user turns encryption off for that person or
+        // chooses to send normally because they keep it off (DmPolicy::keeps_session). So an
+        // old page, a locked device or a forged "auto-encrypt off" can't send such a chat in
+        // clear. Old nick-only sessions stay protected here (they protect that nick
+        // everywhere: fail closed). Internal slots ("__state__") are not chats and stay
+        // listed. An unreadable policy protects every saved session (fail closed).
         if let Ok(policy) = self.dm_policy_checked(username).await {
-            peers.retain(|p| p.starts_with("__") || policy.encrypts_with(p));
+            // (The user's /encrypt off wins over auto-encrypt too; encrypted on purpose again
+            // clears it, see write_dm_policy_change.)
+            peers.retain(|p| p.starts_with("__") || policy.explicit_for(p) || policy.keeps_session(p));
         }
         Ok((self.protected_channel_names(username).await?, peers))
     }
@@ -2279,6 +2476,22 @@ fn valid_session_revision(expected: &str) -> bool {
     expected.is_empty() || (expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A chat's name folded as the browsers fold it when they name its reaction record
+/// (static/reactions.js sealedRecordFold): by the network's case rule exactly — ASCII letters,
+/// and the punctuation RFC1459 and strict-rfc1459 pair up — and no other letter (codex-rx13: on
+/// an ASCII network `#Ä` and `#ä` are two channels, with two records). The one naming rule for
+/// writes, clears and the sweep.
+pub(crate) fn record_fold(mapping: cryptirc::ircproto::CaseMapping, name: &str) -> String {
+    mapping.fold(name)
+}
+
+/// The clear marks of the account's records of encrypted reactions (clear_reaction_records).
+#[derive(Serialize, Deserialize, Default)]
+struct ReactionClears {
+    #[serde(default)] all: u64,
+    #[serde(default)] names: std::collections::BTreeMap<String, u64>,
+}
+
 /// The longest name a NEW key slot may have (bytes).
 const MAX_SLOT_NAME_BYTES: usize = 512;
 
@@ -2534,8 +2747,12 @@ mod keyring_tests {
         store.store_session("alice", "bob", "e2e3.a").await.unwrap();
         store.store_session("alice", "@0f7e3c1a-1111-4222-8333-944455556666:carol", "e2e3.b").await.unwrap();
         store.store_session("alice", "__state__", "e2e3.s").await.unwrap();
-        let (_, peers) = store.protected_names("alice").await.unwrap();
-        assert_eq!(peers, vec!["__state__".to_string()], "saved sessions no longer block plain messages");
+        // A saved session keeps its chat protected whatever auto-encrypt says, until the user
+        // turns encryption off for that person (keeps_session).
+        let (_, mut peers) = store.protected_names("alice").await.unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".to_string(), "__state__".to_string(), "bob".to_string()],
+            "saved sessions stay protected with encryption off");
         // /encrypt on carol (scoped key) keeps that one protected; the bare nick matches too.
         let p = store.update_dm_policy("alice", DmPolicyChange {
             explicit_add: vec!["@0F7E3C1A-1111-4222-8333-944455556666:Carol".into(), " ".into(), "__state__".into()],
@@ -2544,13 +2761,19 @@ mod keyring_tests {
         assert!(p.asked && !p.opted_in());
         let (_, mut peers) = store.protected_names("alice").await.unwrap();
         peers.sort();
-        assert_eq!(peers, vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".to_string(), "__state__".to_string()]);
+        assert_eq!(peers.len(), 3);
         assert!(p.allows_peer("carol") && !p.allows_peer("bob") && !p.allows_peer("@0f7e3c1a-1111-4222-8333-000000000000:carol"));
-        // Turning it on protects every saved chat again; asked never goes back.
+        // /encrypt off bob releases his saved session.
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec!["bob".into()], ..Default::default() }).await.unwrap();
+        let (_, mut peers) = store.protected_names("alice").await.unwrap();
+        peers.sort();
+        assert_eq!(peers, vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".to_string(), "__state__".to_string()]);
+        // Turning it on keeps the saved chats protected, but bob stays turned off (the user's
+        // /encrypt off wins over auto-encrypt); asked never goes back.
         let p = store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), asked: Some(false), ..Default::default() }).await.unwrap();
         assert!(p.opted_in() && p.asked);
         let (_, peers) = store.protected_names("alice").await.unwrap();
-        assert_eq!(peers.len(), 3);
+        assert_eq!(peers.len(), 2, "{peers:?}");
         // Survives a reload; removing a chat works; a damaged record reads as "off".
         let p = store.update_dm_policy("alice", DmPolicyChange {
             explicit_remove: vec!["@0f7e3c1a-1111-4222-8333-944455556666:carol".into()], ..Default::default() }).await.unwrap();
@@ -2558,6 +2781,150 @@ mod keyring_tests {
         assert_eq!(E2EStore::new(&dir).dm_policy("alice").await, p);
         std::fs::write(std::path::Path::new(&dir).join("e2e/alice/dm_policy.json"), b"{nope").unwrap();
         assert!(!store.dm_policy("alice").await.opted_in());
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// Auto-encrypt only decides how chats start: a saved session keeps its chat protected and
+    /// accepted with auto-encrypt off, until the user turns encryption off for that person or
+    /// chooses to send normally because they keep it off. A learned "keeps it off" mark
+    /// (server-side, it expires) releases nothing. An old nick-only session stays protected
+    /// but is never a reason to answer that nick (on any network) with the account's keys.
+    #[tokio::test]
+    async fn a_saved_session_outlives_auto_encrypt_off_until_turned_off_for_that_person() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let net = "@0f7e3c1a-1111-4222-8333-944455556666:";
+        let other = "@0f7e3c1a-1111-4222-8333-000000000000:";
+        for peer in [format!("{net}bob"), format!("{net}carol"), format!("{net}dave"), "erin".to_string()] {
+            store.store_session("alice", &peer, "e2e3.s").await.unwrap();
+        }
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), asked: Some(true), ..Default::default() }).await.unwrap();
+        async fn protected(store: &E2EStore) -> Vec<String> {
+            let (_, mut peers) = store.protected_names("alice").await.unwrap();
+            peers.sort();
+            peers
+        }
+        assert_eq!(protected(&store).await, vec![format!("{net}bob"), format!("{net}carol"), format!("{net}dave"), "erin".to_string()]);
+        // (Keys are handed out only with auto-encrypt or on purpose: a saved session alone gets
+        // their CryptIRC a "setup" answer and the user a Turn on / Not now question.)
+        assert!(!store.accepts_encryption_from("alice", &format!("{net}BOB")).await, "a saved session alone hands out no keys");
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}BOB")).await, Admission::Accepted, "its messages get through");
+        assert!(!store.accepts_encryption_from("alice", &format!("{other}bob")).await, "the same nick on another network is someone else");
+        assert!(!store.accepts_encryption_from("alice", &format!("{net}erin")).await, "a nick-only session never answers a nick");
+        assert!(!store.accepts_encryption_from("alice", &format!("{net}frank")).await, "no session, auto-encrypt off: not accepted");
+        // carol: the server learned that she keeps encryption off (expiring): nothing changes.
+        store.update_dm_policy("alice", DmPolicyChange { plain_add: vec![format!("{net}carol")], plain_learned: true, ..Default::default() }).await.unwrap();
+        // dave: the user chose to send normally (/encrypt peer-off): released.
+        store.update_dm_policy("alice", DmPolicyChange { plain_add: vec![format!("{net}dave")], ..Default::default() }).await.unwrap();
+        // bob: the user turned encryption off for him (/encrypt off): released.
+        let p = store.update_dm_policy("alice", DmPolicyChange { off_add: vec![format!("{net}bob")], ..Default::default() }).await.unwrap();
+        assert!(p.keeps_session(&format!("{net}carol")) && !p.keeps_session(&format!("{net}dave")) && !p.keeps_session(&format!("{net}bob")));
+        assert_eq!(protected(&store).await, vec![format!("{net}carol"), "erin".to_string()]);
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}carol")).await, Admission::Accepted);
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}bob")).await, Admission::Declined, "turned off: nothing");
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}dave")).await, Admission::Accepted, "send normally: their encrypted messages end it");
+        // Encrypted on purpose again (/encrypt on bob): protected and accepted again.
+        store.update_dm_policy("alice", DmPolicyChange { explicit_add: vec![format!("{net}bob")], ..Default::default() }).await.unwrap();
+        assert!(protected(&store).await.contains(&format!("{net}bob")) && store.accepts_encryption_from("alice", &format!("{net}bob")).await);
+        // Auto-encrypt on again: dave (sent normally) and an /encrypt off stay released; off wins.
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), off_add: vec![format!("{net}carol")], ..Default::default() }).await.unwrap();
+        assert_eq!(protected(&store).await, vec![format!("{net}bob"), "erin".to_string()]);
+        // An "off" for erin on one network is about that nick there, not the old nick-only
+        // session: it stays protected (it may be another person's chat on another network).
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), off_add: vec![format!("{net}erin")], plain_add: vec![format!("{other}erin")], ..Default::default() }).await.unwrap();
+        assert!(protected(&store).await.contains(&"erin".to_string()));
+        // Only a nick-only "off" (the user turned that very chat off) releases it.
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec!["erin".into()], ..Default::default() }).await.unwrap();
+        assert!(!protected(&store).await.contains(&"erin".to_string()));
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// Who is taken: a new setup needs the account to accept encryption (auto-encrypt, on
+    /// purpose, or a saved session not released); messages on a saved ratchet are taken unless
+    /// the chat was turned off (a temporary "send normally" ends with their next encrypted
+    /// message). Releases are exact: a nick-only "off" does not touch a chat on a known network.
+    /// An unreadable policy is a third answer: nothing handed out, nothing claimed.
+    #[tokio::test]
+    async fn admission_has_three_answers_and_releases_are_exact() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let bob = "@0f7e3c1a-1111-4222-8333-944455556666:bob";
+        store.store_session("alice", bob, "e2e3.s").await.unwrap();
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), asked: Some(true), ..Default::default() }).await.unwrap();
+        assert_eq!(store.encryption_admission("alice", bob).await, Admission::Declined, "a saved session alone hands out no keys");
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Accepted);
+        // A nick-only "off" (an old chat with that nick) releases nothing on a known network.
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec!["bob".into()], ..Default::default() }).await.unwrap();
+        assert!(store.protected_names("alice").await.unwrap().1.contains(&bob.to_string()));
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Accepted);
+        // Send normally (/encrypt peer-off): the saved ratchet's messages get through, which is
+        // how the choice ends (a new setup asks the user).
+        store.update_dm_policy("alice", DmPolicyChange { plain_add: vec![bob.into()], ..Default::default() }).await.unwrap();
+        assert_eq!(store.encryption_admission("alice", bob).await, Admission::Declined);
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Accepted);
+        assert!(!store.protected_names("alice").await.unwrap().1.contains(&bob.to_string()), "but nothing is protected meanwhile");
+        // Turned off (/encrypt off): neither.
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec![bob.into()], ..Default::default() }).await.unwrap();
+        assert_eq!(store.encryption_admission("alice", bob).await, Admission::Declined);
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Declined);
+        // An unreadable policy: can't tell.
+        std::fs::write(std::path::Path::new(&dir).join("e2e/alice/dm_policy.json"), b"{nope").unwrap();
+        assert_eq!(store.encryption_admission("alice", bob).await, Admission::Unavailable);
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Unavailable);
+        assert!(!store.accepts_encryption_from("alice", bob).await, "no keys on a storage error");
+        // The page's policy event always lists `off`, also when it is empty (an absent field
+        // means a server from before it, and the page would not wait for its "off" then).
+        let event = serde_json::to_value(crate::dm_policy_event(DmPolicy::default())).unwrap();
+        assert_eq!(event.get("off"), Some(&serde_json::json!([])), "{event}");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// Seventh review: turning a chat off also drops its "on purpose" mark in the same save, and
+    /// messages on an established session still reach the page after the sender's nick changed.
+    #[tokio::test]
+    async fn off_drops_the_mark_and_ratchet_traffic_follows_a_nick_change() {
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let net = "@0f7e3c1a-1111-4222-8333-944455556666:";
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), asked: Some(true), explicit_add: vec![format!("{net}bob")], ..Default::default() }).await.unwrap();
+        let p = store.update_dm_policy("alice", DmPolicyChange { off_add: vec![format!("{net}bob")], ..Default::default() }).await.unwrap();
+        assert!(p.explicit.is_empty() && p.off == vec![format!("{net}bob")]);
+        assert_eq!(store.encryption_admission("alice", &format!("{net}bob")).await, Admission::Declined);
+        // /encrypt on again in the same change wins.
+        let p = store.update_dm_policy("alice", DmPolicyChange { off_add: vec![format!("{net}carl")], explicit_add: vec![format!("{net}carl")], ..Default::default() }).await.unwrap();
+        assert!(p.explicit.contains(&format!("{net}carl")) && !p.off.contains(&format!("{net}carl")));
+        // A saved session with dave; dave is now dave_ on the same network.
+        store.store_session("alice", &format!("{net}dave"), "e2e3.s").await.unwrap();
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}dave_")).await, Admission::Accepted, "ciphertext reaches the page");
+        assert_eq!(store.encryption_admission("alice", &format!("{net}dave_")).await, Admission::Declined, "but no keys for the new nick");
+        assert_eq!(store.session_traffic_admission("alice", "@0f7e3c1a-1111-4222-8333-000000000000:dave_").await, Admission::Declined, "another network: no");
+        // An old nick-only session (no network known): its messages get through too.
+        store.store_session("alice", "erin", "e2e3.s").await.unwrap();
+        assert_eq!(store.session_traffic_admission("alice", "@0f7e3c1a-1111-4222-8333-000000000000:erin").await, Admission::Accepted);
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec![format!("{net}dave_")], ..Default::default() }).await.unwrap();
+        assert_eq!(store.session_traffic_admission("alice", &format!("{net}dave_")).await, Admission::Declined, "turned off: no");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    /// The account's keys are never handed out because its session list can't be read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_session_list_answers_no_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let store = E2EStore::new(&dir);
+        let bob = "@0f7e3c1a-1111-4222-8333-944455556666:bob";
+        store.store_session("alice", bob, "e2e3.s").await.unwrap();
+        store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), asked: Some(true), ..Default::default() }).await.unwrap();
+        assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Accepted);
+        let sessions = store.user_dir("alice").join("sessions");
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&sessions).is_err();   // (root can read it anyway)
+        if unreadable {
+            assert_eq!(store.session_traffic_admission("alice", bob).await, Admission::Unavailable, "nothing on a storage error");
+            assert!(store.protected_names("alice").await.is_err(), "and the guard fails closed");
+        }
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
 

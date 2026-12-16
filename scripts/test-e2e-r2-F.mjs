@@ -216,8 +216,8 @@ test('item 6: the requester sets the chat up when the contact turned encryption 
 });
 
 test('wording: the account setting now means "accept encryption" (settings, /encrypt help, first-run question)', () => {
-  assert.match(engine, /enable \/ disable — accept encrypted private chats from other CryptIRC users/);
-  assert.match(engine, /On: other CryptIRC users can encrypt their chats with you/);
+  assert.match(engine, /auto on\|off     — auto-encrypt private chats with other CryptIRC users/);
+  assert.match(engine, /On: chats with people on this CryptIRC server who also have it on are encrypted by themselves\./);
   assert.match(engine, /To encrypt a chat with someone on another CryptIRC server, use <code>\/encrypt on &lt;nick&gt;<\/code>/);
   assert.match(engine, /with the Signal Protocol, so only you and the person you’re talking to can read them\. It works on every IRC network/);
   assert.doesNotMatch(engine, /when the other person has (it|encryption) too/);

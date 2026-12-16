@@ -5917,7 +5917,7 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     setActive(${localConn},${remoteTarget});
     showEncryptPanel();
     const body=document.getElementById('encrypt-panel-body');
-    const result=body.textContent.includes('Signal encryption')&&!!body.querySelector('[data-encrypt-cmd=restart]');
+    const result=body.textContent.includes('Encrypted with Signal')&&!!body.querySelector('[data-encrypt-cmd=restart]');
     closeEncryptPanel();
     return result;
   })()`));
@@ -6008,7 +6008,8 @@ export async function checkCrossInstanceE2e({browser,peer,createRemote,chromium,
     })()`));
     const otherEventCount=otherWs.events.length;
     await peer.evaluate(`setActive(${q(remoteNetwork)},'status')`);
-    await browser.evaluate(`setActive(${localConn},${remoteTarget});showEncryptPanel()`);
+    // (Under "Other ways to encrypt" in the panel: open it first.)
+    await browser.evaluate(`setActive(${localConn},${remoteTarget});showEncryptPanel();document.querySelectorAll('#encrypt-panel-body details.encrypt-more').forEach(d=>{d.open=true;})`);
     await clickVisible(browser,'[data-encrypt-cmd="suggest-signal"]');
     await remoteWs.wait(e=>e.type==='e2e_signal_suggestion'&&!e.sent&&e.conn_id===remoteNetwork&&e.nick===owner,
       'Signal suggestion reaches the real linked peer privately');

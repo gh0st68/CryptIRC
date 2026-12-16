@@ -55,9 +55,11 @@ async fn the_terminal_client_is_refused_where_a_page_decides_for_itself() {
         assert!(sent.is_empty(), "{target}: {sent:?}");
         assert!(shown.iter().any(|t| t.contains(&format!("{target} is end-to-end encrypted")) && t.contains("this client cannot encrypt") && t.contains("/encrypt off")), "{shown:?}");
     }
-    // A page is not held to more than before: it knows its own sealed settings.
-    let (sent, shown) = ws(&state, user, &mut irc, send("PRIVMSG bob :from the page"), true).await;
-    assert_eq!(sent, vec!["PRIVMSG bob :from the page".to_string()], "{shown:?}");
+    // A page is held to the saved session too: it keeps the chat encrypted whatever
+    // auto-encrypt says, so plain text there is refused even from a page (an old page, or
+    // one that acts on a forged "auto-encrypt off").
+    let (sent, _) = ws(&state, user, &mut irc, send("PRIVMSG bob :from the page"), true).await;
+    assert!(sent.is_empty(), "{sent:?}");
     // The contact renames: the new nick is closed to the terminal client as well.
     r3s_feed(&state, user, &conn, &[":bob!u@host.example NICK bob_".to_string()]).await;
     let (sent, shown) = ws(&state, user, &mut irc, send("PRIVMSG bob_ :to the new nick"), false).await;
@@ -66,9 +68,10 @@ async fn the_terminal_client_is_refused_where_a_page_decides_for_itself() {
     let report = |peers: Vec<String>| ClientMessage::E2EGuardNames { device: "0123456789abcdef".into(), peers, channels: vec![], local: vec![] };
     ws(&state, user, &mut irc, report(vec![]), false).await;
     assert!(ws(&state, user, &mut irc, send("PRIVMSG bob :still closed"), false).await.0.is_empty());
-    // The page reports that its own settings treat neither chat as encrypted (the owner
-    // confirmed "off" there): bob opens, and with him the nick he was renamed to. erin stays:
-    // the policy file lists her, and a report only ever adds.
+    // The owner turns encryption off for bob (/encrypt off) and the page reports that its own
+    // settings treat neither chat as encrypted: bob opens, and with him the nick he was
+    // renamed to. erin stays: the policy file lists her, and a report only ever adds.
+    state.e2e_store.update_dm_policy(user, crate::e2e::DmPolicyChange { off_add: vec![key("bob")], ..Default::default() }).await.unwrap();
     ws(&state, user, &mut irc, report(vec![]), true).await;
     assert_eq!(ws(&state, user, &mut irc, send("PRIVMSG bob :open now"), false).await.0.len(), 1);
     assert_eq!(ws(&state, user, &mut irc, send("PRIVMSG bob_ :open too"), false).await.0.len(), 1);

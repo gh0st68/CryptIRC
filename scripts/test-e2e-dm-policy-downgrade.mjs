@@ -87,14 +87,16 @@ test('/encrypt off (authenticated) still makes a chat plain', () => {
   assert.equal(f.gated('bob'), true);
 });
 
-test('the owner turning encryption off on an unlocked device still makes chats plain (not ones encrypted on purpose)', () => {
+// Auto-encrypt: turning it off changes only how chats start (scripts/test-e2e-auto-encrypt.mjs).
+test('the owner turning auto-encrypt off on an unlocked device keeps encrypted chats encrypted; new chats follow the switch', () => {
   const f = fixture({ state: stateWith({ [key('bob')]: { on: 1, n: 2 }, [key('carol')]: { on: 1, x: 1, n: 2 } }) });
   f.policy({ enabled: true, asked: true, explicit: [], plain: [] });
   f.run('e2eSetDmEncryption(false)');
   assert.equal(f.run(`E2E.state.dm['*acct'].off`), 1);
   f.policy({ enabled: false, asked: true, explicit: [], plain: [] });
-  assert.equal(f.gated('bob'), true, 'automatic chat goes back to normal messages');
+  assert.equal(f.gated('bob'), false, 'a chat encrypted automatically stays encrypted (until /encrypt off bob)');
   assert.equal(f.gated('carol'), false, 'chat encrypted on purpose stays encrypted');
+  assert.equal(f.gated('dave'), true, 'a new chat goes out normally');
   assert.ok(!f.notices.some(n => /stays encrypted/.test(n[2])), 'no warning for the owner\'s own choice');
 });
 
@@ -135,10 +137,11 @@ test('locked after a reload: chats this device knows are encrypted stay protecte
   assert.equal(f.gated('bob'), false);
   assert.equal(f.gated('carol'), false);
   assert.equal(f.gated('dave'), true);
-  // The owner turned it off on this device while locked: applies here at once.
+  // The owner turned auto-encrypt off on this device while locked: the chats stay encrypted.
   f.run('e2eSetDmEncryption(false)');
-  assert.equal(f.gated('bob'), true);
+  assert.equal(f.gated('bob'), false);
   assert.equal(f.gated('carol'), false);
+  assert.equal(f.gated('dave'), true);
 });
 
 test('the hints written from the authenticated settings carry the protection', () => {
@@ -247,6 +250,7 @@ test('/encrypt peer-off records the user\'s choice; encryption resumes when they
   f.policy({ enabled: true, asked: true, explicit: [], plain: [key('bob')] });
   assert.equal(f.gated('bob'), false);
   f.run(`E2E._lockGen = 0; E2E.identityReady = true;`);
+  f.run(`e2eSaveState = () => { const p = Promise.resolve(true); E2E._stateSaving = p; p.then(() => { if (E2E._stateSaving === p) E2E._stateSaving = null; }); return p; }`);   // a save that succeeds: peer-off waits for it
   await f.run(`handleEncryptCommand(['peer-off', 'bob'], '${NET}', 'bob')`);
   assert.equal(f.run(`E2E.state.dm[${JSON.stringify(key('bob'))}].po`), 1);
   assert.equal(f.gated('bob'), true);
@@ -263,6 +267,7 @@ test('/encrypt peer-off works for a pinned chat with no state entry', async () =
   f.policy({ enabled: true, asked: true, explicit: [], plain: [key('bob')] });
   f.run(`E2E.trustStore[${JSON.stringify(key('bob'))}] = { fingerprint: 'fp' }; E2E._lockGen = 0; E2E.identityReady = true;`);
   assert.equal(f.gated('bob'), false);
+  f.run(`e2eSaveState = () => { const p = Promise.resolve(true); E2E._stateSaving = p; p.then(() => { if (E2E._stateSaving === p) E2E._stateSaving = null; }); return p; }`);   // a save that succeeds: peer-off waits for it
   await f.run(`handleEncryptCommand(['peer-off', 'bob'], '${NET}', 'bob')`);
   assert.equal(f.gated('bob'), true);
 });

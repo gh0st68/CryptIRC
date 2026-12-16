@@ -91,12 +91,101 @@ pub async fn now_playing(_client: &reqwest::Client, api_key: &str, lfm_user: &st
     // Last.fm error payloads are {"error":N,"message":"..."} — surface the message
     // (e.g. "User not found", "Invalid API key"); it never contains the key itself.
     if let Some(msg) = body.get("message").and_then(|m| m.as_str()) {
+        // 33: since 2026 Last.fm answers this only for keys whose owner pays for Pro.
+        if body.get("error").and_then(|e| e.as_u64()) == Some(33) {
+            bail!("Last.fm now only answers this for a Last.fm Pro key. Link your free ListenBrainz account instead: /np lb <your ListenBrainz name>");
+        }
         bail!("Last.fm: {}", msg);
     }
     if !status.is_success() {
         bail!("Last.fm returned status {}", status.as_u16());
     }
     parse_track(&body)
+}
+
+/// A ListenBrainz (MusicBrainz) username this server will look up: letters of any script,
+/// digits, spaces inside and the usual punctuation; never a control character, a path or query
+/// character, or more than 64 characters. It goes into the request path percent-encoded.
+pub fn valid_listenbrainz_user(u: &str) -> bool {
+    !u.is_empty() && u.chars().count() <= 64 && u.trim() == u && u != "." && u != ".."
+        && u.chars().all(|c| !c.is_control() && !matches!(c, '/' | '\\' | '?' | '#' | '%')
+            && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'))
+}
+
+/// One path segment, percent-encoded (everything but unreserved ASCII).
+fn path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
+        else { out.push_str(&format!("%{b:02X}")); }
+    }
+    out
+}
+
+/// ListenBrainz asks API clients to identify themselves and to keep a gentle pace: one request
+/// at a time from this server, at least a second apart, and none before the time its rate-limit
+/// headers say (X-RateLimit-Remaining 0 / X-RateLimit-Reset-In, or a 429).
+struct LbPace { next: std::time::Instant }
+fn lb_pace() -> &'static tokio::sync::Mutex<LbPace> {
+    static PACE: std::sync::OnceLock<tokio::sync::Mutex<LbPace>> = std::sync::OnceLock::new();
+    PACE.get_or_init(|| tokio::sync::Mutex::new(LbPace { next: std::time::Instant::now() }))
+}
+async fn listenbrainz_pace() -> tokio::sync::MutexGuard<'static, LbPace> {
+    let pace = lb_pace().lock().await;
+    let now = std::time::Instant::now();
+    if pace.next > now {
+        let wait = pace.next - now;
+        // A long cooldown is not waited out inside one /np: the caller hears "busy".
+        if wait > std::time::Duration::from_secs(5) { return pace; }
+        tokio::time::sleep(wait).await;
+    }
+    pace
+}
+
+/// GET a capped JSON body from ListenBrainz (no key; the same hardened client as Last.fm).
+async fn listenbrainz_get(url: &str) -> Result<(u16, serde_json::Value)> {
+    let mut pace = listenbrainz_pace().await;
+    if pace.next > std::time::Instant::now() { bail!("ListenBrainz is busy right now. Try again in a minute."); }
+    let resp = http().get(url).header(reqwest::header::USER_AGENT, concat!("CryptIRC/", env!("CARGO_PKG_VERSION"), " ( https://cryptirc.com )")).send().await;
+    pace.next = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let resp = resp.map_err(|e| anyhow!("ListenBrainz request failed (timeout={}, connect={})", e.is_timeout(), e.is_connect()))?;
+    let status = resp.status().as_u16();
+    let header = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if status == 429 || header("x-ratelimit-remaining") == Some(0) {
+        let secs = header("x-ratelimit-reset-in").unwrap_or(10).clamp(1, 600);
+        pace.next = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    }
+    drop(pace);
+    if resp.content_length().is_some_and(|len| len > MAX_BODY as u64) { bail!("ListenBrainz: response too large"); }
+    let raw = crate::preview::read_capped_body(resp, MAX_BODY + 1).await
+        .map_err(|_| anyhow!("ListenBrainz: unreadable response"))?;
+    if raw.len() > MAX_BODY { bail!("ListenBrainz: response too large"); }
+    let body = serde_json::from_str(&String::from_utf8_lossy(&raw)).unwrap_or(serde_json::Value::Null);
+    Ok((status, body))
+}
+
+/// The first listen of a ListenBrainz `payload.listens` list.
+fn listenbrainz_track(body: &serde_json::Value, now_playing: bool) -> Option<Track> {
+    let m = body.get("payload")?.get("listens")?.as_array()?.first()?.get("track_metadata")?;
+    let get = |k: &str| clean(m.get(k).and_then(|x| x.as_str()).unwrap_or(""));
+    let (artist, track, album) = (get("artist_name"), get("track_name"), get("release_name"));
+    if artist.is_empty() && track.is_empty() { return None; }
+    Some(Track { artist, track, album, now_playing })
+}
+
+/// What `user` is playing on ListenBrainz now, else the last thing they played. No key.
+pub async fn listenbrainz_now_playing(user: &str) -> Result<Track> {
+    if !valid_listenbrainz_user(user) { bail!("Invalid ListenBrainz username"); }
+    let base = format!("https://api.listenbrainz.org/1/user/{}", path_segment(user));
+    let (status, body) = listenbrainz_get(&format!("{base}/playing-now")).await?;
+    if status == 404 { bail!("No ListenBrainz user called {user}"); }
+    if status == 429 { bail!("ListenBrainz is busy right now. Try again in a minute."); }
+    if status >= 400 { bail!("ListenBrainz returned status {status}"); }
+    if let Some(t) = listenbrainz_track(&body, true) { return Ok(t); }
+    let (status, body) = listenbrainz_get(&format!("{base}/listens?count=1")).await?;
+    if status == 429 { bail!("ListenBrainz is busy right now. Try again in a minute."); }
+    if status >= 400 { bail!("ListenBrainz returned status {status}"); }
+    listenbrainz_track(&body, false).ok_or_else(|| anyhow!("Nothing played yet on ListenBrainz"))
 }
 
 /// Strip control chars (incl. CR/LF) and trim — track metadata is arbitrary user-set
@@ -134,6 +223,19 @@ fn parse_track(body: &serde_json::Value) -> Result<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listenbrainz_names_and_listens() {
+        assert!(valid_listenbrainz_user("rob_1.x-y") && valid_listenbrainz_user("DJ Ünïcode") && !valid_listenbrainz_user("a/b")
+            && !valid_listenbrainz_user("..") && !valid_listenbrainz_user("") && !valid_listenbrainz_user(&"a".repeat(65))
+            && !valid_listenbrainz_user("a?b") && !valid_listenbrainz_user(" lead") && !valid_listenbrainz_user("x\u{202e}y"));
+        assert_eq!(path_segment("DJ Ü/x"), "DJ%20%C3%9C%2Fx");
+        let j = serde_json::json!({"payload":{"count":1,"playing_now":true,"listens":[{"track_metadata":
+            {"artist_name":"The Weeknd","track_name":"Blinding\r\nLights","release_name":"After Hours"}}]}});
+        let t = listenbrainz_track(&j, true).unwrap();
+        assert_eq!((t.artist.as_str(), t.track.as_str(), t.album.as_str(), t.now_playing), ("The Weeknd", "BlindingLights", "After Hours", true));
+        assert!(listenbrainz_track(&serde_json::json!({"payload":{"count":0,"listens":[]}}), true).is_none());
+    }
 
     #[test]
     fn parses_now_playing_array() {

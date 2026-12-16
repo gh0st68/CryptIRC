@@ -147,9 +147,14 @@ async fn fb2_5_1_no_encryption_off_shortcut_for_a_stranger_on_this_server() {
     crate::handle_command(send(1), attacker, &state, &tx, CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
     let events = r4_events(&mut seen);
     assert!(!events.iter().any(|e| matches!(e, ServerEvent::E2EPeerPlain { .. })), "{events:?}");
-    // Someone bob knows is still told (their page then sends normally).
+    // A saved session with mallory keeps that chat encrypted whatever bob's auto-encrypt says:
+    // not "keeps encryption off".
     state.e2e_store.store_session(victim, &format!("@{NET_V}:mallory"), "e2e3.session").await.unwrap();
     crate::handle_command(send(2), attacker, &state, &tx, CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+    assert!(!r4_events(&mut seen).iter().any(|e| matches!(e, ServerEvent::E2EPeerPlain { .. })), "a saved session is accepted");
+    // A contact bob turned encryption off for (/encrypt off) is still told (their page then sends normally).
+    state.e2e_store.update_dm_policy(victim, crate::e2e::DmPolicyChange { off_add: vec![format!("@{NET_V}:mallory")], ..Default::default() }).await.unwrap();
+    crate::handle_command(send(3), attacker, &state, &tx, CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
     assert!(r4_events(&mut seen).iter().any(|e| matches!(e, ServerEvent::E2EPeerPlain { .. })), "a contact is told as before");
     let _ = std::fs::remove_dir_all(&tmp);
 }

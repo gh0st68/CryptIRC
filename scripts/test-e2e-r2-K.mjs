@@ -37,6 +37,9 @@ function fixture({ mode = 'none' } = {}) {
   const run = code => vm.runInContext(code, context);
   run(source);
   run('journalReaction = async () => true;');
+  // (No account server here: the shared record's claim of an operation number is answered
+  // at once, reactions.js design 3.)
+  run('sealedReserveSeq = async () => 1;');
   return { run, frames, toasts, context };
 }
 

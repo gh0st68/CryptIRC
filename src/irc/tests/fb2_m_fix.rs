@@ -85,7 +85,7 @@ async fn a_key_request_played_back_at_connect_is_still_not_answered() {
 async fn same_server_requests_follow_the_irc_rule() {
     let (victim, attacker) = ("fb251fix-victim", "fb251fix-mallory");
     let prefs = crate::notifications::NotifPrefsPatch {
-        pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["Friend".into()] }),
+        pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["Friend".into()], off: false }),
         ..r3s_on()
     };
     let (state, _conn, _irc, tmp) = account(victim, "bob", prefs).await;

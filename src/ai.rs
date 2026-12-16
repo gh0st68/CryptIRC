@@ -25,7 +25,7 @@ use base64::Engine as _;
 /// The set of providers the UI offers (also used to validate input).
 pub const PROVIDERS: &[&str] = &[
     "openai", "anthropic", "xai", "google", "perplexity", "openrouter", "groq", "mistral",
-    "openai-codex", "custom",
+    "deepseek", "openai-codex", "custom",
 ];
 
 // ── ChatGPT (Codex) OAuth constants — mirror the OpenAI Codex CLI, per
@@ -186,6 +186,7 @@ fn openai_base(provider: &str, custom: &str) -> Option<String> {
         "openrouter" => "https://openrouter.ai/api/v1".to_string(),
         "groq"       => "https://api.groq.com/openai/v1".to_string(),
         "mistral"    => "https://api.mistral.ai/v1".to_string(),
+        "deepseek"   => "https://api.deepseek.com".to_string(),
         "perplexity" => "https://api.perplexity.ai".to_string(),
         // "custom" is handled by custom_target (SSRF-validated + pinned), never here.
         _ => { let _ = custom; return None; }
@@ -225,12 +226,12 @@ pub async fn chat(
             "openai-codex" => codex(model, api_key, system, turns, max_tokens).await,
             "custom" => {
                 let t = custom_target(custom_base).await?;
-                openai_compat(&t.client, &t.url, true, model, api_key, system, turns, max_tokens).await
+                openai_compat(&t.client, &t.url, true, provider, model, api_key, system, turns, max_tokens).await
             }
             _ => {
                 let base = openai_base(provider, custom_base)
                     .ok_or_else(|| "AI: unknown provider or bad custom URL (must be http(s)://)".to_string())?;
-                openai_compat(client(), &format!("{}/chat/completions", base), false, model, api_key, system, turns, max_tokens).await
+                openai_compat(client(), &format!("{}/chat/completions", base), false, provider, model, api_key, system, turns, max_tokens).await
             }
         }
     };
@@ -256,15 +257,8 @@ fn err_msg(j: &Value, status: u16) -> String {
 /// `custom`: a user-supplied endpoint — its error bodies are never reflected (they would
 /// turn the bot into a reader for whatever answers there); only the status is reported.
 #[allow(clippy::too_many_arguments)]
-async fn openai_compat(http: &reqwest::Client, url: &str, custom: bool, model: &str, key: &str, system: &str, turns: &[(String, String)], max_tokens: u32) -> Result<String, String> {
-    let mut messages: Vec<Value> = Vec::new();
-    if !system.trim().is_empty() {
-        messages.push(serde_json::json!({"role": "system", "content": system}));
-    }
-    for (role, content) in turns {
-        messages.push(serde_json::json!({"role": role, "content": content}));
-    }
-    let body = serde_json::json!({"model": model, "messages": messages, "max_tokens": max_tokens}).to_string();
+async fn openai_compat(http: &reqwest::Client, url: &str, custom: bool, provider: &str, model: &str, key: &str, system: &str, turns: &[(String, String)], max_tokens: u32) -> Result<String, String> {
+    let body = openai_body(provider, model, system, turns, max_tokens).to_string();
 
     let mut req = http.post(url)
         .header("Content-Type", "application/json")
@@ -290,6 +284,22 @@ async fn openai_compat(http: &reqwest::Client, url: &str, custom: bool, model: &
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "AI: empty response".to_string())
+}
+
+/// The chat completions request body. DeepSeek's models think before answering by default
+/// (slow, and the thinking counts against max_tokens, so a short limit can leave no answer):
+/// translations and bot replies ask for the answer directly.
+fn openai_body(provider: &str, model: &str, system: &str, turns: &[(String, String)], max_tokens: u32) -> Value {
+    let mut messages: Vec<Value> = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(serde_json::json!({"role": "system", "content": system}));
+    }
+    for (role, content) in turns {
+        messages.push(serde_json::json!({"role": role, "content": content}));
+    }
+    let mut body = serde_json::json!({"model": model, "messages": messages, "max_tokens": max_tokens});
+    if provider == "deepseek" { body["thinking"] = serde_json::json!({"type": "disabled"}); }
+    body
 }
 
 async fn anthropic(model: &str, key: &str, system: &str, turns: &[(String, String)], max_tokens: u32) -> Result<String, String> {
@@ -638,5 +648,26 @@ mod r2_srv_a_ai_tests {
             assert_eq!(got.is_err(), want_err, "{:?}", got.as_ref().map(|s| s.len()));
             if want_err { assert!(got.unwrap_err().contains("too large")); } else { assert_eq!(got.unwrap(), "ok"); }
         }
+    }
+}
+
+#[cfg(test)]
+mod deepseek_tests {
+    use super::*;
+
+    /// DeepSeek is offered like the other hosted providers (Translation and AI bots), at its
+    /// OpenAI-format address, and asked for the answer without thinking first.
+    #[test]
+    fn deepseek_is_a_provider_with_thinking_off() {
+        assert!(PROVIDERS.contains(&"deepseek") && crate::bots::valid_provider("deepseek"));
+        assert_eq!(openai_base("deepseek", "").as_deref(), Some("https://api.deepseek.com"));
+        let turns = vec![("user".to_string(), "hola".to_string())];
+        let body = openai_body("deepseek", "deepseek-v4-pro", "sys", &turns, 4096);
+        assert_eq!(body["model"], "deepseek-v4-pro");
+        assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+        assert_eq!(body["messages"][0], serde_json::json!({"role": "system", "content": "sys"}));
+        assert_eq!(body["messages"][1], serde_json::json!({"role": "user", "content": "hola"}));
+        // Other providers' requests are unchanged.
+        assert!(openai_body("openai", "m", "sys", &turns, 10).get("thinking").is_none());
     }
 }

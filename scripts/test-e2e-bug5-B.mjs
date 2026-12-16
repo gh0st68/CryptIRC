@@ -255,5 +255,7 @@ test('P16: while their keys are being saved, a typed message waits and is sent e
 test('P16: /encrypt off tells the server the chat is off (its re-enable asks this user instead of getting keys)', () => {
   // The server side (DmPolicy.off, e2e_bridge decide → "setup" + the Turn on prompt) is
   // covered by the Rust test a_chat_turned_off_is_not_offered_keys_until_turned_on_again.
-  assert.match(ENGINE, /if \(explicitOff && !isChannel && E2E\.keyReady\) e2eSetDmPolicy\(\{ off_add: \[explicitOff\] \}\);/);
+  // (One change with the removal of the "on purpose" mark, saved together: fourth audit.)
+  // (Its behaviour, also in a channel window, is tested in test-e2e-auto-encrypt.mjs.)
+  assert.match(ENGINE, /if \(!isChannel && E2E\.keyReady\) change\.off_add = \[explicitOff\];[\s\S]{0,800}?e2eSetDmPolicy\(change\);/);
 });

@@ -139,7 +139,7 @@ const NEW_TARGET_GAP: Duration = Duration::from_secs(30);
 // the IRC server whoever asks, so many hosts together can still fill it.)
 const NEW_TARGETS_PER_HOST: usize = 3;
 // ── A hint when someone unknown got the keys (FBL-5-5) ──
-// With "Encrypt private messages" on and PM protection off, anyone's key request is
+// With auto-encrypt on and PM protection off, anyone's key request is
 // answered by itself: that is how an encrypted chat starts with someone who is offline. The
 // answer carries the account's identity keys, which are the same on every network, so a
 // requester who asks on two networks learns that both nicks are one account. The user is
@@ -1004,10 +1004,21 @@ async fn has_saved_session(state: &AppState, username: &str, conn_id: &str, from
 /// the vault is locked what they last showed (notifications::synced_pm_fallback).
 pub(crate) async fn pm_copies(state: &AppState, username: &str) -> Vec<crate::notifications::NotifPrefs> {
     let mut copies = vec![state.notifier.load_prefs(username).await];
+    // Highlight words only from preferences read within one unlocked session of the vault
+    // (not an old unencrypted file read while locked, not a read a lock and unlock overtook).
+    let epoch = state.crypto.lock_epoch(username);
+    let session = state.notifier.highlight_session(username);
+    let was_unlocked = state.crypto.is_unlocked(username).await;
+    // (While the vault is locked, preferences::load can still read an old unencrypted
+    // preferences file: PM Protection uses it as before; highlight words are never taken from
+    // it, see below.)
     match crate::preferences::load(state, username).await {
         Ok(fields) => {
             let synced = crate::notifications::pm_prefs_from_synced(&fields);
             state.notifier.note_synced_pm(username, synced.clone()).await;
+            if was_unlocked && state.crypto.is_unlocked(username).await && state.crypto.lock_epoch(username) == epoch {
+                state.notifier.note_highlight_words(username, session, &fields);
+            }
             copies.push(synced);
         }
         Err(_) => match state.notifier.synced_pm_fallback(username).await {
@@ -1135,7 +1146,12 @@ async fn decide(state: &AppState, username: &str, conn: &Mutex<IrcConnection>, f
     // the same target-wide OTPK budget as local requests.
     // Encryption for private messages is opt-in: an account that has not turned it
     // on answers like one without encryption, and is not asked to set it up.
-    let opted_out = !state.e2e_store.accepts_encryption_from(username, &peer).await;
+    // Their settings can't be read now: no answer at all (no keys, no "setup").
+    let opted_out = match state.e2e_store.encryption_admission(username, &peer).await {
+        crate::e2e::Admission::Accepted => false,
+        crate::e2e::Admission::Declined => true,
+        crate::e2e::Admission::Unavailable => return None,
+    };
     // A chat this account encrypts on purpose: the requester is someone it knows.
     let explicit = state.e2e_store.dm_policy(username).await.explicit_for(&peer);
     // BUG5-B (P16): so is someone this account already has a saved Signal session with (a
@@ -1330,12 +1346,12 @@ async fn answer_ctcp(state: &AppState, username: &str, conn: &Arc<Mutex<IrcConne
 /// they don't know was sent their keys, what that reveals and how to stop it.
 async fn stranger_keys_hint(state: &AppState, username: &str, conn_id: &str, nick: &str) {
     let text = format!("🔑 {nick} asked for your encryption keys and CryptIRC sent them: that is how an encrypted chat \
-        starts while \"Encrypt private messages\" is on. You have not talked to {nick} here before. Your keys are the same \
+        starts while auto-encrypt is on. You have not talked to {nick} here before. Your keys are the same \
         on all your networks, so someone who asks on two networks can tell that both nicks are you. \
         To answer only people you know, turn on PM protection.");
     let ts = chrono::Utc::now().timestamp();
     let msg_id = crate::irc::log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await;
-    state.send_to_user(username, ServerEvent::IrcMessage {
+    state.send_to_user(username, ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(), text, ts,
         kind: crate::MessageKind::Notice, msg_id, prefix: None,
     });
@@ -1426,7 +1442,7 @@ async fn clock_notice(state: &AppState, username: &str, conn_id: &str, age: i64)
         every network, the CryptIRC server's clock is wrong: tell whoever runs it.");
     let ts = chrono::Utc::now().timestamp();
     let msg_id = crate::irc::log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await;
-    state.send_to_user(username, ServerEvent::IrcMessage {
+    state.send_to_user(username, ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target: "status".into(), text, ts,
         kind: crate::MessageKind::Notice, msg_id, prefix: None,
     });
@@ -2574,7 +2590,7 @@ mod pm_protect_key_tests {
 
     fn protect(enabled: bool, deliver_first: bool, allow: &[&str]) -> NotifPrefs {
         let mut p = NotifPrefs::default();
-        p.pm_protect = PmProtect { enabled, cooldown_hours: 24, deliver_first, allow: allow.iter().map(|s| s.to_string()).collect() };
+        p.pm_protect = PmProtect { enabled, cooldown_hours: 24, deliver_first, allow: allow.iter().map(|s| s.to_string()).collect(), off: false };
         p
     }
 
@@ -2616,7 +2632,7 @@ mod pm_protect_key_tests {
             "pmAllow":["Frank"],"pmNet":{"c-own":{"override":true,"enabled":true,"allowList":["Gina"]},"c-off":{"override":true,"enabled":false},
             "c-none":{"override":false,"enabled":false}}}"#).unwrap();
         let p = pm_prefs_from_synced(&fields);
-        assert_eq!(p.pm_protect, PmProtect { enabled: true, cooldown_hours: 12, deliver_first: false, allow: vec!["frank".into()] });
+        assert_eq!(p.pm_protect, PmProtect { enabled: true, cooldown_hours: 12, deliver_first: false, allow: vec!["frank".into()], off: false });
         assert_eq!(p.pm_protect_net.get("c-own").unwrap().allow, vec!["gina".to_string()]);
         assert!(!p.pm_protect_net.get("c-off").unwrap().enabled);
         assert_eq!(p.pm_protect_net.get("c-off").unwrap().allow, vec!["frank".to_string()], "no list of its own: the global one");

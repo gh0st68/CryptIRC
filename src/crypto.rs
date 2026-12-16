@@ -596,6 +596,13 @@ impl CryptoManager {
         self.keys.contains_key(username)
     }
 
+    /// The vault is locked: by Lock vault (from any device), or not unlocked yet since this
+    /// process started (a restart or an update). Pushes then carry no message text, also to a
+    /// phone whose app is asleep, like the app itself shows none while the vault is locked.
+    pub fn vault_locked(&self, username: &str) -> bool {
+        !self.keys.contains_key(username)
+    }
+
     /// Change without the FBL-3-7 minimum for the new passphrase (fixtures and tools; see
     /// `unlock`). Everything a client can reach goes through `change_passphrase_since`.
     pub async fn change_passphrase(&self, username: &str, old: &str, new: &str) -> Result<()> {
@@ -1469,7 +1476,8 @@ impl CryptoManager {
                     let mut files = tokio::fs::read_dir(t.path()).await?;
                     while let Some(f) = files.next_entry().await? {
                         let p = f.path();
-                        if !p.extension().map_or(false, |x| x == "log" || x == "idx") { continue; }
+                        // (`.rx`: the conversation's hidden rows, encrypted reactions — logs.rs.)
+                        if !p.extension().map_or(false, |x| x == "log" || x == "idx" || x == "rx") { continue; }
                         if let Some(r) = rel(&p) { out.push(RekeyEntry { p: r, k: "log".into() }); }
                     }
                 }
@@ -2015,6 +2023,9 @@ mod dse_d_rekey_tests {
         std::fs::write(&day, raw).unwrap();
         let side = dir.join(format!("logs/{NET}/bob/reactions.idx"));
         put(&side, &format!("{}\n", encrypt_with_key_aad(&old, b"{\"r\":1}", &crate::logs::file_aad(&side)).unwrap()));
+        // codex-rx8: the conversation's hidden rows (encrypted reactions) move with it.
+        let rx = dir.join(format!("logs/{NET}/bob/2026-01-05.rx"));
+        put(&rx, &format!("{}\n", encrypt_with_key_aad(&old, b"{\"id\":5}", &crate::logs::file_aad(&rx)).unwrap()));
         // an orphaned conn dir of alice (network deleted) and another user's conn dir
         let orphan = dir.join(format!("logs/{ORPHAN}/x/2026-01-01.log"));
         put(&orphan, &format!("{}\n", encrypt_with_key_aad(&old, b"{\"id\":3}", &crate::logs::file_aad(&orphan)).unwrap()));
@@ -2060,6 +2071,8 @@ mod dse_d_rekey_tests {
         assert_eq!(lines[2], "not-a-record", "a damaged line is kept verbatim");
         let side = d.join(format!("logs/{NET}/bob/reactions.idx"));
         assert_eq!(decrypt_with_key_aad(key, read(&format!("logs/{NET}/bob/reactions.idx")).trim(), &crate::logs::file_aad(&side)).unwrap(), b"{\"r\":1}");
+        let rx = d.join(format!("logs/{NET}/bob/2026-01-05.rx"));
+        assert_eq!(decrypt_with_key_aad(key, read(&format!("logs/{NET}/bob/2026-01-05.rx")).trim(), &crate::logs::file_aad(&rx)).unwrap(), b"{\"id\":5}");
         let orphan = d.join(format!("logs/{ORPHAN}/x/2026-01-01.log"));
         assert_eq!(decrypt_with_key_aad(key, read(&format!("logs/{ORPHAN}/x/2026-01-01.log")).trim(), &crate::logs::file_aad(&orphan)).unwrap(), b"{\"id\":3}");
         let foreign = d.join(format!("logs/{FOREIGN}/y/2026-01-01.log"));

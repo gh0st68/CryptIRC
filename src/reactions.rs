@@ -637,6 +637,10 @@ pub(crate) async fn receive(
             body: body.into(),
             own,
             receipt: None,
+            msg_id: 0,
+            ts: 0,
+            history: false,
+            irc_recipient: None,
         }, format!("{SEALED}={body}")),
         TagReaction::Plain { reference, emoji, remove } => {
             display &= has_plain_anchor(&c, &target, reference) || is_text_reference(reference);
@@ -668,7 +672,7 @@ pub(crate) async fn receive(
         drop(c);
         // Only a live echo or an unprocessed core backlog line can settle an
         // outstanding click. Historical replay and IRC history batches cannot.
-        match confirm_echo(state, username, &conn_id, &target, &wire, line.tags.get("label").map(String::as_str), received_at).await {
+        match confirm_echo(state, username, &conn_id, &target, &wire, line.tags.get("label").map(String::as_str), received_at, 0).await {
             Ok(Some(confirmation)) if !display => return Some(ServerEvent::ReactionReceipts {
                 conn_id, receipts: vec![confirmation], retry_after_ms: None,
             }),
@@ -730,12 +734,80 @@ fn sealed_reaction_fits(wire: &str, conversation: &str, channel: bool, conn_id: 
     }
 }
 
+/// Sealed reaction lines this web server already handled (their exact wire, in a conversation
+/// of an account; the newest 4096 lines' digests), with the row each was kept as.
+fn sealed_copies() -> &'static std::sync::Mutex<(std::collections::HashMap<[u8; 32], u64>, VecDeque<[u8; 32]>)> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<(std::collections::HashMap<[u8; 32], u64>, VecDeque<[u8; 32]>)>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+fn sealed_copy_digest(username: &str, conn_id: &str, folded_target: &str, wire: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [username, conn_id, folded_target, wire] { h.update((part.len() as u64).to_be_bytes()); h.update(part.as_bytes()); }
+    h.finalize().into()
+}
+/// A copy of a sealed reaction line handled before (an IRC server or bouncer sending it again):
+/// the row it was first kept as (0: not kept). None: new here.
+fn sealed_copy(username: &str, conn_id: &str, folded_target: &str, wire: &str) -> Option<u64> {
+    let digest = sealed_copy_digest(username, conn_id, folded_target, wire);
+    sealed_copies().lock().unwrap_or_else(|e| e.into_inner()).0.get(&digest).copied()
+}
+/// The conversations whose kept reaction rows this web server has read into sealed_copies since
+/// it started: a reaction already kept is known as such also after a restart (codex-rx28).
+fn sealed_scanned() -> &'static std::sync::Mutex<std::collections::HashSet<(String, String, String)>> {
+    static SCANNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, String, String)>>> = std::sync::OnceLock::new();
+    SCANNED.get_or_init(Default::default)
+}
+/// Whether this web server knows every reaction row the conversation keeps (read once per
+/// conversation after a start: its rows are within RX_BUDGET_BYTES). False when it cannot read
+/// them now (vault locked, a read error).
+async fn sealed_rows_known(state: &AppState, username: &str, conn_id: &str, target: &str, folded: &str) -> bool {
+    let key = (username.to_string(), conn_id.to_string(), folded.to_string());
+    if sealed_scanned().lock().unwrap_or_else(|e| e.into_inner()).contains(&key) { return true; }
+    if !state.crypto.is_unlocked(username).await { return false; }
+    let logged = crate::irc::existing_log_target(state, conn_id, target).await.unwrap_or_else(|| target.to_string());
+    let mut after = 0u64;
+    loop {
+        let Ok(rows) = state.logger.hidden_rows(username, conn_id, &logged, after, None, None).await else { return false };
+        let Some(last) = rows.iter().map(|r| r.id).max() else { break };
+        for row in rows.iter().filter(|r| r.kind == crate::logs::SEALED_REACTION_KIND) {
+            if sealed_copy(username, conn_id, folded, &row.text).is_none() { note_sealed_copy(username, conn_id, folded, &row.text, row.id); }
+        }
+        if last <= after { break; }
+        after = last;
+    }
+    let mut scanned = sealed_scanned().lock().unwrap_or_else(|e| e.into_inner());
+    if scanned.len() >= 4096 { scanned.clear(); }
+    scanned.insert(key);
+    true
+}
+#[cfg(test)]
+pub(crate) fn forget_sealed_for_tests(username: &str, conn_id: &str, folded_target: &str, wire: &str) {
+    let digest = sealed_copy_digest(username, conn_id, folded_target, wire);
+    sealed_copies().lock().unwrap_or_else(|e| e.into_inner()).0.remove(&digest);
+    sealed_scanned().lock().unwrap_or_else(|e| e.into_inner()).retain(|(u, _, _)| u != username);
+}
+fn note_sealed_copy(username: &str, conn_id: &str, folded_target: &str, wire: &str, row: u64) {
+    let digest = sealed_copy_digest(username, conn_id, folded_target, wire);
+    let mut seen = sealed_copies().lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0.insert(digest, row).is_none() {
+        seen.1.push_back(digest);
+        if seen.1.len() > 4096 { if let Some(old) = seen.1.pop_front() { seen.0.remove(&old); } }
+    }
+}
+
 /// A sealed reaction PRIVMSG (see `sealed_wire`) in an encrypted chat of this account: never a
-/// chat line (not shown, logged, counted or pushed). Live from someone else: handed to the
-/// browser to open. Our own echo: settles the click (receipt). Returns None when the line is
+/// chat line (not shown, counted or pushed). Live from someone else: kept as a hidden row of
+/// its conversation (logs.rs SEALED_REACTION_KIND, in arrival order with the messages around
+/// it, so a browser that was away opens it in that order) and handed to the open browsers
+/// with its log id. Our own echo: settles the click (receipt). Returns None when the line is
 /// not one here (`sealed_reaction_fits`): the caller then handles it as an ordinary message.
 /// Some(None): hidden, nothing to show (a replayed or STATUSMSG copy).
 #[allow(clippy::too_many_arguments)]
+/// How old (by its IRC time) a reaction can be and still come live (browsers take an
+/// unnumbered one live only within the hour, static/reactions.js).
+const REACTION_LIVE_SECS: i64 = 3600;
+
 pub(crate) async fn receive_sealed_line(
     state: &AppState,
     username: &str,
@@ -745,17 +817,45 @@ pub(crate) async fn receive_sealed_line(
     wire: &str,
     replayed: bool,
     backlog: bool,
+    playback: bool,
     received_at: i64,
+    ts: i64,
+    stamped: Option<i64>,
 ) -> Option<Option<ServerEvent>> {
     if line.params.len() != 2 || from == "*" || from.contains('.') || from.is_empty() { return None; }
+    // (Kept and shown with the time it was received here, never the IRC time: an IRC server
+    // whose clock runs ahead does not make it look made in the future, which a catch-up would set
+    // aside (codex-rx24), nor one whose clock is slow make a reaction just received look too old
+    // for a chat not explicitly encrypted (codex-rx40). Whether it is live or a playback still
+    // goes by its IRC time, below. Messages keep their IRC time.)
+    let receipt_at = if received_at > 0 { received_at } else { chrono::Utc::now().timestamp() };
+    // (How old it is: by its own IRC time (`stamped`, as the server sent it — also one more than
+    // a week old, which the time it is kept with is not) against its receipt here — the IRC
+    // process's, else its arrival here, codex-rx26.)
+    let age = receipt_at.saturating_sub(stamped.unwrap_or(ts));
+    let ts = receipt_at;
     let c = conn.lock().await;
     let own = c.casemapping.fold(from) == c.casemapping.fold(&c.echo_nick(replayed));
+    // (`earlier`: addressed to a nick of ours that is not ours now — only a replay does that: from
+    // history, so an older page (0.5.49) never gets it, codex-rx27.)
+    let mut earlier = false;
     let (target, channel, statusmsg) = match incoming_channel_target(&c, &line.params[0]) {
         Some((channel, statusmsg)) => (channel, true, statusmsg),
         None if own => (line.params[0].clone(), false, false),
         None if c.casemapping.fold(&line.params[0]) == c.casemapping.fold(&c.nick) => (from.to_string(), false, false),
+        // A line of the core's backlog, or of an IRC history playback (a batch, a bouncer's
+        // playback), addressed to the nick we had when it came (ours changed since): private
+        // from its sender, as messages are (codex-rx15/17). (Also one whose IRC time is over a
+        // minute before its receipt: only a playback brings a line to a nick not ours, codex-rx24.)
+        None if (backlog || playback || line.tags.contains_key("batch") || age > 60)
+            && crate::e2e_bridge::valid_nick(&line.params[0]) => {
+            earlier = true;
+            (from.to_string(), false, false)
+        }
         None => return None,
     };
+    // (The nick a private line was addressed to: ours then.)
+    let recipient = (!channel && !own).then(|| line.params[0].clone());
     let conn_id = c.conn_id.clone();
     // Our own echo inside the labeled-response batch of the PRIVMSG that sent it (Solanum
     // batches even a single echo): live, with that label. Any other batch is history.
@@ -765,21 +865,104 @@ pub(crate) async fn receive_sealed_line(
     // An unreadable inventory: not known to be an encrypted chat, so the line is shown.
     let (channels, peers) = state.e2e_store.protected_names(username).await.ok()?;
     if !sealed_reaction_fits(wire, &target, channel, &conn_id, channels, peers) { return None; }
-    if (replayed && !backlog) || batched || statusmsg { return Some(None); }
+    // The private chat with the user named "status" shares the network console's log: its
+    // reactions are as in 0.5.49 — live only, never kept as rows or caught up from history
+    // (accepted limit, codex-rx34).
+    if !channel && target.eq_ignore_ascii_case("status") {
+        if (replayed && !backlog) || batched || statusmsg || earlier { return Some(None); }
+        let c = conn.lock().await;
+        if !available(&c) { return Some(None); }
+        let body = URL_SAFE_NO_PAD.encode(wire);
+        if !sealed_token(&body) { return Some(None); }
+        let mut receipt = None;
+        if own {
+            let folded = c.casemapping.fold(&target);
+            drop(c);
+            match confirm_echo(state, username, &conn_id, &folded, wire, reply_label.as_deref(), received_at, 0).await {
+                Ok(found) => receipt = found,
+                Err(error) => tracing::warn!(%error, "could not save IRC reaction confirmation"),
+            }
+        }
+        return Some(Some(ServerEvent::SealedReaction { conn_id, target, from: from.into(), prefix: line.prefix.clone(), body, own, receipt,
+            msg_id: 0, ts, history: false, irc_recipient: recipient }));
+    }
+    // An IRC history batch (a bouncer's or chathistory's playback): a reaction it brings that
+    // this web server never handled is kept in its place like a live one (the browsers find it
+    // in history, beside the messages of the same playback); one handled before, and our own
+    // (its place was kept when it was sent), are not.
+    if (replayed && !backlog) || statusmsg { return Some(None); }
+    if batched && (own || sealed_copy(username, &conn_id, &crate::irc::fold_for(state, &conn_id, &target).await, wire).is_some()) { return Some(None); }
     let c = conn.lock().await;
-    if !available(&c) { return Some(None); }
+    // (A line of the core's backlog came while IRC was up, whatever the connection is now: kept
+    // as the messages around it are, codex-rx14.)
+    if !available(&c) && !backlog { return Some(None); }
     let body = URL_SAFE_NO_PAD.encode(wire);
     if !sealed_token(&body) { return Some(None); }
     let mut receipt = None;
+    let msg_id;
+    // (Handled before — a copy of a reaction this web server already kept or passed on; known
+    // after a restart too, from the rows the conversation keeps, codex-rx28. `known`: whether
+    // that could be told.)
+    let (already, known);
     if own {
         let folded = c.casemapping.fold(&target);
         drop(c);
-        match confirm_echo(state, username, &conn_id, &folded, wire, reply_label.as_deref(), received_at).await {
+        // Our own (IRC's echo): nothing of it is kept in the conversation. What it says reaches
+        // the account's other browsers through the account's reaction record, which the
+        // browser that sent it updates when IRC confirms it (static/reactions.js).
+        msg_id = 0;
+        already = sealed_copy(username, &conn_id, &folded, wire).is_some();
+        known = true;
+        if !already { note_sealed_copy(username, &conn_id, &folded, wire, 0); }
+        match confirm_echo(state, username, &conn_id, &folded, wire, reply_label.as_deref(), received_at, 0).await {
             Ok(found) => receipt = found,
             Err(error) => tracing::warn!(%error, "could not save IRC reaction confirmation"),
         }
+    } else {
+        let folded = c.casemapping.fold(&target);
+        drop(c);
+        known = sealed_rows_known(state, username, &conn_id, &target, &folded).await;
+        already = sealed_copy(username, &conn_id, &folded, wire).is_some();
+        // First time this web server handles it (live, or the core's backlog after a restart):
+        // kept with its conversation, once. The same ciphertext again (an IRC server or bouncer
+        // repeating it) is handed on with the row it was first kept as, so a browser knows it.
+        // 0 while held (vault locked) or not kept.
+        msg_id = match sealed_copy(username, &conn_id, &folded, wire) {
+            None => {
+                let id = crate::irc::log_hidden_line(state, username, &conn_id, &target, ts, from, wire,
+                    crate::logs::SEALED_REACTION_KIND, recipient.as_deref()).await.unwrap_or(0);
+                note_sealed_copy(username, &conn_id, &folded, wire, id);
+                id
+            }
+            // (Still held — the vault was locked — and IRC's replay of it after a reconnect: it
+            // takes its held copy's own place in the queue, as a message's copy does, codex-rx21.)
+            Some(0) if replayed => match crate::irc::replay_held_hidden(state, username, &conn_id, wire).await {
+                Some(id) => { if id > 0 { note_sealed_copy(username, &conn_id, &folded, wire, id); } id }
+                None => 0,
+            },
+            Some(id) => id,
+        };
     }
-    Some(Some(ServerEvent::SealedReaction { conn_id, target, from: from.into(), prefix: line.prefix.clone(), body, own, receipt }))
+    // Live only when it certainly is a fresh live line: came live on the connection (no IRC
+    // batch, no replay, not the core's backlog, not a bouncer's own playback), addressed to the
+    // nick we have, never handled or kept here before (as far as could be told), and with an IRC
+    // time — if any — that reads and is within the live hour (and not past the server-time
+    // window ahead). Anything else is history: it goes only to pages that catch reactions up
+    // from history (sealed_event_for), never to an older page (0.5.49), which would open it as
+    // live and move the chat's Signal session past it (codex-rx25..28).
+    let stamp_ok = match (line.tags.get("time"), stamped) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(_), Some(at)) => receipt_at.saturating_sub(at) <= REACTION_LIVE_SECS && at.saturating_sub(receipt_at) <= 300,
+    };
+    let fresh = !batched && !replayed && !backlog && !playback && !earlier && !already && known && stamp_ok;
+    let history = !fresh;
+    // (Someone else's from history that could not be kept — the vault locked, a write that
+    // failed: never handed on, so never opened ahead of the chat's older messages; a kept copy
+    // comes with history, final review.)
+    if history && !own && msg_id == 0 { return Some(None); }
+    Some(Some(ServerEvent::SealedReaction { conn_id, target, from: from.into(), prefix: line.prefix.clone(), body, own, receipt, msg_id, ts, history,
+        irc_recipient: recipient }))
 }
 
 /// A plaintext reaction line (exactly `reaction_text`'s wording, an ACTION) in `target`.
@@ -854,7 +1037,7 @@ pub(crate) async fn receive_line(
     persist_reaction(state, username, &conn_id, target, op);
     let mut receipt = None;
     if own && !batch {
-        match confirm_echo(state, username, &conn_id, &folded, &wire, reply_label.as_deref(), received_at).await {
+        match confirm_echo(state, username, &conn_id, &folded, &wire, reply_label.as_deref(), received_at, 0).await {
             Ok(found) => receipt = found,
             Err(error) => tracing::warn!(%error, "could not save IRC reaction confirmation"),
         }
@@ -997,7 +1180,13 @@ pub struct ReactionReceipt {
     // name when decoding existing files and when talking to those clients.
     #[serde(rename = "expires_at")]
     order: i64,
+    /// An encrypted reaction: the hidden row the server kept its place in (logs.rs
+    /// SEALED_OWN_KIND). The browser that made it keeps what it said there for the account's
+    /// other browsers, also when it learns of the confirmation only from a recovered receipt.
+    #[serde(default, skip_serializing_if = "is_zero_row")]
+    row: u64,
 }
+fn is_zero_row(row: &u64) -> bool { *row == 0 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct StoredReceipt {
@@ -1023,7 +1212,7 @@ async fn read_receipts(path: &Path) -> io::Result<Vec<StoredReceipt>> {
     Ok(receipts)
 }
 
-async fn record_receipt_locked(state: &AppState, username: &str, conn_id: &str, id: &str) -> io::Result<ReactionReceipt> {
+async fn record_receipt_locked(state: &AppState, username: &str, conn_id: &str, id: &str, row: u64) -> io::Result<ReactionReceipt> {
     if !state.owns_conn(username, conn_id) || !state.auth.account_exists(username).await {
         return Err(io::Error::new(io::ErrorKind::NotFound, "reaction receipt account or network removed"));
     }
@@ -1036,7 +1225,7 @@ async fn record_receipt_locked(state: &AppState, username: &str, conn_id: &str, 
     // A restored confirmation can arrive after a newer live toggle. Continue
     // ordering from the last stored value, including across a web upgrade.
     let order = receipts.last().map_or(now, |entry| now.max(entry.receipt.order.saturating_add(1)));
-    let receipt = ReactionReceipt { request_id: id.into(), order };
+    let receipt = ReactionReceipt { request_id: id.into(), order, row };
     receipts.push(StoredReceipt { conn_id: conn_id.into(), receipt: receipt.clone() });
     if receipts.len() > MAX_RECEIPTS {
         receipts.drain(..receipts.len() - MAX_RECEIPTS);
@@ -1092,7 +1281,7 @@ async fn save_outstanding(path: &Path, rows: &[OutstandingReaction]) -> io::Resu
     crate::write_secret_json_atomic(path, &serde_json::to_value(rows)?).await
 }
 
-async fn confirm_echo(state: &AppState, username: &str, conn_id: &str, target: &str, wire: &str, label: Option<&str>, recv_ts: i64) -> io::Result<Option<ReactionReceipt>> {
+async fn confirm_echo(state: &AppState, username: &str, conn_id: &str, target: &str, wire: &str, label: Option<&str>, recv_ts: i64, hidden_row: u64) -> io::Result<Option<ReactionReceipt>> {
     let lock = state.auth.user_lock(username);
     let _held = lock.lock().await;
     let path = receipt_path(state, username).with_file_name("reaction-pending.json");
@@ -1107,11 +1296,21 @@ async fn confirm_echo(state: &AppState, username: &str, conn_id: &str, target: &
     let row = rows.remove(index);
     // Commit the confirmation first. Reprocessing after an interruption between
     // these writes is idempotent for the same opaque request ID.
-    let receipt = record_receipt_locked(state, username, conn_id, &row.request_id).await?;
+    let receipt = record_receipt_locked(state, username, conn_id, &row.request_id, hidden_row).await?;
     if let Err(error) = save_outstanding(&path, &rows).await {
         tracing::warn!(%error, "could not remove completed reaction request");
     }
     Ok(Some(receipt))
+}
+
+/// Tests: a reaction this account sent and waits for IRC to echo (as `send` records it).
+#[cfg(test)]
+pub(crate) async fn expect_echo_for_test(state: &AppState, username: &str, conn_id: &str, folded_target: &str, wire: &str, request_id: &str, sent_at: i64) {
+    let path = receipt_path(state, username).with_file_name("reaction-pending.json");
+    let mut rows = outstanding(&path).await.unwrap();
+    rows.push(OutstandingReaction { conn_id: conn_id.into(), request_id: request_id.into(), sent_at, digest: wire_digest(folded_target, wire), label: None });
+    if let Some(dir) = path.parent() { tokio::fs::create_dir_all(dir).await.unwrap(); }
+    save_outstanding(&path, &rows).await.unwrap();
 }
 
 pub(crate) async fn clear_receipts(state: &AppState, username: &str) -> io::Result<()> {
@@ -1441,11 +1640,13 @@ mod receipt_tests {
     /// and with a shared key. scripts/test-e2e-r2fx-B.mjs makes these wires with real keys.
     #[test]
     fn a_sealed_reaction_fits_one_irc_line_with_any_emoji_and_long_names() {
-        // Plaintext {"v":1,"ref":"<32 hex>","emoji":-1,"e":"<32 bytes>","remove":0}: 109 bytes,
-        // + 16-byte tag = 125 bytes = 167 base64url characters. A P-256 ratchet key: 65 bytes.
+        // Every plaintext is padded to 160 bytes (static/reactions.js SEALED_REACTION_PAD: the
+        // longest, {"v":1,"ref":"<32 hex>","emoji":-1,"e":"<32 bytes>","remove":1,"s":2147483648,
+        // "a":"<16>","p":""}, is 153), so its length tells nothing of the emoji: + 16-byte tag =
+        // 176 bytes = 235 base64url characters. A P-256 ratchet key: 65 bytes.
         let b = |n: usize| "A".repeat(n);
-        let dm = format!("e2r1:{}.{}.{}.{}", b(87), "9".repeat(9), "9".repeat(9), b(167));
-        let psk = format!("e2r1p:{}.{}.{}.1", b(16), b(167), 1_800_000_000u64);
+        let dm = format!("e2r1:{}.{}.{}.{}", b(87), "9".repeat(9), "9".repeat(9), b(235));
+        let psk = format!("e2r1p:{}.{}.{}.1", b(16), b(235), 1_800_000_000u64);
         for wire in [&dm, &psk] { assert_eq!(sealed_wire(wire), Some(wire.as_str()), "{wire}"); }
         let mut c = IrcConnection::for_test("fixture", "Alice", "fixture.invalid", 6667);
         c.nick = "n".repeat(30);
@@ -1454,7 +1655,8 @@ mod receipt_tests {
             c.self_userhost = userhost;
             assert!(dm.len() <= privmsg_room(&c, &nick), "Signal: {} > {}", dm.len(), privmsg_room(&c, &nick));
             assert!(psk.len() <= privmsg_room(&c, &channel), "shared key: {} > {}", psk.len(), privmsg_room(&c, &channel));
-            assert!(psk.len() <= privmsg_room(&c, &nick) && dm.len() <= privmsg_room(&c, &channel));
+            // (A Signal reaction goes only to a person, never a channel.)
+            assert!(psk.len() <= privmsg_room(&c, &nick));
         }
         // The JSON form of the same Signal reaction (base64 of JSON holding base64) did not.
         let json = format!(r#"{{"h":{{"d":"{}=","p":999999999,"n":999999999}},"c":"{}"}}"#, b(87), b(168));
@@ -1638,8 +1840,8 @@ pub(crate) async fn send(
     if !state.auth.account_exists(username).await { return Err(REFUSED); }
     // Sealed Signal and shared-key reactions use distinct wire prefixes.
     // A Signal reaction can wait for its local journal while a sibling rotates.
-    let _identity_permit = match &reaction {
-        ReactionSend::Sealed { body, e2e_identity_revision } if sealed_token(body) &&
+    let identity_permit = match &reaction {
+        ReactionSend::Sealed { body, e2e_identity_revision, .. } if sealed_token(body) &&
             URL_SAFE_NO_PAD.decode(body).is_ok_and(|wire| wire.starts_with(b"e2r1:")) =>
                 Some(state.e2e_store.signal_delivery_permit(username, e2e_identity_revision.as_deref(), outdated_browser).await
                     .map_err(|_| "Reaction not sent. Your encryption identity changed. Reopen the conversation and try again.")?),
@@ -1650,7 +1852,7 @@ pub(crate) async fn send(
     // concurrent protection change is ordered before or after this reaction.
     // FB2-7-4: a client that is not a CryptIRC page cannot encrypt; it is held to every
     // conversation the server knows is encrypted (`guard_names`), like its `send` lines.
-    let (_protection_permit, (channels, peers)) = if _identity_permit.is_some() {
+    let (protection_permit, (channels, peers)) = if identity_permit.is_some() {
         (None, crate::plain_guard::names_for(&state.e2e_store, username, from).await.map_err(|_| REFUSED)?)
     } else {
         let (guard, channels, peers) = if from.cannot_encrypt() { state.e2e_store.guard_names_permit(username).await }
@@ -1746,6 +1948,12 @@ pub(crate) async fn send(
     }
     // R4: counted toward the connection's flood allowance by send_raw (irc::pace_wait).
     let sent = c.send_raw(&line).await;
+    // The line is with IRC: the account's encryption-storage lock (the identity or protection
+    // permit) is not held any longer, and never while this waits to write its log line below.
+    // A Clear History or Clear All Data holds the log's write locks while it takes that lock
+    // to clear the reaction records (codex-rx13: each waited for the other, for good).
+    drop(identity_permit);
+    drop(protection_permit);
     if sent.is_err() {
         if echoed {
             pending.pop();
@@ -1759,7 +1967,7 @@ pub(crate) async fn send(
     }
     let (nick, prefix) = (c.nick.clone(), None);
     drop(c);
-    let receipt = record_receipt_locked(state, username, conn_id, &request_id).await
+    let receipt = record_receipt_locked(state, username, conn_id, &request_id, 0).await
         .map_err(|error| tracing::warn!(%error, "could not save a reaction confirmation")).ok();
     let event = match own_sent {
         Some(OwnSent { reference, emoji, remove }) => {
@@ -1772,7 +1980,7 @@ pub(crate) async fn send(
             ServerEvent::IrcReaction { conn_id: conn_id.into(), target: target.into(), reference, from: nick, prefix, emoji, remove, own: true, receipt }
         }
         None => ServerEvent::SealedReaction { conn_id: conn_id.into(), target: target.into(), from: nick, prefix,
-            body: URL_SAFE_NO_PAD.encode(&wire), own: true, receipt },
+            body: URL_SAFE_NO_PAD.encode(&wire), own: true, receipt, msg_id: 0, ts: 0, history: false, irc_recipient: None },
     };
     state.send_to_user(username, event);
     Ok(())

@@ -29,6 +29,8 @@ const MAX_SESSIONS_PER_USER:   usize = 10;
 const RATE_LIMIT_WINDOW_SECS:  u64   = 60;
 const RATE_LIMIT_MAX_ATTEMPTS: u32   = 10;
 const REACTION_RATE_LIMIT_PER_MINUTE: u32 = 30;
+/// Results of encrypted reactions others made, kept by the account's browsers (one per
+/// reaction, from whichever browser opened it first).
 /// S5: hard cap on rate-limit buckets to prevent unbounded DashMap growth. A2: applied
 /// to each of the two tables separately (per-IP keys and per-account/email keys).
 const RATE_LIMIT_MAX_BUCKETS:  usize = 4096;
@@ -106,6 +108,9 @@ pub struct User {
     /// Optional per-user Last.fm API key; overrides the server's shared key.
     #[serde(default)]
     pub lastfm_key:    String,
+    /// ListenBrainz username for /np (free, no key; tried before Last.fm).
+    #[serde(default)]
+    pub listenbrainz_user: String,
     /// A3: admin "Disable login" (a ban). Its own flag so tools and the admin panel can tell
     /// a banned account from one that merely never verified its email — before this, a ban
     /// was stored only as verified=false, and `resetpass.sh --verify` (or any reset)
@@ -796,6 +801,7 @@ impl AuthManager {
         self.check_rate_limit_with_max(&format!("ws_kdf:reactions:{}", uname), REACTION_RATE_LIMIT_PER_MINUTE)
     }
 
+
     pub fn check_ws_kdf_rate_limit(&self, username: &str, action: &str) -> Result<()> {
         let uname = username.trim().to_lowercase();
         self.check_rate_limit(&format!("ws_kdf:{}:{}", action, uname))
@@ -964,6 +970,7 @@ impl AuthManager {
             last_login:    0,
             lastfm_user:   String::new(),
             lastfm_key:    String::new(),
+            listenbrainz_user: String::new(),
             disabled:      false,
             sessions_valid_after: 0,
             passkeys: None,
@@ -2422,6 +2429,26 @@ impl AuthManager {
 
     /// Link / unlink the user's Last.fm username (+ optional own API key).
     /// Empty user = disconnect (clears both). key = None/blank keeps the saved key.
+    /// Link (or, with a blank name, unlink) the account's ListenBrainz username.
+    pub async fn set_listenbrainz(&self, username: &str, lb_user: &str) -> Result<()> {
+        let uname = username.to_lowercase();
+        if !is_safe_username(&uname) { anyhow::bail!("Invalid username"); }
+        let lb_user = lb_user.trim();
+        if !crate::lastfm::valid_listenbrainz_user(lb_user) && !lb_user.is_empty() {
+            bail!("Invalid ListenBrainz username (letters, numbers, . _ and - only)");
+        }
+        let lock = self.user_lock(&uname);
+        let (_guards, held) = self.lock_with_admin(&[&lock]).await;
+        let held = held?;
+        let path = PathBuf::from(&self.data_dir).join("users").join(format!("{}.json", uname));
+        let json = tokio::fs::read_to_string(&path).await
+            .map_err(|_| anyhow::anyhow!("Account not found"))?;
+        let mut user: User = serde_json::from_str(&json)?;
+        user.listenbrainz_user = lb_user.to_string();
+        self.write_user_atomic(&held, &uname, &user).await?;
+        Ok(())
+    }
+
     pub async fn set_lastfm(&self, username: &str, lfm_user: &str, lfm_key: Option<&str>) -> Result<()> {
         let uname = username.to_lowercase();
         if !is_safe_username(&uname) { anyhow::bail!("Invalid username"); }
@@ -2920,7 +2947,7 @@ mod coreauth_fix_tests {
             username: "planted".into(), email: "".into(),
             password_hash: tuned_argon2().hash_password(b"Secret9!pw", &SaltString::generate(&mut OsRng)).unwrap().to_string(),
             verified: true, created_at: 0, admin: true, can_upload: true, last_login: 0,
-            lastfm_user: String::new(), lastfm_key: String::new(), disabled: false, sessions_valid_after: 0,
+            lastfm_user: String::new(), lastfm_key: String::new(), listenbrainz_user: String::new(), disabled: false, sessions_valid_after: 0,
             passkeys: None, mcp_token_hash: None,
         };
         std::fs::write(format!("{}/planted.json", d), serde_json::to_string(&planted).unwrap()).unwrap();

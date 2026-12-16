@@ -189,7 +189,7 @@ pub struct AiConfig {
     #[serde(default)]
     pub channels: Vec<String>,    // scope (same format as BotDef.channels)
     #[serde(default)]
-    pub provider: String,         // openai / anthropic / xai / google / openrouter / groq / mistral / custom
+    pub provider: String,         // openai / anthropic / xai / google / openrouter / groq / mistral / deepseek / custom
     #[serde(default)]
     pub custom_base: String,      // base URL when provider == custom
     #[serde(default)]
@@ -227,6 +227,24 @@ fn default_history_minutes() -> u32 { 60 }
 
 /// Per-conversation AI memory: key = "username\x1fconversation", value = recent
 /// (timestamp, role, content) turns. In-memory + time-pruned (ephemeral by design).
+/// How many times each conversation was cleared ("clear"), by its base key: an answer to a
+/// request that started before a clear does not write its turns back afterwards.
+fn ai_clears() -> &'static DashMap<String, u64> {
+    static CLEARS: std::sync::OnceLock<DashMap<String, u64>> = std::sync::OnceLock::new();
+    CLEARS.get_or_init(DashMap::new)
+}
+/// Held while a conversation is cleared and while an answer's turns are checked and written:
+/// a clear can't land between the check and the write.
+fn ai_history_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &LOCK
+}
+fn ai_clear_count(username: &str, conv: &str) -> u64 {
+    // (Plus the account's "clear all" count: format!("{username}\u{1f}") is no conversation's key.)
+    ai_clears().get(&hist_key(username, conv)).map_or(0, |c| *c)
+        + ai_clears().get(&format!("{username}\u{1f}")).map_or(0, |c| *c)
+}
+
 fn ai_history() -> &'static DashMap<String, Vec<(i64, String, String)>> {
     static H: OnceLock<DashMap<String, Vec<(i64, String, String)>>> = OnceLock::new();
     H.get_or_init(DashMap::new)
@@ -454,6 +472,12 @@ pub const OWNER_CONV: &str = "__owner__";
 /// old one simply ages out with the retention window.
 fn conv_for_nick(conn_id: &str, endpoint: &str, from_nick: &str) -> String { format!("nick:{}@{}:{}", conn_id, endpoint, from_nick) }
 
+/// A conversation's memory key for one AI provider (`conv` plus the provider, and the base
+/// address for a custom endpoint).
+fn provider_conv(conv: &str, provider: &str, custom_base: &str) -> String {
+    if provider == "custom" { format!("{conv}\u{1e}{provider}\u{1e}{}", custom_base.trim()) } else { format!("{conv}\u{1e}{provider}") }
+}
+
 /// Prior turns for this conversation within the retention window (capped).
 fn history_turns(username: &str, conv: &str, retention_secs: i64) -> Vec<(String, String)> {
     if retention_secs <= 0 { return Vec::new(); }
@@ -490,11 +514,22 @@ pub fn prune_ai_history() {
 }
 
 /// Clear one conversation, or (conv == None) all of this owner's conversations.
+/// "clear" in a conversation: what the bot remembers of it with every AI provider goes.
+fn ai_history_clear_everywhere(username: &str, conv: &str) {
+    let _held = ai_history_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let base = hist_key(username, conv);
+    *ai_clears().entry(base.clone()).or_insert(0) += 1;
+    let per_provider = format!("{base}\u{1e}");
+    ai_history().retain(|k, _| k != &base && !k.starts_with(&per_provider));
+}
+
 pub fn ai_history_clear(username: &str, conv: Option<&str>) {
     match conv {
         Some(c) => { ai_history().remove(&hist_key(username, c)); }
         None => {
+            let _held = ai_history_lock().lock().unwrap_or_else(|e| e.into_inner());
             let pfx = format!("{}\u{1f}", username);
+            *ai_clears().entry(pfx.clone()).or_insert(0) += 1;
             ai_history().retain(|k, _| !k.starts_with(&pfx));
         }
     }
@@ -1546,7 +1581,7 @@ fn enforce_enqueue(state: &AppState, job: EnforceJob, key: String) -> bool {
         }
         Admit::Dropped { notice: Some(n) } => {
             tracing::info!("bot: enforcement throttled on {} for {} ({} action(s) skipped)", conn_id, acct.user(), n);
-            acct.deliver(state, ServerEvent::IrcMessage {
+            acct.deliver(state, ServerEvent::IrcMessage { history: false,
                 replayed: false,
                 conn_id: conn_id.clone(),
                 from: "*".into(),
@@ -1864,7 +1899,7 @@ fn not_sent_notice(state: &AppState, acct: &AcctTicket, conn_id: &str, what: &st
         if now.saturating_sub(*e) >= CONN_CHANGED_NOTICE_GAP { *e = now; true } else { false }
     };
     if !show { return; }
-    acct.deliver(state, ServerEvent::IrcMessage {
+    acct.deliver(state, ServerEvent::IrcMessage { history: false,
         replayed: false,
         conn_id: conn_id.to_string(),
         from: "*".into(),
@@ -2227,7 +2262,7 @@ fn e2e_refusal_notice(state: &AppState, acct: &AcctTicket, conn_id: &str, name: 
         None => ("status".to_string(), format!("⛔ NOT SENT: {} was not sent — it would be visible in plaintext to \
             your end-to-end encrypted conversations (or can't be checked for that).", what)),
     };
-    acct.deliver(state, ServerEvent::IrcMessage {
+    acct.deliver(state, ServerEvent::IrcMessage { history: false,
         replayed: false,
         conn_id: conn_id.to_string(),
         from: "*".into(),
@@ -2411,6 +2446,67 @@ fn pacer_leave(waiting: &std::sync::atomic::AtomicUsize) {
             Err(cur) => n = cur,
         }
     }
+}
+
+/// "Private messages off" (PM Protection): the one automatic NOTICE to someone who wrote in
+/// private, through the same pacing as the bots (it never jumps the account's send queue).
+/// Only from the account's own saved settings (never while they cannot be read: then the
+/// allow list and the ignore list are unknown too), never to someone the user ignores (the
+/// saved ignore list, by nick or mask), checked again right before it goes out; a reply that
+/// does not go out gives its slot back. At most 4 pending per account and 64 in all.
+pub(crate) fn send_pm_off_reply(state: &crate::AppState, username: &str, conn_id: &str, conn: &Arc<Mutex<IrcConnection>>,
+                                from: &str, prefix: Option<&str>, own_nick: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    static PER_ACCOUNT: OnceLock<DashMap<String, usize>> = OnceLock::new();
+    if !crate::notifications::pm_off_reply_allowed(from, own_nick) { return; }
+    // A real user (nick!user@host), not a server or a bare name.
+    let Some(prefix) = prefix.filter(|p| p.contains('!') && p.contains('@')) else { return };
+    // Bounded work: a flood of private messages cannot pile up settings reads.
+    let per = PER_ACCOUNT.get_or_init(DashMap::new);
+    {
+        let mut n = per.entry(username.to_string()).or_insert(0);
+        if *n >= 4 { return; }
+        if IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= 64 { IN_FLIGHT.fetch_sub(1, Ordering::AcqRel); return; }
+        *n += 1;
+    }
+    let (state, username, conn_id, conn, from, own, mask) = (state.clone(), username.to_string(), conn_id.to_string(), conn.clone(),
+        from.to_string(), own_nick.to_string(), prefix.to_string());
+    tokio::spawn(async move {
+        struct Done(String);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                if let Some(per) = PER_ACCOUNT.get() {
+                    let gone = per.get_mut(&self.0).map(|mut n| { *n = n.saturating_sub(1); *n == 0 }).unwrap_or(false);
+                    if gone { per.remove_if(&self.0, |_, n| *n == 0); }
+                }
+            }
+        }
+        let _done = Done(username.clone());
+        // Off for this sender on this network by the saved settings, and not ignored by them.
+        let due_now = |state: crate::AppState, username: String, conn_id: String, from: String, mask: String| async move {
+            let Ok(fields) = crate::preferences::load(&state, &username).await else { return false };
+            if !crate::notifications::pm_off_for(&crate::notifications::pm_prefs_from_synced(&fields), &conn_id, &from) { return false; }
+            let masks: Vec<String> = fields.get("ignoreList").and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).take(10_000).map(|x| x.to_lowercase()).collect()).unwrap_or_default();
+            !crate::notifications::is_ignored(&masks, &from, Some(&mask))
+        };
+        if !due_now(state.clone(), username.clone(), conn_id.clone(), from.clone(), mask.clone()).await { return; }
+        let at = std::time::Instant::now();
+        if !crate::notifications::pm_off_reply_due(&username, &conn_id, &from, at) { return; }
+        // Not connected any more: nothing to send (and the slot is given back).
+        if !conn.lock().await.connected { crate::notifications::pm_off_reply_release(&username, &conn_id, &from, at); return; }
+        let line = format!("NOTICE {} :{}\r\n", cryptirc::ircproto::strip_crlf(&from), crate::notifications::pm_off_reply_text(&own));
+        let (s2, u2, c2, f2, m2, k2) = (state.clone(), username.clone(), conn_id.clone(), from.clone(), mask.clone(), conn.clone());
+        // At the hand-off too: still connected and registered, and still due.
+        let sent = paced_send(&conn_id, &conn, &line, true, move || {
+            let (s2, u2, c2, f2, m2, k2) = (s2.clone(), u2.clone(), c2.clone(), f2.clone(), m2.clone(), k2.clone());
+            // (The settings first, the connection last: as close to the hand-off as can be.)
+            async move { if !due_now(s2, u2, c2, f2, m2).await { return false; } let c = k2.lock().await; c.connected && c.registered }
+        }).await;
+        if !matches!(sent, Paced::Sent) { crate::notifications::pm_off_reply_release(&username, &conn_id, &from, at); }
+    });
 }
 
 async fn paced_send<F, Fut>(conn_id: &str, conn: &Arc<Mutex<IrcConnection>>, line: &str, droppable: bool, ok_to_send: F) -> Paced
@@ -3342,13 +3438,48 @@ const AI_BUSY_REPLY: &str = "AI: still working on earlier requests — try again
 /// r4 C1-1: the exchange is remembered only while `acct` is live (a deleted account's slow
 /// request must not seed a later same-name account's conversation memory); callers check
 /// `acct` again before delivering the returned text.
-pub async fn run_ai(state: &AppState, acct: &AcctTicket, conv: &str, query: &str, allow_commands: bool, yolo: bool, extra_context: &str) -> Result<String, String> {
+pub async fn run_ai(state: &AppState, acct: &AcctTicket, conv: &str, query: &str, allow_commands: bool, yolo: bool, extra_context: &str, gathered: Option<&AiSnapshot>) -> Result<String, String> {
+    run_ai_at(state, acct, conv, query, allow_commands, yolo, extra_context, gathered).await.map(|(text, _)| text)
+}
+
+/// The answer when the bot's AI settings changed while a request was being prepared.
+const AI_SETTINGS_CHANGED: &str = "AI: the bot's settings changed while this was being prepared — ask again";
+
+/// The AI bot's service and context setting when a request's IRC context was gathered
+/// (provider, custom base, full context). The request goes out only if they are still the
+/// same: context gathered for one service, or with Full context on, never goes to another or
+/// after Full context was turned off.
+pub type AiSnapshot = (String, String, bool);
+fn ai_snapshot(state: &AppState, username: &str) -> Option<AiSnapshot> {
+    state.bots.get(username).map(|c| (c.ai.provider.clone(), c.ai.custom_base.clone(), c.ai.full_context))
+}
+
+/// `run_ai`, also naming the AI service it asked (provider, custom base): a follow-up of the same
+/// request goes there or nowhere (the bot's settings are read once, here).
+#[allow(clippy::too_many_arguments)]
+async fn run_ai_at(state: &AppState, acct: &AcctTicket, conv: &str, query: &str, allow_commands: bool, yolo: bool, extra_context: &str, gathered: Option<&AiSnapshot>) -> Result<(String, (String, String)), String> {
     let username = acct.user();
+    // (Counted before the key is loaded: a clear while it loads counts too.)
+    let clears_before = ai_clear_count(username, conv);
     let (cfg, key) = ai_ready(state, username).await?;
+    if let Some(g) = gathered {
+        // As read with the key, and still so now (a change while the key was read counts).
+        if (&cfg.provider, &cfg.custom_base, cfg.full_context) != (&g.0, &g.1, g.2)
+            || ai_snapshot(state, username).as_ref() != Some(g) {
+            return Err(AI_SETTINGS_CHANGED.to_string());
+        }
+    }
+    let service = (cfg.provider.clone(), cfg.custom_base.clone());
+    // Remembered turns belong to one provider (and, for a custom one, its address): switching
+    // the bot to another AI service starts a fresh conversation there instead of sending it
+    // what was said to the previous one (private /ai turns included).
+    let base_conv = conv;
+    let conv_here = provider_conv(conv, &cfg.provider, &cfg.custom_base);
+    let conv = conv_here.as_str();
     // "clear"/"forget"/"reset" wipes THIS conversation's memory instead of chatting.
     if matches!(query.trim().to_ascii_lowercase().as_str(), "clear" | "forget" | "reset" | "clear history") {
-        ai_history_clear(username, Some(conv));
-        return Ok("🧠 conversation history cleared".to_string());
+        ai_history_clear_everywhere(username, base_conv);
+        return Ok(("🧠 conversation history cleared".to_string(), service));
     }
     // Fall back to a strong default persona when the owner left context blank.
     let mut context = if cfg.context.trim().is_empty() { DEFAULT_AI_SYSTEM.to_string() } else { cfg.context.clone() };
@@ -3369,10 +3500,14 @@ pub async fn run_ai(state: &AppState, acct: &AcctTicket, conv: &str, query: &str
     let reply = crate::ai::chat(&cfg.provider, &cfg.custom_base, &cfg.model, &key, &context, &turns, cfg.max_tokens).await?;
     // Only remember successful exchanges — and only for the account that asked.
     if acct.live(state) {
-        history_push(username, conv, "user", query, retention);
-        history_push(username, conv, "assistant", &reply, retention);
+        // (Not if the conversation was cleared while the provider answered.)
+        let _held = ai_history_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if ai_clear_count(username, base_conv) == clears_before {
+            history_push(username, conv, "user", query, retention);
+            history_push(username, conv, "assistant", &reply, retention);
+        }
     }
-    Ok(reply)
+    Ok((reply, service))
 }
 
 /// Audit B7: what is posted to IRC when an AI request someone else made fails — never the
@@ -3653,9 +3788,12 @@ fn ai_query_in_scope(cmd: &str, channel: &str) -> bool {
 async fn run_ai_channel_grounded(state: &AppState, acct: &AcctTicket, conv: &str, ct: &ConnTicket, channel: &str, allow_commands: bool, yolo: bool, query: &str, channel_safe_only: bool, owner: bool) -> Result<String, String> {
     let (conn_id, conn) = (ct.conn_id(), ct.conn());
     let username = acct.user();
-    let full_ctx = state.bots.get(username).map(|c| c.ai.full_context).unwrap_or(false);
+    let snap = ai_snapshot(state, username);
+    let full_ctx = snap.as_ref().is_some_and(|s| s.2);
     let extra = ai_environment(conn, ai_env_scope(full_ctx, owner, allow_commands, Some(channel))).await;
-    let text = run_ai(state, acct, conv, query, allow_commands, yolo, &extra).await?;
+    // The AI service this request went to: its follow-up (the IRC results) goes there or nowhere.
+    let (text, service) = run_ai_at(state, acct, conv, query, allow_commands, yolo, &extra, snap.as_ref()).await?;
+    let service = Some(service);
     // r4 C1-1: the account was deleted while the provider answered — act on nothing.
     if !acct.live(state) { return Ok(String::new()); }
     if !allow_commands {
@@ -3802,12 +3940,18 @@ async fn run_ai_channel_grounded(state: &AppState, acct: &AcctTicket, conv: &str
             // Ephemeral follow-up: run a chat-only completion directly (no history push)
             // so the big results blob never pollutes conversation memory. Reuses prior
             // turns for context but records nothing.
-            if let Ok((cfg, key)) = ai_ready(state, username).await {
+            // (The bot was switched to another AI service meanwhile: the results and their chat
+            // context are not sent there; the first answer below is still posted.)
+            if let Ok((cfg, key)) = ai_ready(state, username).await
+                .and_then(|(cfg, key)| if service.as_ref() == Some(&(cfg.provider.clone(), cfg.custom_base.clone()))
+                    && snap.as_ref().is_some_and(|s| s.2 == cfg.full_context)
+                    // (and still so now, after the key was read)
+                    && ai_snapshot(state, username) == snap { Ok((cfg, key)) } else { Err(String::new()) }) {
                 let mut context = if cfg.context.trim().is_empty() { DEFAULT_AI_SYSTEM.to_string() } else { cfg.context.clone() };
                 if !extra.is_empty() { context.push_str("\n\n"); context.push_str(&extra); }
                 context.push_str(AI_IRC_STYLE);
                 let retention = cfg.history_minutes as i64 * 60;
-                let mut turns = history_turns(username, conv, retention);
+                let mut turns = history_turns(username, &provider_conv(conv, &cfg.provider, &cfg.custom_base), retention);
                 turns.push(("user".to_string(), followup));
                 // Same per-account slot as run_ai; if none is free, skip the follow-up turn
                 // (the first turn's chat text below is still posted).
@@ -3873,9 +4017,10 @@ pub fn maybe_ai_pm(
         // r4 C1-3: an E2E DM peer gets no plaintext AI reply — decide before paying for one.
         if e2e_refuse_bot_output(&state2, &acct, &cid, &from2, "an AI reply").await { return; }
         // Audit B2: a stranger's DM never gets the owner's channels — identity only.
-        let full_ctx = state2.bots.get(acct.user()).map(|c| c.ai.full_context).unwrap_or(false);
+        let snap = ai_snapshot(&state2, acct.user());
+        let full_ctx = snap.as_ref().is_some_and(|s| s.2);
         let extra = ai_environment(&conn, ai_env_scope(full_ctx, false, false, None)).await;
-        let reply = match run_ai(&state2, &acct, &conv_for_nick(&cid, &ct.endpoint_key(), &from2), &query, false, false, &extra).await {
+        let reply = match run_ai(&state2, &acct, &conv_for_nick(&cid, &ct.endpoint_key(), &from2), &query, false, false, &extra, snap.as_ref()).await {
             Ok(r) => truncate_line(&format_for_irc(&r), 400),
             // Audit B7: the detail goes to the owner only.
             Err(e) => {
@@ -4433,13 +4578,14 @@ pub fn run_private_ai(state: &AppState, username: &str, query: &str, conn_id: &s
     let (query, conn_id) = (query.to_string(), conn_id.to_string());
     tokio::spawn(async move {
         // Build awareness from the active connection when we have one.
+        let snap = ai_snapshot(&state, acct.user());
         let extra = if let Some(conn) = state.connections.get(&conn_id).map(|r| r.clone()) {
-            let full_ctx = state.bots.get(acct.user()).map(|c| c.ai.full_context).unwrap_or(false);
+            let full_ctx = snap.as_ref().is_some_and(|s| s.2);
             ai_environment(&conn, ai_env_scope(full_ctx, true, false, None)).await
         } else {
             String::new()
         };
-        let text = run_ai(&state, &acct, OWNER_CONV, &query, false, false, &extra).await.unwrap_or_else(|e| e);
+        let text = run_ai(&state, &acct, OWNER_CONV, &query, false, false, &extra, snap.as_ref()).await.unwrap_or_else(|e| e);
         acct.deliver(&state, ServerEvent::BotResult { bot: "ai".into(), text });
     });
 }
@@ -4517,6 +4663,36 @@ pub fn run_private_query(state: &AppState, username: &str, bot: &str, query: &st
 #[cfg(test)]
 mod ai_agent_tests {
     use super::*;
+
+    /// The AI bot's memory belongs to one provider: switching to another (e.g. DeepSeek) starts
+    /// a fresh conversation there and sends it nothing said to the previous one; switching back
+    /// finds the earlier turns again. A custom endpoint's memory is per address.
+    #[test]
+    fn ai_memory_is_per_provider() {
+        let u = "ai-mem-prov";
+        let conv = OWNER_CONV;
+        let openai = provider_conv(conv, "openai", "");
+        history_push(u, &openai, "user", "private question", 3600);
+        history_push(u, &openai, "assistant", "private answer", 3600);
+        assert_eq!(history_turns(u, &openai, 3600).len(), 2);
+        assert!(history_turns(u, &provider_conv(conv, "deepseek", ""), 3600).is_empty(), "nothing carried to DeepSeek");
+        assert!(history_turns(u, &provider_conv(conv, "custom", "https://a.example/v1"), 3600).is_empty());
+        assert_ne!(provider_conv(conv, "custom", "https://a.example/v1"), provider_conv(conv, "custom", "https://b.example/v1"));
+        assert_eq!(history_turns(u, &openai, 3600).len(), 2, "switching back finds it again");
+        // "clear" clears the conversation with every provider (another conversation stays).
+        let deepseek = provider_conv(conv, "deepseek", "");
+        history_push(u, &deepseek, "user", "q", 3600);
+        let other = provider_conv("nick:c@e:bob", "openai", "");
+        history_push(u, &other, "user", "bob's", 3600);
+        let before = ai_clear_count(u, conv);
+        ai_history_clear_everywhere(u, conv);
+        assert_eq!(ai_clear_count(u, conv), before + 1, "an answer still on its way sees the clear and writes nothing back");
+        assert!(history_turns(u, &openai, 3600).is_empty() && history_turns(u, &deepseek, 3600).is_empty());
+        assert_eq!(history_turns(u, &other, 3600).len(), 1);
+        let other_before = ai_clear_count(u, "nick:c@e:carol");
+        ai_history_clear(u, None);
+        assert_eq!(ai_clear_count(u, "nick:c@e:carol"), other_before + 1, "clear all counts for every conversation");
+    }
 
     /// DSE-7-4: encrypted wire is never an AI query, with or without the trigger.
     #[test]
@@ -5388,7 +5564,7 @@ mod r8_srv_a_bot_tests {
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
             casemapping: cryptirc::ircproto::CaseMapping::default(), server_casemapping: None, dial_endpoint: None,
             statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), join_delay: Default::default(),
-            chanmodes: cryptirc::ircproto::ChanModes::default(), whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(), cfg: crate::NetworkConfig::default(),
+            chanmodes: cryptirc::ircproto::ChanModes::default(), whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, bouncer_playback: Default::default(), replay_view: None, avx: Default::default(), cfg: crate::NetworkConfig::default(),
         }))
     }
 

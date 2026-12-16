@@ -82,18 +82,22 @@ test('FBL-7-2: a chat encrypted on purpose that has no session yet is reported',
   assert.deepEqual([r.channels, r.local], [[], []]);
 });
 
-test('FBL-7-3: a saved chat stays reported while only the server\'s file says "off"; the owner\'s confirmed "off" and /encrypt off leave it out', async () => {
+test('FBL-7-3: a saved chat stays reported while only the server\'s file says "off", and after the owner\'s own "off" (auto-encrypt); /encrypt off leaves it out', async () => {
   const f = fixture({ dm: { [key('bob')]: { on: 1, n: 2 }, [key('carol')]: { on: 1, x: 1, n: 2 }, [key('dave')]: { on: 0, n: 4 } } });
   // The server's policy file says the account keeps encryption off and marks bob as plain: unauthenticated.
   f.policy({ enabled: false, asked: true, explicit: [], plain: [key('bob')] });
   f.traffic();
   await f.tick(2000);
   assert.deepEqual(last(f).peers, [key('bob'), key('carol')], 'kept encrypted by the account\'s own settings; dave was turned off');
-  // The owner turns automatic encryption off on this unlocked page: bob goes back to normal
-  // messages (so the report leaves him out), carol was encrypted on purpose and stays.
+  // The owner turns auto-encrypt off on this unlocked page: that changes only how chats start,
+  // so bob stays encrypted (and reported), like carol, who was encrypted on purpose.
   f.policy({ enabled: true, asked: true, explicit: [], plain: [] });
   f.run('e2eSetDmEncryption(false)');
   f.policy({ enabled: false, asked: true, explicit: [], plain: [] });
+  await f.tick(31000);
+  assert.deepEqual(last(f).peers, [key('bob'), key('carol')]);
+  // /encrypt off bob: he leaves the report.
+  f.run(`E2E.state.dm[${JSON.stringify(key('bob'))}] = { on: 0, n: 9 }; e2eMarkDmExplicit(${JSON.stringify(key('bob'))}, false);`);
   await f.tick(31000);
   assert.equal(f.reports().length, 2, 'the change is reported (within half a minute at the latest)');
   assert.deepEqual(last(f).peers, [key('carol')]);
@@ -165,4 +169,16 @@ test('names are well-formed chat keys: no account record, no internal slots, not
   const r = last(f);
   assert.deepEqual(r.peers, [key('erin'), key('gina'), 'frank', 'legacy'].sort());
   for (const name of [...r.peers, ...r.local, ...r.channels]) assert.match(name, /^\S+$/);
+});
+
+test('a contact whose identity is pinned (no saved session yet) is reported, unless turned off', async () => {
+  // Fourth audit: without it, the terminal client, MCP and bots could write to such a contact in clear.
+  const f = fixture({ dm: { [key('ida')]: { on: 0, n: 3 } } });
+  f.policy({ enabled: false, asked: true, explicit: [], plain: [] });
+  f.run(`E2E.trustStore[${JSON.stringify(key('zed'))}] = { fingerprint: 'fp-zed' };
+         E2E.trustStore[${JSON.stringify(key('ida'))}] = { fingerprint: 'fp-ida' };`);
+  f.traffic();
+  await f.tick(2000);
+  assert.ok(last(f).peers.includes(key('zed')), JSON.stringify(last(f)));
+  assert.ok(!last(f).peers.includes(key('ida')), 'turned off: not held');
 });

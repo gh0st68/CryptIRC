@@ -418,6 +418,20 @@ try{ window.addEventListener('storage',e=>{
 }); }catch(_){}
 
 let inputHistory=[], historyIdx=-1;
+// Up/Down in the message box (see _histUp/_histDown). One rule: text the user typed is never
+// overwritten or lost by Up, Down or a send finishing.
+//  - Up from the draft sets the draft aside (_histDraft: text, cursor, held encrypted-chat draft)
+//    and shows the newest entry; the box is then "in the sent lines" (historyIdx >= 0), showing
+//    exactly what Up/Down put there (_histShown).
+//  - Down (and Up) move between entries only while the box shows that entry unedited; Down past
+//    the newest brings the draft back.
+//  - Any edit of a shown entry makes it the draft: the sent lines are left, and the draft that
+//    was set aside is kept as an unsent line (_histDrafts) at the newest end of Up's list, so Up
+//    reaches it again. Unsent lines stay in this page's memory only: never saved or synced.
+//  - A send that finishes with the box still showing exactly what was sent: a recalled entry
+//    gives way to the draft set aside; a draft is emptied. A box changed while the send ran is
+//    left as it is (an edit has already left the sent lines; Up/Down meanwhile keep their place).
+let _histDraft=null, _histShown=null, _histDrafts=[], _histRestored=null;
 try{inputHistory=(JSON.parse(localStorage.getItem('cryptirc_input_history')||'[]')||[]).map(redactSensitive);}catch(e){}
 // ── E2E plaintext stays out of the synced prefs blob ──────────────────────────
 // The prefs blob is encrypted by the SERVER (with the vault key it holds), so
@@ -557,7 +571,46 @@ function _histTargetsOf(raw,act){
 //    unknown origin (typed before the server's E2E list arrived, or kept from an older
 //    app.js that did not record any of this) stay local too.
 const _histLocal=new Set(), _HIST_LOCAL_LIMIT=500, _HIST_HELD_LIMIT=100;
-const _histSignalHeld=new Map();
+const _histSignalHeld=new Map(); const _histLocalChats=new Map();   // (_histLocalChats: see THE RULE below)
+// THE RULE for Up/Down: words from an end-to-end encrypted chat are only ever recalled in that very
+// chat — the lines sent there (kept on this device only, _histLocal) and the drafts set aside there,
+// or while that chat's encryption was on or not known yet. Each carries its chat from the moment it
+// is kept: a local-only line in _histLocalChats (recorded when the line is added; sealed with the
+// local-only marks, so it lasts through reloads; a synced line never carries it), a set-aside
+// draft as {conv, enc} (kept through edits, Up/Down and an update reload, see _histDraftEnc).
+// Up/Down in any other chat skip them entirely (_histEntries). A local-only line with no chat
+// recorded (kept by an earlier version) is recalled nowhere.
+function _histNoteChat(line,conv){
+  if(typeof line!=='string'||!conv||typeof conv.conn_id!=='string'||typeof conv.target!=='string') return;
+  const list=_histLocalChats.get(line)||[];
+  if(!list.some(c=>c.c===conv.conn_id&&c.g===conv.target)) list.push({c:conv.conn_id,g:conv.target});   // (no case folding here: also runs at load)
+  _histLocalChats.set(line,list.slice(-4));
+}
+// (The open chat. Guarded: test harnesses load parts of this file without these helpers.)
+function _histNoteChatHere(line){ if(typeof _histNoteChat==='function'&&typeof active!=='undefined'&&active) _histNoteChat(line,{conn_id:active.conn_id,target:active.target}); }
+// May Up/Down show this sent line in chat `here`?
+function _histLineHere(line,here){
+  if(!_histLocal.has(line)) return true;
+  if(!here) return false;
+  for(const c of _histLocalChats.get(line)||[]) if(_sameConvAt(c.c,c.g,here.conn_id,here.target)) return true;
+  for(const d of _histSignalHeld.get(line)?.values()||[])
+    if(d.user===currentUser&&_sameSignalDraftAt(d.connId,_dmTarget(d.target),here.conn_id,here.target)) return true;
+  return false;
+}
+// May Up/Down show this set-aside draft in chat `here`? (One written under encryption: only in its chat.)
+function _histDraftHere(d,here){
+  if(!d||!d.enc) return true;
+  return !!here&&!!d.conv&&_sameConvAt(d.conv.conn_id,d.conv.target,here.conn_id,here.target);
+}
+// A chat's encryption as it is now: 'on', 'unknown' (not known yet: counts as encrypted), or null.
+function _encStateOf(c){
+  if(!c||typeof c.conn_id!=='string'||typeof c.target!=='string') return null;
+  try{
+    const known=_e2eKnown();
+    if(!known) return 'unknown';
+    return _lookupProtected(c.conn_id,c.target)||_isE2eConversation(c.target,c.conn_id)?'on':null;
+  }catch(_){ return 'unknown'; }
+}
 function _rememberHistorySignalHold(line,draft){
   if(!_histLocal.has(line)||typeof draft?.user!=='string'||!draft.user||
      typeof draft.connId!=='string'||!draft.connId||typeof draft.target!=='string'||!draft.target) return;
@@ -569,6 +622,15 @@ function _rememberHistorySignalHold(line,draft){
 function _histLoadLocalSnapshot(snapshot){
   if(!Array.isArray(snapshot)) return;
   for(const line of snapshot.filter(x=>typeof x==='string').slice(-_HIST_LOCAL_LIMIT)) _histLocal.add(line);
+  const chats=snapshot.at(-1)?.chats;
+  if(snapshot.length<=_HIST_LOCAL_LIMIT+1&&Array.isArray(chats)){
+    for(const row of chats.slice(-_HIST_LOCAL_LIMIT)){
+      if(!Array.isArray(row)||row.length!==2||!Array.isArray(row[1])) continue;
+      const [index,list]=row;
+      if(!Number.isInteger(index)||index<0||index>=snapshot.length-1||typeof snapshot[index]!=='string') continue;
+      for(const c of list.slice(0,4)) if(c&&typeof c.c==='string'&&typeof c.g==='string') _histNoteChat(snapshot[index],{conn_id:c.c,target:c.g});
+    }
+  }
   const metadata=snapshot.at(-1)?.signalHeld;
   if(snapshot.length<=_HIST_LOCAL_LIMIT+1&&Array.isArray(metadata)){
     for(const row of metadata.slice(-_HIST_HELD_LIMIT)){
@@ -699,18 +761,21 @@ function _saveHistLocal(){
   const keep=new Set(inputHistory);
   for(const l of _histLocal) if(!keep.has(l)) _histLocal.delete(l);
   for(const l of _histSignalHeld.keys()) if(!keep.has(l)) _histSignalHeld.delete(l);
+  for(const l of _histLocalChats.keys()) if(!keep.has(l)||!_histLocal.has(l)) _histLocalChats.delete(l);
   _persistClearHistory();
   void _sealSave('hist');
 }
 function _histLocalSnapshot(){
   const snapshot=[..._histLocal].slice(-_HIST_LOCAL_LIMIT);
-  const recallable=new Set(inputHistory.slice(-_HIST_HELD_LIMIT)), holds=[];
+  const recallable=new Set(inputHistory.slice(-_HIST_HELD_LIMIT)), holds=[], chats=[];
   for(const [index,line] of snapshot.entries()){
+    const cs=_histLocalChats.get(line); if(cs?.length) chats.push([index,cs]);
     if(!recallable.has(line)) continue;
     for(const draft of _histSignalHeld.get(line)?.values()||[]) holds.push([index,draft]);
   }
-  // Keep the old array of strings and append only indices into that snapshot.
-  if(holds.length) snapshot.push({signalHeld:holds.slice(-_HIST_HELD_LIMIT)});
+  // Keep the old array of strings and append only indices into that snapshot (the chats each
+  // local-only line belongs to, and held drafts' destinations).
+  if(holds.length||chats.length) snapshot.push({...(holds.length?{signalHeld:holds.slice(-_HIST_HELD_LIMIT)}:{}),...(chats.length?{chats}:{})});
   return snapshot;
 }
 // The clear copy: redacted, the most recent 100 lines, without the local-only (E2E) ones.
@@ -745,7 +810,7 @@ function _histSealRestore(v){
   if(Array.isArray(v.h)){
     const before=inputHistory.length;
     inputHistory=_histMergeSealed(v.h.map(redactSensitive),inputHistory);
-    if(historyIdx>=0) historyIdx=Math.min(historyIdx+Math.max(0,inputHistory.length-before),inputHistory.length-1);
+    if(historyIdx>=0&&inputHistory.length!==before) _histSyncIdx();   // (the shown entry, found again)
   }
   _persistClearHistory();
 }
@@ -1133,7 +1198,17 @@ async function loadLoginCaptcha(){
   }catch(e){}
 }
 async function doLogout() {
-  if(!(await customConfirm('Sign out?','Sign out'))) return;
+  if(typeof _a11yForgetAnnouncements==='function') _a11yForgetAnnouncements();   // (nothing queued is read out over the sign-in screen)
+  // Unsent text is named (signing out loses it): the box, and the lines kept aside with Up.
+  const _unsent=[]; let _unsentN=0;
+  try{
+    const box=typeof _composerRealDraft==='function'?_composerRealDraft().value:(document.getElementById('msg-input')?.value||'');
+    if(box.trim()){ _unsent.push('the text you are typing hasn’t been sent'); _unsentN++; }
+    const kept=typeof _histUnsentLines==='function'?_histUnsentLines():[];
+    if(kept.length){ _unsent.push(_histUnsentPhrase(kept)); _unsentN+=kept.length; }
+  }catch(_){}
+  const _signOutQ=_unsent.length?`Sign out?\n\n${_unsent.join(' and ')} — signing out loses ${_unsentN>1?'them':'it'}.`:'Sign out?';
+  if(!(await customConfirm(_signOutQ,'Sign out'))) return;
   _clearComposerSendAttempt();
   clearTranslationData();
   clearTweetData();
@@ -1169,9 +1244,8 @@ async function doLogout() {
   try{ navigator.serviceWorker?.controller?.postMessage({type:'clear_notif_intent'}); }catch(_){}
   sessionToken=null; currentUser=null;
   if(ws){ try{ ws.onclose=null; ws.onerror=null; ws.close(); }catch(_){} }
-  document.getElementById('auth-screen').style.display='flex';
   document.getElementById('app').style.display='none';
-  document.getElementById('vault-overlay').classList.remove('show');
+  if(typeof _showSignIn==='function') _showSignIn(); else document.getElementById('auth-screen').style.display='flex';
   window._appShown=false;
   try{ _hidePwaBanner(); }catch(_){}
   // Shared/family device: the next account must not inherit ANYTHING from this one
@@ -1324,8 +1398,8 @@ async function _confirmAccountSwitch(user,token){
   }catch(_){}
   sessionToken=null; currentUser=null;
   try{
-    document.getElementById('auth-screen').style.display='flex';
     document.getElementById('app').style.display='none';
+    if(typeof _showSignIn==='function') _showSignIn(); else document.getElementById('auth-screen').style.display='flex';
     setErr('login-err','Signed out. The saved data on this browser was kept.');
   }catch(_){}
   return false;
@@ -1341,8 +1415,8 @@ function _refuseNamelessSignIn(){
   sessionToken=null; currentUser=null;
   try{ hideBootSplash(); }catch(_){}
   try{
-    document.getElementById('auth-screen').style.display='flex';
     document.getElementById('app').style.display='none';
+    if(typeof _showSignIn==='function') _showSignIn(); else document.getElementById('auth-screen').style.display='flex';
     setErr('login-err','The server did not say which account you are signed in as. Nothing on this browser was changed. Try again later.');
   }catch(_){}
 }
@@ -1598,6 +1672,9 @@ async function checkAuth() {
       if(!sd.registration_open){
         const regTab=document.getElementById('tab-register');
         if(regTab) regTab.style.display='none';
+        // A lone "Sign In" tab looks like a button: the tab row goes when it is the only tab.
+        const tabs=regTab?.closest('.auth-tabs');
+        if(tabs&&[...tabs.children].filter(t=>t.style.display!=='none'&&!t.hidden).length<=1) tabs.style.display='none';
       }
       if(sd.requires_code){
         const cf=document.getElementById('reg-code-field');
@@ -1636,6 +1713,7 @@ async function checkAuth() {
   } catch(e){hideBootSplash();document.getElementById('auth-screen').style.display='flex';}
 }
 function showApp() {
+  if(typeof _signInShown==='function') _signInShown(false);   // (a sign-in starts: what the ended session left is usable again)
   // FB2-10-3: an answer without an account name is not a sign-in. Taken as one, it skipped
   // every check below and recorded "" as the owner of this browser's data, so the next
   // sign-in asked to remove the data of "an earlier sign-in" (the user's own).
@@ -1683,7 +1761,16 @@ function showApp() {
     const from=params.get('from');
     // Stash as pending nav — will execute once networks load via the state handler.
     // (jumpToMessage re-stashes if networks aren't ready yet.)
-    _pendingNotifNav={conn_id:cid, target:tgt||'', ts:ts?parseInt(ts):null, from:from||null};
+    // (A notification's URL is a new message; a pop-out window's own URL may point at an older line.)
+    const mid=parseInt(params.get('mid'))||0;   // (the line's id: a tap finds exactly that line)
+    // (A tap from the link is numbered now, as it is read: a tap that arrives while the app still
+    // starts stays the newer one.)
+    const live=params.get('detached')!=='1';
+    // The link is the tap that opened the app: if another tap already came (waiting or kept), that
+    // one is newer and stays; the link's is dropped.
+    const newerTap=live&&((_liveTapSerial||0)>0||(typeof _tapWaiting!=='undefined'&&_tapWaiting)||(_pendingNotifNav&&_pendingNotifNav.live));
+    if(!newerTap) _pendingNotifNav={conn_id:cid, target:_tapTarget(tgt||'',from), ts:ts?parseInt(ts):null, from:from||null, match:mid>0?{id:mid}:undefined, live,
+      _tapNo:live?(_liveTapSerial=(_liveTapSerial||0)+1):undefined, _tapAt:Date.now(), _tapSameChat:false};
     // Clean the URL so a refresh doesn't re-trigger the nav. r11: a detached window keeps its
     // own ?detached=1&conn=…&target= (F5 turned it into a full client window).
     try{history.replaceState(null,'',location.pathname+_detSearch()+location.hash);}catch(e){}
@@ -1713,7 +1800,10 @@ function connectWs() {
   }
   const proto=location.protocol==='https:'?'wss':'ws';
   ws=new WebSocket(`${proto}://${location.host}/cryptirc/ws`);
-  ws.onopen=()=>{_wsRetries=0;_lastWsActivity=Date.now();
+  // An unsaved encryption change that lowers protection waits for the reloaded settings from
+  // this moment on (before the new socket even signs in).
+  try{ if(typeof e2eSocketChanged==='function') e2eSocketChanged(); }catch(_){}
+  ws.onopen=()=>{_wsRetries=0;_lastWsActivity=Date.now();_a11yQuiet(3000);
     // In-flight get_logs/sync requests are dead after a (re)connect — their
     // responses were lost (iOS silently drops WS messages). Clearing the pending
     // sets prevents a stale key from making jumpToMessage's tick wait forever,
@@ -1721,6 +1811,7 @@ function connectWs() {
     _pendingLogs.clear(); _pendingSyncs.clear();
     _pmInboxScanned.clear(); _pmInboxPrefsReady=false;
     _msgsPreviewAsked.clear(); // new connection → one fresh preview attempt per conversation
+    _msgsPreviewInFlight.clear(); _msgsPreviewSuperseded.clear(); _logsReqs.clear();
     // If the GIF settings never loaded (offline at login, transient failure),
     // a regained connection is a good moment to try again. No-op once loaded.
     if(!_gifCfgOk) _loadGifConfig();
@@ -1729,7 +1820,7 @@ function connectWs() {
   // The outgoing queue SURVIVES a close (it used to be wiped here, silently losing
   // lines typed during an outage that were already shown as sent). Stop the drain
   // poll, flag the still-queued rows as pending, and flush once auth_ok arrives.
-  ws.onclose=()=>{_wsAuthed=false;_composerHasNetworkState=false;if(!active)updateInputPlaceholder();failPendingChanLists('The web connection closed before the channel list finished.');if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}_markRateQueuePending();const d=Math.min(1000*Math.pow(2,_wsRetries),60000);setTimeout(connectWs,d+Math.random()*1000);_wsRetries++;};
+  ws.onclose=()=>{try{ _botEndWait(); _aiKeyEndWait(); }catch(_){} _wsAuthed=false;_composerHasNetworkState=false;if(!active)updateInputPlaceholder();failPendingChanLists('The web connection closed before the channel list finished.');if(_rateTimer){clearTimeout(_rateTimer);_rateTimer=null;}_markRateQueuePending();const d=Math.min(1000*Math.pow(2,_wsRetries),60000);setTimeout(connectWs,d+Math.random()*1000);_wsRetries++;};
   ws.onerror=()=>ws.close();
 }
 // ── Outgoing chat lines vs. the rate queue ──
@@ -1942,24 +2033,1027 @@ const _overlayStack = [];
 // event leak through. Incremented on every _overlayClose; the popstate
 // handler decrements it and skips one event per increment.
 let _popSkipCount = 0;
-function _overlayOpen(name, closeFn){
+// A window closed and another opened in the same moment (one question answered, the next
+// asked): history.back() is carried out later by the browser, after the next pushState, and
+// then goes back one step too few; a later close would leave the app's page. So a close only
+// owes its step back: an open in the same moment takes over that history entry, and what is
+// still owed is taken back in one go afterwards.
+// While that step back is under way (asked for, not yet done), a window that opens gets its
+// history entry once the browser reports the step done: added earlier, the step back would
+// take it away instead.
+let _overlayBacksOwed = 0, _overlayBackTimer = 0, _overlayGoPending = 0, _overlayPushesWaiting = 0, _overlayGoGuard = 0;
+function _overlayFlushBacks(){
+  _overlayBackTimer = 0;
+  const n = _overlayBacksOwed; _overlayBacksOwed = 0;
+  if(n <= 0) return;
+  _popSkipCount++;   // one traversal, one popstate
+  _overlayGoPending++;
+  try{ history.go(-n); }
+  catch(_){ _popSkipCount = Math.max(0, _popSkipCount-1); _overlayGoPending = Math.max(0, _overlayGoPending-1); return; }
+  clearTimeout(_overlayGoGuard);
+  // A step that never reports back (nothing to go back to): its popstate will not come, so
+  // the Back after it must not be ignored either.
+  _overlayGoGuard = setTimeout(()=>{ _popSkipCount = Math.max(0, _popSkipCount - _overlayGoPending); _overlayGoDone(); }, 1000);
+}
+function _overlayGoDone(){
+  clearTimeout(_overlayGoGuard); _overlayGoGuard = 0;
+  _overlayGoPending = 0;
+  for(; _overlayPushesWaiting > 0; _overlayPushesWaiting--){
+    try{ history.pushState({_overlay: _overlayStack.length - _overlayPushesWaiting + 1}, ''); }catch(_){}
+  }
+}
+// el (optional): the window's element, for keyboard focus and screen readers (see _a11yDialogOf;
+// windows with a fixed element are found by their name).
+function _overlayOpen(name, closeFn, el){
   if(_overlayStack.some(o => o.name === name)) return;  // already open, no-op
-  _overlayStack.push({name, closeFn});
-  try{ history.pushState({_overlay: _overlayStack.length}, ''); }catch(_){}
+  const entry={name, closeFn, el:el||null, openers:_a11yOpeners()};
+  _overlayStack.push(entry);
+  if(_overlayBacksOwed > 0){
+    // Take over the entry a window closed in this same moment gave up.
+    _overlayBacksOwed--;
+    try{ history.replaceState({_overlay: _overlayStack.length}, ''); }catch(_){}
+  } else if(_overlayGoPending > 0){
+    _overlayPushesWaiting++;   // added when the step back under way is done (_overlayGoDone)
+  } else {
+    try{ history.pushState({_overlay: _overlayStack.length}, ''); }catch(_){}
+  }
+  _a11yDialogOpened(entry);
 }
 function _overlayClose(name){
   const idx = _overlayStack.findIndex(o => o.name === name);
   if(idx < 0) return;
-  _overlayStack.splice(idx, 1);
-  _popSkipCount++;
-  try{ history.back(); }catch(_){ _popSkipCount = Math.max(0, _popSkipCount-1); }
+  const [entry] = _overlayStack.splice(idx, 1);
+  if(_overlayPushesWaiting > 0) _overlayPushesWaiting--;   // its entry was never added
+  else {
+    _overlayBacksOwed++;
+    if(!_overlayBackTimer) _overlayBackTimer = setTimeout(_overlayFlushBacks, 0);
+  }
+  _a11yDialogClosed(entry);
+  try{ if(typeof _runWaitingTap==='function') _runWaitingTap(); }catch(_){}   // (a tap waiting for this window)
 }
+// A window that closes in several ways (✕, backdrop, its own buttons, removal): on the Back
+// stack while it is shown, taken off by itself when it goes away however it was closed.
+function _overlayTrack(name,el,closeFn){
+  if(!el) return;
+  _overlayOpen(name,closeFn,el);
+  const gone=()=>!el.isConnected||el.style.display==='none'||(el.tagName==='DIALOG'&&!el.open)||el.classList.contains('closing');
+  const mo=new MutationObserver(()=>{ if(gone()){ mo.disconnect(); _overlayClose(name); } });
+  mo.observe(document.body,{childList:true});
+  mo.observe(el,{attributes:true,attributeFilter:['style','class','open']});
+}
+// Escape closes the window on top, like Back (windows that handle Escape themselves, the
+// question dialogs and pickers, are left to do so).
+let _escTop=null;
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') _escTop=_overlayStack.at(-1)||null; },true);
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||e.isComposing||!_overlayStack.length) return;
+  if(typeof _lockInertOn!=='undefined'&&_lockInertOn) return;   // (nothing behind the lock screen closes)
+  if(typeof _a11ySignInUp==='function'&&_a11ySignInUp()) return;   // (nor behind the sign-in form)
+  const seen=_escTop;
+  // After every other handler of this key: only when none of them closed or handled anything
+  // (a window with its own Escape closes itself; one key press is one step back).
+  setTimeout(()=>{
+    // (A quick second Escape saw the window the first one closes: it is for the next one.)
+    const top=seen&&_escClosed.has(seen)?(_overlayStack.at(-1)||null):seen;
+    if(e.defaultPrevented||!top||_overlayStack.at(-1)!==top) return;
+    if(typeof _confirmDialogs!=='undefined'&&_confirmDialogs.length) return;
+    // Through the stack's own close path (which owes the window's history step, once) and the
+    // window's own close routine, not history.back(): a second quick Escape used to ask for a
+    // second step back before the first was done, and that one left the app. The window is off
+    // the stack at once, so a second Escape closes the next window, or nothing.
+    // As Back does it: off the stack first, then its close routine (written for Back).
+    _escClosed.add(top);
+    _overlayClose(top.name);
+    try{ top.closeFn(); }catch(_){}
+  },0);
+});
+const _escClosed=new WeakSet();   // windows the Escape above closed
 window.addEventListener('popstate', () => {
-  if(_popSkipCount > 0){ _popSkipCount--; return; }
+  if(_popSkipCount > 0){
+    _popSkipCount--;
+    if(_overlayGoPending > 0 && --_overlayGoPending === 0) _overlayGoDone();
+    return;
+  }
+  // Back pressed before a closed window's step was taken: that step is done.
+  if(_overlayBacksOwed > 0){ _overlayBacksOwed--; return; }
   if(_overlayStack.length > 0){
     const top = _overlayStack.pop();
     try{ top.closeFn(); }catch(_){}
+    _a11yDialogClosed(top);
+    try{ if(typeof _runWaitingTap==='function') _runWaitingTap(); }catch(_){}   // (a tap waiting for this window, as on a close)
   }
+});
+// ─── Windows, menus and focus for the keyboard and screen readers ────────────
+// Every window on the Back stack above is a dialog for screen readers (role, aria-modal,
+// named by its title). When one opens, keyboard focus moves into it; Tab and Shift+Tab stay
+// inside the top window; when it closes, focus goes back to the control that opened it.
+// A tap on a phone moves no focus (focusing would open or close the on-screen keyboard):
+// there this happens only after a key press, e.g. on a hardware keyboard.
+let _a11yKey=false;   // the last input was a key press, not a pointer
+let _a11yIds=0;
+function _a11yTouchOnly(){ try{ return matchMedia('(pointer:coarse)').matches&&!matchMedia('(any-pointer:fine)').matches; }catch(_){ return false; } }
+function _a11yMovesFocus(){ return _a11yKey||!_a11yTouchOnly(); }
+// A keyboard has been used to move around on this page (Tab or arrow keys): from then on the
+// chat list and the user list have their Tab stop also on a touch-only device (a hardware
+// keyboard on a phone or tablet). Before that they keep the tab stops they had.
+let _a11yHwKeyboard=false;
+function _a11yRoving(){ return _a11yHwKeyboard||!_a11yTouchOnly(); }
+function _a11yKeyboardSeen(){
+  if(_a11yHwKeyboard) return;
+  _a11yHwKeyboard=true;
+  queueMicrotask(()=>{
+    try{ _a11yChatListSync(); _a11yNickListSync(); }catch(_){}
+    for(const el of document.querySelectorAll('[data-kbd-tab]')) if(!el.hasAttribute('tabindex')) el.tabIndex=0;
+    // Colour groups already on screen (Text Color opened with a tap) get their Tab stops now.
+    try{ _mcGroupStops(document.getElementById('msgcolor-pop')); _mcGroupStops(document.getElementById('a-msgcolor-box')); }catch(_){}
+    try{ _a11yThemeStop(document.getElementById('theme-grid')); }catch(_){}
+  });
+}
+const _A11Y_TEXT_ENTRY='input:not([type=button]):not([type=checkbox]):not([type=radio]):not([type=range]):not([type=submit]):not([type=reset]):not([type=color]):not([type=file]),textarea,select,[contenteditable=""],[contenteditable="true"]';
+// While the paste prompt asks how to paste, Enter in the message box does nothing at all: this
+// runs before every other handler of the key (suggestion lists for /commands, @nicks, #channels
+// and :emoji:, the GIF tray, input history, sending), so neither a picked suggestion such as
+// /clear nor the draft can run or be sent behind the prompt. A phone keyboard's Send comes
+// here too (as an Enter, see the beforeinput handler of the message box). Tab and Shift+Tab
+// complete nothing either: they go into the prompt, as from anywhere else behind it.
+window.addEventListener('keydown',e=>{
+  if(e.isComposing||e.target?.id!=='msg-input') return;
+  const tab=e.key==='Tab'&&!e.ctrlKey&&!e.altKey&&!e.metaKey;
+  if(e.key!=='Enter'&&!tab) return;
+  if(typeof _composerHeldByPaste!=='function'||!_composerHeldByPaste()) return;
+  e.stopImmediatePropagation();
+  if(tab){
+    _a11yKey=true;
+    if(!document.documentElement.hasAttribute('data-kbd')) document.documentElement.setAttribute('data-kbd','');
+    const box=_a11yTopDialog()||document.getElementById('smart-paste-dialog');
+    if(box) _a11yTrapTab(e,box); else e.preventDefault();
+    return;
+  }
+  e.preventDefault();
+  _composerHeldNote();
+},true);
+// Shift+Tab in the message box always leaves it, also while a suggestion list (/command,
+// @nick, :emoji:, #channel) or the GIF picker is open: they do not see the key (it is not a
+// completion), the lists close, and the draft is left exactly as it was. Forward Tab and
+// Enter keep their meaning there. (On window, so it runs before every other handler.)
+window.addEventListener('keydown',e=>{
+  if(e.key!=='Tab'||!e.shiftKey||e.ctrlKey||e.altKey||e.metaKey||e.isComposing) return;
+  if(e.target?.id!=='msg-input') return;
+  for(const id of ['slash-autocomplete','nick-autocomplete','emoji-autocomplete','chan-autocomplete']){
+    const el=document.getElementById(id); if(el&&el.style.display!=='none') el.style.display='none';
+  }
+  try{ _gifTrayClose?.(); }catch(_){}   // (the GIF tray too, with any search still on its way)
+  _a11yKey=true;
+  if(!document.documentElement.hasAttribute('data-kbd')) document.documentElement.setAttribute('data-kbd','');
+  _a11yKeyboardSeen();
+  e.stopImmediatePropagation();   // (not preventDefault: the browser moves focus back as usual)
+},true);
+// html[data-kbd]: moving around with the keyboard (Tab, or arrow keys outside a text field).
+// Only then does the focus outline show (CSS); a click or tap removes it again.
+document.addEventListener('keydown',e=>{
+  _a11yKey=true;
+  if(e.key==='Tab'||e.key==='F6'||(e.altKey&&/^Arrow(Up|Down)$/.test(e.key))||
+     (/^(Arrow|Home$|End$|Page)/.test(e.key)&&!e.target?.closest?.(_A11Y_TEXT_ENTRY))){
+    if(!document.documentElement.hasAttribute('data-kbd')) document.documentElement.setAttribute('data-kbd','');
+    _a11yKeyboardSeen();
+  }
+},true);
+{
+  const pointer=()=>{ _a11yKey=false; if(document.documentElement.hasAttribute('data-kbd')) document.documentElement.removeAttribute('data-kbd'); };
+  document.addEventListener('pointerdown',pointer,true);
+  document.addEventListener('mousedown',pointer,true);
+  document.addEventListener('touchstart',pointer,{capture:true,passive:true});
+}
+function _a11yShown(el){
+  if(!el||!el.isConnected) return false;
+  if(el.tagName==='DIALOG'&&!el.open) return false;
+  if(!el.getClientRects().length) return false;
+  return getComputedStyle(el).visibility!=='hidden';
+}
+const _A11Y_FOCUSABLE='a[href],area[href],button,input:not([type=hidden]),select,textarea,summary,iframe,audio[controls],video[controls],[tabindex],[contenteditable=""],[contenteditable="true"]';
+function _a11yTabbables(root){
+  return [...root.querySelectorAll(_A11Y_FOCUSABLE)].filter(el=>el.tabIndex>=0&&!el.disabled&&!el.closest('[inert]')&&_a11yShown(el));
+}
+const _A11Y_CLOSE='.ui-close,.help-close,.rp-close,.ma-close,[aria-label^="Close"],[aria-label^="Back to"]';
+// The control that had focus (and the button of the menu it is in): where focus goes back to.
+function _a11yOpeners(){
+  const a=document.activeElement, list=[];
+  if(a&&a!==document.body&&a!==document.documentElement){
+    list.push(a);
+    const pop=a.closest?.('[data-a11y-popup]');
+    if(pop&&pop._a11yTrigger) list.push(pop._a11yTrigger);
+  }
+  return list;
+}
+// Back-stack name → the window's element (when it is not passed to _overlayOpen) and a name
+// for a window without a visible title.
+const _A11Y_DIALOGS={
+  uploadConfirm:['#upload-confirm-overlay'], newmsg:['#newmsg-overlay'], networkModal:['#modal-overlay'],
+  encryptPanel:['#encrypt-overlay'], appearance:['#appearance-overlay'], 'theme-editor':['#theme-editor-overlay'],
+  securityPanel:['#security-overlay'], operPanel:['#oper-overlay'], lightbox:['#lightbox'], sessionsPanel:['#sessions-overlay'],
+  capsPanel:['#caps-overlay'], uploadsPanel:['#uploads-overlay'], statsPanel:['#chanstats-overlay'], chanModes:['#chanmodes-overlay'],
+  certModal:['#cert-modal-overlay'], notifModal:['#notif-modal'], helpPanel:['#help-overlay'], newsPanel:['#news-overlay'],
+  adminPanel:['#admin-overlay'], adminUserDetail:['#admin-detail-overlay'], botPanel:['#bot-overlay'], monitorPanel:['#monitor-overlay'],
+  searchPanel:['#search-panel','Search messages'], mentionsPanel:['#mentions-panel'], translation:['#translation-panel'],
+  links:['#links-overlay'], 'message-actions':['.message-actions'], 'reaction-picker':['#reaction-picker'], 'reactions-view':['#reactions-view'],
+};
+// The dialog box itself: a full-window backdrop holds it as its child.
+function _a11yBoxOf(el){
+  if(!el) return null;
+  if(el.matches('dialog,[role=dialog],[role=alertdialog]')) return el;
+  const inner=[...el.children].find(c=>c.matches('[role=dialog],[role=alertdialog]'));
+  if(inner) return inner;
+  if(!_a11yShown(el)) return null;
+  const r=el.getBoundingClientRect();
+  if(getComputedStyle(el).position==='fixed'&&r.width>=innerWidth-2&&r.height>=innerHeight-2){
+    const box=[...el.children].find(c=>!c.matches('button,script,style,template')&&_a11yShown(c));
+    if(box) return box;
+  }
+  return el;
+}
+function _a11yDialogOf(entry){
+  if(!entry) return null;
+  let el=entry.el&&entry.el.isConnected?entry.el:null;
+  const spec=_A11Y_DIALOGS[entry.name];
+  if(!el&&spec) el=document.querySelector(spec[0]);
+  return el?_a11yBoxOf(el):null;
+}
+// The first element of the box with text of its own that is not a control: its title.
+function _a11yTitleOf(box){
+  const skip='button,a,input,select,textarea,label,svg,[role=button],[role=status],[aria-hidden="true"],[hidden],.ui-close';
+  const w=document.createTreeWalker(box,NodeFilter.SHOW_ELEMENT,{acceptNode:n=>n.matches(skip)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
+  for(let n=w.nextNode();n;n=w.nextNode()){
+    if([...n.childNodes].some(c=>c.nodeType===3&&c.textContent.trim())) return n;
+  }
+  return null;
+}
+function _a11yId(el,prefix='a11y'){ if(!el.id) el.id=prefix+'-'+(++_a11yIds); return el.id; }
+function _a11yPrepareDialog(box,label){
+  if(box.tagName!=='DIALOG'){
+    if(!box.hasAttribute('role')) box.setAttribute('role','dialog');
+    box.setAttribute('aria-modal','true');
+  }
+  if(!box.hasAttribute('aria-label')&&!box.hasAttribute('aria-labelledby')){
+    const title=label?null:_a11yTitleOf(box);
+    if(title) box.setAttribute('aria-labelledby',_a11yId(title));
+    else box.setAttribute('aria-label',label||'Window');
+  }
+  _a11yEnhance(box);
+  _a11yWatch(box);
+}
+// Where focus goes in a window that opens: never on a button that sends, uploads, deletes or
+// changes something (an Enter meant for the message box must do nothing there). With the
+// keyboard, its first text field if it has one; otherwise, and after a click, the window
+// itself, from where Tab reaches its controls. (A window that puts focus somewhere itself,
+// like the questions that start on Cancel, keeps its choice: see _a11yDialogOpened.)
+const _A11Y_TEXT_FIELD='textarea,input:not([type]),input[type=text],input[type=search],input[type=email],input[type=password],input[type=url],input[type=number],input[type=tel]';
+// A window whose purpose is typing (New Message, Add/Edit Network, Ignore List) starts on its text
+// field — but only where focus moves (see _a11yMovesFocus): after a tap on a touch-only screen it
+// stays put, so no on-screen keyboard comes up over the window.
+function _a11yFocusField(el,delay=0){
+  if(!el||!_a11yMovesFocus()) return;
+  setTimeout(()=>{ if(el.isConnected&&_a11yShown(el)) try{ el.focus(); }catch(_){} },delay);
+}
+function _a11yFocusFirst(box){
+  let target=null;
+  if(_a11yKey) target=_a11yTabbables(box).find(x=>x.matches(_A11Y_TEXT_FIELD))||null;
+  if(!target){ if(!box.hasAttribute('tabindex')) box.tabIndex=-1; target=box; }
+  try{ target.focus({preventScroll:true}); }catch(_){}
+}
+function _a11yDialogOpened(entry,tries=0){
+  setTimeout(()=>{
+    if(!_overlayStack.includes(entry)) return;
+    const box=_a11yDialogOf(entry);
+    // (A window that shows itself a moment later, e.g. after loading, is looked for again.)
+    if(!box||!_a11yShown(box)){ if(tries<4&&(entry.el||_A11Y_DIALOGS[entry.name])) _a11yDialogOpened(entry,tries+1); return; }
+    entry.box=box; entry.boxName=entry.name;
+    _a11yPrepareDialog(box,_A11Y_DIALOGS[entry.name]?.[1]);
+    // Only the window on top takes focus (another one may have opened over it meanwhile).
+    if(_a11yTopDialog()!==box||!_a11yMovesFocus()||box.closest('[inert]')) return;   // (not behind the lock screen)
+    const a=document.activeElement;
+    if(a&&a!==document.body&&box.contains(a)) return;
+    _a11yFocusFirst(box);
+  },tries?150*tries:60);
+}
+// (A window, menu or drawer left inert under the lock screen or the sign-in form is not the one
+// on top for keys and focus.)
+function _a11yTopDialog(){
+  for(let i=_overlayStack.length-1;i>=0;i--){
+    const box=_a11yDialogOf(_overlayStack[i]);
+    if(box&&_a11yShown(box)&&!box.closest('[inert]')) return box;
+  }
+  return null;
+}
+// The sign-in form when it is shown (at start, or on top after a session ended), else null.
+function _a11ySignInUp(){
+  const a=document.getElementById('auth-screen');
+  return a&&a.style.display==='flex'&&_a11yShown(a)&&!a.closest('[inert]')?a:null;
+}
+function _a11yDialogClosed(entry){
+  if(!entry||entry.popup) return;   // (a menu gives focus back itself: _a11yPopupClosed)
+  const box=entry.boxName===entry.name?entry.box:null;
+  setTimeout(()=>{
+    if(!_a11yMovesFocus()) return;
+    const a=document.activeElement;
+    const lost=!a||a===document.body||a===document.documentElement||!a.isConnected||(box&&box.contains(a))||!_a11yShown(a)||!!a.closest?.('[inert]');
+    if(!lost) return;
+    const top=_a11yTopDialog();
+    const usable=c=>c&&c.isConnected&&!c.disabled&&_a11yShown(c)&&!c.closest?.('[inert]')&&!(box&&box.contains(c))&&(!top||top.contains(c));
+    const target=(entry.openers||[]).find(usable)||(!top&&[document.getElementById('msg-input')].find(usable));
+    if(target){ try{ target.focus({preventScroll:true}); }catch(_){} }
+    else if(top) _a11yFocusFirst(top);
+  },0);
+}
+// Tab and Shift+Tab go round inside the top window (or an open menu that holds focus).
+function _a11yTrapTab(e,box){
+  const list=_a11yTabbables(box), a=document.activeElement;
+  if(!list.length){ e.preventDefault(); if(!box.hasAttribute('tabindex')) box.tabIndex=-1; box.focus({preventScroll:true}); return; }
+  if(!box.contains(a)){ e.preventDefault(); (e.shiftKey?list[list.length-1]:list[0]).focus({preventScroll:true}); return; }
+  const at=x=>a.compareDocumentPosition(x);
+  const isBefore=x=>!!(at(x)&Node.DOCUMENT_POSITION_PRECEDING)&&!(at(x)&Node.DOCUMENT_POSITION_CONTAINS);
+  const isAfter=x=>x!==a&&!!(at(x)&Node.DOCUMENT_POSITION_FOLLOWING);
+  if(e.shiftKey?!list.some(isBefore):!list.some(isAfter)){
+    e.preventDefault(); (e.shiftKey?list[list.length-1]:list[0]).focus({preventScroll:true});
+  }
+}
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Tab'||e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey) return;
+  // The top layer has the keys: a menu, window or question that is not inert (one left under the
+  // lock screen or the sign-in form is inert and never holds them), else the sign-in form when it
+  // is up, else the lock screen, else an open drawer.
+  const popup=_a11yOpenPopup();
+  // The message actions next to a message (reactions.js) hold Tab too while focus is in them.
+  const actions=typeof openMessageActions!=='undefined'?openMessageActions?.menu:null;
+  const lockBox=typeof _lockInertOn!=='undefined'&&_lockInertOn?document.querySelector('#vault-overlay .vault-box'):null;
+  const box=popup?.dataset.a11yPopup==='dialog'?popup:
+    actions&&_a11yShown(actions)&&!actions.closest('[inert]')&&actions.contains(document.activeElement)?(actions.querySelector('.ma-panel')||actions):
+    _a11yTopDialog()||_a11ySignInUp()||lockBox||_a11yOpenDrawer();
+  if(box) _a11yTrapTab(e,box);
+});
+// Names for controls that are added to an open window later (lists that load, rows that
+// are rebuilt): checked again shortly after the window's content changes.
+// A window that rebuilds its content (a list that reloads, a tab that switches) gives focus
+// to the same control in the new content, so the keyboard does not fall out of the window.
+const _a11yWatched=new WeakSet();
+function _a11yLocator(el,box){
+  if(el.id&&box.querySelectorAll('#'+CSS.escape(el.id)).length===1) return '#'+CSS.escape(el.id);
+  const data=[...el.attributes].filter(a=>a.name.startsWith('data-')&&a.value.length<120).map(a=>`[${a.name}="${CSS.escape(a.value)}"]`).join('');
+  if(data) return el.tagName.toLowerCase()+data;
+  return _a11yTabbables(box).indexOf(el);
+}
+function _a11yWatch(box){
+  if(_a11yWatched.has(box)||typeof MutationObserver!=='function') return;
+  _a11yWatched.add(box);
+  let timer=0, last=null, where=null;
+  box.addEventListener('focusin',e=>{ last=e.target; try{ where=_a11yLocator(e.target,box); }catch(_){ where=null; } });
+  new MutationObserver(()=>{
+    if(last&&!last.isConnected&&(document.activeElement===document.body||!document.activeElement)&&_a11yShown(box)&&box.isConnected){
+      let again=null;
+      try{ again=typeof where==='number'?_a11yTabbables(box)[where]:box.querySelector(where); }catch(_){}
+      last=null;
+      if(again&&_a11yShown(again)) again.focus({preventScroll:true});
+    }
+    if(timer) return;
+    timer=setTimeout(()=>{ timer=0; if(_a11yShown(box)) _a11yEnhance(box); },80);
+  }).observe(box,{childList:true,subtree:true});
+}
+// tabindex for an element that is not focusable by itself: none on a touch-only device, where
+// tapping a focusable element would close the on-screen keyboard.
+function _a11yTabAttr(n){ return _a11yTouchOnly()?'':` tabindex="${n}"`; }
+// The theme gallery: one Tab stop; arrows move between themes, Enter or Space picks one and
+// Shift+F10 opens the theme editor for it (its ✎ button).
+function _a11yThemeGrid(grid){
+  grid.setAttribute('role','listbox'); grid.setAttribute('aria-label','Themes');
+  const cards=[...grid.querySelectorAll('.theme-card')];
+  for(const c of cards){
+    c.setAttribute('role','option');
+    c.setAttribute('aria-selected',String(c.classList.contains('active')));
+    c.setAttribute('aria-label',_a11yText(c.querySelector('.theme-name'))+(c.querySelector('.tc-mine')?', your theme':''));
+    for(const b of c.querySelectorAll('button')) b.tabIndex=-1;
+    if(c.querySelector('.tc-edit')) c.setAttribute('aria-description','Shift+F10 to customize it');
+  }
+  _a11yThemeStop(grid);
+  if(grid._a11yKeys) return;
+  grid._a11yKeys=true;
+  grid.addEventListener('keydown',e=>{
+    const card=e.target.closest?.('.theme-card');
+    if(!card||e.target!==card||e.altKey||e.ctrlKey||e.metaKey) return;
+    const list=[...grid.querySelectorAll('.theme-card')].filter(_a11yShown), i=list.indexOf(card);
+    if(e.key==='Enter'||e.key===' '){ e.preventDefault(); card.click(); return; }
+    if(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10')){ e.preventDefault(); card.querySelector('.tc-edit')?.click(); return; }
+    const top=card.offsetTop, cols=Math.max(1,list.filter(c=>c.offsetTop===top).length);
+    const n={ArrowRight:i+1,ArrowLeft:i-1,ArrowDown:i+cols,ArrowUp:i-cols,Home:0,End:list.length-1}[e.key];
+    if(n===undefined) return;
+    e.preventDefault();
+    const next=list[Math.max(0,Math.min(list.length-1,n))];
+    if(next&&next!==card){ if(_a11yRoving()){ card.tabIndex=-1; next.tabIndex=0; } next.focus(); }
+  });
+}
+// The gallery's one Tab stop: the selected theme when it is shown, else the first theme shown
+// (a filter can hide the selected one). Also on a touch-only device once a keyboard is used there
+// (a phone or tablet with a hardware keyboard); before that, none (a tap would close its keyboard).
+function _a11yThemeStop(grid){
+  if(!grid||!_a11yRoving()) return;
+  const cards=[...grid.querySelectorAll('.theme-card')], shown=cards.filter(c=>!c.classList.contains('theme-card-hidden'));
+  const stop=shown.find(c=>c.classList.contains('active'))||shown[0]||null;
+  for(const c of cards) c.tabIndex=c===stop?0:-1;
+}
+
+// ── Spoken names ──
+// The visible label of a settings row names its control; icons are decoration; the on/off
+// buttons are switches whose state follows their "on" class.
+function _a11yText(el){
+  if(!el) return '';
+  const copy=el.cloneNode(true);
+  copy.querySelectorAll('[aria-hidden="true"],svg,style,script,.tech-term,input,select,textarea,button').forEach(x=>x.remove());
+  return copy.textContent.replace(/\s+/g,' ').trim();
+}
+function _a11yHasName(c){
+  const l=c.getAttribute('aria-label');
+  if(l&&l.trim()) return true;
+  const lb=c.getAttribute('aria-labelledby');
+  if(lb&&lb.split(/\s+/).some(id=>document.getElementById(id)?.textContent.trim())) return true;
+  if(c.labels&&[...c.labels].some(x=>x.textContent.trim())) return true;
+  if(c.title&&c.title.trim()) return true;
+  if(c.matches('input[type=button],input[type=submit],input[type=reset]')) return !!c.value;
+  if(c.matches('input,select,textarea')) return false;
+  return !!_a11yText(c).replace(/[⋮✕×↓←→›‹▶]/g,'').trim();
+}
+const _A11Y_ROW='.appear-row,.notif-row,.form-field,.oper-section,.sp-row,.te-row,[data-a11y-row]';
+const _A11Y_LABEL='label,.appear-label,.notif-label,.form-label,.oper-label,.te-label';
+function _a11yNameFromContext(c){
+  if(c.title&&c.title.trim()&&!c.matches('input,select,textarea')){ c.setAttribute('aria-label',c.title.trim()); return; }
+  if(c.matches('.ui-close')){ c.setAttribute('aria-label','Close'); return; }
+  // A label in the same row (or close above it), before the control.
+  const box=c.closest('[role=dialog],[role=alertdialog],dialog,[role=menu]');
+  let p=c.parentElement;
+  for(let depth=0;p&&depth<4&&p!==box&&p!==document.body;depth++,p=p.parentElement){
+    const controls=p.querySelectorAll('input:not([type=hidden]),select,textarea,button,[role=switch]');
+    const prefer=[...p.querySelectorAll(_A11Y_LABEL)].find(x=>!x.contains(c)&&!x.querySelector('input,select,textarea,button')&&_a11yText(x)&&
+      (x.compareDocumentPosition(c)&Node.DOCUMENT_POSITION_FOLLOWING));
+    if(prefer){ c.setAttribute('aria-labelledby',_a11yId(prefer)); return; }
+    if(controls.length===1||p.matches(_A11Y_ROW)){
+      const w=document.createTreeWalker(p,NodeFilter.SHOW_ELEMENT);
+      for(let n=w.nextNode();n;n=w.nextNode()){
+        if(n===c||n.contains(c)) break;
+        if(n.closest('button,select,textarea,input,[role=switch]')) continue;
+        if([...n.childNodes].some(t=>t.nodeType===3&&t.textContent.trim())){ c.setAttribute('aria-labelledby',_a11yId(n)); return; }
+      }
+    }
+    if(p.matches(_A11Y_ROW)) break;
+  }
+  if(c.placeholder) c.setAttribute('aria-label',c.placeholder);
+}
+const _a11ySwitches=new WeakSet();
+function _a11ySwitch(b){
+  if(b.getAttribute('role')!=='switch') b.setAttribute('role','switch');
+  const sync=()=>{ const on=String(b.classList.contains('on')); if(b.getAttribute('aria-checked')!==on) b.setAttribute('aria-checked',on); };
+  sync();
+  if(!_a11ySwitches.has(b)&&typeof MutationObserver==='function'){
+    _a11ySwitches.add(b);
+    new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:['class']});
+  }
+}
+function _a11yEnhance(root){
+  if(!root||!root.querySelectorAll) return;
+  for(const svg of root.querySelectorAll('svg:not([aria-hidden]):not([aria-label]):not([role=img])')){
+    svg.setAttribute('aria-hidden','true'); svg.setAttribute('focusable','false');
+  }
+  for(const b of root.querySelectorAll('.appear-toggle')) _a11ySwitch(b);
+  for(const c of root.querySelectorAll('.toggle input[type=checkbox]')) if(!c.hasAttribute('role')) c.setAttribute('role','switch');
+  for(const c of root.querySelectorAll('button,[role=button],[role=switch],[role=menuitem],[role=tab],input:not([type=hidden]),select,textarea')){
+    // (A file picker is opened by its own button and never shown itself.)
+    if(c.closest('[aria-hidden="true"]')||(c.type==='file'&&(c.hidden||c.style.display==='none'))) continue;
+    if(!_a11yHasName(c)) _a11yNameFromContext(c);
+  }
+}
+document.addEventListener('DOMContentLoaded',()=>{ try{ _a11yEnhance(document.body); }catch(_){} });
+
+// ── Pop-up menus ──
+// The ⋮ menus, a chat's options and the nick menu: role="menu"; ↑/↓/Home/End move between
+// items, Enter or Space picks one, Escape (or Tab) closes the menu and focus goes back to the
+// button that opened it. The settings menu (a search with sections) is a small dialog instead.
+const _a11yPopups=[];
+function _a11yOpenPopup(){
+  for(let i=_a11yPopups.length-1;i>=0;i--){ const p=_a11yPopups[i]; if(_a11yShown(p)&&!p.closest('[inert]')) return p; }
+  return null;
+}
+function _a11yPopupOpened(el,trigger,{kind='menu',label,close,items}={}){
+  el.dataset.a11yPopup=kind;
+  el._a11yTrigger=trigger&&typeof trigger.focus==='function'&&trigger.isConnected?trigger:null;
+  el._a11yClose=close;
+  if(kind==='menu'){
+    el.setAttribute('role','menu');
+    for(const it of el.querySelectorAll(items||'button,[data-menuitem]')){
+      if(it.closest('[aria-hidden="true"]')) continue;
+      it.setAttribute('role','menuitem'); it.tabIndex=-1;
+    }
+  } else { el.setAttribute('role','dialog'); el.setAttribute('aria-modal','true'); }
+  if(label) el.setAttribute('aria-label',label);
+  _a11yEnhance(el);
+  _a11yWatch(el);
+  const t=el._a11yTrigger;
+  if(t&&(t.tagName==='BUTTON'||t.getAttribute('role')==='button')){ t.setAttribute('aria-expanded','true'); if(!t.hasAttribute('aria-haspopup')) t.setAttribute('aria-haspopup',kind==='menu'?'menu':'dialog'); }
+  if(!_a11yPopups.includes(el)) _a11yPopups.push(el);
+  if(!el._a11yKeys){ el._a11yKeys=true; el.addEventListener('keydown',_a11yPopupKey); }
+  // On the Back stack while it is open, like a window: Back closes the menu, not the app. (Its
+  // focus handling stays its own; a window opened from it takes over its Back entry.)
+  if(typeof _overlayOpen==='function'&&!el._a11yBackName){
+    const name='popup-'+_a11yId(el,'popup');
+    el._a11yBackName=name;
+    _overlayOpen(name,()=>{ try{ el._a11yClose?.(); }catch(_){} });
+    const entry=_overlayStack.find(o=>o.name===name); if(entry) entry.popup=true;
+  }
+  if(_a11yKey){
+    // A menu starts on its first item (the keys that pick one are its purpose); a small
+    // window, like any window, on its text field or else on itself (see _a11yFocusFirst).
+    const first=kind==='menu'?_a11yMenuItems(el)[0]:null;
+    setTimeout(()=>{
+      if(!_a11yShown(el)||el.contains(document.activeElement)) return;
+      if(first) first.focus({preventScroll:true}); else if(kind!=='menu') _a11yFocusFirst(el);
+    },0);
+  }
+}
+function _a11yMenuItems(menu){ return [...menu.querySelectorAll('[role=menuitem]')].filter(x=>!x.disabled&&_a11yShown(x)); }
+function _a11yPopupKey(e){
+  const el=e.currentTarget;
+  if(e.defaultPrevented) return;
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); try{ el._a11yClose?.(); }catch(_){} return; }
+  if(el.dataset.a11yPopup!=='menu'){
+    // The settings menu: ↑/↓ between its entries (the search box keeps its own keys).
+    if(/^Arrow(Up|Down)$/.test(e.key)&&e.target.matches?.('.settings-menu-item')){
+      const items=[...el.querySelectorAll('.settings-menu-item')].filter(_a11yShown), i=items.indexOf(e.target);
+      if(i>=0){ e.preventDefault(); items[(i+(e.key==='ArrowDown'?1:items.length-1))%items.length].focus(); }
+    }
+    return;
+  }
+  const items=_a11yMenuItems(el), i=items.indexOf(document.activeElement);
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    const n=i<0?(e.key==='ArrowDown'?0:items.length-1):(i+(e.key==='ArrowDown'?1:items.length-1))%items.length;
+    items[n]?.focus();
+  } else if(e.key==='Home'||e.key==='End'){
+    e.preventDefault(); (e.key==='Home'?items[0]:items[items.length-1])?.focus();
+  } else if(e.key==='Tab'){
+    e.preventDefault(); try{ el._a11yClose?.(); }catch(_){}
+  } else if((e.key==='Enter'||e.key===' ')&&i>=0&&items[i].tagName!=='BUTTON'){
+    e.preventDefault(); items[i].click();
+  } else if(e.key.length===1&&/\S/.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+    const k=e.key.toLowerCase(), order=[...items.slice(i+1),...items.slice(0,i+1)];
+    const hit=order.find(x=>_a11yText(x).replace(/^[^\p{L}\p{N}]+/u,'').toLowerCase().startsWith(k));
+    if(hit){ e.preventDefault(); hit.focus(); }
+  }
+}
+function _a11yPopupClosed(el){
+  if(!el) return;
+  const i=_a11yPopups.indexOf(el); if(i>=0) _a11yPopups.splice(i,1);
+  if(el._a11yBackName){ const name=el._a11yBackName; el._a11yBackName=null; if(typeof _overlayClose==='function') _overlayClose(name); }
+  const t=el._a11yTrigger; el._a11yTrigger=null;
+  if(t?.hasAttribute?.('aria-expanded')) t.setAttribute('aria-expanded','false');
+  const a=document.activeElement;
+  if(t&&_a11yMovesFocus()&&(!a||a===document.body||el.contains(a)||!_a11yShown(a))&&t.isConnected&&_a11yShown(t)){
+    try{ t.focus({preventScroll:true}); }catch(_){}
+  }
+}
+
+// Escape closes an open menu also when focus is not in it (opened with the mouse).
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||e.defaultPrevented||e.isComposing) return;
+  const p=_a11yOpenPopup();
+  if(!p) return;
+  e.preventDefault();
+  try{ p._a11yClose?.(); }catch(_){}
+});
+
+// ── Spoken announcements ──
+// A polite live region for things a screen reader should say: new messages in the open chat
+// (see _a11yAnnounceMessage) and the result of a shortcut.
+function _a11yLive(){
+  let el=document.getElementById('a11y-live');
+  if(!el){
+    el=document.createElement('div');
+    el.id='a11y-live'; el.className='sr-only';
+    el.setAttribute('aria-live','polite'); el.setAttribute('aria-atomic','true');
+    document.body.appendChild(el);
+  }
+  return el;
+}
+let _a11ySayTimer=0;
+// private: message text, never said once the vault or this device is locked or the page hidden
+// (checked again when it is put in the live region).
+// chat (with private): the chat the text belongs to; said only while it is still the open one
+// and read-out is still on.
+function _a11ySay(text,{private:priv=false,chat=null}={}){
+  const el=_a11yLive();
+  clearTimeout(_a11ySayTimer);
+  el.textContent='';
+  // A short pause so the same words said twice are still read again.
+  _a11ySayTimer=setTimeout(()=>{
+    _a11ySayTimer=0;
+    if(priv&&(_a11yQuietNow()||!a11yAnnouncementsOn())) return;
+    if(chat&&!isActive(chat.conn_id,chat.target)) return;
+    el.textContent=String(text||'').slice(0,600);
+  },60);
+}
+// Locked (the account's vault, or this device by auto-lock) or not on screen: no message
+// text may reach the screen reader.
+function _a11yQuietNow(){
+  try{
+    if(document.hidden||_vaultNeedsUnlock||encryptionDeviceLocked()) return true;
+    // Only over the signed-in chat view: never over the sign-in screen after a session ends.
+    const app=document.getElementById('app'), auth=document.getElementById('auth-screen');
+    return !app||getComputedStyle(app).display==='none'||auth?.style.display==='flex';
+  }catch(_){ return true; }
+}
+// On a lock: what waits to be read out and what the live region already holds are dropped.
+function _a11yForgetAnnouncements(){
+  try{
+    clearTimeout(_a11yAnnounce.timer); _a11yAnnounce.timer=0; _a11yAnnounce.queue=[];
+    clearTimeout(_a11ySayTimer); _a11ySayTimer=0;
+    const el=document.getElementById('a11y-live'); if(el) el.textContent='';
+  }catch(_){}
+}
+
+// New messages in the open chat, for screen readers (Notifications ▸ Screen reader, on by
+// default, synced with the other preferences). Never your own lines, never lines that load as
+// history, catch-up or replay (those do not come through addMessage), not while the chat's
+// history is still loading or for a moment after the app comes back and catches up, and only
+// once readable (an encrypted line after it is decrypted). A busy chat is batched: at most one
+// announcement every few seconds, and more than three waiting lines are summed up
+// ("5 new messages in #chan. The latest: …").
+const _A11Y_ANNOUNCE_GAP=2500, _A11Y_ANNOUNCE_BATCH=400;
+const _a11yAnnounce={queue:[],chat:null,timer:0,last:0,quietUntil:0};
+function _a11yQuiet(ms){ _a11yAnnounce.quietUntil=Math.max(_a11yAnnounce.quietUntil,Date.now()+ms); }
+// The read-out switch is on by default. "Off" here applies at once; "on" — the default, or a copy
+// kept here from before — only once the server has answered this connection's settings load (with
+// the saved settings, or "nothing saved"): read-out may have been turned off on another device
+// meanwhile, and a private message must never be read out in the moment before that arrives.
+let _a11yReadOutKnown=false;
+function a11yAnnouncementsOn(){
+  try{ return loadAppearance().srAnnounce!==false&&_a11yReadOutKnown; }catch(_){ return false; }
+}
+// Encrypted lines that were really opened (the decryption succeeded: Signal reactionReady,
+// shared key "ready"); an encrypted line without that mark is an error or status text.
+const _a11yOpened=new WeakSet();
+const _a11yFromHistory=new WeakSet();   // lines the server marks `history` (see the irc_message handler)
+function _a11yMsgReadable(m){
+  if(_a11yFromHistory.has(m)) return false;
+  if(m.encrypted&&!_a11yOpened.has(m)) return false;
+  if(['locked','pending','unavailable','copy'].includes(m._dmHistoryState)) return false;
+  if(m._pskHistoryWire&&m._pskHistoryState&&!['ready','published'].includes(m._pskHistoryState)) return false;
+  return typeof m.text==='string'&&!!m.text.trim();
+}
+function _a11yAnnounceMessage(conn_id,target,msg){
+  try{
+    if(!msg||!['privmsg','action','notice'].includes(msg.kind)||!msg.from||msg.from==='*') return;
+    if(!a11yAnnouncementsOn()||_a11yQuietNow()||!isActive(conn_id,target)) return;
+    if(_isOwnMsg(conn_id,msg)||!_a11yMsgReadable(msg)) return;
+    if(Date.now()<_a11yAnnounce.quietUntil) return;
+    const key=conn_id+'/'+target, now=Date.now();
+    for(const k of [key,conn_id+'/'+active.target]){
+      if(_pendingLogs.has(k)&&now-(_pendingLogs.get(k)||0)<15000) return;   // history on its way
+      if(_processingLogs.get(k)?.count) return;                            // history being shown
+    }
+    // (The same comparison as isActive, here and when it is read out: a chat whose name is
+    // written with other capitals is the same chat.)
+    const same=_a11yAnnounce.chat&&_a11yAnnounce.chat.conn_id===conn_id&&String(_a11yAnnounce.chat.target).toLowerCase()===String(target).toLowerCase();
+    if(!same){ _a11yAnnounce.queue=[]; _a11yAnnounce.chat={conn_id,target:active.target}; }
+    const text=(typeof plainMessageText==='function'?plainMessageText(msg.text):String(msg.text)).replace(/\s+/g,' ').trim().slice(0,300);
+    _a11yAnnounce.queue.push(msg.kind==='action'?`${msg.from} ${text}`:msg.kind==='notice'?`Notice from ${msg.from}: ${text}`:`${msg.from}: ${text}`);
+    if(!_a11yAnnounce.timer){
+      const wait=Math.max(_A11Y_ANNOUNCE_BATCH,_a11yAnnounce.last+_A11Y_ANNOUNCE_GAP-Date.now());
+      _a11yAnnounce.timer=setTimeout(_a11yAnnounceFlush,wait);
+    }
+  }catch(_){}
+}
+function _a11yAnnounceFlush(){
+  _a11yAnnounce.timer=0;
+  const q=_a11yAnnounce.queue; _a11yAnnounce.queue=[];
+  const chat=_a11yAnnounce.chat;
+  if(!q.length||!chat||!isActive(chat.conn_id,chat.target)||!a11yAnnouncementsOn()||_a11yQuietNow()) return;
+  _a11yAnnounce.last=Date.now();
+  if(q.length<=3) _a11ySay(q.join('. '),{private:true,chat});
+  else _a11ySay(`${q.length} new messages in ${active.target==='status'?'the server window':active.target}. The latest: ${q[q.length-1]}`,{private:true,chat});
+}
+
+// ─── Keyboard: the chat list, the user list and chat shortcuts ──────────────
+// The chat list (sidebar) and the user list are one Tab stop each (roving tabindex): ↑/↓,
+// Home and End move between their rows, Enter or Space opens a chat (or a person's menu),
+// Shift+F10 or the menu key shows the row's options. Alt+↑/↓ go to the previous/next chat in
+// sidebar order and Alt+Shift+↑/↓ to the previous/next one with unread messages, also while
+// typing in the message box. On a touch-only device the rows keep the tab stops they had.
+const _CHAT_ROW='.chan-item[data-target],.net-label,#chanlist-tab-open';
+let _a11yChatStop=null, _a11yRowFocus=null;   // the row that holds the Tab stop / has focus: {el,key}
+function _a11yListHidden(el,stop){
+  for(let n=el;n&&n!==stop;n=n.parentElement){ if(n.hidden||n.style.display==='none') return true; }
+  return false;
+}
+function _a11yChatRows(){
+  const sc=document.getElementById('sidebar-scroll'); if(!sc) return [];
+  return [...sc.querySelectorAll(_CHAT_ROW)].filter(r=>!_a11yListHidden(r,sc));
+}
+function _a11yRowKey(r){
+  if(!r) return null;
+  if(r.id==='chanlist-tab-open') return 'chanlist';
+  const group=r.closest('.net-group');
+  if(r.classList.contains('net-label')) return 'net:'+(group?.dataset.netId||'');
+  const where=r.classList.contains('fav-item')?'fav:':r.closest('#pm-list')?'pmlist:':'chan:';
+  return where+(r.dataset.connId||group?.dataset.netId||'')+'/'+String(r.dataset.target||'').toLowerCase();
+}
+function _a11yRowLabel(r){
+  const right=r.querySelector('.chan-right')||r;
+  const badge=r.querySelector('.chan-unread-badge');
+  const n=badge?badge.textContent.trim():'';
+  let label;
+  if(r.classList.contains('net-label')){
+    const id=r.closest('.net-group')?.dataset.netId;
+    const name=_a11yText(r.querySelector('.net-name')).replace(/^\W+(?=\w)/u,'');
+    if(id===MSGS_CONN||id===UPLOAD_CONN) label=name;
+    else label=name+' server window'+(r.querySelector('.net-dot.online')?'':', not connected');
+  } else {
+    const target=r.dataset.target||'';
+    const name=[...r.childNodes].filter(x=>x.nodeType===3).map(x=>x.textContent).join('').trim()||target;
+    const chan=/^[#&+!]/.test(target);
+    label=(chan?'Channel ':'Private chat with ')+name;
+    if(r.classList.contains('fav-item')||r.closest('#pm-list')){
+      const net=networks.find(x=>x.config.id===r.dataset.connId);
+      if(net) label+=' on '+(net.config.label||net.config.server);
+    }
+  }
+  if(n) label+=', '+n+' unread'+(badge.classList.contains('highlight')&&!r.closest('#messages-pin')&&/^[#&+!]/.test(r.dataset.target||'')?', mentions you':'');
+  if(right.textContent.includes('🔇')) label+=', muted';
+  if(r.querySelector('.chan-detached')) label+=', in its own window';
+  return label;
+}
+function _a11yChatListSync(){
+  const rows=_a11yChatRows();
+  for(const r of rows){
+    if(r.tagName!=='BUTTON'){
+      if(r.getAttribute('role')!=='button') r.setAttribute('role','button');
+      const l=_a11yRowLabel(r);
+      if(r.getAttribute('aria-label')!==l) r.setAttribute('aria-label',l);
+    }
+    if(r.classList.contains('active')){ if(r.getAttribute('aria-current')!=='page') r.setAttribute('aria-current','page'); }
+    else if(r.hasAttribute('aria-current')&&r.id!=='chanlist-tab-open') r.removeAttribute('aria-current');
+    // Its ⋮ / ✕ stay for the mouse; the keyboard reaches them with Shift+F10 on the row.
+    for(const k of r.querySelectorAll('button')){ if(k.tabIndex!==-1) k.tabIndex=-1; if(!k.getAttribute('aria-label')) k.setAttribute('aria-label',k.title||'Options'); }
+    for(const k of r.querySelectorAll('.chan-kebab')) k.setAttribute('aria-hidden','true');
+  }
+  if(!_a11yRoving()) return;
+  const a=document.activeElement;
+  const stop=rows.find(r=>r===a)||rows.find(r=>_a11yRowKey(r)===_a11yChatStop)||rows.find(r=>r.classList.contains('active'))||rows[0];
+  for(const r of rows){ const t=r===stop?0:-1; if(r.tabIndex!==t) r.tabIndex=t; }
+}
+function _a11yRowMenu(row){
+  const group=row.closest('.net-group');
+  if(row.classList.contains('net-label')){
+    const id=group?.dataset.netId, net=networks.find(n=>n.config.id===id);
+    if(net) toggleNetMenu(row,id,net.config.label||net.config.server);
+    return;
+  }
+  if(row.classList.contains('fav-item')){ toggleFavMenu(row,row.dataset.connId,row.dataset.target,row.dataset.isChannel==='1'); return; }
+  const t=row.dataset.target, connId=row.dataset.connId||group?.dataset.netId;
+  if(t&&connId) toggleChanMenu(row,connId,t,/^[#&+!]/.test(t)?'channel':'pm');
+}
+// ↑/↓/Home/End within a list of rows that are each focusable.
+function _a11yRowNav(e,rows,row){
+  const i=rows.indexOf(row);
+  if(i<0) return null;
+  if(e.key==='ArrowDown') return rows[Math.min(rows.length-1,i+1)];
+  if(e.key==='ArrowUp') return rows[Math.max(0,i-1)];
+  if(e.key==='Home') return rows[0];
+  if(e.key==='End') return rows[rows.length-1];
+  return null;
+}
+(()=>{
+  const sc=document.getElementById('sidebar-scroll');
+  if(!sc) return;
+  sc.addEventListener('keydown',e=>{
+    if(e.defaultPrevented||e.altKey||e.ctrlKey||e.metaKey) return;
+    const row=e.target;
+    if(!row.matches?.(_CHAT_ROW)) return;
+    if(e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10')){ e.preventDefault(); _a11yRowMenu(row); return; }
+    if(e.key==='Enter'||e.key===' '){ if(row.tagName!=='BUTTON'){ e.preventDefault(); row.click(); } return; }
+    const next=_a11yRowNav(e,_a11yChatRows().filter(_a11yShown),row);
+    if(!next) return;
+    e.preventDefault();
+    if(next.tabIndex<0&&_a11yRoving()) next.tabIndex=0;
+    next.focus();
+  });
+  sc.addEventListener('focusin',e=>{
+    if(!e.target.matches?.(_CHAT_ROW)) return;
+    _a11yRowFocus={el:e.target,key:_a11yRowKey(e.target)};
+    _a11yChatStop=_a11yRowFocus.key;
+    if(_a11yRoving()) for(const r of _a11yChatRows()){ const t=r===e.target?0:-1; if(r.tabIndex!==t) r.tabIndex=t; }
+  });
+  sc.addEventListener('focusout',e=>{ if(e.relatedTarget) _a11yRowFocus=null; });
+  // The list is rebuilt on IRC activity: names and the Tab stop follow, and a focused row
+  // that was replaced hands focus to its new copy.
+  let queued=false;
+  const sync=()=>{
+    queued=false;
+    _a11yChatListSync();
+    const f=_a11yRowFocus;
+    if(f&&!f.el.isConnected){
+      const a=document.activeElement;
+      if(!a||a===document.body){
+        const again=_a11yChatRows().find(r=>_a11yRowKey(r)===f.key);
+        if(again) again.focus({preventScroll:true});
+        else _a11yRowFocus=null;
+      } else _a11yRowFocus=null;
+    }
+  };
+  if(typeof MutationObserver==='function') new MutationObserver(()=>{ if(!queued){ queued=true; queueMicrotask(sync); } })
+    .observe(sc,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class']});
+})();
+function _a11yNickLabel(entry){
+  const pfx=entry.querySelector('.nick-pfx')?.textContent||'';
+  const role={'~':'owner','&':'admin','@':'operator','%':'half-operator','+':'can speak'}[pfx[0]];
+  return (entry.dataset.nick||_a11yText(entry))+(role?', '+role:'')+(entry.classList.contains('nick-away')?', away':'');
+}
+function _a11yNickListSync(){
+  const nl=document.getElementById('nick-list'); if(!nl) return;
+  const rows=[...nl.querySelectorAll('.nick-entry')];
+  for(const r of rows){
+    if(r.getAttribute('role')!=='button'){ r.setAttribute('role','button'); r.setAttribute('aria-haspopup','menu'); }
+    const l=_a11yNickLabel(r);
+    if(r.getAttribute('aria-label')!==l) r.setAttribute('aria-label',l);
+  }
+  if(!_a11yRoving()) return;
+  const a=document.activeElement;
+  const stop=rows.find(r=>r===a)||rows.find(r=>r.dataset.nick===nl._a11yStop)||rows[0];
+  for(const r of rows){ const t=r===stop?0:-1; if(r.tabIndex!==t) r.tabIndex=t; }
+}
+function _a11yNickMenuFor(entry){
+  const r=entry.getBoundingClientRect();
+  showNickMenu({preventDefault(){},stopPropagation(){},target:entry,clientX:r.left+Math.min(r.width,160),clientY:r.top+r.height/2},entry.dataset.nick);
+}
+(()=>{
+  const nl=document.getElementById('nick-list');
+  if(!nl) return;
+  nl.setAttribute('role','group'); nl.setAttribute('aria-label','Users');
+  nl.addEventListener('keydown',e=>{
+    if(e.defaultPrevented||e.altKey||e.ctrlKey||e.metaKey) return;
+    const row=e.target;
+    if(!row.matches?.('.nick-entry')) return;
+    if(e.key==='Enter'||e.key===' '||e.key==='ContextMenu'||(e.shiftKey&&e.key==='F10')){ e.preventDefault(); _a11yNickMenuFor(row); return; }
+    const next=_a11yRowNav(e,[...nl.querySelectorAll('.nick-entry')].filter(_a11yShown),row);
+    if(!next) return;
+    e.preventDefault();
+    if(_a11yRoving()) next.tabIndex=0;
+    next.focus();
+  });
+  nl.addEventListener('focusin',e=>{
+    if(!e.target.matches?.('.nick-entry')) return;
+    nl._a11yStop=e.target.dataset.nick;
+    nl._a11yFocus=e.target.dataset.nick;
+    if(_a11yRoving()) for(const r of nl.querySelectorAll('.nick-entry')){ const t=r===e.target?0:-1; if(r.tabIndex!==t) r.tabIndex=t; }
+  });
+  nl.addEventListener('focusout',e=>{ if(e.relatedTarget) nl._a11yFocus=null; });
+  let queued=false;
+  if(typeof MutationObserver==='function') new MutationObserver(()=>{
+    if(queued) return; queued=true;
+    queueMicrotask(()=>{
+      queued=false;
+      _a11yNickListSync();
+      const a=document.activeElement;
+      if(nl._a11yFocus&&(!a||a===document.body)){
+        const again=[...nl.querySelectorAll('.nick-entry')].find(r=>r.dataset.nick===nl._a11yFocus);
+        if(again) again.focus({preventScroll:true});
+      }
+    });
+  }).observe(nl,{childList:true});
+})();
+// Alt+↑/↓ (Alt+Shift: chats with unread messages). Not in another text field, where
+// Alt+arrows have their own meaning, nor while a suggestion list of the message box is open
+// (its arrows pick a suggestion) or a window or menu is open.
+function _composerPickerOpen(){
+  // (The GIF tray counts while it is really open, not while it fades out after closing.)
+  if(document.getElementById('giphy-picker')?.classList.contains('open')) return true;
+  return ['slash-autocomplete','nick-autocomplete','emoji-autocomplete','chan-autocomplete'].some(id=>{
+    const el=document.getElementById(id); return !!el&&el.style.display!=='none'&&_a11yShown(el);
+  });
+}
+// Alt+arrows open a chat exactly as a click on its row in the chat list does: the message box
+// is shared between chats, so what is typed in it goes along, with the reply, encryption and
+// "send anyway" state handled as for that click (setActive).
+// A lock screen or the sign-in form is up: the chats behind it are not to be opened or named.
+function _a11yChatsHidden(){
+  try{
+    if(typeof _lockInertOn!=='undefined'&&_lockInertOn) return true;
+    if(document.getElementById('vault-overlay')?.classList.contains('show')) return true;
+    if(typeof encryptionDeviceLocked==='function'&&encryptionDeviceLocked()) return true;
+    const a=document.getElementById('auth-screen'); return !!a&&a.style.display==='flex';
+  }catch(_){ return true; }
+}
+function _a11yGoChat(dir,unreadOnly){
+  if(_a11yChatsHidden()) return false;
+  const rows=_a11yChatRows().filter(r=>r.id!=='chanlist-tab-open'&&r.closest('.net-group')?.dataset.netId!==UPLOAD_CONN);
+  if(!rows.length) return false;
+  // The open chat's row (from `active`: the list redraws a moment after a chat opens).
+  const isOpen=r=>{
+    if(!active) return false;
+    if(r.classList.contains('net-label')){
+      const id=r.closest('.net-group')?.dataset.netId;
+      return id===MSGS_CONN?isMessagesConn(active.conn_id):id===active.conn_id&&active.target==='status';
+    }
+    const c=r.dataset.connId||r.closest('.net-group')?.dataset.netId;
+    return c===active.conn_id&&_sameConv(r.dataset.target,active.target);
+  };
+  let at=rows.findIndex(isOpen);
+  if(at<0) at=rows.findIndex(r=>r.classList.contains('active'));
+  const start=at>=0?at:(dir>0?-1:rows.length);
+  let pick=null;
+  for(let step=1;step<=rows.length;step++){
+    const r=rows[(((start+dir*step)%rows.length)+rows.length)%rows.length];
+    if(!unreadOnly){ pick=r; break; }
+    if(r!==rows[at]&&r.querySelector('.chan-unread-badge')){ pick=r; break; }
+  }
+  if(!pick||pick===rows[at]){ _a11ySay(unreadOnly?'No other chats with unread messages':'No other chats'); return false; }
+  const label=pick.tagName==='BUTTON'?_a11yText(pick):_a11yRowLabel(pick);
+  const fromRow=document.activeElement?.matches?.(_CHAT_ROW);
+  const key=_a11yRowKey(pick);
+  if(fromRow){ _a11yRowFocus={el:pick,key}; _a11yChatStop=key; }
+  pick.click();
+  if(fromRow){
+    const again=_a11yChatRows().find(r=>_a11yRowKey(r)===key);
+    if(again&&again!==document.activeElement){ if(_a11yRoving()) again.tabIndex=0; again.focus({preventScroll:true}); }
+  }
+  _a11ySay(label);
+  return true;
+}
+document.addEventListener('keydown',e=>{
+  if(!e.altKey||e.ctrlKey||e.metaKey||e.isComposing||(e.key!=='ArrowUp'&&e.key!=='ArrowDown')) return;
+  const t=e.target, inp=document.getElementById('msg-input');
+  if(t===inp){ if(_composerPickerOpen()) return; }
+  else if(t?.closest?.(_A11Y_TEXT_ENTRY)||t?.closest?.('audio,video,[role=slider],[role=listbox],[role=menu]')) return;
+  if(_a11yTopDialog()||_a11yOpenPopup()) return;
+  if(!document.getElementById('app')||document.getElementById('app').style.display==='none') return;
+  if(_a11yChatsHidden()) return;   // (no chat switching behind a lock screen or the sign-in form)
+  if(typeof _detMode!=='undefined'&&_detMode) return;   // a popped-out window shows its one chat
+  e.preventDefault(); e.stopPropagation();
+  _a11yGoChat(e.key==='ArrowDown'?1:-1,e.shiftKey);
+},true);
+// A span or div that acts as a button: Enter and Space press it like a button.
+document.addEventListener('keydown',e=>{
+  if(e.defaultPrevented||(e.key!=='Enter'&&e.key!==' ')||e.altKey||e.ctrlKey||e.metaKey) return;
+  const t=e.target;
+  if(!t?.matches?.('[role=button]:not(button):not(a):not(input),[role=switch]:not(button):not(input),[role=tab]:not(button),[role=checkbox]:not(input):not(button),[role=radio]:not(input):not(button)')) return;
+  if(t.matches(_CHAT_ROW)||t.matches('.nick-entry')) return;   // (their own lists handle the keys)
+  e.preventDefault();
+  t.click();
+});
+// Phone drawers (the chat list and the user list slide in over the chat): a closed one is
+// inert, so the keyboard cannot reach its controls off the screen and screen readers skip it.
+// Opened from the keyboard, focus moves into it (its chat or person that holds the Tab stop,
+// else its first control) and Tab stays inside while it is open; closed, focus goes back to
+// the button that opened it (the Back stack's entry remembers it). A tap moves no focus.
+function _a11yDrawers(){ return [document.getElementById('sidebar'),document.getElementById('nick-panel')].filter(Boolean); }
+function _a11ySyncDrawers(){
+  const mobile=typeof isMobileView==='function'&&isMobileView();
+  for(const el of _a11yDrawers()){
+    const closed=mobile&&!el.classList.contains('open');
+    if(el.inert!==closed) el.inert=closed;
+  }
+}
+function _a11yOpenDrawer(){
+  if(!(typeof isMobileView==='function'&&isMobileView())) return null;
+  return _a11yDrawers().find(el=>el.classList.contains('open')&&_a11yShown(el)&&!el.closest('[inert]'))||null;
+}
+function _a11yDrawerOpened(el){
+  _a11ySyncDrawers();
+  if(!_a11yKey) return;
+  _a11yKeyboardSeen();   // (opened from a keyboard: its list gets its Tab stop, also on a touch screen)
+  setTimeout(()=>{
+    if(!el.classList.contains('open')||el.contains(document.activeElement)) return;
+    try{ _a11yChatListSync(); _a11yNickListSync(); }catch(_){}
+    const list=_a11yTabbables(el);
+    const stop=list.find(x=>x.matches(_CHAT_ROW+',.nick-entry'))||list.find(x=>!x.matches(_A11Y_CLOSE))||list[0];
+    try{ stop?.focus({preventScroll:true}); }catch(_){}
+  },0);
+}
+// Buttons that open or fold a panel say whether it is open.
+function _a11ySyncPanelButtons(){
+  _a11ySyncDrawers();
+  const set=(id,on)=>{ const b=document.getElementById(id); if(b&&b.getAttribute('aria-expanded')!==String(on)) b.setAttribute('aria-expanded',String(on)); };
+  const sb=document.getElementById('sidebar'), np=document.getElementById('nick-panel');
+  if(sb){ set('sidebar-toggle-btn',!sb.classList.contains('collapsed')); set('hamburger',sb.classList.contains('open')); }
+  if(np) set('nick-toggle',isMobileView()?np.classList.contains('open'):!np.classList.contains('collapsed'));
+  set('search-btn',!!document.getElementById('search-panel')?.classList.contains('show'));
+  const fav=document.getElementById('favs-bar');
+  if(fav) fav.setAttribute('aria-pressed',String(fav.classList.contains('active')));
+}
+document.addEventListener('DOMContentLoaded',()=>{
+  // Spans and divs that act as buttons get a Tab stop (not on a touch-only device, where a
+  // focusable element would close the on-screen keyboard when tapped).
+  if(!_a11yTouchOnly()) for(const el of document.querySelectorAll('[data-kbd-tab]')) if(!el.hasAttribute('tabindex')) el.tabIndex=0;
+  _a11ySyncPanelButtons();
+  if(typeof MutationObserver==='function'){
+    const mo=new MutationObserver(_a11ySyncPanelButtons);
+    for(const id of ['sidebar','nick-panel','search-panel','favs-bar']){ const el=document.getElementById(id); if(el) mo.observe(el,{attributes:true,attributeFilter:['class']}); }
+  }
+  window.addEventListener('resize',_a11ySyncPanelButtons);
+  _a11yChatListSync(); _a11yNickListSync();
 });
 // iOS PWA WebSocket-zombie watchdog: iOS Safari throttles backgrounded JS and
 // silently drops WS messages without firing onclose, so the connection looks
@@ -2001,6 +3095,7 @@ document.addEventListener('click',_onTouchSync,{passive:true});
 // Reconnect + catch up when app comes back from background (iOS PWA, minimized desktop, etc.)
 function _onResume(){
   if(!sessionToken)return;
+  _a11yQuiet(3000);   // catching up: what arrives now is not read out as new
   // A phone can keep a dead connection that still looks open after it brings the app back.
   // The 30 s quiet rule below (every 5 s) closes it, but anything sent before that tick
   // would be written into it and lost: apply the same rule right away on resume.
@@ -2051,15 +3146,22 @@ function _onResume(){
   // through the E2E queue), so schedule a sidebar refresh after they settle.
   [500,1500,3000].forEach(ms=>setTimeout(()=>renderSidebar(),ms));
 }
+// Phones and tablets (touch only, no mouse): the app is "in use" while it is on screen. iOS
+// reports the window as unfocused (blur, document.hasFocus() false) at times while the app
+// is open in front of you, e.g. after a system banner or a swipe from the top; that made
+// this session idle, so an open chat played its alert sound and got a push notification.
+const _touchOnly=(()=>{try{return matchMedia('(pointer:coarse)').matches&&!matchMedia('(pointer:fine)').matches;}catch(_){return false;}})();
+function _pageFocused(){ return !document.hidden&&(_touchOnly||document.hasFocus()); }
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden){_onResume();_resetIdleTimer();_recoverPmInbox();}
   else { clearTimeout(_idleTimer); _setSessionIdle(true); }
 });
 window.addEventListener('pageshow',e=>{
+  try{ _resetIdleTimer(); }catch(_){}
   if(e.persisted) _onResume();
 });
-window.addEventListener('focus',()=>{_onResume();_resetIdleTimer();});
-window.addEventListener('blur',()=>{clearTimeout(_idleTimer);_setSessionIdle(true);});
+window.addEventListener('focus',()=>{_onResume();_resetIdleTimer();try{ if(active&&active.target!=='status'&&_pageFocused()) void _clearChatNotifications(active.conn_id,active.target); }catch(_){}});
+window.addEventListener('blur',()=>{if(_touchOnly&&!document.hidden)return;clearTimeout(_idleTimer);_setSessionIdle(true);});
 // ─── Idle detection for push notification gating ──────────────────────────────
 let _idleTimer=null, _isIdle=false;
 const IDLE_TIMEOUT_MS=20*60*1000; // 20 minutes while visibly using the app
@@ -2072,9 +3174,11 @@ function _resetIdleTimer(){
   clearTimeout(_idleTimer);
   // Mobile browsers can suspend timers immediately on backgrounding. Report idle
   // synchronously and never reactivate a hidden/unfocused page from queued input.
-  if(document.hidden||!document.hasFocus()){_setSessionIdle(true);return;}
+  if(!_pageFocused()){_setSessionIdle(true);return;}
   _setSessionIdle(false);
-  _idleTimer=setTimeout(()=>_setSessionIdle(true),IDLE_TIMEOUT_MS);
+  // A phone with the app on screen stays in use (hidden = idle at once); a computer goes idle
+  // after 20 minutes without input.
+  if(!_touchOnly) _idleTimer=setTimeout(()=>_setSessionIdle(true),IDLE_TIMEOUT_MS);
 }
 ['mousemove','mousedown','keydown','touchstart','scroll','wheel'].forEach(evt=>
   document.addEventListener(evt,_resetIdleTimer,{passive:true,capture:true})
@@ -2157,6 +3261,27 @@ const _pendingSyncs=new Set();
 // attempts made while locked only ever saw empty replies and must retry once the
 // logs actually decrypt.
 const _msgsPreviewAsked=new Set();
+// An inbox preview's answer (one line) is opened as in 0.5.49; its rows are marked, and opening
+// the chat then loads its newest page (with its reactions from this browser's position).
+const _msgsPreviewInFlight=new Set(), _msgsPreviewSuperseded=new Set();
+// This page's history requests not answered yet, by their own id (get_logs `req`, echoed in the
+// answer): req → {key: conn_id/target, preview, superseded (a preview whose chat's full history
+// was asked for after it: its answer is set aside)}. An answer naming no request of this page
+// (another browser's, or one from before this connection) is not this page's (codex-rx13).
+const _logsReqs=new Map(); let _logsReqSeq=0;
+// The history request of `key` is answered: no longer pending once none of its requests is out.
+function _logsSettled(key){
+  for(const r of _logsReqs.values()) if(r.key===key) return;
+  _pendingLogs.delete(key);
+}
+// ── History answers cut off by a vault lock (codex-rx33) ───────────────────────────────────
+// The server says `interrupted` when the vault was locked while it read a request (by another
+// device, perhaps unlocked again since): the answer holds the messages that read gave, as in
+// 0.5.49, and none of its encrypted reactions — it covers nothing of them (reactions.js
+// registerSealedRows / sealedAnswerInterrupted), so they come with a later answer.
+// Chats whose newest history page this page has had from the server — not merely live lines,
+// or a catch-up after one, since it connected (codex-rx12/18: a first open loads the newest page).
+const _historyLoaded=new Set();
 // Set true by prependLogs around its "load older" renderChat so the read-horizon
 // advance in renderChat is skipped for that off-bottom render (F30-followup).
 let _suppressLastReadAdvance=false;
@@ -2169,11 +3294,25 @@ let _encryptionSetupTouchRelease=null;
 // OBJECT, so a naive `wire ? sendEnc : sendPlain` would leak "[object Object]" to IRC.
 // Every call site must intercept it: drop the send and warn — never send plaintext.
 function _e2eBlocked(w){ return !!(w && w.e2eBlocked===true); }
-function _e2eBlockedWarn(w,view=active,account=currentUser,composer=null){
+// `subject`: the recipient that blocked the send, when it is not the chat it was typed in
+// (a line to several nicks).
+function _e2eBlockedWarn(w,view=active,account=currentUser,composer=null,subject=null){
   if(!_e2eBlocked(w)) return false;
   if(account!==currentUser||!view||w.readiness==='superseded') return true;
   const reason=w.reason||window.E2E?.lastBlockReason;
-  if(typeof e2eReportProblem==='function') e2eReportProblem({cid:view.conn_id,target:view.target,text:reason,readiness:w.readiness});
+  // The chat gets one "Not sent" line (below), which carries How to fix itself; the separate
+  // "🔧" line is only for the cases that show no such line (offline, the composer's status).
+  const line=!!reason&&w.readiness!=='offline'&&!(w.readiness&&_composerSendCurrent(composer));
+  // A /msg to someone else from this chat: the line's help and buttons are about that person.
+  // (A nick as written on IRC: the real nick "status" is that private chat, not the server
+  // window; a channel that blocked a send to several targets is named as itself.)
+  const who=subject||composer?.recipient;
+  const whoChan=!!who&&/^[#&+!]/.test(who);
+  const whoView=who?(whoChan?who:_dmTarget(who)):null;
+  // (Compared as chat names: the server window "status" is not the private chat with "status".)
+  const to=whoView&&(whoChan||_isDMTarget(whoView))&&!_sameConv(whoView,view.target)?whoView:null;
+  let fix=null;
+  if(typeof e2eReportProblem==='function') fix=e2eReportProblem({cid:view.conn_id,target:to||view.target,text:reason,readiness:w.readiness,row:!line,popup:!line});
   if(w.readiness==='offline'){
     sysMsg(view.conn_id,view.target,reason,'error');
     return true;
@@ -2184,10 +3323,52 @@ function _e2eBlockedWarn(w,view=active,account=currentUser,composer=null){
     _showComposerEncryptionStatus(composer,w.readiness);
     return true;
   }
-  if(active&&_sameConvAt(view.conn_id,view.target,active.conn_id,active.target))
-    showToast('🔒 Not sent: '+(reason||'encrypted session not ready yet — try again in a moment.'));
-  if(reason) sysMsg(view.conn_id,view.target,'🔒 Message not sent — '+reason,'error');
+  if(reason) _notSentNotice(view.conn_id,view.target,reason,fix,to);
+  else if(active&&_sameConvAt(view.conn_id,view.target,active.conn_id,active.target))
+    showToast('🔒 Not sent: encrypted session not ready yet — try again in a moment.');
   return true;
+}
+// The first sentence of a "not sent" reason (the rest is under Details).
+function _notSentFirst(reason){
+  const text=String(reason||'').trim();
+  return /^(.+?[.!?])(?=\s|$)/.exec(text)?.[1]||text;
+}
+// The "🔧" help lines the send path adds without a pop-up (e2e.js): the "Not sent" line takes them over.
+const _NOT_SENT_FOLDED=new Set(['renamed','followed-off','peer-off']);
+// A message that could not go out: one short line in the chat, with "Set up encryption" when
+// the reason offers it for this very chat, How to fix when there is a guide, and the full
+// reason under Details. Turning encryption on or off is done in the lock menu at the top of the
+// chat or with /encrypt on|off, never from this line. Trying again moves the line down
+// instead of adding another one.
+// `subject`: the person the refused message was for, when it is not this chat (a /msg).
+function _notSentNotice(connId,target,reason,fix=null,subject=null){
+  const text=String(reason||'').trim();
+  if(!text) return;
+  const buf=getBuf(connId,target);
+  let removed=false;
+  // Trying again replaces the earlier line about the same person (a /msg to someone else from
+  // this chat keeps its own line).
+  const aboutNow=subject||target;
+  for(let i=buf.length-1;i>=0;i--) if(buf[i]?._notSent&&_sameConv(String(buf[i]._notSent.about||target),String(aboutNow))){ buf.splice(i,1); removed=true; }
+  // The "🔧" help line the send path added for this same refusal a moment ago (only those):
+  // this line takes it over.
+  const now=Date.now()/1000;
+  for(let i=buf.length-1;i>=0&&i>=buf.length-3;i--){
+    const m=buf[i];
+    // (Only one about the same person: a /msg to someone else from this chat has its own.)
+    if(m&&_NOT_SENT_FOLDED.has(m.e2eFixCode)&&!m._notSent&&now-(m.ts||0)<=5&&_sameConv(String(m.e2eFixTarget||''),String(subject||target))){ fix=fix||m.e2eFixCode; buf.splice(i,1); removed=true; break; }
+  }
+  const first=_notSentFirst(text);
+  const about=subject||target;
+  const dm=_isDMTarget(about), real=typeof _e2eRealTarget==='function'?_e2eRealTarget(about):about;
+  const nickOf=re=>{ const m=re.exec(text); return m&&_sameConv(m[m.length-1],real)?m:null; };
+  const on=dm?nickOf(/\/encrypt (on|restart) ([^\s,;<]+?)(?=[.,;)]?(?:\s|$))/):null;
+  const extras={_notSent:{rest:text.slice(first.length).trim(),on:on?[on[1],on[2]]:null,why:first,about}};
+  if(fix) Object.assign(extras,{e2eFixCode:fix,e2eFixConn:connId,e2eFixTarget:about});
+  sysMsg(connId,target,'🔒 Not sent. '+first,'error',extras);
+  // Reading older messages of this chat: the line is not added there (addMessage), so it is said where it can be seen.
+  if(typeof _historyView!=='undefined'&&_historyView&&_historyView.bk===bk(connId,target)) showToast('🔒 Not sent: '+first);
+  if(removed&&typeof renderChat==='function'&&active&&_sameConvAt(connId,target,active.conn_id,active.target)) renderChat();
 }
 // Per-network ISUPPORT bits the mode parser needs (PREFIX, CHANMODES), sniffed from
 // the 005 lines the server forwards to the status buffer. Persisted because a web
@@ -2255,6 +3436,11 @@ const _STATUS_NICK_Q='\u200bstatus';
 function _isServerOrigin(from){ const f=String(from==null?'':from); return f===''||f==='*'||f==='links'||f.indexOf('.')>=0; }
 // The buffer target for a conversation with `nick` ("status" → its query window).
 function _dmTarget(nick){ return String(nick||'').toLowerCase()==='status' ? _STATUS_NICK_Q : nick; }
+// Where a tapped notification opens: a private message from the user named "status" is in that
+// person's own chat, not the server window (a push names the raw IRC target "status").
+function _tapTarget(target,from){
+  return String(target||'').toLowerCase()==='status'&&String(from||'').toLowerCase()==='status' ? _dmTarget('status') : target;
+}
 // A line of the shared "status" log that belongs to the user "status" (their DMs /
 // notices, or ours to them) rather than to the server.
 function _isStatusNickLogLine(conn_id,l){
@@ -2429,12 +3615,23 @@ function wsend(obj){
     }
   }
   if(ws&&ws.readyState===1){
+    // Every history request has its own id, echoed in its answer (codex-rx13: answers are told
+    // apart by it, not by the chat alone). An inbox preview names its own (see _logsReqs).
+    if(obj&&obj.type==='get_logs'&&typeof obj.req!=='string') obj={...obj,req:'h'+(++_logsReqSeq)};
     // r3: history of the user "status"'s query window = the "query" side of the shared
     // "status" log (the pending marker below stays under the window's own name).
     const _sq=obj&&(obj.type==='get_logs'||obj.type==='sync')&&obj.target===_STATUS_NICK_Q;
-    const s=JSON.stringify(_sq?{...obj,target:'status',status_view:'query'}:(obj&&obj.type==='send'&&typeof obj.raw==='string'&&obj.raw.indexOf(_STATUS_NICK_Q)>=0)?{...obj,raw:_wireRaw(obj.raw)}:obj);_txBytes+=s.length;_txCount++;ws.send(s);flashLed('tx');updateStarfieldTitle();
+    // History answers carry this chat's encrypted reactions (hidden rows, reactions.js).
+    const _hx=obj&&(obj.type==='get_logs'||obj.type==='sync')&&typeof sealedHistoryFrame==='function'?sealedHistoryFrame(obj):obj;
+    const s=JSON.stringify(_sq?{..._hx,target:'status',status_view:'query'}:(obj&&obj.type==='send'&&typeof obj.raw==='string'&&obj.raw.indexOf(_STATUS_NICK_Q)>=0)?{...obj,raw:_wireRaw(obj.raw)}:_hx);_txBytes+=s.length;_txCount++;ws.send(s);flashLed('tx');updateStarfieldTitle();
     // Track log/sync requests from THIS session
-    if(obj.type==='get_logs') _pendingLogs.set(obj.conn_id+'/'+obj.target, Date.now());
+    if(obj.type==='get_logs'){
+      _pendingLogs.set(obj.conn_id+'/'+obj.target, Date.now());
+      if(!_logsReqs.has(obj.req)){
+        if(_logsReqs.size>=512) _logsReqs.delete(_logsReqs.keys().next().value);
+        _logsReqs.set(obj.req,{key:obj.conn_id+'/'+obj.target,preview:false,superseded:false,older:obj.before!=null,sealed:_hx?.sealed===true});
+      }
+    }
     if(obj.type==='add_network'||obj.type==='update_network') _netSavePendingAt=Date.now();   // r3: see _onServerError
     if(obj.type==='sync') _pendingSyncs.add(obj.conn_id+'/'+obj.target);
     // A part the user asked for (see markUserPart): the menus, /part, /close, /cycle, /quote PART.
@@ -2493,13 +3690,40 @@ function handleEvent(ev) {
     // r4 (C3-1): only while the E2E engine is loaded — a page without it is treated
     // by the server like an outdated tab (its guard refuses cleartext to E2E targets).
     case 'auth_required':
-      if(_e2eEngineOk()) wsend({type:'auth',token:sessionToken||'',e2e:window.E2E.protocolVersion||window.E2E.storageVersion||2});
+      // (`catch_up`: this page catches encrypted reactions up from history, so the server sends
+      // it those from history too; an older page gets live ones only, codex-rx25.)
+      if(_e2eEngineOk()) wsend({type:'auth',token:sessionToken||'',e2e:window.E2E.protocolVersion||window.E2E.storageVersion||2,catch_up:1});
       else { wsend({type:'auth',token:sessionToken||''}); _e2eEngineFailNotice(); }
       break;
-    case 'bot_config':
-      try{_botCfg=JSON.parse(ev.config||'{}');}catch(_){_botCfg={};}
-      if(document.getElementById('bot-overlay')?.classList.contains('show')) _renderBotPanel(_botCfg);
+    case 'bot_config': {
+      // The model is written down where its state is declared (see _botSaves). Here: a copy
+      // carrying a listed save's request id is that save's confirmation; every copy is held
+      // while a save still waits, and once none waits the newest copy of all is applied.
+      const rev=typeof ev.rev==='number'?ev.rev:null;
+      let cfgIn; try{ cfgIn=JSON.parse(ev.config||'{}'); }catch(_){ cfgIn={}; }
+      const mine=ev.req!=null?_botSaves.find(s=>s.req===ev.req):null;
+      const at=Date.now(), late=_botSaves.filter(s=>s!==mine&&s.state==='wait'&&at-s.at>20000);
+      if(late.length){   // (a confirmation that never came: lost, as after a drop)
+        for(const s of late) s.state='lost';
+        if(late.includes(_botSaves[_botSaves.length-1])) try{ showToast('Bots: the server never confirmed the save. Check the bot settings, and save again if they were not kept.'); }catch(_){}
+      }
+      if(mine) _botConfirm(mine,rev);
+      _botHeld.push({rev,cfg:cfgIn});
+      if(!_botSaves.some(s=>s.state==='wait')) _botShowNewest();
       break;
+    }
+    case 'save_refused': {
+      // A Bots, AI-key or Appearance save of this tab the server refused, named by its request id
+      // (sent to this socket only; the plain error with the same wording shows the toast).
+      if(typeof ev.req!=='number') break;
+      if(ev.what==='bot_config'){
+        const s=_botSaves.find(x=>x.req===ev.req);
+        if(s){ s.state='refused'; _botPrune(); if(!_botSaves.some(x=>x.state==='wait')) try{ _botShowNewest(); }catch(_){} }
+      } else if(ev.what==='ai_key') _aiKeyRefused(ev.req,String(ev.message||'').replace(/^AI key(\/token)?:?\s*/i,''));
+      // (Appearance: nothing to undo — the change was never confirmed, so it stays waiting and goes
+      // out again after reconnecting; the plain error says so.)
+      break;
+    }
     case 'bot_result':
       // Owner's private /w //ud //ai result — show locally in the active buffer only.
       if(active&&active.conn_id) sysMsg(active.conn_id,active.target,`🤖 ${ev.text}`,'system',{_fromServer:true});   // FB2-6-6: shown as -server-
@@ -2507,7 +3731,21 @@ function handleEvent(ev) {
       break;
     case 'ai_keys_set':
       window._aiKeysSet=ev.providers||[];
-      if(document.getElementById('bot-overlay')?.classList.contains('show')) _aiProviderChange();
+      // (The confirmation of one of this tab's key saves: its request id.)
+      if(typeof ev.req==='number'){
+        if(translationCredentialUpdate?.req===ev.req){
+          const u=translationCredentialUpdate; u.confirmed=true;
+          // (The window closed, by Save settings or otherwise, or showing another service: a toast says it.)
+          if(!_translationShows(u.provider)){ translationCredentialUpdate=null; try{ showToast(u.set?'Translation key saved':'Translation key removed'); }catch(_){} }
+        }
+        if(_aiKeyBotPending?.req===ev.req){
+          const p=_aiKeyBotPending; _aiKeyBotPending=null;
+          const el=document.getElementById(p.field); if(el&&el.value===p.key) el.value='';
+          try{ showToast(p.codex?'ChatGPT token saved':'AI key saved'); }catch(_){}
+        }
+      }
+      // (Only the key status: an "Other model…" being typed is left as it is.)
+      if(document.getElementById('bot-overlay')?.classList.contains('show')) _aiKeyStatus();
       refreshTranslationCredential();
       break;
     case 'auth_ok':
@@ -2528,7 +3766,10 @@ function handleEvent(ev) {
       _checkFrontendId(ev.assets);   // r10: redeployed while this page stayed open? → reload banner
       // If idle on reconnect, tell server immediately after auth
       if(_isIdle&&ws&&ws.readyState===1)ws.send(JSON.stringify({type:'idle'}));
+      _a11yReadOutKnown=false;   // (this connection's answer about the read-out switch is awaited: a11yAnnouncementsOn)
       wsend({type:'load_appearance'}); wsend({type:'load_preferences'}); wsend({type:'upload_list_get'});
+      _appearAfterConnect();   // an appearance change the server never confirmed goes out again
+      try{ _botEndWait(); _aiKeyEndWait(); _botAppliedRev=0; _botOwnRevs.clear(); _botConfirmedRev=null; }catch(_){}   // (bot-config generations count from a restarted server's start again)
       _prefsRetryAfterConnect();   // a preferences save this page never saw confirmed goes out again
       // r6 (codex-p3 HIGH e2e.js:1007): E2E re-syncs with the server after every
       // (re)connect; until then its targets are blocked and queued lines are held
@@ -2568,7 +3809,7 @@ function handleEvent(ev) {
     // mark them "not sent"; hide the previous account's UI behind the login screen;
     // and only drop the stored token if it is the one that failed (another tab may
     // already hold a newer one, e.g. after a password change).
-    case 'auth_failed': { _deleteAcctPendingAt=0; pendingCtcpNotices.length=0; highLagNotified.clear(); lagMap={}; clearTranslationData(); clearTweetData(); resetChanLists(); resetChatReactions(); hideBootSplash(); try{ if(typeof e2eOnSessionEnd==='function') e2eOnSessionEnd(); }catch(_){} const _ft=sessionToken; sessionToken=null; _wsAuthed=false; _failRateQueue(); try{ if(localStorage.getItem('cryptirc_token')===_ft){ localStorage.removeItem('cryptirc_token'); document.cookie='cryptirc_token=;max-age=0;path=/cryptirc'; } }catch(_){} document.getElementById('auth-screen').style.display='flex'; document.getElementById('app').style.display='none'; window._appShown=false; try{_hidePwaBanner();}catch(_){} break; }
+    case 'auth_failed': { if(typeof _a11yForgetAnnouncements==='function') _a11yForgetAnnouncements(); _deleteAcctPendingAt=0; pendingCtcpNotices.length=0; highLagNotified.clear(); lagMap={}; clearTranslationData(); clearTweetData(); resetChanLists(); resetChatReactions(); hideBootSplash(); try{ if(typeof e2eOnSessionEnd==='function') e2eOnSessionEnd(); }catch(_){} const _ft=sessionToken; sessionToken=null; _wsAuthed=false; _failRateQueue(); try{ if(localStorage.getItem('cryptirc_token')===_ft){ localStorage.removeItem('cryptirc_token'); document.cookie='cryptirc_token=;max-age=0;path=/cryptirc'; } }catch(_){} document.getElementById('app').style.display='none'; if(typeof _showSignIn==='function') _showSignIn(); else document.getElementById('auth-screen').style.display='flex'; window._appShown=false; try{_hidePwaBanner();}catch(_){} break; }
     case 'vault_unlocked': {
       if(typeof _vaultModeExists==='function') _vaultModeExists();
       // Locked→unlocked transition (overlay still up ⇒ we were locked): Messages
@@ -2611,6 +3852,8 @@ function handleEvent(ev) {
       networks=ev.networks||[];
       recoverReactionReceipts(false);
       recoverReactionReceipts(true);
+      // What this browser kept for the account's other browsers and the server has not confirmed yet.
+      if(typeof retrySealedReactions==='function') void sealedStoreReady().then(retrySealedReactions);
       const pskContextChanged=networks.some(net=>{
         const previous=previousNetworks.find(item=>item.config.id===net.config.id);
         if(previous&&(previous.config.server!==net.config.server||previous.config.port!==net.config.port)){
@@ -3015,7 +4258,8 @@ function handleEvent(ev) {
     }
     case 'irc_message':
       // A DM / notice from the user "status" (not server output): its own query window.
-      if(ev.target==='status'&&String(ev.from||'').toLowerCase()==='status') ev.target=_STATUS_NICK_Q;
+      // (Any spelling: "Status" is the same person, as a tap of its notification finds them.)
+      if(String(ev.target||'').toLowerCase()==='status'&&String(ev.from||'').toLowerCase()==='status') ev.target=_STATUS_NICK_Q;
       trackMsgId(ev.conn_id,ev.target,ev.msg_id||0);
       // Route incoming user notices to the active channel instead of opening a PM
       // (e.g. NickServ, ChanServ replies) — but let our OWN outgoing notices
@@ -3116,6 +4360,9 @@ function handleEvent(ev) {
         let { plaintext, encrypted } = _dr;
         // A repeat of an encrypted channel line already shown (replayed copy): drop it.
         if (_dr.duplicate) return;
+        // A Clear History of its chat, or Clear All Data, that finished while it was being opened:
+        // a line at or below its mark is not shown, saved or alerted (codex-rx17).
+        if(_liveLineCleared(ev,_realTarget)) return;
         // FBL-6-4: a chat line whose sender is a server name, or missing, in an encrypted chat
         // is clear text too (e2e.js marks lines from nicks itself). FBL-6-2: a line marked
         // live is remembered, so its copy in the log is marked as well.
@@ -3267,6 +4514,7 @@ function handleEvent(ev) {
         const reactionRef=pskHistoryWire?pskReactionRef:
           _dr.reactionReady&&reactionEnabled(ev.conn_id)?await hashChatReactionReference(_txt):null;
         if(dmBuffer&&buffers[bk(ev.conn_id,ev.target)]!==dmBuffer) return;
+        if(_liveLineCleared(ev,_realTarget)||_liveLineCleared(ev,ev.target)) return;
         const dmLocked=dmHistoryWire&&(!E2E.keyReady||dmGeneration!==E2E._lockGen);
         const pskLocked=pskHistoryWire&&!_pskStatusRefusal(_dr)&&(!E2E.keyReady||dmGeneration!==E2E._lockGen);
         if(dmLocked) displayText=DM_HISTORY_LOCKED;
@@ -3287,7 +4535,11 @@ function handleEvent(ev) {
         // dropped from the inbox/badge, which is far worse than re-raising an already-seen
         // one. (Genuine ZNC-bouncer playback mentions may re-appear on reconnect; that's the
         // accepted lesser evil.) `mentioned` is still computed for highlight rendering.
-        const _recordMention = !ev.replayed;
+        // The server's own history mark (ev.history: a playback batch, ZNC's brackets, the
+        // bouncer's lines, a stamp over a minute older than the server's receipt) uses the
+        // server's clock, not the browser's: a channel line marked so is catch-up and is not
+        // recorded either. (Private messages keep today's rule: a first delivery is never lost.)
+        const _recordMention = !ev.replayed && !(ev.history===true && !_isDmIncoming);
         const mentioned=(ev.from==='*'||ev.target==='status')?false:checkMention(ev.conn_id,ev.target,ev.from,displayText,ev.ts,_recordMention,ev.msg_id,encrypted,publishPskPreview);
         // ZNC playback detection — batch old messages silently
         const zncMsg={id:ev.msg_id||0,ts:ev.ts,from:ev.from,text:displayText,kind:_msgKind,encrypted,mentioned,prefix:ev.prefix||null,_tgt:ev.target,
@@ -3324,7 +4576,11 @@ function handleEvent(ev) {
             if(_db[_di].ts+'|'+_db[_di].from+'|'+(_db[_di].text||'').slice(0,50)===_dfk){_dmReplayDup=true;break;}
           }
         }
-        const _isReplayBatch = _isDmIncoming ? _dmReplayDup : zncDetectBatch(ev.conn_id,ev.target,zncMsg);
+        // A channel line the server marks as history (a chathistory or bouncer playback batch,
+        // ZNC's playback brackets, the bouncer's own lines, an old or unreadable stamp) is
+        // catch-up too: no alert, no Notices entry, no unread, as the push skips it.
+        // (zncDetectBatch is called first: its playback summary still counts the line.)
+        const _isReplayBatch = _isDmIncoming ? _dmReplayDup : (zncDetectBatch(ev.conn_id,ev.target,zncMsg) || ev.history===true);
         if(ev.replayed || _isReplayBatch){
           if(zncMsg._pskHistoryWire&&_historyView?.bk===displayKey){_pskParkFrozenRow(_historyView,zncMsg);return;}
           // Filter ignored users in ZNC batch path too
@@ -3418,6 +4674,13 @@ function handleEvent(ev) {
         if(_livePiece) _contLivePieces.set(liveMessage,_livePiece);   // FB2-2-3
         if(liveMessage._dmHistoryState==='pending') _livePendingSignalRows.add(liveMessage);
         markLiveTranslation(ev.conn_id,ev.target,liveMessage);
+        // (Read out to screen readers only when it was really decrypted.)
+        // (Opened = decrypted and authenticated, as e2e.js reports it: reactionReady. Not judged by
+        // the text: a message may itself start with a lock.)
+        if(encrypted&&!dmLocked&&!pskLocked&&typeof plaintext==='string'&&_dr.reactionReady===true) _a11yOpened.add(liveMessage);
+        // (A line the server marks as history: a chathistory or bouncer playback batch, or its
+        // backlog. Shown as usual, never read out as new.)
+        if(ev.history) _a11yFromHistory.add(liveMessage);
         addMessage(ev.conn_id,ev.target,liveMessage);
         if(_dmHistoryCopyReplaced){
           if(isActive(ev.conn_id,ev.target)) renderChat();
@@ -3481,6 +4744,7 @@ function handleEvent(ev) {
     case 'e2e_device_list':
     case 'e2e_device_revoked':
     case 'e2e_rekey_begun': case 'e2e_rekey_blobs': case 'e2e_rekey_stored': case 'e2e_rekey_done': case 'e2e_key_changed':   // FBL-3-4
+    case 'e2e_rx_changed':   // a chat's shared record of encrypted reactions changed (reactions.js)
       // .catch: e2eHandleEvent is async + fire-and-forget; a malformed server-supplied
       // bundle/header parsing throw would otherwise be an unhandled promise rejection.
       if (window.E2E) e2eHandleEvent(ev).catch(e=>{try{console.error('e2e event error:',e);}catch(_){}});
@@ -3784,9 +5048,9 @@ function handleEvent(ev) {
         // Desktop notification for invites — not during Do Not Disturb. Through the shared
         // helper: the Notification constructor throws on Android Chrome (it needs the
         // service worker registration), which aborted this event handler.
-        if(!isDndActive()){
+        if(!isDndActive()&&!ev.replayed&&!isMuted('net:'+ev.conn_id)&&loadAppearance().desktopNotif!==false){
           void _showChatNotification('CryptIRC — Invite',`${ev.from} invited you to ${ev.channel}`,
-            {conn_id:ev.conn_id,target:'status',ts:ev.ts,from:ev.from});
+            {conn_id:ev.conn_id,target:'status',ts:null,from:ev.from});
         }
       } else {
         sysMsg(ev.conn_id,'status',`📩 ${ev.from} has invited ${ev.target} to ${ev.channel}`,'system');
@@ -3959,22 +5223,78 @@ function handleEvent(ev) {
       break;
     }
     case 'log_lines': {
+      if(typeof e2eNoteServerTime==='function') e2eNoteServerTime(ev.server_now);   // (codex-rx39)
+      _dropClearedLines(ev);
+      // Encrypted reactions kept as hidden rows (reactions.js takeSealedRows): never chat rows.
+      // Only a "status" answer for the query window carries any (status_view "query").
+      const _hidden=typeof takeSealedRows==='function'?takeSealedRows(ev):[];
       // r3: target "status" may answer the user "status"'s query window (its request goes
       // out as "status" + status_view "query"; see wsend) — routed to that window.
-      const _sq=ev.target==='status'&&_statusReplyForQuery(ev.conn_id,ev.lines,_pendingLogs);
+      // (A server that names the window, `view`, is followed; an older one is guessed from.)
+      const _sq=ev.target==='status'&&(ev.view?ev.view==='query':(_hidden.length>0&&_pendingLogs.has(ev.conn_id+'/'+_STATUS_NICK_Q)||_statusReplyForQuery(ev.conn_id,ev.lines,_pendingLogs)));
       const _lk=ev.conn_id+'/'+(_sq?_STATUS_NICK_Q:ev.target);
-      if(!_pendingLogs.has(_lk)) break; // Response from another session — ignore
-      _pendingLogs.delete(_lk);
+      // The request it answers, by its id (codex-rx13): one of another browser, or from before
+      // this connection, is not this page's.
+      const _rq=typeof ev.req==='string'?_logsReqs.get(ev.req):null;
+      if(typeof ev.req==='string'&&!_rq) break;
+      let _preview;
+      if(_rq){
+        _logsReqs.delete(ev.req);
+        if(_rq.preview) _msgsPreviewInFlight.delete(_lk);
+        // (A preview's answer while the chat's full history was asked for after it: set aside.)
+        if(_rq.superseded){ _msgsPreviewSuperseded.delete(_lk); _logsSettled(_lk); break; }
+        _logsSettled(_lk);
+        _preview=_rq.preview;
+      }else{
+        // (A server without request ids: told apart by the chat, as before.)
+        if(!_pendingLogs.has(_lk)) break; // Response from another session — ignore
+        // (A preview's answer while the chat's full history was asked for after it: the full
+        // answer is the next one — this one is set aside, the request stays pending, codex-rx12.)
+        if(_msgsPreviewSuperseded.delete(_lk)) break;
+        _pendingLogs.delete(_lk);
+        _preview=_msgsPreviewInFlight.delete(_lk);
+      }
+      const _ht=_sq?_STATUS_NICK_Q:ev.target;
+      let _cover=null;
+      if(typeof registerSealedRows==='function'){
+        // (The newest page says where it ends, `covered`; an older page says nothing: it does
+        // not move this page's position. What it covers counts once it is in the page.)
+        // (`hidden_after`: a newest page whose reactions start at this browser's saved position,
+      // before its first line: they go in its ordered pass, codex-rx10.)
+        // (Its oldest message: where it starts, for an unfinished catch-up's gap, codex-rx25.)
+        const _ids=(Array.isArray(ev.lines)?ev.lines:[]).map(l=>l?.id).filter(id=>Number.isSafeInteger(id)&&id>0);
+        _cover=registerSealedRows(ev.conn_id,_ht,_hidden,_ht==='status'?null:ev.covered,ev.more,null,ev.hidden_after,true,false,_ids.length?Math.min(..._ids):null,ev.req);
+        // (A newest page of messages asked with its reactions that says nothing of them: its read
+        // was cut off — the vault locked meanwhile — and is asked again later, codex-rx32.)
+        if(_rq?.sealed&&!_rq.older&&_ids.length&&_ht!=='status'&&ev.covered==null&&typeof sealedAnswerInterrupted==='function') sealedAnswerInterrupted(ev.conn_id,_ht);
+        sealedHistoryStart(ev.conn_id,_ht);
+      }
       // Receipt is not completion: E2E decryption and rendering are asynchronous.
       const work=_processingLogs.get(_lk)||{count:0,started:Date.now()};
       work.count++; _processingLogs.set(_lk,work);
       const _sqp=_sq&&_statusQueryReplyLines(ev.conn_id,ev.lines);
-      Promise.resolve(_sq?prependLogs(ev.conn_id,_STATUS_NICK_Q,_sqp.dm).then(()=>_sqp.rest.length?prependLogs(ev.conn_id,'status',_sqp.rest):null):prependLogs(ev.conn_id,ev.target,ev.lines)).catch(()=>{
-        showToast('Could not load message history — try again');
-      }).finally(()=>{
+      let _inPage=true;
+      Promise.resolve(_sq?prependLogs(ev.conn_id,_STATUS_NICK_Q,_sqp.dm).then(()=>_sqp.rest.length?prependLogs(ev.conn_id,'status',_sqp.rest):null):prependLogs(ev.conn_id,ev.target,ev.lines,{preview:_preview})).catch(e=>{
+        _inPage=false;
+        // (Set aside — its buffer replaced meanwhile: its messages are asked for again, from where
+        // they were, codex-rx27.)
+        if(e?.discarded&&!_preview){
+          if(_rq?.older){ if(isActive(ev.conn_id,_ht)) setTimeout(()=>{ if(isActive(ev.conn_id,_ht)) loadOlderMessages(); },0); }
+          else if(isActive(ev.conn_id,_ht)) setTimeout(()=>{ if(isActive(ev.conn_id,_ht)&&!_historyLoaded.has(bk(ev.conn_id,_ht))) _askNewestPage(ev.conn_id,_ht); },0);
+        }
+        _cover=null;   // (not in the page: what it covers does not count)
+        if(!e?.quiet) showToast('Could not load message history — try again');
+      // (Only the chat's newest page makes its history loaded here: never a preview, an older page
+      // or a catch-up after a live line, codex-rx18; nor one that was not put in the page.)
+      }).then(()=>{ if(_inPage&&!_preview&&!_rq?.older) _historyLoaded.add(bk(ev.conn_id,_ht)); }).finally(()=>{
+        if(typeof sealedHistoryDone==='function') sealedHistoryDone(ev.conn_id,_ht,_cover);
         if(_processingLogs.get(_lk)===work && --work.count===0) _processingLogs.delete(_lk);
         if(isActive(ev.conn_id,ev.target)) _prepareVisiblePmReply();
         if(isActive(ev.conn_id,_sq?_STATUS_NICK_Q:ev.target)) _loadOlderSettled();
+        // An older page that held encrypted reactions only (a long stretch of them): the next
+        // older page is asked from where the server says it starts, not from this page's oldest
+        // message (which it did not move), so loading older history goes on (codex-rx8).
+        if(Array.isArray(ev.older)&&!ev.lines.length&&isActive(ev.conn_id,_ht)) loadOlderMessages({ts:ev.older[0],id:ev.older[1]});
       });
       break;
     }
@@ -3987,6 +5307,20 @@ function handleEvent(ev) {
       break;
     }
     case 'sync_lines': {
+      if(typeof e2eNoteServerTime==='function') e2eNoteServerTime(ev.server_now);   // (codex-rx39)
+      _dropClearedLines(ev);
+      // Encrypted reactions kept as hidden rows (reactions.js): never chat rows. A catch-up
+      // covers everything after this page's position, in log order with its lines.
+      const _hidden=typeof takeSealedRows==='function'?takeSealedRows(ev):[];
+      // (What it covers counts once it is in the page; not when putting it there failed.)
+      // (`hidden_after`: where its encrypted reactions start, which can be behind its messages'
+      // `after`. The network's console has no reactions: never a position for it.)
+      // (A chat showing a window of its past drops a catch-up — as appendSyncLines always did — and
+      // its encrypted reactions with it: they never join that window's own history pass, codex-rx19.)
+      const _wn=ev.target==='status'&&ev.view==='query'?_STATUS_NICK_Q:ev.target;
+      if(_historyView&&_historyView.bk===bk(ev.conn_id,_wn)){ _pendingSyncs.delete(ev.conn_id+'/'+_wn); _pendingSyncs.delete(ev.conn_id+'/'+ev.target); break; }
+      const _sealedFor=(t,lines)=>{ if(typeof registerSealedRows!=='function') return ok=>{}; const cover=registerSealedRows(ev.conn_id,t,_hidden,t==='status'?null:ev.covered,ev.more,ev.after,ev.hidden_after,false,ev.tail===true,null,ev.req); sealedHistoryStart(ev.conn_id,t);
+        return ok=>{ sealedHistoryDone(ev.conn_id,t,ok===false?null:cover); }; };
       const _sk=ev.conn_id+'/'+ev.target;
       // Every SyncLines is broadcast to ALL of the account's sessions, and the
       // pending marker is keyed only by conn/target (no per-request id). The old
@@ -3997,14 +5331,16 @@ function handleEvent(ev) {
       // it is safe & correct to always merge any SyncLines for the target; just
       // clear our own pending marker when present. (sync-audit fix)
       // r3: a "status" reply to the user "status"'s query window (see log_lines).
-      if(ev.target==='status'&&_statusReplyForQuery(ev.conn_id,ev.lines,_pendingSyncs)){
+      if(ev.target==='status'&&(ev.view?ev.view==='query':(_hidden.length>0&&_pendingSyncs.has(ev.conn_id+'/'+_STATUS_NICK_Q)||_statusReplyForQuery(ev.conn_id,ev.lines,_pendingSyncs)))){
         _pendingSyncs.delete(ev.conn_id+'/'+_STATUS_NICK_Q);
         const p=_statusQueryReplyLines(ev.conn_id,ev.lines);
-        Promise.resolve(appendSyncLines(ev.conn_id,_STATUS_NICK_Q,p.dm)).then(()=>p.rest.length?appendSyncLines(ev.conn_id,'status',p.rest):null).catch(()=>{});
+        const done=_sealedFor(_STATUS_NICK_Q,p.dm);
+        Promise.resolve(appendSyncLines(ev.conn_id,_STATUS_NICK_Q,p.dm)).then(()=>p.rest.length?appendSyncLines(ev.conn_id,'status',p.rest):null).then(()=>done(true),e=>done(false,e));
         break;
       }
       _pendingSyncs.delete(_sk);
-      appendSyncLines(ev.conn_id,ev.target,ev.lines);
+      const done=_sealedFor(ev.target,ev.lines);
+      Promise.resolve(appendSyncLines(ev.conn_id,ev.target,ev.lines)).then(()=>done(true),e=>done(false,e));
       break;
     }
     case 'stats_data': handleStatsData(ev.data); break;
@@ -4012,10 +5348,34 @@ function handleEvent(ev) {
     case 'cert_info':  onCertInfo(ev); break;
     case 'appearance':
       try{
-        const cfg={...APPEAR_DEFAULTS,...JSON.parse(ev.settings)};
+        // (An empty copy: nothing is saved for this account. The switches keep their defaults here,
+        // now known — see a11yAnnouncementsOn — and a change made while offline goes out now.)
+        if(ev.settings===''){
+          _a11yReadOutKnown=true; _appearServerCopy={};
+          const first=_appearFirstCopy; _appearFirstCopy=false;
+          if(_appearLoadWait!==null||first){ clearTimeout(_appearLoadWait); _appearLoadWait=null; _appearResendPending(); }
+          break;
+        }
+        const _in=JSON.parse(ev.settings);
+        if(!_in||typeof _in!=='object'||Array.isArray(_in)) break;
+        _a11yReadOutKnown=true;
+        _appearServerCopy=_in;   // (the base a switch change goes out on when the settings here are too large)
+        // Merged with the settings here (_appearMerge): a change made here that the copy does not
+        // have yet stays, per part (the switches each on their own); after connecting it goes out
+        // again. Switches a browser on an older CryptIRC leaves out keep their value here.
+        const _afterConnect=_appearLoadWait!==null;
+        if(_afterConnect){ clearTimeout(_appearLoadWait); _appearLoadWait=null; }
+        let _cur={}; try{ _cur=JSON.parse(_appearRaw()||'{}')||{}; }catch(_){}
+        if(!_cur||typeof _cur!=='object') _cur={};
+        const _m=_appearMerge(_in,_cur);
+        const _settings=JSON.stringify(_m.cfg);
+        const cfg={...APPEAR_DEFAULTS,..._m.cfg};
         const _lpWas=loadAppearance().linkPreviews!==false;
-        localStorage.setItem('cryptirc_appear',ev.settings);
-        invalidateAppearCache(); // so an open Appearance modal / next load sees synced custom themes
+        // Read-out "off": what waits to be read out is dropped first. Then the settings are taken
+        // in this page, and only then written to the browser's storage — which may refuse them
+        // (full): that never takes them back to an older value here (_appearKeep).
+        if(cfg.srAnnounce===false&&typeof _a11yForgetAnnouncements==='function') _a11yForgetAnnouncements();
+        _appearKeep(_settings);   // (also: an open Appearance modal / next load sees synced custom themes)
         if((cfg.linkPreviews!==false)!==_lpWas) refreshTweetPolicyUI();   // X previews follow the global switch
         // Reap device-local background blobs for themes deleted on another device,
         // so localStorage doesn't accumulate orphans we can never reach again.
@@ -4027,6 +5387,9 @@ function handleEvent(ev) {
           }
         }catch(_){}
         applyThemeCSS(cfg);
+        _refreshSyncedSwitches(cfg);
+        const _first=_appearFirstCopy; _appearFirstCopy=false;
+        if(_m.ahead&&(_afterConnect||_first)) _appearResendPending();
       }catch(e){}
       break;
     case 'preferences':
@@ -4040,6 +5403,7 @@ function handleEvent(ev) {
     case 'recent_private_threads':
       _applyRecoveredPmThreads(ev);
       break;
+    case 'notepad_saved': _notepadAcked(true,ev.req); break;
     case 'notepad': {
       // Load replies are broadcast to every session: fill the editor on its first load,
       // or refresh one nobody has typed into — never replace typing (_notepadTyped).
@@ -4051,17 +5415,23 @@ function handleEvent(ev) {
       }
       break;
     }
-    case 'data_cleared':
-      buffers={}; _historyView=null; conversationScroll.clear(); conversationHistory.clear(); _pskForgetWindowOwners();
+    case 'data_cleared': {
+      // `mark`: the clear's log position — what came after it stays (codex-rx10).
+      const mark=Number.isSafeInteger(ev.mark)?ev.mark:null;
+      if(mark!==null) _clearedAllMark=Math.max(_clearedAllMark||0,mark);
+      if(mark===null) buffers={};
+      else for(const k of Object.keys(buffers)){ buffers[k]=(buffers[k]||[]).filter(m=>m&&m.id>mark); if(!buffers[k].length) delete buffers[k]; }
+      _historyView=null; conversationScroll.clear(); conversationHistory.clear(); _pskForgetWindowOwners();
       resetChatReactions();
-      forgetSavedReactions();
-      if(typeof e2eClearDmHistory==='function') void e2eClearDmHistory();
+      forgetSavedReactions(undefined,undefined,mark);
+      if(typeof e2eClearDmHistory==='function') void e2eClearDmHistory(undefined,undefined,mark);
       unread.clear();
       mentionUnread.clear();
-      for(const k of Object.keys(_lastMsgId)) delete _lastMsgId[k];
+      for(const k of Object.keys(_lastMsgId)){ const kept=buffers[k]||[]; if(kept.length) _lastMsgId[k]=Math.max(...kept.map(m=>m.id)); else delete _lastMsgId[k]; }
       renderChat();
       renderSidebar();
       break;
+    }
     case 'upload_state':  _onUploadState(ev.records||[]); break;
     case 'upload_update': _onUploadUpdate(ev.record);     break;
     case 'upload_removed':_onUploadRemoved(ev.id);        break;
@@ -4069,24 +5439,32 @@ function handleEvent(ev) {
       // Server confirmed on-disk logs for this target are gone. Drop the
       // buffer + sync state on every session so reload/resync can't bring
       // the conversation back.
-      const k=bk(ev.conn_id,ev.target);
-      _pskForgetWindowOwners(k);
-      if(ev.target==='status') _pskForgetWindowOwners(bk(ev.conn_id,_STATUS_NICK_Q));
-      forgetSavedReactions(ev.conn_id,ev.target);
-      if(typeof e2eClearDmHistory==='function'){
-        void e2eClearDmHistory(ev.conn_id,ev.target);
-        if(ev.target==='status') void e2eClearDmHistory(ev.conn_id,_STATUS_NICK_Q);
+      // Exactly the window it names (the network's console "status" and the private chat with
+      // the user named "status" are cleared apart). `mark`: the clear's log position — what
+      // came after it (delivered before this) stays (codex-rx9).
+      // Every window of the network that is this chat under the case rule the server cleared it
+      // by (`{bob}` and `[bob]` on RFC1459), late answers to them included (codex-rx13).
+      const mark=Number.isSafeInteger(ev.mark)?ev.mark:null;
+      for(const name of _clearedWindows(ev.conn_id,ev.target,ev.casemapping,mark)){
+        const k=bk(ev.conn_id,name);
+        if(mark!==null) _clearedMarks.set(k,Math.max(_clearedMarks.get(k)||0,mark));
+        _pskForgetWindowOwners(k);
+        forgetSavedReactions(ev.conn_id,name,mark);
+        // (The console's "status" is not the private chat's: its kept encrypted history stays.
+        // Of the chat's, only copies at or below the mark go; while locked, at unlock.)
+        if(typeof e2eClearDmHistory==='function'&&name!=='status') void e2eClearDmHistory(ev.conn_id,name,mark);
+        const kept=mark===null?[]:(buffers[k]||[]).filter(m=>m&&m.id>mark);
+        buffers[k]=kept;
+        conversationScroll.delete(k);
+        conversationHistory.delete(k);
+        if(_historyView && _historyView.bk===k) _historyView=null;
+        if(kept.length) _lastMsgId[k]=Math.max(...kept.map(m=>m.id)); else delete _lastMsgId[k];
+        unreadClear(k);
+        mentionUnread.delete(k);
+        markNoticesRead(ev.conn_id,name);
+        if(isActive(ev.conn_id,name)) renderChat();
       }
-      buffers[k]=[];
-      conversationScroll.delete(k);
-      conversationHistory.delete(k);
-      if(_historyView && _historyView.bk===k) _historyView=null;
-      delete _lastMsgId[k];
-      unreadClear(k);
-      mentionUnread.delete(k);
       saveUnread();
-      markNoticesRead(ev.conn_id,ev.target);
-      if(isActive(ev.conn_id,ev.target)) renderChat();
       renderSidebar();
       break;
     }
@@ -4397,26 +5775,66 @@ function _isOwnMsg(conn_id,msg){
 }
 // Use the persistent notification API on browsers so live PM alerts work on
 // mobile as well as desktop. The SW click handler receives the same locator as push.
+const _LOCKED_NOTE='\u{1F512} Unlock CryptIRC to read this message';
+// No message text in notifications: the vault or this device locked, or auto-lock on (a banner
+// would stay readable after the auto-lock time).
+function _previewsLockedNow(){
+  try{ return (typeof _vaultNeedsUnlock!=='undefined'&&_vaultNeedsUnlock)||encryptionDeviceLocked()||getVaultAutoLock()>0; }catch(_){ return true; }
+}
 async function _showChatNotification(title,body,meta){
   if(window.electronAPI?.isElectron){window.electronAPI.showNotification(title,body,meta);return;}
   if(typeof Notification==='undefined'||Notification.permission!=='granted')return;
-  const options={body,icon:'/cryptirc/icon-192.png',tag:'cryptirc:'+meta.conn_id+':'+meta.target,
-    silent:true,data:{...meta,url:location.origin+'/cryptirc/'}};
+  // (hasText: whether it shows message text, for the lock clean-ups; from the message type.)
+  const {enc,...m}=meta||{};
+  const options={body,icon:'/cryptirc/icon-192.png',tag:'cryptirc:'+m.conn_id+':'+m.target,
+    silent:true,data:{...m,hasText:!!body&&body!==_LOCKED_NOTE&&!enc,url:location.origin+'/cryptirc/'}};
+  // Checked again right before posting: a lock that came in meanwhile counts.
+  const lockedNow=()=>_previewsLockedNow();
   try{
     const registration=swRegistration||await navigator.serviceWorker?.getRegistration('/cryptirc/');
+    if(options.data.hasText&&lockedNow()){ options.body=_LOCKED_NOTE; options.data.hasText=false; }
     if(registration?.showNotification){
-      try{await registration.showNotification(title,options);return;}
+      try{
+        await registration.showNotification(title,options);_watchNotifTaps();
+        // Locked while it was being posted: the same alert, quiet and without its text (still
+        // there to tap), and any other previews go.
+        if(options.data.hasText&&lockedNow()){
+          void _closeMessageNotifications(true);   // (at once: not after the swap)
+          let newer=false;
+          try{ newer=((await Promise.race([registration.getNotifications({tag:options.tag}),new Promise(r=>setTimeout(()=>r([]),2000))]))||[]).some(n=>Number(n.data?.ts)>Number(options.data.ts)); }catch(_){}
+          if(!newer){
+            const {icon,...rest}=options;   // (text only: nothing to load; bounded)
+            await Promise.race([registration.showNotification(title,{...rest,body:_LOCKED_NOTE,data:{...options.data,hasText:false}}).catch(()=>{}),new Promise(r=>setTimeout(r,4000))]);
+            void _closeMessageNotifications(true);
+          }
+        }
+        return;
+      }
       catch(e){console.warn('Persistent notification unavailable; trying browser fallback:',e);}
     }
+    if(options.data.hasText&&lockedNow()){ options.body=_LOCKED_NOTE; options.data.hasText=false; }   // (checked again: a lock by now counts)
     const n=new Notification(title,options);
-    n.onclick=()=>{window.focus();jumpToMessage(meta.conn_id,meta.target,meta.ts,meta.from);n.close();};
+    // (Like a push tap: nothing to lose closes, unsaved work or a reply being written makes it wait.)
+    n.onclick=()=>{window.focus();n.close();try{ _closeCoveringPanels(); }catch(_){}
+      _afterCoverGone(()=>jumpToMessage(meta.conn_id,_tapTarget(meta.target,meta.from),meta.ts,meta.from,meta.msg_id>0?{id:meta.msg_id}:undefined,{live:true}),
+        {conn_id:meta.conn_id,target:_tapTarget(meta.target,meta.from)});};
     setTimeout(()=>n.close(),60000);
   }catch(e){console.warn('Chat notification failed:',e);}
 }
 
 function _notifyChatMessage(conn_id,target,msg,isDM){
-  const focused=!document.hidden&&document.hasFocus();
-  if((focused&&!_isIdle&&isActive(conn_id,target)) || msg.noUnread || _isOwnMsg(conn_id,msg) ||
+  const focused=_pageFocused();
+  // Lines from the server itself (WHOIS replies and the like shown in a private chat) never alert.
+  const fromServer=!msg.from||msg.from==='*'||/^-.*-$/.test(String(msg.from))||String(msg.from).includes('.');
+  // An old line (catch-up after the app was away, bouncer playback) is not news: no alert.
+  const old=Number.isFinite(Number(msg.ts))&&Date.now()/1000-Number(msg.ts)>300;
+  // On screen = the new line can be seen: not behind the lock screen, not in an older-history
+  // window of that chat.
+  const covered=(typeof _vaultNeedsUnlock!=='undefined'&&_vaultNeedsUnlock)||encryptionDeviceLocked()||_historyView?.bk===bk(conn_id,target);
+  const onScreen=!covered&&(isActive(conn_id,target)||(typeof _splitActive!=='undefined'&&_splitActive&&_splitTarget===bk(conn_id,target)));
+  // (On a computer left untouched for 20 minutes an open chat still alerts: you have probably
+  // walked away. On a phone the app being on screen is what counts.)
+  if((focused&&(_touchOnly||!_isIdle)&&onScreen) || fromServer || old || msg.noUnread || _isOwnMsg(conn_id,msg) ||
     target==='status' || !['privmsg','action','notice'].includes(msg.kind) ||
     isMuted(conn_id+'/'+target) || isMuted('net:'+conn_id) || isDndActive())return;
   const cfg=loadAppearance();
@@ -4424,11 +5842,19 @@ function _notifyChatMessage(conn_id,target,msg,isDM){
   // otherwise local fallback (including the native Electron notification bridge).
   const local=focused || window.electronAPI?.isElectron || !_notifPrefs?.enabled || !pushSubscription;
   if(!local)return;
+  // "Notify me for" (Notifications): the same choice the server applies to pushes.
+  const trig=_notifPrefs?.trigger||'mentions_and_dms';
+  const wanted=trig==='all_messages'||(trig==='mentions_only'?!!msg.mentioned:trig==='dms_only'?isDM:(isDM||!!msg.mentioned));
+  if(!wanted)return;
   if(isDM&&cfg.soundPM!==false)playNotifSound('pm');
-  else if(msg.mentioned&&cfg.soundMention!==false)playNotifSound('mention');
-  if(cfg.desktopNotif!==false&&(isDM||msg.mentioned)){
+  else if(cfg.soundMention!==false)playNotifSound('mention');   // (a mention, or any line with "All messages")
+  if(cfg.desktopNotif!==false){
+    // An end-to-end encrypted message is never shown on the lock screen or in a banner, and
+    // nothing is while the vault or this device is locked.
+    // (With auto-lock on, never: a banner would stay readable after the auto-lock time.)
+    const locked=_previewsLockedNow();
     void _showChatNotification(isDM?`DM from ${msg.from}`:`${msg.from} in ${target}`,
-      msg.text?.slice(0,120)||'',{conn_id,target,ts:msg.ts,from:msg.from});
+      locked?_LOCKED_NOTE:msg.encrypted?'Encrypted message':(msg.text?.slice(0,120)||''),{conn_id,target,ts:msg.ts,from:msg.from,msg_id:Number(msg.id)||0,enc:!!msg.encrypted});
   }
 }
 
@@ -4457,6 +5883,8 @@ function addMessage(conn_id,target,msg){
         if(_pendingE2eSetupRows.size>=32)_pendingE2eSetupRows.delete(_pendingE2eSetupRows.keys().next().value);
         _pendingE2eSetupRows.set(bk(conn_id,target),msg);
       }
+      // (Not shown in the older-history window: it still alerts, like a chat that is not open.)
+      else if(!msg._pskHistoryWire&&target!=='status') _notifyChatMessage(conn_id,target,msg,!/^[#&+!]/.test(String(target)));
       return;
     }
   }
@@ -4533,6 +5961,7 @@ function addMessage(conn_id,target,msg){
   }
   if(isActive(conn_id,target)){
     appendMsgRow(msg,conn_id,target);
+    if(typeof _a11yAnnounceMessage==='function') _a11yAnnounceMessage(conn_id,target,msg);
     const isOwn=_isOwnMsg(conn_id,msg);
     if(isOwn){
       scrollForce();
@@ -4807,8 +6236,9 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
 }
 
 function stageLogSignalRecovery(connId,target,lines,decoded){
-  if(!window.E2E||!_isDMTarget(target)||typeof e2eStageSignalHistory!=='function'||
-      !e2eCanRecoverSignalHistory(target)) return;
+  // (Its messages only when e2eCanRecoverSignalHistory allows, as in 0.5.49; its encrypted
+  // reactions by the nick-only check — e2e.js _e2eHistoryMessagesAllowed, codex-rx21.)
+  if(!window.E2E||!_isDMTarget(target)||typeof e2eStageSignalHistory!=='function') return;
   const readable=new Map();
   for(let i=0;i<lines.length;i++) if(decoded[i]?._dmHistoryState==='ready'&&!decoded[i]._dmHistoryDeviceCopy) readable.set(lines[i],decoded[i].text);
   e2eStageSignalHistory(connId,target,lines,readable);
@@ -5340,7 +6770,9 @@ async function _pskReopenRow(target,row,cid,eligible){
   return opened;
 }
 // Separate, explicit archive view for a refused row: a trusted user gesture, a visible
-// per-row "freshness not verified" label, no reactions, no receipt, gone on lock.
+// per-row "freshness not verified" label, no receipt, gone on lock. No reactions are sent
+// from it; the encrypted reactions kept for its message (by the reference of its own
+// ciphertext, which the archive key just authenticated) are shown on it.
 function _pskArchiveButton(row,connId,target){
   const meta=_pskMeta(row);
   if(!meta||!_pskArchivable.has(meta.refusal)||row._pskHistoryState==='archive'||typeof document==='undefined') return null;
@@ -5370,9 +6802,12 @@ async function _pskOpenArchive(event,row,connId,target){
   row.kind=shown.action?'action':row.kind==='notice'?'notice':'privmsg';
   row._pskHistoryState='archive';
   row.reactionRef=null;
+  const reference=reactionEnabled(connId)?await hashChatReactionReference(meta.wire):null;
+  if(row._pskHistoryState==='archive'&&row._pskHistoryWire===meta.wire&&current()) row.reactionRef=reference;
   const key=bk(connId,target);
   if(isActive(connId,target)) renderChat();
   if(_splitActive&&_splitTarget===key) renderSplitChat();
+  if(row.reactionRef&&typeof refreshReactionRows==='function') refreshReactionRows(connId,target,row.reactionRef);
   return true;
 }
 
@@ -5522,11 +6957,18 @@ function applyHeldDmHistory(connId,target,from,wire,plaintext,deviceCopy=false,l
   }
   if(!rows.length) return false;
   for(const row of rows){
+    const livePending=liveOnly&&_livePendingSignalRows.has(row);
     const restored=dmHistoryRow(row,plaintext,true,deviceCopy);
     row.text=restored.text;
     row.kind=restored.kind;
     row._dmHistoryState=restored._dmHistoryState;
     row._dmHistoryDeviceCopy=restored._dmHistoryDeviceCopy;
+    // A live line that arrived before it could be decrypted is announced now that it can be read.
+    // (Opened = the confirmed decryption result, 'ready' — not judged by the text, which may
+    // itself start with a lock.)
+    if(livePending&&row._dmHistoryState==='ready'&&typeof _a11yAnnounceMessage==='function'&&typeof plaintext==='string'){
+      _a11yOpened.add(row); _a11yAnnounceMessage(connId,target,row);
+    }
     void restoreSignalReactionReference(connId,row).then(()=>{
       if(row.reactionRef) refreshReactionRows(connId,target,row.reactionRef);
     });
@@ -5786,7 +7228,10 @@ function _stampIdlessRow(idx,key,id,connId,target){
   else row.id=id;
   return true;
 }
-async function prependLogs(conn_id,target,lines){
+// A history answer set aside after it was decrypted: the chat's buffer was replaced meanwhile
+// (message expiry, a clear) — not in the page; its caller asks for it again (codex-rx27).
+function _historyDiscarded(){ return Object.assign(new Error('history answer set aside'),{discarded:true,quiet:true}); }
+async function prependLogs(conn_id,target,lines,opts={}){
   if(target==='status') lines=_splitStatusNickLines(conn_id,lines,false);
   const key=bk(conn_id,target), windowAtStart=_historyView?.bk===key?_historyView:null;
   const buf=getBuf(conn_id,target);
@@ -5794,14 +7239,18 @@ async function prependLogs(conn_id,target,lines){
   const generation=window.E2E?._lockGen;
   lines=await _decryptLogLines(target,lines,conn_id,{deferPsk:true});
   if(typeof _keepFragOrder==='function') _keepFragOrder(lines);
-  if(buf!==getBuf(conn_id,target)||windowAtStart!==(_historyView?.bk===key?_historyView:null)) return;
+  // (Set aside, and said so, codex-rx27: its buffer replaced meanwhile — asked again; another
+  // window shown now — quietly, that window loads its own.)
+  if(buf!==getBuf(conn_id,target)) throw _historyDiscarded();
+  if(windowAtStart!==(_historyView?.bk===key?_historyView:null)) throw Object.assign(new Error('history window changed'),{quiet:true});
   for(const row of lines) if(row?._pskHistoryWire) _pskCheckPublication(row);
   if(generation===window.E2E?._lockGen) stageLogSignalRecovery(conn_id,target,raw,lines);
+  if(opts.preview) for(const l of lines) if(l) l._msgsPreview=true;
   const wasEmpty=buf.length===0;
   const _selfNick=getNick(conn_id);
   // Track highest msg_id from log lines
   for(const l of lines) trackMsgId(conn_id,target,l.id||0);
-  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_pskCarry(l,_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network,_ord:l._ord},conn_id),true));
+  const newMsgs=lines.filter(l=>!l._e2eSetupLine).map(l=>_pskCarry(l,_reconstructStatusFields({id:l.id||0,ts:l.ts,from:l.from,text:l.text,kind:l.kind,encrypted:l.encrypted,_tgt:target,_dmHistoryWire:l._dmHistoryWire,_dmHistoryState:l._dmHistoryState,_dmHistoryDeviceCopy:l._dmHistoryDeviceCopy,reactionRef:l.reactionRef,_pskHistoryWire:l._pskHistoryWire,_pskHistoryState:l._pskHistoryState,irc_recipient:l.irc_recipient,irc_network:l.irc_network,_ord:l._ord,...(l._msgsPreview?{_msgsPreview:true}:{})},conn_id),true));
   // A device that never saw this connection's live 005 (new browser, cleared data)
   // can still learn PREFIX/CHANMODES from the logged copy in the status history.
   if(target==='status'){ for(const m of newMsgs){ if(m.from==='*'&&_isIsupportLine(m.text)) _sniffIsupport(conn_id,m.text); } }
@@ -5904,7 +7353,8 @@ async function appendSyncLines(conn_id,target,lines){
   // for any frozen target: _exitHistoryView / setActive-away both zero _lastMsgId
   // and reload fresh, so the skipped ids are re-fetched. Mirrors addMessage's guard.
   const _histFrozen=()=>_historyView && _historyView.bk===bk(conn_id,target);
-  if(_histFrozen()) return;
+  // (Set aside: not in the page — a rejection, so what it covers does not count either.)
+  if(_histFrozen()) throw new Error('history view frozen');
   if(target==='status') lines=_splitStatusNickLines(conn_id,lines,true);
   const buf=getBuf(conn_id,target);
   const raw=lines;
@@ -5914,7 +7364,10 @@ async function appendSyncLines(conn_id,target,lines){
   // Re-check after the await: decrypt can take seconds, and the user may have
   // jumped into a history window for this target meanwhile — the stale entry
   // check alone would then graft the live tail into the frozen window.
-  if(_histFrozen()||buf!==getBuf(conn_id,target)) return;
+  // (Set aside, and said so — codex-rx27: counted as in the page, what it covers moved the
+  // chat's catch-up past messages that are not there.)
+  if(_histFrozen()) throw new Error('history view frozen');
+  if(buf!==getBuf(conn_id,target)) throw _historyDiscarded();
   for(const row of lines) if(row?._pskHistoryWire) _pskCheckPublication(row);
   if(generation===window.E2E?._lockGen) stageLogSignalRecovery(conn_id,target,raw,lines);
   const _selfNick=getNick(conn_id);
@@ -6159,9 +7612,67 @@ function _welcomeComposerCommand(){
   if(!online.length&&networks.length===1) return {net:networks[0],verb:'connect'};
   return null;
 }
+// iPhone / iPad: no automatic zoom-in when a text field gets focus (it stayed zoomed and
+// windows ran off the screen). Pinch-zoom still works there: iOS ignores maximum-scale for
+// the user's own zoom. Other platforms are unchanged (Android honours it for pinch-zoom too).
+try{
+  const ios=/iP(hone|ad|od)/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+  const vp=document.querySelector('meta[name="viewport"]');
+  if(ios&&vp&&!/maximum-scale/.test(vp.content)) vp.content=vp.content.replace(/\s*$/,'')+', maximum-scale=1.0';
+}catch(_){}
+// The hint ("Message #channel as nick…") shrinks to fit the box instead of being cut off:
+// measured in the composer's font, scaled down to at most 9px (a long one still ends in …).
+let _phCanvas=null;
+function _fitComposerPlaceholder(){
+  const inp=document.getElementById('msg-input');
+  if(!inp) return;
+  const text=inp.placeholder||'';
+  const cs=getComputedStyle(inp);
+  const avail=inp.clientWidth-(parseFloat(cs.paddingLeft)||0)-(parseFloat(cs.paddingRight)||0)-4;
+  const base=parseFloat(cs.fontSize)||16;
+  if(!text||avail<=0){inp.style.removeProperty('--ph-fs');return;}
+  try{
+    _phCanvas=_phCanvas||document.createElement('canvas');
+    const ctx=_phCanvas.getContext('2d');
+    if(!ctx){inp.style.removeProperty('--ph-fs');return;}
+    ctx.font=`${cs.fontStyle} ${cs.fontWeight} ${base}px ${cs.fontFamily}`;
+    const spacing=parseFloat(cs.letterSpacing)||0;
+    const width=ctx.measureText(text).width+spacing*[...text].length;
+    if(width<=avail){inp.style.removeProperty('--ph-fs');return;}
+    let size=Math.floor(base*avail/width*10)/10;
+    // Not below 11 px: then the shorter "Message #chan…" (without "as nick") is used.
+    if(size<11&&inp.dataset.phShort&&inp.placeholder!==inp.dataset.phShort&&inp.placeholder!==inp.dataset.phMin){ inp.placeholder=inp.dataset.phShort; return _fitComposerPlaceholder(); }
+    if(size<11&&inp.dataset.phMin&&inp.placeholder!==inp.dataset.phMin){ inp.placeholder=inp.dataset.phMin; return _fitComposerPlaceholder(); }
+    inp.style.setProperty('--ph-fs',Math.max(11,size)+'px');
+  }catch(_){inp.style.removeProperty('--ph-fs');}
+}
+try{
+  // Again when the box changes size (rotation, side panels, the send/attach buttons) or the
+  // theme changes the font.
+  // (The full wording again when the box gets wider: updateInputPlaceholder starts from it.)
+  const fit=()=>{ try{ updateInputPlaceholder(); }catch(_){ _fitComposerPlaceholder(); } };
+  const watch=()=>{
+    const i=document.getElementById('msg-input');
+    if(i&&typeof ResizeObserver==='function') new ResizeObserver(fit).observe(i);
+    else window.addEventListener('resize',fit);
+    if(typeof MutationObserver==='function') new MutationObserver(fit).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','style','class']});
+    fit();
+  };
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',watch,{once:true}); else watch();
+  document.fonts?.ready?.then(fit).catch(()=>{});
+}catch(_){}
 function updateInputPlaceholder(){
+  try{ _setInputPlaceholder(); } finally {
+    // The emoji button works when the message box does.
+    const inp=document.getElementById('msg-input'), eb=document.getElementById('emoji-btn');
+    if(inp&&eb) eb.disabled=!!inp.disabled;
+    _fitComposerPlaceholder();
+  }
+}
+function _setInputPlaceholder(){
   const inp=document.getElementById('msg-input');
   if(!inp)return;
+  inp.dataset.phShort=''; inp.dataset.phMin='';
   if(!active){
     const command=_welcomeComposerCommand();
     inp.disabled=!command;
@@ -6184,7 +7695,10 @@ function updateInputPlaceholder(){
   inp.disabled=!net?.connected;
   if(!net?.connected){inp.placeholder='Not connected';return;}
   const nick=net.nick||net.config.nick||currentUser||'me';
-  inp.placeholder=`Message ${active.target} as ${nick}…`;
+  // The server window takes commands, not messages.
+  inp.placeholder=active.target==='status'?'Type a command, e.g. /join #channel':`Message ${active.target} as ${nick}…`;
+  inp.dataset.phShort=active.target==='status'?'':`Message ${active.target}…`;
+  inp.dataset.phMin=active.target==='status'?'Type a command…':'Type a message…';
 }
 function setNetDot(conn_id,state){
   if(typeof e2eOnNetworkTransition==='function') e2eOnNetworkTransition(conn_id);
@@ -6292,7 +7806,58 @@ function restoreChatPosition(area,position){
   updateScrollBtn();
 }
 
+// A chat opened here: its notifications (push or the page's own) are taken off the screen
+// (they were for something you are now looking at). Tags: 'cryptirc:<conn>:<target>'.
+// A chat's alerts are taken off only when its new messages can be seen: this window focused, not
+// locked, and the chat showing live (not an older-history window of it).
+function _chatShowsLive(conn_id,target){
+  try{
+    if(!_touchOnly&&_isIdle) return false;   // (a computer left alone: the alert is for when you are back)
+    if(typeof _vaultNeedsUnlock!=='undefined'&&_vaultNeedsUnlock) return false;
+    if(encryptionDeviceLocked()) return false;
+    const key=bk(conn_id,target);
+    if(_historyView?.bk===key||conversationHistory.has(key)) return false;
+  }catch(_){}
+  return true;
+}
+async function _clearChatNotifications(conn_id,target){
+  try{
+    if(!_chatShowsLive(conn_id,target)) return;
+    const reg=swRegistration||await navigator.serviceWorker?.getRegistration('/cryptirc/');
+    if(!reg?.getNotifications) return;
+    const list=await reg.getNotifications();
+    // (Still so after the wait: focused, this chat open, showing live.)
+    if(!_pageFocused()||!_chatShowsLive(conn_id,target)||!active||String(active.conn_id)!==String(conn_id)||!_sameConv(active.target,target)) return;
+    for(const n of list){
+      const d=n.data||{};
+      if(String(d.conn_id||'')===String(conn_id)&&typeof d.target==='string'&&_sameConv(d.target,target)) n.close();
+    }
+  }catch(_){}
+}
+// Whether a chat's first open here asks for its newest page instead of a catch-up after the
+// lines it holds: only live lines since this page connected (no history loaded here) and an
+// encrypted chat — one of them encrypted, or the chat's configured encryption says so
+// (_isE2eConversation: known while encrypted chats are locked or loading, from this account's
+// hints; under its real nick, the user named "status" too). Its catch-up after them would leave
+// out the encrypted messages and reactions before them (codex-rx22/23). Also asked once
+// encrypted chats are ready, for the active chat (e2e.js boot, codex-rx24).
+function _firstOpenWantsNewest(conn_id,target){
+  const key=bk(conn_id,target);
+  if(_historyLoaded.has(key)||_historyView?.bk===key) return false;
+  const buf=getBuf(conn_id,target);
+  if(buf.some(m=>m&&m.encrypted===true)) return true;
+  if(!buf.some(m=>m&&!m._msgsPreview)) return false;
+  try{ return typeof _isE2eConversation==='function'&&_isE2eConversation(target,conn_id); }catch(_){ return false; }
+}
+// The chat's newest page (an inbox preview being loaded for it gives way).
+function _askNewestPage(conn_id,target){
+  const pk=conn_id+'/'+target;
+  if(_msgsPreviewInFlight.delete(pk)) _msgsPreviewSuperseded.add(pk);
+  for(const r of _logsReqs.values()) if(r.key===pk&&r.preview) r.superseded=true;
+  wsend({type:'get_logs',conn_id,target,limit:200});
+}
 function setActive(conn_id,target,options){
+  if(conn_id&&target&&target!=='status'&&_pageFocused()) void _clearChatNotifications(conn_id,target);
   const key=bk(conn_id,target);
   const viewChanged=!active||bk(active.conn_id,active.target)!==key;
   const composer=options?.composer;
@@ -6300,12 +7865,17 @@ function setActive(conn_id,target,options){
   if(active&&viewChanged){
     try{ sendTypingDone(); }catch(_){}   // DS-8-1: leaving the conversation ends "typing" there
     if(!followDraft) _clearComposerSendAttempt();
+    if(typeof _a11yForgetAnnouncements==='function') _a11yForgetAnnouncements();   // (the chat being left is not read out any more)
     clearChatEffect();
     closeChatMessageActions();
     rememberChatPosition();
     _jumpAnchor=false;
     // Pages from "Load older" were kept only while reading here (see prependLogs).
     const left=buffers[bk(active.conn_id,active.target)]; if(left) delete left._pagedCap;
+    // The box follows the user to the chat opened, and Send goes to the chat on screen (as it
+    // always has): a recalled draft's chat is dropped. (A notification tap never moves the box's
+    // text: the tap waits for it — _tapWaiting.)
+    if(typeof _composerOrigin!=='undefined') _composerOrigin=null;
   }
   disposeTweetPreviews(document.getElementById('chat-area'));
   ++_messageJumpSerial;
@@ -6367,8 +7937,11 @@ function setActive(conn_id,target,options){
   // Fire get_logs/sync BEFORE renderChat so _pendingLogs is set when renderChat
   // decides whether to show the "Loading messages…" placeholder for an empty buffer
   // (these are fire-and-forget WS sends with no render dependency).
-  if(_historyView?.bk!==key && getBuf(conn_id,target).length===0){
-    wsend({type:'get_logs',conn_id,target,limit:200});
+  // (Empty, holding only inbox previews, or — an encrypted chat — only live lines since this
+  // page connected: the newest page, from this browser's saved reaction position, which opens
+  // them and the reactions before them in order. Other chats keep the catch-up they had.)
+  if(_historyView?.bk!==key && (_firstOpenWantsNewest(conn_id,target) || getBuf(conn_id,target).every(m=>m._msgsPreview))){
+    _askNewestPage(conn_id,target);
   } else if(_historyView?.bk!==key) {
     // Sync missed messages for channels we already have history for
     const _sk=bk(conn_id,target),_lid=_lastMsgId[_sk];
@@ -6473,6 +8046,8 @@ document.addEventListener('click',event=>{
 },true);
 function renderChat(position){
   if(_composerSendAttempt&&!_composerSendCurrent(_composerSendAttempt)) _clearComposerSendAttempt();
+  // Encrypted reactions kept for a message that was not shown yet (reactions.js): it may be now.
+  if(active?.conn_id&&typeof sealedWaiting==='function'&&sealedWaiting(active.conn_id,active.target)) scheduleSealedWaiting(active.conn_id,active.target);
   // The typing bar belongs to the open conversation: switching views (or closing one)
   // used to leave the previous channel's "… is typing" up until that notice expired.
   updateTypingIndicator();
@@ -6514,23 +8089,38 @@ function renderChat(position){
   const keepPosition=buf.length>0
     ?(position||(wasRenderedHere&&_userScrolledAway&&captureChatPosition(area))):null;
   renderedChatKey=key;
+  // (A keyboard user on "Load older messages" stays on it when the chat is drawn again: older rows came in.)
+  const _olderHadFocus=!!document.activeElement?.classList?.contains('load-more-btn')&&area.contains(document.activeElement);
   disposeTweetPreviews(area); area.style.display='block'; welcome.style.display='none'; area.innerHTML='';
   const _tweetConv=tweetConversation(active.conn_id,active.target);   // X previews: evidence from THIS buffer
   // History-view banner — buffer is a window from the past; tap to return to live.
   if(_historyView && _historyView.bk===bk(active.conn_id,active.target)){
-    const hb=document.createElement('div');
+    // A real button (Tab reaches it, Enter or Space goes to the present). Going there is the
+    // user's own move: a tap still waiting to show its message (jumpToMessage) stops waiting.
+    // A click or tap leaves focus where it was, as before.
+    const hb=document.createElement('button');
+    hb.type='button';
     hb.className='history-view-banner';
     hb.textContent='⏷ Viewing older history — tap to jump to present';
-    hb.onclick=()=>_exitHistoryView();
+    hb.setAttribute('aria-label','Viewing older history. Jump to present');
+    hb.addEventListener('mousedown',e=>e.preventDefault());
+    hb.onclick=()=>{
+      const hadFocus=document.activeElement===hb;
+      _chatGestureAt=Date.now();
+      _exitHistoryView();
+      if(hadFocus) setTimeout(()=>{ const a=document.activeElement; if(!hb.isConnected&&(!a||a===document.body)) document.getElementById('msg-input')?.focus({preventScroll:true}); },0);
+    };
     area.appendChild(hb);
   }
   // "Load more" button at top
   if(active.target!=='status'&&buf.length>0){
-    const loadMore=document.createElement('div');
+    const loadMore=document.createElement('button');   // (a real button: Tab reaches it, Enter or Space loads)
+    loadMore.type='button';
     loadMore.className='load-more-btn';
     loadMore.textContent='↑ Load older messages';
     loadMore.onclick=()=>loadOlderMessages();
     area.appendChild(loadMore);
+    if(_olderHadFocus) loadMore.focus({preventScroll:true});
   }
   // Freshly-opened buffer with history still loading (get_logs in flight): show a
   // placeholder instead of a blank window so it doesn't read as frozen/slow.
@@ -6634,21 +8224,77 @@ function renderChat(position){
   // remove the row it was tracking. Re-seat (coalesced).
   try{ if(typeof _rzRelayoutSoon==='function') _rzRelayoutSoon(60); }catch(e){}
 }
-function loadOlderMessages(){
+function loadOlderMessages(from=null){
   if(!active)return;
   const buf=getBuf(active.conn_id,active.target);
-  const oldest=buf.length>0?buf[0].ts:Math.floor(Date.now()/1000);
+  // (`from`: where the server said the next older page starts, see 'log_lines'.)
+  const oldest=from?from.ts:buf.length>0?buf[0].ts:Math.floor(Date.now()/1000);
   // r3 (w-srv PARTIAL srv-b #19): plus an exact cursor inside that second — the id of the
   // oldest line shown from it — so a second holding more lines than one page is paged
   // through instead of leaving a hole (`before_id`; an older server ignores it).
-  let bid=0;
-  for(const m of buf){ if(m&&m.ts===oldest&&m.id>0&&(!bid||m.id<bid)) bid=m.id; }
+  let bid=from?from.id:0;
+  if(!from) for(const m of buf){ if(m&&m.ts===oldest&&m.id>0&&(!bid||m.id<bid)) bid=m.id; }
   const btn=document.querySelector('.load-more-btn');
   if(btn){btn.textContent='Loading…';btn.style.opacity='.5';}
   const asked=wsend({type:'get_logs',conn_id:active.conn_id,target:active.target,limit:200,before:oldest,...(bid?{before_id:bid}:{})});
   // Not sent (offline), or no answer at all: the button comes back rather than staying on "Loading…".
   if(asked===false) _loadOlderSettled(btn);
   else if(btn) setTimeout(()=>_loadOlderSettled(btn),20000);
+}
+// Clear History marks (codex-rx10): a history answer read before a clear and delivered after
+// it brings nothing at or below the clear's mark back. Per window, and one of Clear All Data.
+const _clearedMarks=new Map(); let _clearedAllMark=null;
+// Clear History under a network's case rule (target_cleared `casemapping`): conn_id → the
+// clears, each {fold, name: the chat folded, mark}, which every window of that chat keeps to —
+// also one opened after the clear (codex-rx13: `{bob}` cleared, `[bob]` on RFC1459).
+const _clearedChats=new Map();
+function _caseRuleFold(rule){
+  const t=typeof rule==='string'?rule.trim().toLowerCase():'';
+  if(t==='rfc1459') return _ircFold;
+  if(t==='strict-rfc1459'||t==='rfc1459-strict') return _ircFoldStrict;
+  return s=>String(s||'').toLowerCase();   // ascii, or no rule known: the window's own name
+}
+// The windows a Clear History of `target` clears: its own, and (not for the console "status" or
+// the private chat with the user "status", which are cleared apart) every window of the network
+// that is the same chat under `rule`.
+function _clearedWindows(connId,target,rule,mark){
+  const names=new Set([target]);
+  if(target==='status'||target===_STATUS_NICK_Q) return names;
+  const fold=_caseRuleFold(rule), f=fold(target), pre=connId+'/';
+  for(const k of Object.keys(buffers)){
+    if(!k.startsWith(pre)) continue;
+    const t=k.slice(pre.length);
+    if(t!=='status'&&t!==_STATUS_NICK_Q&&fold(t)===f) names.add(t);
+  }
+  if(active?.conn_id===connId&&typeof active.target==='string'&&active.target!=='status'&&active.target!==_STATUS_NICK_Q&&fold(active.target)===f) names.add(active.target);
+  if(mark!==null){
+    const list=(_clearedChats.get(connId)||[]).filter(c=>!(c.name===f&&c.fold===fold&&c.mark>=mark));
+    list.push({fold,name:f,mark});
+    _clearedChats.set(connId,list.slice(-64));
+  }
+  return names;
+}
+// The clear mark a window keeps to (null: never cleared here).
+function _clearedMarkFor(connId,name){
+  const k=bk(connId,name);
+  let mark=_clearedMarks.has(k)?_clearedMarks.get(k):null;
+  if(name!=='status'&&name!==_STATUS_NICK_Q) for(const c of _clearedChats.get(connId)||[]) if(c.fold(name)===c.name) mark=Math.max(mark??0,c.mark);
+  return mark;
+}
+// A live line with its log id at or below a Clear History mark of `target` or a Clear All Data
+// mark (the clear finished while the line was being opened, codex-rx17).
+function _liveLineCleared(ev,target){
+  if(!Number.isSafeInteger(ev?.msg_id)||ev.msg_id<=0) return false;
+  return ev.msg_id<=Math.max(_clearedAllMark??-1,_clearedMarkFor(ev.conn_id,target)??-1);
+}
+function _dropClearedLines(ev){
+  if(!Array.isArray(ev?.lines)) return;
+  const name=ev.target==='status'&&ev.view==='query'?_STATUS_NICK_Q:ev.target, own=_clearedMarkFor(ev.conn_id,name);
+  // (A clear counts even at mark 0 — an account with only legacy rows — codex-rx12.)
+  if(_clearedAllMark===null&&own===null) return;
+  const mark=Math.max(_clearedAllMark||0,own||0);
+  // (A legacy row without an id is from before any clear too.)
+  ev.lines=ev.lines.filter(l=>!(l&&(!(l.id>0)||l.id<=mark)));
 }
 // The "Load older" button after its reply was handled. A reply that added nothing (start
 // of history, only lines already shown) or failed does not re-render the chat, which is
@@ -6793,7 +8439,8 @@ function appendMsgRow(msg,connId,target){
   // WHOIS-style numeric burst anyway. (_burst/_ts computed at function top.)
   if(_burst && !msg.mentioned) r.classList.add('no-anim');
   area.appendChild(r);
-  if(msg.mentioned){r.classList.add('flash');setTimeout(()=>r.classList.remove('flash'),3000);}
+  // (A jump's highlight on the same row is the jump's to take off: see _refreshJumpHighlight.)
+  if(msg.mentioned){r.classList.add('flash');setTimeout(()=>{ if(!r._jumpFlash) r.classList.remove('flash'); },3000);}
   _pruneChatDOM(area);
   scrollBottom();
 }
@@ -7230,6 +8877,24 @@ function buildRow(msg,conv,tweetConv){
     fix.onclick=()=>e2eShowFix(msg.e2eFixCode,msg.e2eFixConn,msg.e2eFixTarget);
     msgBody.append(' ',fix);
   }
+  // "🔒 Not sent." lines: Set up encryption, and the full reason.
+  if(msgBody&&msg._notSent&&setupConversation){
+    const n=msg._notSent, cid=setupConversation.conn_id, tgt=setupConversation.target;
+    const add=(label,fn)=>{
+      const b=document.createElement('button');
+      b.type='button';b.className='e2e-setup-button';b.textContent=label;
+      b.onclick=()=>{ b.disabled=true; void Promise.resolve(fn()).finally(()=>{ b.disabled=false; }); };
+      msgBody.append(' ',b);
+      return b;
+    };
+    if(n.on) add('Set up encryption',()=>handleEncryptCommand([n.on[0],n.on[1]],cid,tgt));
+    if(n.rest){
+      const more=document.createElement('span');
+      more.className='not-sent-details';more.hidden=true;more.textContent=' '+n.rest;
+      const toggle=add('Details',()=>{ more.hidden=!more.hidden; toggle.textContent=more.hidden?'Details':'Hide details'; });
+      msgBody.append(more);
+    }
+  }
   if(msgBody&&msg.e2eSetupAction&&setupConversation?.conn_id===msg.e2eSetupConn&&
       _isDMTarget(setupConversation.target)&&bk(setupConversation.conn_id,setupConversation.target)===bk(msg.e2eSetupConn,_dmTarget(msg.e2eSetupNick))){
     const button=document.createElement('button');
@@ -7451,8 +9116,8 @@ function renderNickPanel(names){
     {label:'Owners',nicks:groups.owners},
     {label:'Admins',nicks:groups.admins},
     {label:'Operators',nicks:groups.ops},
-    {label:'Half-Ops',nicks:groups.halfops},
-    {label:'Voiced',nicks:groups.voiced},
+    {label:'Half-operators',nicks:groups.halfops},
+    {label:'Can speak (voiced)',nicks:groups.voiced},
     {label:'Users',nicks:groups.users},
   ];
   for(const sec of sections){
@@ -8373,7 +10038,7 @@ function populateXDisclosureControls(){
   const policy=loadXPolicy(),context=tweetPreviewContext(active?.conn_id,active?.target,null);global.value=policy.load;
   const known=knownTweetConversation(context);conversation.disabled=!known;
   conversation.value=known?policy.conversations[bk(context.connId,context.target)]?.load||'inherit':'inherit';
-  const label=document.getElementById('sec-x-conversation-label');if(label)label.textContent=known?'This conversation: '+context.target:'Select an IRC conversation to set an override';
+  const label=document.getElementById('sec-x-conversation-label');if(label)label.textContent=known?'This chat only: '+context.target:'Open a chat to choose a setting just for it';
   const unavailable=document.getElementById('sec-x-unavailable');if(unavailable)unavailable.hidden=_tweetCaps.preview;
 }
 function refreshTweetPolicyUI(){
@@ -9219,8 +10884,13 @@ function renderTweetSlots(msgBody){
 }
 if(typeof window!=='undefined')window.addEventListener('storage',event=>{
   if(event.key==='cryptirc_x_policy_v1:'+currentUser){refreshTweetPolicyUI();populateXDisclosureControls();return;}
-  if(event.key==='cryptirc_appear'){
+  if(event.key==='cryptirc_appear'||event.key==='cryptirc_appear_pending'){
+    // Another tab wrote them. Taken from storage again, but never over a newer change this page
+    // holds (kept in the page when storage refused it, or in the copy that write replaced): each
+    // part goes by its own change time (_appearOtherTab).
+    try{ _appearOtherTab(event); }catch(_){ if(event.key==='cryptirc_appear') _appearMem=null; else _appearPendingMem=undefined; }
     invalidateAppearCache();
+    if(event.key!=='cryptirc_appear') return;
     try{if((JSON.parse(event.oldValue||'{}')?.linkPreviews!==false)!==(JSON.parse(event.newValue||'{}')?.linkPreviews!==false))refreshTweetPolicyUI();}
     catch(_){refreshTweetPolicyUI();}
   }
@@ -9533,6 +11203,18 @@ document.addEventListener('DOMContentLoaded',()=>{
     // Some mobile keyboards deliver the Send action only as a beforeinput event.
     inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
   });
+  // (An edit of the text an encrypted chat's entry put in the box is still from there — when the
+  // box held just that text before the key: _boxFrom; text put in by other means since is not.)
+  let boxFromOk=false;
+  inp.addEventListener('beforeinput',()=>{ boxFromOk=!!_boxFrom&&_boxFrom.value===inp.value; });
+  inp.addEventListener('input',()=>{
+    _composerEditRev++;
+    if(!inp.value.trim()){ _composerOrigin=null; _boxFrom=null; }
+    else if(_boxFrom&&boxFromOk) _boxFrom.value=inp.value;
+    boxFromOk=false;
+    // An edit of a shown sent line makes it the draft (the draft set aside stays reachable).
+    if(historyIdx>=0){ if(_histShown&&inp.value===_histShown.text) _histShown.rev=_composerEditRev; else _histLeave(); }
+  });
   inp.addEventListener('input',e=>{
     if(e.isTrusted&&active&&_isDMTarget(active.target)&&inp.value.trim()&&!inp.value.trimStart().startsWith('/')&&
       typeof e2ePrepareChatProbe==='function'&&!encryptionDeviceLocked()){
@@ -9544,9 +11226,15 @@ document.addEventListener('DOMContentLoaded',()=>{
     // Match a single-line field when short multiline text is pasted or dictated.
     const {value,selectionStart,selectionEnd}=inp;
     inp.value=value.replace(/[\r\n]/g,'');
+    if(_boxFrom&&_boxFrom.value===value) _boxFrom.value=inp.value;   // (the same text: still from there)
     inp.setSelectionRange(value.slice(0,selectionStart).replace(/[\r\n]/g,'').length,
       value.slice(0,selectionEnd).replace(/[\r\n]/g,'').length);
   });
+  // A held Enter repeats: only the first press counts, for the box and every picker on it (a
+  // repeat would send the draft a recalled line set aside). Window capture runs before them all.
+  window.addEventListener('keydown',e=>{
+    if(e.key==='Enter'&&e.repeat&&e.target===inp){ e.preventDefault(); e.stopImmediatePropagation(); }
+  },true);
   inp.addEventListener('keydown', async e=>{
     if(e.isComposing||e.keyCode===229)return;
     if(e.key==='Enter'){
@@ -9563,15 +11251,20 @@ document.addEventListener('DOMContentLoaded',()=>{
       const _chanAc  = document.getElementById('chan-autocomplete');
       const _acOpen = (el) => el && el.style.display && el.style.display!=='none';
       if(_acOpen(_slashAc)||_acOpen(_nickAc)||_acOpen(_emojiAc)||_acOpen(_chanAc)) return;
-      sendTypingDone(); await _submitComposer(inp); historyIdx=-1;
+      if(_composerHeldByPaste()){ _composerHeldNote(); return; }
+      sendTypingDone(); await _submitComposer(inp);   // (_submitComposer leaves the sent lines)
     }
-    else if(e.key==='ArrowUp')   {if(historyIdx<inputHistory.length-1){historyIdx++;_recallComposerHistory(inp,e.isTrusted);}e.preventDefault();}
-    else if(e.key==='ArrowDown') {
-      if(historyIdx>0){historyIdx--;_recallComposerHistory(inp,e.isTrusted);}
-      else {historyIdx=-1;inp.value='';if(e.isTrusted) _discardComposerDraft();}
-      e.preventDefault();
-    }
-    else if(e.key==='Tab')       {e.preventDefault();tabComplete(inp);}
+    // (Input history takes the plain arrows only: Alt/Ctrl/Shift/Meta+arrows are never history,
+    // so a chat-switch shortcut that is not taken can never clear or replace the draft.)
+    else if((e.key==='ArrowUp'||e.key==='ArrowDown')&&(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey)) { /* not history */ }
+    // Up/Down: the sent lines and the unsent ones kept aside (see _histUp, _histDown).
+    else if(e.key==='ArrowUp')   { e.preventDefault(); _histUp(inp,e.isTrusted); }
+    else if(e.key==='ArrowDown') { if(_histDown(inp,e.isTrusted)) e.preventDefault(); }
+    // (Shift+Tab is not a completion: it leaves the message box backwards, so the keyboard is
+    // never stuck in it.)
+    // (Tab completes a nick when there is one to complete; otherwise it moves on, like Tab
+    // anywhere else, to the send button and the rest of the message bar.)
+    else if(e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey){ if(tabComplete(inp)) e.preventDefault(); }
     // mIRC formatting shortcuts
     else if(e.ctrlKey&&e.key==='b'){e.preventDefault();insertAtCursor(inp,'^B');}        // Bold
     else if(e.ctrlKey&&e.key==='u'){e.preventDefault();insertAtCursor(inp,'^U');}        // Underline
@@ -9609,28 +11302,48 @@ document.addEventListener('DOMContentLoaded',()=>{
       if(kind&&_chatAllowsPublicContent(active)){
         e.preventDefault();
         _smartPasteText=txt;
+        _smartPasteOrigin={conn_id:active.conn_id,target:active.target};   // the chat the text was pasted in
         _smartPasteType=kind;
         const dlg=document.getElementById('smart-paste-dialog');
         dlg.querySelector('.sp-info').textContent=kind==='html'
-          ? 'HTML document detected. Create an app paste?'
+          ? 'This looks like a web page (HTML). Share this as a link?'
           : kind==='markdown'
-            ? 'Markdown detected. Create a Markdown paste?'
-            : 'Pasted text has '+txt.split('\n').length+' lines. Send as pastebin?';
+            ? 'This looks like formatted text (Markdown). Share this as a link?'
+            : 'This text has '+txt.split('\n').length+' lines. Share this as a link?';
         const yes=document.getElementById('smart-paste-yes');
-        if(yes) yes.textContent=kind==='html'?'Create HTML App Paste':kind==='markdown'?'Create Markdown Paste':'Create Pastebin';
+        if(yes) yes.textContent='Share as link';
         _smartPasteApplyExpire();
         dlg.classList.add('show');
+        try{ _gifTrayClose?.(); }catch(_){}   // (its results could take an Enter meant for nothing)
+        _overlayOpen('smartPaste',smartPasteCancel,dlg);   // a window: Escape and Back close it
       }
     }
   });
   // SW messages
+  // A tap on a notification, from the service worker's message, its BroadcastChannel copy or
+  // the cache record: followed once (same click id `t`).
+  const followNotifTap=d=>{
+    if(!d||d.type!=='notification_click'||typeof d.conn_id!=='string'||typeof d.target!=='string'||!d.conn_id||!d.target) return;
+    if(typeof _detMode!=='undefined'&&_detMode) return;   // a popped-out chat window is never moved
+    if(_notifClickSeen(d.t)) return;   // this tap was already followed
+    // Its record is used up (a reload must not follow the same tap again).
+    if(d.t!=null&&'caches' in self) caches.open('cryptirc-notif-intent').then(c=>c.delete('/__notif_click__/'+d.t)).catch(()=>{});
+    _closeCoveringPanels();   // the chat must not open under the Notices panel or the side menu
+    // jumpToMessage auto-stashes to _pendingNotifNav if state isn't ready
+    _afterCoverGone(()=>{
+      const tgt=_tapTarget(d.target,d.from);
+      if(d.ts){ jumpToMessage(d.conn_id, tgt, parseInt(d.ts)||d.ts, d.from, Number(d.msg_id)>0?{id:Number(d.msg_id)}:undefined, {live:true}); }
+      else if(networks&&networks.length){ setActive(d.conn_id, tgt); }
+      else { _pendingNotifNav={conn_id:d.conn_id, target:tgt, ts:null, from:null, live:true, _tapNo:_liveTapSerial}; }
+    },{conn_id:d.conn_id,target:_tapTarget(d.target,d.from)});
+  };
+  // (The copy reaches every open window: only the one the tap brought to the front follows it.)
+  try{ const bc=new BroadcastChannel('cryptirc-notif'); bc.onmessage=e=>setTimeout(()=>{ if(!document.hidden&&(_touchOnly||document.hasFocus())) followNotifTap(e.data); },400); }catch(_){}
   navigator.serviceWorker?.addEventListener('message',e=>{
-    if(e.data?.type==='notification_click'){
-      // jumpToMessage auto-stashes to _pendingNotifNav if state isn't ready
-      if(e.data.ts){ jumpToMessage(e.data.conn_id, e.data.target, parseInt(e.data.ts)||e.data.ts, e.data.from); }
-      else if(networks&&networks.length){ setActive(e.data.conn_id, e.data.target); }
-      else { _pendingNotifNav={conn_id:e.data.conn_id, target:e.data.target, ts:null, from:null}; }
-    }
+    if(e.data?.type==='notification_click') followNotifTap(e.data);
+    // A notification was just shown while this page is open: watch for a tap on it (its message
+    // to an already open page can get lost on an iPhone; the cache record is read instead).
+    if(e.data?.type==='notification_shown'){ _watchNotifTaps(); if(_pageFocused()&&active) void _clearChatNotifications(active.conn_id,active.target); }
     if(e.data?.type==='push_resubscribe'&&e.data.subscription){reregisterPushSubscription(e.data.subscription);}
     // #136: the SW couldn't re-subscribe after the browser rotated the subscription —
     // tell the user so push doesn't silently stop working.
@@ -9640,9 +11353,13 @@ document.addEventListener('DOMContentLoaded',()=>{
   if(window.electronAPI?.onNotificationClick){
     window.electronAPI.onNotificationClick(meta=>{
       if(!meta)return;
-      if(meta.ts) jumpToMessage(meta.conn_id, meta.target, meta.ts, meta.from);
-      else if(networks&&networks.length) setActive(meta.conn_id, meta.target);
-      else _pendingNotifNav={conn_id:meta.conn_id, target:meta.target, ts:null, from:null};
+      const tgt=_tapTarget(meta.target,meta.from);
+      try{ _closeCoveringPanels(); }catch(_){}
+      _afterCoverGone(()=>{
+        if(meta.ts) jumpToMessage(meta.conn_id, tgt, meta.ts, meta.from, meta.msg_id>0?{id:meta.msg_id}:undefined, {live:true});
+        else if(networks&&networks.length) setActive(meta.conn_id, tgt);
+        else _pendingNotifNav={conn_id:meta.conn_id, target:tgt, ts:null, from:null, live:true, _tapNo:_liveTapSerial};
+      },{conn_id:meta.conn_id,target:tgt});
     });
   }
   // Also drain pending nav when the window becomes visible (in case SW message
@@ -9650,10 +11367,13 @@ document.addEventListener('DOMContentLoaded',()=>{
   // bridge — iOS PWA wake-ups often miss postMessage but the cache entry persists.
   document.addEventListener('visibilitychange',()=>{
     if(!document.hidden){
-      _readNotifClickCache();
+      _readNotifClickCacheSoon();
       if(networks && networks.length) _drainPendingNotifNav();
     }
   });
+  // (An iPhone can also bring the app back with a focus or a page show only.)
+  window.addEventListener('focus',()=>_readNotifClickCacheSoon());
+  window.addEventListener('pageshow',()=>_readNotifClickCacheSoon());
 });
 
 // ─── IRCv3 typing indicator sender ───────────────────────────────────────────
@@ -9698,6 +11418,7 @@ function setReply(nick,text,conv){
 function cancelReply(){
   _replyTo=null;
   document.getElementById('reply-bar').classList.remove('show');
+  try{ if(typeof _runWaitingTap==='function') _runWaitingTap(); }catch(_){}   // (a tap waiting for this reply)
 }
 function _replyOnSwitch(conn_id,target){
   if(_replyTo&&!_sameConvAt(_replyTo.conn_id,_replyTo.target,conn_id,target)) cancelReply();
@@ -9754,6 +11475,9 @@ function sendTypingDone(){
 let _sendLock=false;
 const _sendPresses=new Set();
 let _heldSignalDraft=null, _composerRevision=0;
+// Counts every change of the message box (typing, pasting, completing, recalling a line): a
+// send that finishes later clears or replaces the box only when nothing changed it meanwhile.
+let _composerEditRev=0;
 let _composerSendAttempt=null;
 const _pendingComposerSends=new Set();
 const _COMPOSER_ENCRYPTION_WAIT_MS=8000;
@@ -9773,7 +11497,10 @@ function _clearComposerSendAttempt(){
   _signalCheckNotSent(attempt);
 }
 function _setComposerText(input,text){
-  if(input.id==='msg-input'&&input.value!==text) _clearComposerSendAttempt();
+  if(input.id==='msg-input'&&input.value!==text){
+    _clearComposerSendAttempt(); _composerEditRev++;
+    if(typeof _boxFrom!=='undefined'&&_boxFrom&&_boxFrom.value===input.value) _boxFrom.value=text;   // (a completion edits that text)
+  }
   input.value=text;
 }
 function _composerSendCurrent(attempt){
@@ -9799,9 +11526,9 @@ function _signalCheckNotSent(attempt,toast=false){
   if(!attempt||attempt.phase!=='signal-check'||attempt.released||attempt.user!==currentUser) return;
   attempt.released=true;
   const reason=attempt.heldReason||window.E2E?.lastBlockReason;
-  if(toast&&active&&_sameConvAt(attempt.connId,attempt.target,active.conn_id,active.target))
-    showToast('🔒 Not sent: '+(reason||'encrypted session not ready yet — try again in a moment.'));
-  if(reason) sysMsg(attempt.connId,attempt.target,'🔒 Message not sent — '+reason,'error');
+  if(toast&&!reason&&active&&_sameConvAt(attempt.connId,attempt.target,active.conn_id,active.target))
+    showToast('🔒 Not sent: encrypted session not ready yet — try again in a moment.');
+  if(reason) _notSentNotice(attempt.connId,attempt.target,reason);
 }
 function _composerAutoReleasable(attempt){
   const text=String(attempt.draft||'').trim();
@@ -9876,7 +11603,9 @@ function _showComposerEncryptionStatus(attempt,readiness){
   }
   if(attempt.phase===phase) return;
   attempt.phase=phase;
-  if(phase==='unlock'&&typeof e2eReportProblem==='function') e2eReportProblem({cid:attempt.connId,target:attempt.target,code:'locked'});
+  // (About the person the message is for: a /msg from another chat names them, not the open chat.)
+  if(phase==='unlock'&&typeof e2eReportProblem==='function') e2eReportProblem({cid:attempt.connId,
+    target:attempt.recipient&&_isDMTarget(attempt.recipient)?_dmTarget(attempt.recipient):attempt.target,code:'locked'});
   const labels={
     sending:'Sending…',
     checking:`Checking encryption settings for ${attempt.recipient||attempt.target}…`,
@@ -9902,13 +11631,34 @@ function _showComposerEncryptionStatus(attempt,readiness){
   action.hidden=!action.textContent;
 }
 async function _submitComposer(input){
+  // A set-aside draft written in another chat: asked first, as a deliberate choice — the question
+  // starts on "Don't send", an Enter or Space there sends nothing, and only "Send here" pressed
+  // itself sends (customConfirm's explicit approval). The answer is for the chat it named only.
+  if(_composerOriginAsks()){
+    const o=_composerOrigin, before=input.value, at={conn_id:active.conn_id,target:active.target};
+    const here=active.target==='status'?'the server window':active.target, there=o.target==='status'?'the server window':o.target;
+    const ok=await customConfirm(`This draft was written in ${there}. Send it to ${here}?`,'Send here','Don’t send',true,'Send a draft to another chat');
+    if(!ok||input.value!==before||!active||!_sameConvAt(at.conn_id,at.target,active.conn_id,active.target)) return;
+    if(_composerOrigin===o) o.approvedFor=at;
+  }
   const draft=input.value, text=draft.trim();
+  // A send of this same line already running: this press does nothing (before anything below
+  // changes the draft records that send relies on).
+  if(active&&text&&_lineSendsText(text)&&[..._pendingComposerSends].some(send=>send.user===currentUser&&send.draft.trim()===text)) return;
+  // Every send (Enter, the send button, a phone keyboard's Send) ends the same way, once its
+  // outcome is known (the rule: see _histDraft). Sent, with the box still showing exactly what was
+  // sent: a recalled entry gives way to the draft set aside (text, cursor, held encrypted-chat
+  // draft) and the sent lines are left; a draft is emptied. Refused or held: nothing changes (a
+  // recalled line stays, its draft stays set aside). A box changed meanwhile is left as it is.
+  if(historyIdx>=0&&!_histUnedited(input)) _histLeave();   // (edited: it is the draft)
+  const editRev=_composerEditRev, recalled=historyIdx>=0?{parked:_histDraft,draft:_histShown?.draft||null,abs:_histShown?.abs??null}:null;
+  _histRestored=null;
   const previous=_composerSendAttempt;
   const composer=active&&text&&_lineSendsText(text)&&document.getElementById('composer-encryption-status')?{
     connId:active.conn_id,target:active.target,user:currentUser,token:sessionToken,draft,
   }:null;
   // The same input follows the user across chats, even while a send is still running.
-  if(composer&&[..._pendingComposerSends].some(send=>send.user===composer.user&&send.draft.trim()===text)) return;
+  if(composer&&[..._pendingComposerSends].some(send=>send.user===composer.user&&send.draft.trim()===text)) return;   // (checked above already)
   if(previous?.timer&&_composerSendCurrent(previous)){
     const readiness=_composerEncryptionReadiness(previous);
     if(readiness){
@@ -9929,23 +11679,246 @@ async function _submitComposer(input){
   const draftCurrent=()=>composer?_composerSendCurrent(composer):revision===_composerRevision&&input.value===draft;
   let result;
   try{
-    result=await handleInput(draft,composer,draftCurrent);
+    const histOpts={deferHistory:true};
+    const sentIn=active?{conn_id:active.conn_id,target:active.target}:null;   // (the chat a local-only line belongs to)
+    result=await handleInput(draft,composer,draftCurrent,histOpts);
+    // Input history: a line that was sent; or one held for an encrypted chat (kept on this
+    // device only, so Up brings it back with its destination) — unless it is an unsent line Up
+    // recalled, which stays set aside. A refused line is never added.
+    const hl=histOpts.historyLine;
+    const heldDraft=histOpts.approval?.heldDraft||(_heldSignalDraft?.user===currentUser&&input.value.trim()===text?_heldSignalDraft:null);
+    const held=!!(histOpts.approval?.didHold||histOpts.approval?.signalHeld||heldDraft);
+    if(hl&&(result!=='keep'||(held&&!recalled?.draft))){
+      inputHistory.push(hl); if(inputHistory.length>500)inputHistory.splice(0,inputHistory.length-500);
+      // The marks made while the send ran (a save meanwhile drops marks of lines not in history
+      // yet): local-only for an encrypted chat, with its held destination; else syncable.
+      if(histOpts.local||held||_histLocal.has(hl)){
+        _histLocal.add(hl); _histSyncOk.delete(hl);
+        if(typeof _histNoteChat==='function') _histNoteChat(hl,sentIn);
+        if(heldDraft) _rememberHistorySignalHold(hl,heldDraft);
+      } else if(histOpts.syncOk) _histSyncOk.add(hl);
+      saveInputHistory();
+    }
     // The input is shared across conversations. Clear a sent draft even if its
     // status was dismissed by a chat switch, while preserving any different text.
-    if(result!=='keep'&&input.value===draft&&(!composer||composer.user===currentUser)) input.value='';
+    if(result!=='keep'){
+      // The unsent line that was sent (recalled from Up's list) is no longer kept aside — that
+      // one itself: another kept line with the same words is a different draft and stays.
+      const retired=new Set(recalled?.draft?[recalled.draft]:[]);
+      // The very text sent, set aside by Up while the send ran (unchanged since it started), is
+      // sent: it does not come back as a draft (Down would bring it back to be sent twice).
+      // Anything typed after the send started is a newer draft and stays.
+      const sentItself=d=>!!d&&d.value===draft&&d.rev===editRev&&!recalled;
+      if(sentItself(_histDraft)) _histDraft={..._histDraft,value:'',start:0,end:0,held:null};
+      for(const d of _histDrafts) if(sentItself(d)) retired.add(d);   // (set aside, then kept by an edit to what Up showed)
+      _histDrafts=_histDrafts.filter(d=>!retired.has(d));
+      // That same text set aside and brought back by Down while the send ran, unedited since: the
+      // box still holds just the line that was sent (followed through the navigation).
+      const backUnedited=!!_histRestored&&sentItself(_histRestored.draft)&&_histRestored.rev===_composerEditRev&&historyIdx<0;
+      // A kept line that was just sent and so left the list — the one recalled for this send, or
+      // the very text sent, set aside while it ran and kept when what Up showed was edited — shown
+      // by Up/Down and unedited: the box holds just that sent line (followed through the navigation).
+      const sentDraftShown=historyIdx>=0&&!!_histShown?.draft&&retired.has(_histShown.draft)&&_histUnedited(input);
+      // The same for a line recalled from the sent lines: a sent-lines entry showing exactly the
+      // text that was sent, unedited. Known by its text, which a history sync from another device
+      // (entries merged and moved) does not change — any copy of it is the line just sent: Enter
+      // there would send it again.
+      const sentLineShown=!!recalled&&!recalled.draft&&historyIdx>=0&&!_histShown?.draft&&_histShown?.text===draft&&_histUnedited(input);
+      if((editRev===_composerEditRev||backUnedited||sentDraftShown||sentLineShown)&&input.value===draft&&(!composer||composer.user===currentUser)){
+        if(historyIdx>=0&&(recalled&&_histDraft===recalled.parked||sentDraftShown||sentLineShown)){ historyIdx=-1; _histShown=null; _restoreComposerDraft(input,true); }
+        else { input.value=''; _composerOrigin=null; _boxFrom=null; }
+        _composerEditRev++;
+      } else if(historyIdx>=0&&!_histUnedited(input)) _histLeave();
+      // (A tap waiting for this text to be sent goes ahead now.)
+      try{ if(_tapWaiting) _runWaitingTap(); }catch(_){}
+    }
   }finally{
     if(composer) _pendingComposerSends.delete(composer);
     if(composer===_composerSendAttempt&&(result!=='keep'||!composer?.phase||['sending','peer-check'].includes(composer.phase))) _clearComposerSendAttempt();
   }
 }
-function _recallComposerHistory(input,trusted){
+// The entries Up goes through, newest first: unsent lines kept aside (this user's), then the
+// sent lines. at(i) → {text, draft?} (draft: the kept unsent line itself).
+// (Only what may be recalled in the open chat: THE RULE above.)
+function _histEntries(){
+  const here=active?{conn_id:active.conn_id,target:active.target}:null;
+  const kept=_histDrafts.filter(d=>d.user===currentUser&&_histDraftHere(d,here));
+  const sent=[]; for(let j=inputHistory.length-1;j>=0;j--) if(_histLineHere(inputHistory[j],here)) sent.push(j);
+  return {n:kept.length+sent.length, at:i=>{
+    if(!(i>=0)) return null;
+    if(i<kept.length){ const d=kept[kept.length-1-i]; return {text:d.value,draft:d}; }
+    const j=sent[i-kept.length];
+    return j!==undefined?{text:inputHistory[j],abs:j}:null;   // (abs: its place in the sent lines, oldest first)
+  }};
+}
+// Does the box show exactly the entry Up/Down put there, unedited?
+function _histUnedited(input){
+  return historyIdx>=0&&!!_histShown&&input.value===_histShown.text&&_composerEditRev===_histShown.rev;
+}
+// The list may have changed under the shown entry (a line sent or synced meanwhile): find it again.
+// Whether it is still there: in another chat (opened while it showed) it may not be in the list.
+function _histSyncIdx(){
+  const L=_histEntries(), s=_histShown; if(!s) return false;
+  const like=e=>e&&e.text===s.text&&(e.draft||null)===(s.draft||null);
+  // (The very entry first — its place among the sent lines — then one like it.)
+  const same=e=>like(e)&&(s.abs==null||e.abs===s.abs);
+  for(const test of [same,like]){
+    if(test(L.at(historyIdx))) return true;
+    for(let d=1;d<L.n;d++) for(const i of [historyIdx+d,historyIdx-d]) if(test(L.at(i))){ historyIdx=i; return true; }
+  }
+  return false;
+}
+// Keep an unsent draft reachable with Up (newest first). Each one is its own entry — the same
+// words held for two different people are two drafts — and all are kept, in this page's memory
+// only: none is merged or dropped.
+function _histKeepDraft(d){
+  if(!d||d.user!==currentUser||!d.value.trim()||_histDrafts.includes(d)) return;
+  _histDrafts.push(d);
+}
+// The unsent text this page holds besides the box: the lines kept aside with Up and the draft
+// set aside while a sent line is shown (memory only — a reload or sign-out loses them).
+// The lines kept aside with Up (memory only: a reload or sign-out loses them).
+function _histUnsentLines(){
+  return _histDrafts.filter(d=>d.user===currentUser&&d.value.trim()).map(d=>d.value);
+}
+// The draft the user is writing: the box — or, while it shows an entry Up/Down put there
+// unedited, the draft set aside (a recalled line is not the draft). {value, held}.
+function _composerRealDraft(){
+  const box=document.getElementById('msg-input');
+  // (origin: the chat it was written in, when it is known — see _composerOrigin.)
+  // (chat: the chat a draft set aside belongs to — where an update reload saves it, so it comes
+  // back when that chat is opened, also if another one is open now.)
+  // (from: the encrypted chat the text came from — _boxFrom, or the draft's own record — kept
+  // across an update reload for Up's rule.)
+  if(box&&historyIdx>=0&&_histUnedited(box)){
+    const d=_histDraft?.user===currentUser?_histDraft:null;
+    return {value:d?d.value:'',held:d?(d.held||null):null,origin:null,chat:d&&!d.held&&d.conv?{conn_id:d.conv.conn_id,target:d.conv.target}:null,
+      from:d&&!d.held&&d.enc&&d.conv?{conn_id:d.conv.conn_id,target:d.conv.target,enc:d.enc}:null};
+  }
+  const o=_composerOrigin, f=_boxFromNow();
+  return {value:box?.value||'',held:_heldSignalDraft?.user===currentUser?_heldSignalDraft:null,origin:o?{conn_id:o.conn_id,target:o.target,...(o.enc?{enc:o.enc}:{})}:null,
+    from:f?{conn_id:f.conn_id,target:f.target,enc:f.enc}:null};
+}
+// The same words for every question that would lose them, a count only (never their text: the
+// question can be seen and read out): "2 lines you set aside with Up haven’t been sent".
+function _histUnsentPhrase(lines){
+  const k=lines.length; if(!k) return '';
+  return `${k} line${k===1?'':'s'} you set aside with Up ${k===1?'hasn’t':'haven’t'} been sent`;
+}
+// The box is the draft now (it was edited): leave the sent lines, keeping the set-aside draft.
+function _histLeave(){
+  const d=_histDraft;
+  historyIdx=-1; _histDraft=null; _histShown=null;
+  _histKeepDraft(d);
+}
+// The chat the text in the box was written in, when that is not where it was put back (a draft set
+// aside with Up, recalled or brought back elsewhere): the box says where it was written (a status
+// message) and sending it anywhere else asks first — see _submitComposer. It stays with the text
+// through edits, Up/Down (a draft set aside carries it) and an update reload, until the box is
+// emptied or the line is sent; an approval is for the chat it named only (approvedFor). A draft
+// held for an encrypted chat keeps its own destination (unchanged).
+// (A manual chat switch drops it: the box follows the user, and Send goes to the chat on screen —
+// see setActive. A recalled draft of a plain chat shown in another chat keeps the question.)
+var _composerOrigin=null;   // (var: setActive may read it before this line runs)
+// The entry of an encrypted chat (or one not known) the box's text came from — a sent or held
+// line, or a draft set aside there — with its text as it is now (edits follow it): when that text
+// is set aside again (Up, Down, an edit of what Up shows), the draft keeps that chat and its
+// restriction (Up's rule), whatever chat is open. Not for sending: Send goes to the chat on screen.
+var _boxFrom=null;
+function _boxFromNow(){ const b=_boxFrom; return b&&b.value===document.getElementById('msg-input')?.value?b:null; }
+function _composerOriginFor(d){
+  _composerOrigin=null;
+  const c=d&&!d.held?d.conv:null;
+  if(!c||!active) return;
+  _composerOrigin={conn_id:c.conn_id,target:c.target,...(d.enc?{enc:d.enc}:{})};   // (enc: kept for Up's rule when it is set aside again)
+  if(_sameConvAt(c.conn_id,c.target,active.conn_id,active.target)) return;
+  try{ showToast(`Written in ${c.target==='status'?'the server window':c.target} — sending it here asks first.`); }catch(_){}
+}
+// Whether sending the box here must ask first (written elsewhere, not approved for this chat).
+function _composerOriginAsks(){
+  const o=_composerOrigin;
+  if(!o||!active||_sameConvAt(o.conn_id,o.target,active.conn_id,active.target)) return false;
+  return !(o.approvedFor&&_sameConvAt(o.approvedFor.conn_id,o.approvedFor.target,active.conn_id,active.target));
+}
+// The chat the box's text belongs to: where it was written (origin), else the open chat.
+function _composerConv(){
+  const o=_composerOrigin;
+  return o?{conn_id:o.conn_id,target:o.target}:active?{conn_id:active.conn_id,target:active.target}:null;
+}
+function _histShow(input,trusted){
+  const e=_histEntries().at(historyIdx); if(!e) return;
   _clearComposerSendAttempt();
-  const line=inputHistory[inputHistory.length-1-historyIdx];
-  input.value=line;
+  _composerEditRev++;
+  input.value=e.text;
+  _composerOriginFor(e.draft||null);
+  { const here=active?{conn_id:active.conn_id,target:active.target}:null, d=e.draft;
+    _boxFrom=d?(d.enc&&d.conv?{conn_id:d.conv.conn_id,target:d.conv.target,enc:d.enc,value:e.text}:null)
+      :(here&&_histLocal.has(e.text)?{...here,enc:'on',value:e.text}:null); }
+  _histShown={text:e.text,rev:_composerEditRev,draft:e.draft||null,abs:e.abs??null};
+  if(e.draft){ try{ input.setSelectionRange(e.draft.start??e.text.length,e.draft.end??e.text.length); }catch(_){} }
   if(!trusted) return;
   _composerRevision++;
-  const held=_histSignalHeld.get(line)?.get(currentUser);
+  if(e.draft){ _heldSignalDraft=e.draft.held||null; return; }
+  const held=_histSignalHeld.get(e.text)?.get(currentUser);
   _heldSignalDraft=held ? {...held,target:_dmTarget(held.target)} : null;
+}
+function _histUp(input,trusted){
+  if(historyIdx>=0&&!_histUnedited(input)) _histLeave();
+  // (The entry shown is not in this chat's list — it was recalled in another chat, opened since:
+  // its text stays in the box, as the draft, and Up starts from this chat's newest entry.)
+  if(historyIdx>=0&&!_histSyncIdx()) _histLeave();
+  const L=_histEntries();
+  if(historyIdx<0){
+    if(!L.n) return;
+    // (rev: the box's edit count when set aside — a send that finishes knows it is the very text it
+    // sent, set aside unchanged while it ran, and retires it.)
+    // (rev: when the box holds, unedited, a draft Down just brought back, it is still that draft —
+    // its rev is carried over, so a send that finishes knows it however many times Up and Down
+    // went round.)
+    const back=_histRestored&&_histRestored.rev===_composerEditRev&&input.value===_histRestored.draft.value?_histRestored.draft:null;
+    _histDraft={value:input.value,start:input.selectionStart,end:input.selectionEnd,held:_heldSignalDraft,user:currentUser,rev:back?back.rev:_composerEditRev,
+      ..._histDraftEnc()};   // (the chat it was written in, and whether under encryption: kept through edits and Up/Down)
+    historyIdx=0;
+  } else {
+    if(historyIdx>=L.n-1) return;
+    historyIdx++;
+  }
+  _histShow(input,trusted);
+}
+// The chat the box's text belongs to and whether it was written under encryption ('on', or
+// 'unknown' while the chat's encryption was not known yet; null for a plain chat): typed in an
+// draft it was put back from (_composerOrigin.enc), else the chat's state now. Recorded when the
+// text is set aside: Up's rule (_histDraftHere) keeps to it.
+function _histDraftEnc(){
+  const from=_boxFromNow();
+  if(from) return {conv:{conn_id:from.conn_id,target:from.target},enc:from.enc};
+  const conv=_composerConv();
+  return {conv,enc:_composerOrigin?.enc||_encStateOf(conv)||null};
+}
+// Whether Down did anything (else the key keeps its usual meaning in the box).
+function _histDown(input,trusted){
+  if(historyIdx<0) return false;
+  if(!_histUnedited(input)||!_histSyncIdx()){ _histLeave(); return false; }   // (see _histUp)
+  if(historyIdx>0){ historyIdx--; _histShow(input,trusted); }
+  else { historyIdx=-1; _histShown=null; _restoreComposerDraft(input,trusted); }
+  return true;
+}
+// The draft (text, cursor, held encrypted-chat draft) kept aside while the sent lines are shown.
+function _restoreComposerDraft(input,trusted){
+  let d=_histDraft; _histDraft=null;
+  // (A draft written under encryption, in another chat than this one: it stays set aside — Up
+  // brings it back in its own chat — and the box here is left empty.)
+  if(d&&d.user===currentUser&&!_histDraftHere(d,active?{conn_id:active.conn_id,target:active.target}:null)){ _histKeepDraft(d); d=null; }
+  _clearComposerSendAttempt();
+  _composerEditRev++;
+  input.value=d&&d.user===currentUser?d.value:'';
+  try{ if(d&&d.user===currentUser) input.setSelectionRange(d.start??input.value.length,d.end??input.value.length); }catch(_){}
+  _composerOriginFor(d&&d.user===currentUser&&d.value.trim()?d:null);
+  _boxFrom=d&&d.user===currentUser&&d.enc&&d.conv?{conn_id:d.conv.conn_id,target:d.conv.target,enc:d.enc,value:d.value}:null;
+  _histRestored=d&&d.user===currentUser?{draft:d,rev:_composerEditRev}:null;   // (see _submitComposer)
+  if(!trusted) return;
+  _composerRevision++;
+  _heldSignalDraft=d&&d.user===currentUser?d.held:null;
 }
 function _discardComposerDraft(){
   _clearComposerSendAttempt();
@@ -9979,10 +11952,11 @@ function _releaseHeldSignalDraft(connId,target){
 }
 function _composerChatApproval(view,historyLine,held){
   const user=currentUser, revision=_composerRevision;
-  const approval={view:{conn_id:view.conn_id,target:view.target},signalHeld:!!held,holdSignal:(connId,target)=>{
+  const approval={view:{conn_id:view.conn_id,target:view.target},signalHeld:!!held,heldDraft:held||null,holdSignal:(connId,target)=>{
     if(!user||currentUser!==user) return;
     const draft={user,connId,target:_dmTarget(target)};
-    _histLocal.add(historyLine);
+    approval.heldDraft=draft;   // (its history entry, written once the outcome is known, keeps it)
+    _histLocal.add(historyLine); if(typeof _histNoteChat==='function') _histNoteChat(historyLine,view);
     _rememberHistorySignalHold(historyLine,draft);
     _histSyncOk.delete(historyLine);
     _saveHistLocal();
@@ -9998,17 +11972,33 @@ function _finishHeldSignalDraft(held,raw){
     _heldSignalDraft=null;
 }
 // focus:false: a send the composer starts by itself (R2FX-D) doesn't pop up the keyboard.
+// While the paste prompt asks how to paste (from the moment it opens), the message box sends
+// nothing: not on Enter, the send button or a phone keyboard's Send. Its draft stays put until
+// the prompt is answered. (A send the composer starts by itself, focus:false, is not a press.)
+function _composerHeldByPaste(){ return !!document.getElementById('smart-paste-dialog')?.classList.contains('show'); }
+function _composerHeldNote(){ try{ showToast('Choose “Share as link” or “Paste as text” first (Escape cancels the paste).'); }catch(_){} }
 async function doSend(opts){
   const inp=document.getElementById('msg-input');
   if(!inp||!inp.value.trim())return;
+  if(opts?.focus!==false&&_composerHeldByPaste()){ _composerHeldNote(); return; }
   const press=JSON.stringify([currentUser,_composerRevision,inp.value]);
   if(_sendPresses.has(press))return;
   _sendPresses.add(press);
   _sendLock=true;
+  // A click or tap anywhere else while the send runs (blank space too) is the user moving on.
+  let movedOn=false;
+  const onDown=e=>{ if(!e.target?.closest?.('#send-btn,#msg-input')) movedOn=true; };
+  document.addEventListener('pointerdown',onDown,true);
   try{ await _submitComposer(inp); }
   catch(_){ showToast('Could not finish sending. Check the conversation before retrying.'); }
-  finally{_sendPresses.delete(press);_sendLock=_sendPresses.size>0;}
-  if(opts?.focus!==false) inp.focus();
+  finally{_sendPresses.delete(press);_sendLock=_sendPresses.size>0;document.removeEventListener('pointerdown',onDown,true);}
+  // Focus back in the message box only while the user is still there: focus on the box or the
+  // send button (or nowhere, after a tap on Send that gives no focus) and no click or tap
+  // anywhere else meanwhile.
+  if(opts?.focus!==false&&!movedOn){
+    const a=document.activeElement;
+    if(!a||a===document.body||a===inp||a===document.getElementById('send-btn')) inp.focus();
+  }
 }
 // r3 (web side of codex C2-11): /cycle used to send PartChannel, then a keyless
 // JoinChannel. PartChannel makes the server delete the channel's saved key, so a +k
@@ -10106,7 +12096,7 @@ function _lineSendsText(raw){
   return _statusWinSendsText(raw);
 }
 function _statusWinRefuse(conn_id){
-  sysMsg(conn_id,'status','⛔ Not sent: this is the server (status) window, not a conversation. Use /msg <nick> <text>, open a query, or join a channel (↑ recalls your line).','error');
+  sysMsg(conn_id,'status','⛔ Not sent: this is the server (status) window, not a conversation. Use /msg <nick> <text>, open a query, or join a channel (your line stays in the message box).','error');
 }
 function _sendJoinCommand(conn_id,args){
   const chans=(args[0]||'').split(',').filter(Boolean);
@@ -10160,7 +12150,10 @@ function _historyCopy(raw,target){
 function _isMaskedHistoryLine(raw,target){
   return /\s•••$/.test(raw) && _historyCopy(raw.slice(0,-3)+'x',target)===raw;
 }
-async function handleInput(raw,composer=null,draftCurrent=null){
+// opts.deferHistory (every send from the message box): the line goes into input history only once
+// the outcome is known (opts.historyLine: the line to add then; opts.approval: whether it was held
+// for an encrypted chat) — never while it may still be refused.
+async function handleInput(raw,composer=null,draftCurrent=null,opts=null){
   raw=raw.trim(); if(!raw)return;
   if(_isMaskedHistoryLine(raw,active?.target)){
     showToast('Not sent: this line came from your input history, where its secret is hidden as •••. Type the secret again.');
@@ -10219,15 +12212,17 @@ async function handleInput(raw,composer=null,draftCurrent=null){
     // has no session yet, a held nick, a nick linked to a contact's chat).
     const localOnly=heldSignal||[..._histTargetsOf(raw,active),..._gateTargetsOf(raw)].some(t=>_rawProtectedTarget(active.conn_id,t)!==null||
       (mayAutoEncrypt&&e2eMayAutoEncrypt(t,active.conn_id)));
-    if(localOnly){ _histLocal.add(_hist); _histE2eSeen(); }
+    if(localOnly){ _histLocal.add(_hist); if(typeof _histNoteChatHere==='function') _histNoteChatHere(_hist); _histE2eSeen(); }
     if(localOnly||uncheckedOff.size||!_e2eKnown()) _histSyncOk.delete(_hist); else _histSyncOk.add(_hist);
-  }catch(_){ _histSyncOk.delete(_hist); _histLocal.add(_hist); }
+  }catch(_){ _histSyncOk.delete(_hist); _histLocal.add(_hist); if(typeof _histNoteChatHere==='function') _histNoteChatHere(_hist); }
   // The edited line is a new history entry even when it inherits an existing
   // hold. Recall must preserve the destination after a lock or app restart.
   if(heldSignal&&sendsText) _rememberHistorySignalHold(_hist,heldSignal);
-  inputHistory.push(_hist); if(inputHistory.length>500)inputHistory.splice(0,inputHistory.length-500); saveInputHistory();
+  if(opts?.deferHistory){ opts.historyLine=_hist; opts.syncOk=_histSyncOk.has(_hist); opts.local=_histLocal.has(_hist); }
+  else { inputHistory.push(_hist); if(inputHistory.length>500)inputHistory.splice(0,inputHistory.length-500); saveInputHistory(); }
   const{conn_id,target}=active;
   const approval=_composerChatApproval(active,_hist,heldSignal);
+  if(opts) opts.approval=approval;
   if(composer) approval.composer=composer;
   if(draftCurrent) approval.draftCurrent=draftCurrent;
   if(uncheckedOff.size){
@@ -10242,13 +12237,13 @@ async function handleInput(raw,composer=null,draftCurrent=null){
   // r3 (agy-flash P3 MED app.js:1376): the status window is the server's window, not a
   // conversation — text typed there (or /me, /say, an emote, …) used to go out as a
   // PRIVMSG to whoever holds the IRC nick "status".
-  if(target==='status' && _statusWinSendsText(raw)){ _statusWinRefuse(conn_id); return; }
+  if(target==='status' && _statusWinSendsText(raw)){ _statusWinRefuse(conn_id); return 'keep'; }   // (refused: the draft stays)
   // r8 (agy-flash app.js:2099): the overflow window only collects lines from new nicks —
   // nothing is sent "to" it (it used to go out as PRIVMSG *overflow*).
-  if(String(target).toLowerCase()===OVERFLOW_Q && _statusWinSendsText(raw)){ sysMsg(conn_id,target,`${OVERFLOW_Q} only collects messages from new nicks — nothing was sent. Use /query <nick> to answer one.`,'error'); return; }
+  if(String(target).toLowerCase()===OVERFLOW_Q && _statusWinSendsText(raw)){ sysMsg(conn_id,target,`${OVERFLOW_Q} only collects messages from new nicks — nothing was sent. Use /query <nick> to answer one.`,'error'); return 'keep'; }   // (refused: the draft stays)
   // r4 (C3-1): the E2E engine did not load — a line that would send chat text is
   // refused here, before any row or queue entry exists (wsend refuses the rest).
-  if(!_e2eEngineOk() && _lineSendsText(raw)){ _e2eEngineFailNotice(conn_id,target); return; }
+  if(!_e2eEngineOk() && _lineSendsText(raw)){ _e2eEngineFailNotice(conn_id,target); return 'keep'; }
   if(raw.startsWith('/')){
     let sendFailed=false;
     const finish=ok=>{
@@ -10812,8 +12807,10 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       case 'NP': case 'NOWPLAYING': {
         const sub=(args[0]||'').toLowerCase();
         if(sub==='set'){ const u=(args[1]||'').trim(); if(!u){ sysMsg(conn_id,target,'Usage: /np set <your-lastfm-username>','error'); break; } doSetLastfm(conn_id,target,u); break; }
-        if(sub==='clear'||sub==='off'){ doSetLastfm(conn_id,target,''); break; }
-        doNowPlaying(conn_id,target,(args[0]||'').trim()); break;
+        if(sub==='lb'||sub==='listenbrainz'){ const u=args.slice(1).join(' ').trim(); if(!u){ sysMsg(conn_id,target,'Usage: /np lb <your ListenBrainz username>','error'); break; } doSetListenbrainz(conn_id,target,u); break; }
+        if(sub==='clear'||sub==='off'){ doSetLastfm(conn_id,target,''); doSetListenbrainz(conn_id,target,''); break; }
+        if(sub==='lfm'||sub==='lastfm'){ doNowPlaying(conn_id,target,args.slice(1).join(' ').trim(),'lastfm'); break; }
+        doNowPlaying(conn_id,target,args.join(' ').trim()); break;
       }
       case 'GIPHY': case 'GIF': {
         const sub=(args[0]||'').toLowerCase();
@@ -11031,13 +13028,21 @@ async function handleInput(raw,composer=null,draftCurrent=null){
       case 'NOTE': case 'NOTES': wsend({type:'bot_query',bot:'note',query:args.join(' '),conn_id:conn_id||'',channel:target||''}); break;
       case 'SHORTEN': {
         const url=args[0];if(!url||(!url.startsWith('http://')&&!url.startsWith('https://'))){sysMsg(conn_id,target,'Usage: /shorten <url>','error');break;}
+        // The box and the chat as the command left them: a slow answer puts the link in the box only
+        // if both are still so (newer words typed meanwhile, or another chat, are never replaced —
+        // the link is then in the note below only).
+        const sInp=document.getElementById('msg-input'), sBefore=sInp?.value, sAt=active?{conn_id:active.conn_id,target:active.target}:null;
         try{
           const token=sessionToken;
           // #42: build the endpoint robustly (the old `${location.pathname}s` produced
           // `/cryptircs` when the path had no trailing slash). The short-create route is `/s`.
           const r=await fetch(`${location.pathname.replace(/\/+$/,'')}/s`,{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${token}`},body:JSON.stringify({url})});
           const d=await r.json();
-          if(d.url){_setComposerText(document.getElementById('msg-input'),d.url);sysMsg(conn_id,target,`Short URL: ${d.url}`,'system');}
+          if(d.url){
+            const same=sInp&&sInp.value===sBefore&&sAt&&active&&_sameConvAt(active.conn_id,active.target,sAt.conn_id,sAt.target);
+            if(same) _setComposerText(sInp,d.url);
+            sysMsg(conn_id,target,same?`Short URL: ${d.url}`:`Short URL: ${d.url} (not put in the message box: it changed meanwhile)`,'system');
+          }
           else sysMsg(conn_id,target,'Failed to create short URL','error');
         }catch(e){sysMsg(conn_id,target,'URL shortener error','error');}
         break;
@@ -11182,11 +13187,11 @@ async function handleInput(raw,composer=null,draftCurrent=null){
     if(reply&&_replyTo===reply) cancelReply();
   }
 }
-function insertAtCursor(inp,text){
+function insertAtCursor(inp,text,{focus=true}={}){
   const pos=inp.selectionStart;
   _setComposerText(inp,inp.value.slice(0,pos)+text+inp.value.slice(inp.selectionEnd));
   inp.selectionStart=inp.selectionEnd=pos+text.length;
-  inp.focus();
+  if(focus) inp.focus();
 }
 // ── Persistent outgoing text color ("My Messages") ──────────────────────────
 // Applies the user's chosen color/prism to every plain message sent (wire-level
@@ -11210,42 +13215,92 @@ function _styleOutgoing(text){
 function _mcCfg(){ const c=loadAppearance(); return {mode:c.msgColorMode||'off', fg:(c.msgColorFg==null?4:c.msgColorFg), bg:(c.msgColorBg==null?null:c.msgColorBg)}; }
 function _mcSave(mode,fg,bg){ const cfg=loadAppearance(); cfg.msgColorMode=mode; if(fg!=null)cfg.msgColorFg=fg; if(bg!==undefined)cfg.msgColorBg=bg; saveAppearance(cfg); }
 function setMsgColorMode(mode){ _mcSave(mode); _refreshMsgColor(); }
-function _mcOutside(e){ if(!e.target.closest('#msgcolor-pop')&&!e.target.closest('#msgcolor-btn')) closeMsgColorPop(); }
-function closeMsgColorPop(){ const p=document.getElementById('msgcolor-pop'); if(p)p.remove(); document.removeEventListener('click',_mcOutside); }
+// (A click inside counts by where it happened: choosing Solid or a colour redraws the window's
+// content, so by the time the click reaches the page its button is no longer in the window.)
+function _mcOutside(e){
+  const path=typeof e.composedPath==='function'?e.composedPath():[];
+  const pop=document.getElementById('msgcolor-pop'), btn=document.getElementById('msgcolor-btn');
+  if((pop&&path.includes(pop))||(btn&&path.includes(btn))||e.target.closest?.('#msgcolor-pop,#msgcolor-btn')) return;
+  closeMsgColorPop();
+}
+// A small window (on the Back stack, a dialog for the keyboard and screen readers), opened from
+// the message bar's colour button or from Settings › Text Color (taking over the menu's Back entry).
+function closeMsgColorPop(){
+  const p=document.getElementById('msgcolor-pop');
+  if(p){ p.remove(); document.getElementById('msgcolor-btn')?.setAttribute('aria-expanded','false'); }
+  if(typeof _overlayClose==='function') _overlayClose('msgColor');
+  document.removeEventListener('click',_mcOutside);
+}
 function toggleMsgColorPop(ev){ if(ev){ev.stopPropagation();ev.preventDefault&&ev.preventDefault();} if(document.getElementById('msgcolor-pop')){closeMsgColorPop();return;} openMsgColorPop(); }
 function openMsgColorPop(){
   closeMsgColorPop();
   const inp=document.getElementById('msg-input'); if(!inp) return;
   try{inp.blur();}catch(_){}                       // dodge the iOS overlay-tap blur cascade
   const pop=document.createElement('div'); pop.id='msgcolor-pop';
+  pop.setAttribute('role','dialog'); pop.setAttribute('aria-modal','true'); pop.setAttribute('aria-label','My message color');
+  pop._mcKeyboard=_a11yKey||_a11yRoving();   // (opened from a keyboard: its colours are focus stops)
   pop.style.cssText='position:absolute;bottom:100%;left:0;right:0;margin-bottom:6px;background:var(--bg1);border:1px solid var(--border2);border-radius:8px;padding:10px;z-index:140;box-shadow:0 10px 30px rgba(0,0,0,.55)';
   inp.parentNode.appendChild(pop);
   _renderMsgColorPop();
+  const btn=document.getElementById('msgcolor-btn');
+  if(btn){ btn.setAttribute('aria-haspopup','dialog'); btn.setAttribute('aria-expanded','true'); }
+  if(typeof _overlayOpen==='function'){
+    _overlayOpen('msgColor',closeMsgColorPop,pop);
+    const entry=_overlayStack.find(o=>o.name==='msgColor');
+    if(entry&&btn&&!entry.openers.includes(btn)) entry.openers.push(btn);   // (focus back there if nothing else)
+  }
   setTimeout(()=>document.addEventListener('click',_mcOutside),60);   // guard the opening click
 }
 // Shared message-color controls — rendered into BOTH the 🎨 popover and the
 // Appearance ▸ My Message Color section, kept in sync via _refreshMsgColor().
+const _MIRC_COLOR_NAMES=['White','Black','Navy','Green','Red','Brown','Purple','Orange','Yellow','Light green','Teal','Cyan','Blue','Pink','Grey','Light grey'];
 function _msgColorControlsHTML(st){
-  const sw=(type,sel)=>MIRC_COLORS.map((c,i)=>`<div class="mc-sw" data-mc="${type}" data-i="${i}" title="${i}" style="width:20px;height:20px;border-radius:4px;cursor:pointer;background:${c};border:2px solid ${sel===i?'var(--accent)':'var(--border)'};touch-action:manipulation"></div>`).join('');
+  const sw=(type,sel)=>MIRC_COLORS.map((c,i)=>`<div class="mc-sw" data-mc="${type}" data-i="${i}" title="${i}" role="radio" aria-checked="${sel===i}" aria-label="${_MIRC_COLOR_NAMES[i]||'Color '+i} (${i})" style="width:20px;height:20px;border-radius:4px;cursor:pointer;background:${c};border:2px solid ${sel===i?'var(--accent)':'var(--border)'};touch-action:manipulation"></div>`).join('');
   const solidSample='\x03'+String(st.fg).padStart(2,'0')+(st.bg!=null?','+String(st.bg).padStart(2,'0'):'')+'gh0st: hey everyone!\x0F';
   let prismSample='';{const rc=[4,7,8,3,11,12,6];let ci=0;for(const ch of 'gh0st: hey everyone!'){if(ch===' ')prismSample+=ch;else{prismSample+='\x03'+String(rc[ci%rc.length]).padStart(2,'0')+ch;ci++;}}prismSample+='\x0F';}
   const previewSrc=st.mode==='prism'?prismSample:(st.mode==='solid'?solidSample:'gh0st: hey everyone!');
   return `
     <div style="display:flex;gap:6px;margin-bottom:9px">
-      ${['off','solid','prism'].map(m=>`<button class="mc-mode" data-m="${m}" style="flex:1;padding:7px 0;border-radius:7px;font-size:12px;cursor:pointer;text-transform:capitalize;touch-action:manipulation;border:1px solid ${st.mode===m?'var(--accent)':'var(--border)'};background:${st.mode===m?'var(--accent)':'var(--bg3)'};color:${st.mode===m?'#001b16':'var(--text2)'};font-weight:${st.mode===m?'700':'500'}">${m}</button>`).join('')}
+      ${['off','solid','prism'].map(m=>`<button type="button" class="mc-mode" data-m="${m}" aria-pressed="${st.mode===m}" style="flex:1;padding:7px 0;border-radius:7px;font-size:12px;cursor:pointer;text-transform:capitalize;touch-action:manipulation;border:1px solid ${st.mode===m?'var(--accent)':'var(--border)'};background:${st.mode===m?'var(--accent)':'var(--bg3)'};color:${st.mode===m?'#001b16':'var(--text2)'};font-weight:${st.mode===m?'700':'500'}">${m}</button>`).join('')}
     </div>
     ${st.mode==='solid'?`
       <div style="font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--text3);margin:6px 0 4px">Text</div>
-      <div style="display:flex;gap:4px;flex-wrap:wrap">${sw('fg',st.fg)}</div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap" role="radiogroup" aria-label="Text color">${sw('fg',st.fg)}</div>
       <div style="font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--text3);margin:9px 0 4px">Background</div>
-      <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
-        <div class="mc-sw" data-mc="bg" data-i="none" title="none" style="width:20px;height:20px;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--text3);background:var(--bg2);border:2px solid ${st.bg==null?'var(--accent)':'var(--border)'};touch-action:manipulation">&empty;</div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center" role="radiogroup" aria-label="Background color">
+        <div class="mc-sw" data-mc="bg" data-i="none" title="none" role="radio" aria-checked="${st.bg==null}" aria-label="No background" style="width:20px;height:20px;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--text3);background:var(--bg2);border:2px solid ${st.bg==null?'var(--accent)':'var(--border)'};touch-action:manipulation">&empty;</div>
         ${sw('bg',st.bg)}
       </div>`:''}
     <div style="margin-top:11px;padding:9px 10px;background:var(--bg0);border:1px solid var(--border);border-radius:6px;font-family:var(--mono);font-size:13px;min-height:18px">${parseMircColors(previewSrc)}</div>
     <div style="font-size:10px;color:var(--text3);margin-top:7px;line-height:1.35">Sent to everyone in the channel — others see this. Some channels block colors (+c).</div>`;
 }
+// Each colour group (text, background) is one Tab stop for the keyboard, on its chosen colour;
+// the arrow keys (Home/End) move between its colours, Enter or Space picks one. The colours are
+// focus stops wherever there is a keyboard: not on a touch-only screen, unless a keyboard is in
+// use there (the colour window opened from one, or a keyboard used to move around the page).
+function _mcGroupStops(root){
+  if(!root||!(root._mcKeyboard||_a11yRoving())) return;
+  for(const g of root.querySelectorAll('[role=radiogroup]')){
+    const sw=[...g.querySelectorAll('.mc-sw')];
+    if(sw.some(x=>x.tabIndex===0)) continue;
+    const stop=sw.find(x=>x.getAttribute('aria-checked')==='true')||sw[0];
+    for(const x of sw) x.tabIndex=x===stop?0:-1;
+  }
+}
 function _wireMsgColor(root){
+  _mcGroupStops(root);
+  for(const g of root.querySelectorAll('[role=radiogroup]')){
+    const sw=[...g.querySelectorAll('.mc-sw')];
+    g.addEventListener('keydown',e=>{
+      const i=sw.indexOf(e.target); if(i<0||e.altKey||e.ctrlKey||e.metaKey) return;
+      const n={ArrowRight:i+1,ArrowDown:i+1,ArrowLeft:i-1,ArrowUp:i-1,Home:0,End:sw.length-1}[e.key];
+      if(n===undefined) return;
+      e.preventDefault(); e.stopPropagation();
+      const next=sw[(n+sw.length)%sw.length];
+      for(const x of sw) x.tabIndex=x===next?0:-1;
+      next.focus();
+    });
+  }
   root.querySelectorAll('.mc-mode').forEach(b=>{b.onclick=()=>setMsgColorMode(b.dataset.m);});
   root.querySelectorAll('.mc-sw').forEach(s=>{s.onclick=()=>{const i=s.dataset.i;const v=(i==='none')?null:+i;if(s.dataset.mc==='fg')_mcSave('solid',v);else _mcSave('solid',null,v);_refreshMsgColor();};});
 }
@@ -11265,41 +13320,79 @@ function _renderMsgColorSection(){
   box.innerHTML=_msgColorControlsHTML(_mcCfg());
   _wireMsgColor(box);
 }
+// The picker is a small dialog for the keyboard: opened with Ctrl+K, focus goes to the picker
+// itself (an Enter then does nothing); an arrow key enters the colours, arrows (Home/End) move
+// between them, Enter or Space puts the code in the message box (focus goes back there), Tab
+// reaches the colours and format buttons, and Escape closes the picker with the cursor back in
+// the message box where it was. The colours are focus stops whenever the picker was opened
+// from a keyboard, also on a touch screen with a hardware keyboard.
+function _closeMircColorPicker(){
+  const p=document.getElementById('mirc-color-picker');
+  if(!p) return;
+  if(typeof _a11yPopupClosed==='function') _a11yPopupClosed(p);   // (focus back to the message box)
+  p.remove();
+}
 function showMircColorPicker(inp){
   // Remove existing picker
-  document.getElementById('mirc-color-picker')?.remove();
+  _closeMircColorPicker();
   const colors=['#fff','#000','#00007f','#009300','#ff0000','#7f0000','#9c009c','#fc7f00','#ffff00','#00fc00','#009393','#00ffff','#0000fc','#ff00ff','#7f7f7f','#d2d2d2'];
   const picker=document.createElement('div');
   picker.id='mirc-color-picker';
   picker.style.cssText='position:absolute;bottom:100%;left:0;right:0;background:var(--bg1);border:1px solid var(--border);border-radius:6px;padding:8px;z-index:102;';
+  // Two neat rows of 8 colours (text, then background), labels a phone can read, buttons a
+  // finger can hit; the keyboard shortcut only where there is a keyboard.
+  const sw=(layer)=>colors.map((c,i)=>`<div data-cryptirc-click="pickMircColor" data-color="${i}" data-layer="${layer}" role="button" aria-label="${layer==='bg'?'Background ':''}${_MIRC_COLOR_NAMES[i]} (${i})" title="${i}" style="background:${c}"></div>`).join('');
   picker.innerHTML=`
-    <div style="font-size:10px;color:var(--text3);margin-bottom:6px;display:flex;justify-content:space-between;align-items:center">
-      <span>mIRC Colors — Ctrl+K</span>
+    <div class="mirc-head">
+      <span>Text colors<span class="mirc-kbd"> — Ctrl+K</span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeMircColors"></button>
     </div>
-    <div style="display:flex;gap:2px;flex-wrap:wrap;margin-bottom:6px">
-      <span style="font-size:9px;color:var(--text3);width:100%">Foreground:</span>
-      ${colors.map((c,i)=>`<div data-cryptirc-click="pickMircColor" data-color="${i}" data-layer="fg" style="width:22px;height:22px;background:${c};border-radius:3px;cursor:pointer;border:1px solid var(--border)" title="${i}"></div>`).join('')}
-    </div>
-    <div style="display:flex;gap:2px;flex-wrap:wrap">
-      <span style="font-size:9px;color:var(--text3);width:100%">Background (optional — click after a foreground):</span>
-      ${colors.map((c,i)=>`<div data-cryptirc-click="pickMircColor" data-color="${i}" data-layer="bg" style="width:22px;height:22px;background:${c};border-radius:3px;cursor:pointer;border:1px solid var(--border)" title="${i}"></div>`).join('')}
-    </div>
-    <div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap">
-      <button data-cryptirc-click="insertMircFormat" data-format="^B" style="padding:3px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;cursor:pointer;font-weight:bold;font-size:12px">B</button>
-      <button data-cryptirc-click="insertMircFormat" data-format="^I" style="padding:3px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;cursor:pointer;font-style:italic;font-size:12px">I</button>
-      <button data-cryptirc-click="insertMircFormat" data-format="^U" style="padding:3px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;cursor:pointer;text-decoration:underline;font-size:12px">U</button>
-      <button data-cryptirc-click="insertMircFormat" data-format="^O" style="padding:3px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text3);border-radius:4px;cursor:pointer;font-size:10px">Reset</button>
+    <div class="mirc-label">Text</div>
+    <div class="mirc-grid">${sw('fg')}</div>
+    <div class="mirc-label">Background (optional, pick it after a text colour)</div>
+    <div class="mirc-grid">${sw('bg')}</div>
+    <div class="mirc-fmt">
+      <button type="button" data-cryptirc-click="insertMircFormat" data-format="^B" style="font-weight:bold" aria-label="Bold">B</button>
+      <button type="button" data-cryptirc-click="insertMircFormat" data-format="^I" style="font-style:italic" aria-label="Italic">I</button>
+      <button type="button" data-cryptirc-click="insertMircFormat" data-format="^U" style="text-decoration:underline" aria-label="Underline">U</button>
+      <button type="button" data-cryptirc-click="insertMircFormat" data-format="^O" class="mirc-reset" aria-label="Reset formatting">Reset</button>
     </div>`;
   bindControls(picker,{click:{
-    closeMircColors:()=>picker.remove(),
+    closeMircColors:()=>_closeMircColorPicker(),
     pickMircColor:function(){pickMircColor(Number(this.dataset.color),this.dataset.layer);},
-    insertMircFormat:function(){insertAtCursor(document.getElementById('msg-input'),this.dataset.format);picker.remove();}
+    // (The code goes in without focusing the box: closing the picker gives focus back to it where
+    // focus moves — not after a tap on a touch screen, where it would bring up the keyboard.)
+    insertMircFormat:function(){insertAtCursor(document.getElementById('msg-input'),this.dataset.format,{focus:false});_closeMircColorPicker();}
   }});
   inp.parentNode.appendChild(picker);
+  // One Tab stop per colour grid (none for a tap on a touch-only device); the arrows move in
+  // the grids.
+  const swatches=[...picker.querySelectorAll('.mirc-grid > div')];
+  const byKeyboard=typeof _a11yKey==='undefined'||_a11yKey||!(typeof _a11yTouchOnly==='function'&&_a11yTouchOnly());
+  if(byKeyboard) swatches.forEach((s,i)=>{ s.tabIndex=i%16===0?0:-1; });
+  picker.addEventListener('focusin',e=>{
+    const s=e.target.closest?.('.mirc-grid > div');
+    if(!s||!s.hasAttribute('tabindex')) return;
+    for(const o of s.parentElement.children) o.tabIndex=o===s?0:-1;
+  });
+  picker.addEventListener('keydown',e=>{
+    if(e.altKey||e.ctrlKey||e.metaKey) return;
+    if(e.target===picker&&/^(Arrow(Up|Down|Left|Right)|Home|End)$/.test(e.key)){
+      e.preventDefault(); (swatches.find(x=>x.tabIndex===0)||swatches[0]).focus(); return;
+    }
+    const s=e.target.closest?.('.mirc-grid > div');
+    if(!s) return;
+    const i=swatches.indexOf(s);
+    const n={ArrowRight:i+1,ArrowLeft:i-1,ArrowDown:i+8,ArrowUp:i-8,Home:i-i%8,End:i-i%8+7}[e.key];
+    if(n===undefined) return;
+    e.preventDefault();
+    swatches[Math.max(0,Math.min(swatches.length-1,n))].focus();
+  });
+  picker.setAttribute('aria-description','Arrow keys move between the colours, Enter puts one in your message, Escape closes.');
+  if(typeof _a11yPopupOpened==='function') _a11yPopupOpened(picker,inp,{kind:'dialog',label:'Text colors',close:_closeMircColorPicker});
   // Close on outside click
   setTimeout(()=>document.addEventListener('click',function closer(e){
-    if(!e.target.closest('#mirc-color-picker')){document.getElementById('mirc-color-picker')?.remove();document.removeEventListener('click',closer);}
+    if(!e.target.closest('#mirc-color-picker')){_closeMircColorPicker();document.removeEventListener('click',closer);}
   }),100);
 }
 function pickMircColor(num,type){
@@ -11307,11 +13400,11 @@ function pickMircColor(num,type){
   // Foreground inserts a full ^Cnn code. Background inserts ,nn — it's expected
   // to be appended directly after a ^Cnn you just placed. Picker stays open either
   // way; user closes via the ✕ in the picker header or by clicking outside.
-  if(type==='fg'){
-    insertAtCursor(inp,'^C'+String(num).padStart(2,'0'));
-  } else {
-    insertAtCursor(inp,','+String(num).padStart(2,'0'));
-  }
+  // Focus stays where the pick left it (the picker; nothing for a tap) until the picker closes,
+  // then goes back to the message box at the caret: never into the box while the picker is up,
+  // where an Enter would send (and on a phone the focus would bring up the keyboard).
+  const code=type==='fg'?'^C'+String(num).padStart(2,'0'):','+String(num).padStart(2,'0');
+  insertAtCursor(inp,code,{focus:false});
 }
 // Convert visible caret-notation tokens to real mIRC control chars
 // ^B bold, ^I italic, ^U underline, ^O reset, ^R reverse, ^C<fg>[,<bg>] color
@@ -11335,53 +13428,66 @@ function trackLastSpoke(conn_id,target,nick,ts){
   _lastSpoke[k][nick.toLowerCase()]=ts||Date.now()/1000;
   const nk=Object.keys(_lastSpoke[k]);if(nk.length>500){nk.sort((a,b)=>_lastSpoke[k][a]-_lastSpoke[k][b]);for(let i=0;i<100;i++)delete _lastSpoke[k][nk[i]];}
 }
-let _tabCycleState=null; // {partial, matches, index, stamp, completed, suffix}
-function _tabPlaceCursorEnd(inp){ try{ inp.setSelectionRange(inp.value.length, inp.value.length); }catch(e){} }
+let _tabCycleState=null; // {partial, matches, index, stamp, completed, suffix, start, bufKey, value, caret}
 function tabComplete(inp){
-  if(!active)return;
+  if(!active)return false;
   const net=networks.find(n=>n.config.id===active.conn_id);
   const ch=net?.channels?.find(c=>_sameChan(c.name,active.target));
-  if(!ch)return;
+  if(!ch)return false;
   const now=Date.now();
-  const val=inp.value;
-  // CYCLE: if the previous Tab just completed (the input still ends with what we
-  // wrote, e.g. "nick: ") and the state is fresh, swap in the NEXT match. The old
-  // code keyed the cycle off the re-typed `partial`, but completion appends a
+  const val=inp.value, pos=inp.selectionStart;
+  // The word Tab completes is the one ending at the cursor (a plain cursor, at the end of a
+  // word): never a word somewhere else in the box. With text selected, or the cursor inside a
+  // word, Tab keeps its usual meaning.
+  if(pos==null||pos!==inp.selectionEnd) return false;
+  // CYCLE: if the previous Tab just completed (the box still holds exactly what we wrote, the
+  // cursor just after it) and the state is fresh, swap in the NEXT match at the same place.
+  // The old code keyed the cycle off the re-typed `partial`, but completion appends a
   // suffix (": "/" "), so the next partial was always empty and cycling never ran.
-  if(_tabCycleState && _tabCycleState.matches.length>1 && now-_tabCycleState.stamp<3000
-     && _tabCycleState.bufKey===bk(active.conn_id,active.target) && val===_tabCycleState.value){
-    _tabCycleState.index=(_tabCycleState.index+1)%_tabCycleState.matches.length;
-    _tabCycleState.stamp=now;
-    const next=_tabCycleState.matches[_tabCycleState.index]+_tabCycleState.suffix;
-    _setComposerText(inp,val.slice(0,val.length-_tabCycleState.completed.length)+next);
-    _tabCycleState.completed=next;
-    _tabCycleState.value=inp.value;   // keep the exact-match anchor current for the next cycle
-    _tabPlaceCursorEnd(inp);
-    return;
+  const s=_tabCycleState;
+  if(s && s.matches.length>1 && now-s.stamp<3000
+     && s.bufKey===bk(active.conn_id,active.target) && val===s.value && pos===s.caret
+     && val.slice(s.start,s.start+s.completed.length)===s.completed){
+    s.index=(s.index+1)%s.matches.length;
+    s.stamp=now;
+    const next=s.matches[s.index]+s.suffix;
+    _setComposerText(inp,val.slice(0,s.start)+next+val.slice(s.start+s.completed.length));
+    s.completed=next;
+    s.caret=s.start+next.length;
+    s.value=inp.value;   // keep the exact-match anchor current for the next cycle
+    try{ inp.setSelectionRange(s.caret,s.caret); }catch(_){}
+    return true;
   }
-  // FRESH completion: build match list for the last word, sorted by recent speaker.
-  const words=val.split(' ');
-  const partial=words[words.length-1].toLowerCase();
-  if(!partial)return;
+  // FRESH completion: the word ending at the cursor, matched against the channel's nicks,
+  // sorted by recent speaker.
+  const before=val.slice(0,pos), after=val.slice(pos);
+  if(after&&!/^\s/.test(after)) return false;
+  const word=before.match(/(\S*)$/)[1];
+  const partial=word.toLowerCase();
+  if(!partial)return false;
+  const start=pos-word.length;
   const k=bk(active.conn_id,active.target);
   const spokeMap=_lastSpoke[k]||{};
   const nicks=(ch.names||[]).map(n=>stripPfx(n)).filter(n=>n.toLowerCase().startsWith(partial));
-  if(!nicks.length)return;
+  if(!nicks.length)return false;
   // Sort: most recent speaker first, then alphabetical
   nicks.sort((a,b)=>{
     const ta=spokeMap[a.toLowerCase()]||0, tb=spokeMap[b.toLowerCase()]||0;
     if(tb!==ta) return tb-ta;
     return a.toLowerCase().localeCompare(b.toLowerCase());
   });
-  const suffix=(words.length===1?': ':' ');
+  // At the end of the box: "nick: " for the first word (addressing someone), else "nick ". In the
+  // middle of the text the nick alone (the space after it is there already).
+  const suffix=after?'':(before.slice(0,start).trim()?' ':': ');
   const completed=nicks[0]+suffix;
-  words[words.length-1]=completed;
-  _setComposerText(inp,words.join(' '));
-  // bufKey + value anchor the cycle to THIS buffer and the exact text we produced,
-  // so a channel switch or manual typing within 3s falls through to a fresh
+  _setComposerText(inp,val.slice(0,start)+completed+after);
+  const caret=start+completed.length;
+  try{ inp.setSelectionRange(caret,caret); }catch(_){}
+  // bufKey + value + caret anchor the cycle to THIS buffer and the exact text we produced,
+  // so a channel switch, manual typing or a cursor move within 3s falls through to a fresh
   // completion instead of cycling the wrong channel's / a coincidental match.
-  _tabCycleState={partial,matches:nicks,index:0,stamp:now,completed,suffix,bufKey:k,value:inp.value};
-  _tabPlaceCursorEnd(inp);
+  _tabCycleState={partial,matches:nicks,index:0,stamp:now,completed,suffix,start,bufKey:k,value:inp.value,caret};
+  return true;
 }
 function insertNick(nick){const inp=document.getElementById('msg-input');if(!inp.disabled){_setComposerText(inp,inp.value+nick+': ');inp.focus();}}
 
@@ -11416,7 +13522,7 @@ function _publicContentRefusal(state,what){
   if(state==='nochat') return 'Select a channel first';
   if(state==='checking') return 'Still checking whether this chat is encrypted. Try again in a moment.';
   return what==='paste'
-    ? 'Server-hosted pastes are unavailable in encrypted chats.'
+    ? 'Sharing text as a link is not available in encrypted chats.'
     : 'Files can\'t be uploaded in encrypted chats: the server would store them unencrypted.';
 }
 
@@ -11431,15 +13537,35 @@ let _notepadEdited=false, _notepadLoaded=false;
 // Typed into since the load filled it: a later load reply (the server broadcasts every one
 // to all sessions, e.g. when another device opens the notepad) no longer replaces it.
 let _notepadTyped=false;
+// The text sent with the last save until the server says it is written ('notepad_saved');
+// a save that never got there (connection lost, write failed) is not taken for saved.
+let _notepadSentText=null, _notepadAckWaiters=[], _notepadSaveReq=0, _notepadSentReq=0, _notepadRev=0;
+function _notepadUnconfirmed(){ return _notepadSentText!==null; }
+function _notepadAcked(ok,req){
+  // Only the confirmation of the latest save sent from this page counts (an earlier save's,
+  // or none at all on a failure).
+  if(ok&&req!==_notepadSentReq) return;
+  if(ok) _notepadSentText=null;
+  const w=_notepadAckWaiters; _notepadAckWaiters=[];
+  for(const f of w){ try{ f(ok); }catch(_){} }
+}
+function _notepadAckWait(ms){
+  if(!_notepadUnconfirmed()) return Promise.resolve(true);
+  return new Promise(res=>{ const t=setTimeout(()=>res(false),ms); _notepadAckWaiters.push(ok=>{clearTimeout(t);res(ok);}); });
+}
 function _flushNotepad(){
   const ta=document.getElementById('notepad-area');
-  if(!ta||!_notepadEdited) return true;
+  // (Also sends again what was sent but never confirmed.)
+  if(!ta||(!_notepadEdited&&_notepadSentText===null)) return true;
   if(!_notepadLoaded) return false;
   clearTimeout(_notepadSaveTimer);
   _notepadSaveTimer=null;
   try{
-    if(wsend({type:'save_notepad',content:ta.value})===false) return false;
+    const req=++_notepadSaveReq;
+    if(wsend({type:'save_notepad',content:ta.value,req})===false) return false;
+    _notepadSentReq=req;
   }catch(_){ return false; }
+  _notepadSentText=ta.value;
   _notepadEdited=false;
   return true;
 }
@@ -11447,7 +13573,7 @@ function showNotepad(){
   if(document.getElementById('notepad-overlay')) return;
   _notepadEdited=false; _notepadLoaded=false; _notepadTyped=false;
   const ov=document.createElement('div');ov.id='notepad-overlay';
-  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(600px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6);';
   box.innerHTML=`
@@ -11458,10 +13584,11 @@ function showNotepad(){
         <button type="button" class="ui-close notepad-close" aria-label="Close"></button>
       </div>
     </div>
-    <textarea id="notepad-area" readonly placeholder="Your private encrypted notes..." style="flex:1;min-height:300px;background:var(--bg2);color:var(--text);font-family:var(--mono);font-size:14px;padding:16px;border:none;outline:none;resize:none;-webkit-overflow-scrolling:touch"></textarea>`;
-  box.querySelector('.notepad-close').onclick=()=>closeNotepad();
+    <textarea id="notepad-area" readonly placeholder="Your private notes, stored encrypted…" style="flex:1;min-height:300px;background:var(--bg2);color:var(--text);font-family:var(--mono);font-size:14px;padding:16px;border:none;outline:none;resize:none;-webkit-overflow-scrolling:touch"></textarea>`;
+  box.querySelector('.notepad-close').onclick=()=>void requestCloseNotepad();
   ov.appendChild(box);
-  ov.onclick=e=>{if(e.target===ov)closeNotepad();};
+  ov.onclick=e=>{if(e.target===ov)void requestCloseNotepad();};
+  _overlayTrack('notepad',ov,()=>void requestCloseNotepad(true));
   document.body.appendChild(ov);
   const ta=document.getElementById('notepad-area');
   const status=document.getElementById('notepad-status');
@@ -11470,44 +13597,79 @@ function showNotepad(){
   ta.readOnly=true;
   if(wsend({type:'load_notepad'})===false) status.textContent='Could not load. Reopen when connected.';
   ta.addEventListener('input',()=>{
+    _notepadRev++;   // (an update reload's "Reload anyway" accepts only the text it warned about)
     if(!_notepadLoaded) return;
     _notepadEdited=true; _notepadTyped=true;
     clearTimeout(_notepadSaveTimer);
     status.textContent='Saving...';
     _notepadSaveTimer=setTimeout(()=>{
       const sent=_flushNotepad();
-      status.textContent=sent?'Sent for saving':'Not saved. Reconnect to retry.';
+      status.textContent=sent?'Sent for saving':'Not saved. Reconnect to try again.';
       if(sent) setTimeout(()=>{if(status.textContent==='Sent for saving') status.textContent='';},2000);
     },1000);
   });
+}
+// The ✕ / a tap outside: notes that could not be sent (no connection) are not thrown away
+// without asking; "Keep open" leaves them in the editor to retry.
+let _notepadAsking=false;
+async function requestCloseNotepad(fromBack=false){
+  const ov=document.getElementById('notepad-overlay'); if(!ov) return;
+  if(_notepadAsking) return;   // a close is already under way (waiting for the save, or asking)
+  let keep=false;
+  _notepadAsking=true;
+  const ta=document.getElementById('notepad-area'), wasRO=ta?.readOnly;
+  // Nothing can be typed while the close waits for the save: what is confirmed is what is shown.
+  if(ta) ta.readOnly=true;
+  // Back pressed during the close (as often as you like) stays in the app until it has finished.
+  const holdBack=()=>{ if(_notepadAsking) _overlayOpen('notepad-closing',holdBack); };
+  _overlayOpen('notepad-closing',holdBack);
+  try{
+    // (A save that just went out gets a few seconds to be confirmed.)
+    if(!_flushNotepad()||!(await _notepadAckWait(4000)))
+      keep=!(await customConfirm('Your latest notes are not saved yet (no connection). Close and lose them?','Close and lose','Keep open'));
+  }finally{
+    _notepadAsking=false;
+    _overlayClose('notepad-closing');
+    if(keep&&ta) ta.readOnly=!!wasRO&&!_notepadLoaded;
+    // Staying open: back on the Back stack if a Back meanwhile took it off.
+    if(keep&&document.getElementById('notepad-overlay')&&!_overlayStack.some(o=>o.name==='notepad'))
+      _overlayTrack('notepad',ov,()=>void requestCloseNotepad(true));
+  }
+  if(keep){
+    const st=document.getElementById('notepad-status'); if(st) st.textContent='Not saved. Reconnect to retry.';
+    return;
+  }
+  closeNotepad();
 }
 function closeNotepad(){const ov=document.getElementById('notepad-overlay');if(ov){
   if(!_flushNotepad()) showToast('Notepad changes could not be saved.');
   clearTimeout(_notepadSaveTimer); _notepadSaveTimer=null;
   ov.remove();
   _notepadEdited=false; _notepadLoaded=false; _notepadTyped=false;   // r10: nothing left to send from this editor
+  _notepadAcked(false); _notepadSentText=null;
 }}
 async function showPasteModal(){
   if(!active){showToast('Select a channel first');return;}
-  {const _st=await _chatPublicContentSettled(active); if(_st!=='ok'){showToast(_st==='encrypted'?'Server-hosted pastes are unavailable in encrypted chats. Paste the text into the composer instead.':_publicContentRefusal(_st,'paste'));return;}}
+  const pasteOrigin={conn_id:active.conn_id,target:active.target};   // the link goes to this chat
+  {const _st=await _chatPublicContentSettled(active); if(_st!=='ok'){showToast(_st==='encrypted'?'Sharing text as a link is not available in encrypted chats. Paste the text into the message box instead.':_publicContentRefusal(_st,'paste'));return;}}
   const ov=document.createElement('div');
-  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(500px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6);';
   box.innerHTML=`
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-      <span style="font-weight:700;font-size:14px;color:var(--text)">📋 New Paste</span>
+      <span style="font-weight:700;font-size:14px;color:var(--text)">📋 Share Text as a Link</span>
       <button type="button" class="ui-close paste-close" aria-label="Close"></button>
     </div>
     <div style="padding:16px 20px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:10px">
-      <textarea id="paste-content" placeholder="Paste your text here..." style="width:100%;min-height:200px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:14px;padding:10px;resize:vertical;outline:none;box-sizing:border-box"></textarea>
+      <textarea id="paste-content" aria-label="Text to share" placeholder="Paste your text here..." style="width:100%;min-height:200px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:14px;padding:10px;resize:vertical;outline:none;box-sizing:border-box"></textarea>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <select id="paste-lang" style="flex:1;padding:6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:13px">
+        <select id="paste-lang" aria-label="Language" style="flex:1;padding:6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:13px">
           <option value="text">Plain Text</option>
           <option value="javascript">JavaScript</option>
           <option value="python">Python</option>
           <option value="rust">Rust</option>
-          <option value="html">HTML (renders as app)</option>
+          <option value="html">HTML (shown as a web page)</option>
           <option value="css">CSS</option>
           <option value="bash">Bash</option>
           <option value="json">JSON</option>
@@ -11520,8 +13682,8 @@ async function showPasteModal(){
           <option value="xml">XML</option>
           <option value="markdown">Markdown (formatted)</option>
         </select>
-        <select id="paste-expire" style="flex:1;padding:6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:13px">
-          <option value="0">No Expiration</option>
+        <select id="paste-expire" aria-label="Link expires" style="flex:1;padding:6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:13px">
+          <option value="0">Link never expires</option>
           <option value="600">10 Minutes</option>
           <option value="3600">1 Hour</option>
           <option value="86400">1 Day</option>
@@ -11529,16 +13691,17 @@ async function showPasteModal(){
           <option value="2592000">30 Days</option>
         </select>
       </div>
-      <div id="paste-kind-hint" style="font-size:11px;color:var(--text3);line-height:1.4">Code/text pastes render as plain text.</div>
-      <input id="paste-password" type="password" placeholder="Password (optional)" style="padding:6px 10px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:14px;outline:none">
-      <button class="paste-submit" style="padding:10px;background:var(--accent,#00d4aa);color:#000;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:14px">Create Paste</button>
+      <div id="paste-kind-hint" style="font-size:11px;color:var(--text3);line-height:1.4">Shown as plain text.</div>
+      <input id="paste-password" type="password" placeholder="Password to open it (optional)" style="padding:6px 10px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:6px;font-size:14px;outline:none">
+      <button class="paste-submit" style="padding:10px;background:var(--accent,#00d4aa);color:#000;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:14px">Create link</button>
     </div>`;
   box.querySelector('.paste-close').onclick=()=>ov.remove();
   box.querySelector('#paste-lang').onchange=()=>updatePasteKindHint();
-  box.querySelector('.paste-submit').onclick=event=>submitPaste(event.currentTarget);
+  box.querySelector('.paste-submit').onclick=event=>submitPaste(event.currentTarget,pasteOrigin);
   ov.appendChild(box);
   document.body.appendChild(ov);
   ov.onclick=e=>{if(e.target===ov)ov.remove();};
+  _overlayTrack('paste',ov,()=>ov.remove());
   document.getElementById('paste-content')?.focus();
 }
 // One-line hint under the Paste modal's language select: HTML and Markdown are
@@ -11547,27 +13710,32 @@ function updatePasteKindHint(){
   const v=document.getElementById('paste-lang')?.value||'text';
   const h=document.getElementById('paste-kind-hint');
   if(!h)return;
-  h.textContent=v==='html'?'HTML pastes render as a sandboxed app page.'
-    :v==='markdown'?'Markdown pastes render as a formatted document.'
-    :'Code/text pastes render as plain text.';
+  h.textContent=v==='html'?'Shown as a web page, kept apart from the rest of the site.'
+    :v==='markdown'?'Shown as formatted text.'
+    :'Shown as plain text.';
 }
-async function submitPaste(btn){
-  {const _st=await _chatPublicContentSettled(active); if(_st!=='ok'){showToast(_publicContentRefusal(_st,'paste'));return;}}
+async function submitPaste(btn,openedIn=null){
+  {const _st=await _chatPublicContentSettled(openedIn||active); if(_st!=='ok'){showToast(_publicContentRefusal(_st,'paste'));return;}}
   const content=document.getElementById('paste-content')?.value;
-  if(!content?.trim()){showToast('Paste cannot be empty');return;}
+  if(!content?.trim()){showToast('Type or paste some text first');return;}
   const lang=document.getElementById('paste-lang')?.value||'text';
   const contentType=lang==='html'?'html':lang==='markdown'?'markdown':'text';
   const expire=parseInt(document.getElementById('paste-expire')?.value||'0');
   const pw=document.getElementById('paste-password')?.value||'';
-  btn.disabled=true;btn.textContent='Creating...';
+  btn.disabled=true;btn.textContent='Creating…';
+  const origin=openedIn||(active&&{conn_id:active.conn_id,target:active.target});
   try{
     const r=await fetch('/cryptirc/paste',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+sessionToken},body:JSON.stringify({content,language:lang,content_type:contentType,expires_in:expire||null,password:pw||null})});
     const d=await r.json();
     if(!r.ok){showToast(d.error||'Failed');return;}
     const inp=document.getElementById('msg-input');
-    if(inp){_setComposerText(inp,inp.value?(inp.value+' '+d.url):d.url);inp.focus();}
+    // The link goes into the chat the paste was made for; if another chat is open now it is
+    // copied instead of landing in that chat's draft.
+    if(!origin||_smartPasteHere(origin)){
+      if(inp){_setComposerText(inp,inp.value?(inp.value+' '+d.url):d.url);inp.focus();}
+    } else await _deliverElsewhere(origin,d.url,'The link');
     btn.closest('[style*=fixed]').remove();
-  }catch(e){showToast('Error: '+e.message);}finally{btn.disabled=false;btn.textContent='Create Paste';}
+  }catch(e){showToast('Error: '+e.message);}finally{btn.disabled=false;btn.textContent='Create link';}
 }
 // Sequential (not forEach): each image/video now awaits its preview-confirm
 // dialog, and parallel dialogs would stomp each other's overlay state.
@@ -12632,7 +14800,11 @@ function renderMessagesView({fetchPreviews=true}={}){
     // get_logs forever (the fetch↔render flicker loop — see _msgsPreviewAsked).
     // Mark only on a successful send so an offline render doesn't burn the attempt.
     if(_msgsPreviewAsked.has(_pk)) continue;
-    if(wsend({type:'get_logs',conn_id:c.conn_id,target:c.display,limit:1})) _msgsPreviewAsked.add(_pk);
+    const _preq='p'+(++_logsReqSeq);
+    if(wsend({type:'get_logs',conn_id:c.conn_id,target:c.display,limit:1,req:_preq})){
+      _msgsPreviewAsked.add(_pk); _msgsPreviewInFlight.add(_pk);
+      _logsReqs.set(_preq,{key:_pk,preview:true,superseded:false});
+    }
   }
   const totalUnread=convs.reduce((a,c)=>a+(c.unread||0),0);
   const header=document.createElement('div');
@@ -12748,7 +14920,51 @@ function _collectAllNicks(){
       }
     }
   }
-  return [...byKey.values()].sort((a,b)=>a.nick.localeCompare(b.nick,undefined,{sensitivity:'base'}));
+  return _rankNewMessagePeople([...byKey.values()]);
+}
+// Who you are most likely to want, first: people you had a private chat with (newest first),
+// then people who spoke lately in a channel where you are active too, then people who spoke
+// lately anywhere you share, then people in the channels you are active in; the rest by name.
+// From what this page has seen (its chat buffers), nothing is fetched.
+const NEWMSG_RECENT_S=7*86400; let _newMsgCollator=null;
+function _rankNewMessagePeople(list){
+  const now=Math.floor(Date.now()/1000);
+  const spoke=new Map(), mine=new Map();   // conn -> Map(nickLower -> last ts) / Map(chanLower -> my last ts)
+  for(const net of networks){
+    const id=net.config.id, me=(getNick(id)||'').toLowerCase();
+    const sp=new Map(), my=new Map();
+    for(const ch of (net.channels||[])){
+      const rows=buffers[bk(id,ch.name)]||[];
+      for(let i=Math.max(0,rows.length-600);i<rows.length;i++){
+        const m=rows[i];
+        if(!m||!m.from||!m.ts||now-m.ts>NEWMSG_RECENT_S||!['privmsg','action'].includes(m.kind)) continue;
+        const f=String(m.from).toLowerCase();
+        if(f===me){ my.set(ch.name.toLowerCase(),Math.max(my.get(ch.name.toLowerCase())||0,m.ts)); continue; }
+        const k=f+'\x00'+ch.name.toLowerCase();
+        sp.set(f,Math.max(sp.get(f)||0,m.ts)); sp.set(k,Math.max(sp.get(k)||0,m.ts));
+      }
+    }
+    spoke.set(id,sp); mine.set(id,my);
+  }
+  for(const e of list){
+    const lc=e.nick.toLowerCase(), sp=spoke.get(e.connId)||new Map(), my=mine.get(e.connId)||new Map();
+    const dm=lc==='status'?[]:(buffers[bk(e.connId,_dmTarget(e.nick))]||[]);
+    let dmTs=0; for(let i=0;i<dm.length;i++) if(dm[i]&&dm[i].ts>dmTs&&['privmsg','action','notice'].includes(dm[i].kind)) dmTs=dm[i].ts;
+    const activeShared=e.chans.filter(c=>my.has(c.toLowerCase()));
+    const nearTs=Math.max(0,...activeShared.map(c=>sp.get(lc+'\x00'+c.toLowerCase())||0));
+    e.dmTs=dmTs; e.spokeTs=sp.get(lc)||0; e.nearTs=nearTs; e.activeShared=activeShared.length;
+    e.tier=dmTs?4:nearTs?3:e.spokeTs?2:activeShared.length?1:0;
+    // Channels you are active in first in the row's list.
+    e.chans.sort((a,b)=>(my.has(b.toLowerCase())?1:0)-(my.has(a.toLowerCase())?1:0));
+  }
+  const byName=_newMsgCollator||(_newMsgCollator=new Intl.Collator(undefined,{sensitivity:'base'}));
+  return list.sort((a,b)=>b.tier-a.tier||
+    (a.tier===4?b.dmTs-a.dmTs:a.tier===3?b.nearTs-a.nearTs:a.tier===2?b.spokeTs-a.spokeTs:b.activeShared-a.activeShared)||
+    byName.compare(a.nick,b.nick));
+}
+function _newMsgAgo(ts){
+  const d=Math.max(0,Math.floor(Date.now()/1000)-ts);
+  return d<60?'just now':d<3600?Math.floor(d/60)+'m ago':d<86400?Math.floor(d/3600)+'h ago':Math.floor(d/86400)+'d ago';
 }
 function openNewMessageModal(){
   _newMsgData=_collectAllNicks();
@@ -12758,7 +14974,7 @@ function openNewMessageModal(){
   const search=document.getElementById('newmsg-search');
   search.value='';
   _renderNewMessageList(_newMsgData);
-  setTimeout(()=>search.focus(),30);
+  _a11yFocusField(search,30);
 }
 function closeNewMessageModal(){
   _overlayClose('newmsg');
@@ -12790,7 +15006,10 @@ function _renderNewMessageList(data){
     const nameSpan=document.createElement('span'); nameSpan.className='newmsg-nick'; nameSpan.textContent=e.nick;
     top.appendChild(nameSpan);
     if(multiNet){ const netSpan=document.createElement('span'); netSpan.className='newmsg-netbadge'; netSpan.textContent=e.netLabel; top.appendChild(netSpan); }
-    const chans=document.createElement('div'); chans.className='newmsg-chans'; chans.textContent=e.chans.join(', ');
+    const chans=document.createElement('div'); chans.className='newmsg-chans';
+    // Why they are near the top: your last private chat, or when they last spoke.
+    const why=e.dmTs?`messaged ${_newMsgAgo(e.dmTs)}`:(e.nearTs||e.spokeTs)?`active ${_newMsgAgo(e.nearTs||e.spokeTs)}`:'';
+    chans.textContent=(why?why+' · ':'')+e.chans.join(', ');
     info.appendChild(top); info.appendChild(chans);
     row.appendChild(av); row.appendChild(info);
     row.onclick=()=>_newMsgPick(e);
@@ -12840,13 +15059,17 @@ function toggleSettingsMenu(){
   // search) — a bare class toggle left stale results + 'searching' behind, so
   // reopening showed only the old hit list with every menu item hidden.
   if(m.classList.contains('open')) closeSettingsMenu();
-  else m.classList.add('open');
+  else{
+    m.classList.add('open');
+    _a11yPopupOpened(m,document.getElementById('settings-gear-btn'),{kind:'dialog',label:'Settings',close:()=>closeSettingsMenu()});
+  }
 }
 function closeSettingsMenu(){
   // 'search-focus' (mobile top-pin while the search input has focus) is cleared
   // HERE and only here — clearing it on blur would snap the menu back to the
   // bottom mid-tap and move the result buttons out from under the finger.
-  const m=document.getElementById('settings-menu'); if(m) m.classList.remove('open','searching','search-focus');
+  const m=document.getElementById('settings-menu');
+  if(m){ const was=m.classList.contains('open'); m.classList.remove('open','searching','search-focus'); if(was) _a11yPopupClosed(m); }
   // Reset any in-progress settings search so the menu reopens clean.
   const i=document.getElementById('settings-search'); if(i) i.value='';
   settingsSearch('');
@@ -12856,11 +15079,12 @@ function closeSettingsMenu(){
 const SETTINGS_PROFILE_ITEMS=[
   ['Email address','profile-email','email address recovery password reset'],
   ['Avatar','profile-avatar-card','profile picture photo pfp icon upload avatar share avatars show other people'],
+  ['ListenBrainz','profile-lb-user','listenbrainz now playing music spotify scrobble np'],
   ['Last.fm','profile-lfm-user','lastfm now playing music scrobble np'],
   ['Change login password','profile-login-password','account sign in credentials'],
   ['Change vault passphrase','profile-vault-passphrase','encryption vault password'],
   ['Passkeys','profile-passkeys-card','pass key webauthn security key face id touch id biometric passwordless login sign in'],
-  ['MCP access','profile-mcp-card','model context protocol ai integration AI agent codex claude add connect setup config create replace revoke bearer token server url'],
+  ['AI assistant access (MCP)','profile-mcp-card','mcp model context protocol ai integration AI agent codex claude add connect setup config create replace revoke turn off bearer token key server url address'],
   ['Delete account','profile-delete-account','remove account close account danger zone'],
 ];
 
@@ -12869,9 +15093,10 @@ const SETTINGS_SEARCH_ALIASES={
   'a-bg-url':'wallpaper background image url custom upload',
   'a-input-h':'composer chat input bar message field size height',
   'a-ts-format':'timestamp time date clock format',
-  'a-desktop-notif':'desktop browser notifications popup alerts',
+  'a-desktop-notif':'desktop browser notifications popup popups alerts',
   'a-sound-pm':'direct messages DMs private message alert',
   'a-sound-mention':'ping mention notification alert',
+  'a-sr-announce':'screen reader accessibility blind voiceover narrator nvda jaws talkback orca speech spoken announce read aloud new messages',
   'sec-vault-autolock':'auto lock timer timeout inactivity idle device screen vault',
   'sec-msg-expiry':'hide old messages expire history retention',
   'sec-ratelimit':'slow mode anti flood delay throttle',
@@ -12879,14 +15104,23 @@ const SETTINGS_SEARCH_ALIASES={
   'sec-autorejoin':'auto rejoin channel after kick',
   'sec-linkpreviews':'url previews rich links unfurl thumbnails',
   'sec-spellcheck':'spell check spelling autocorrect message composer',
-  'f-tls':'ssl secure connection encryption certificate',
-  'f-tls-invalid':'self signed accept invalid certificate tls verification',
+  'f-tls':'ssl tls secure connection encryption certificate',
+  'f-tls-invalid':'self signed accept invalid certificate tls verification unchecked',
   'f-sasl-method':'sasl auth authentication plain external client certificate',
   'f-perform':'perform startup on connect commands auto run',
   'f-auto-identify':'nickserv identify automatically on connect',
   'f-nick':'IRC nickname screen name',
 };
 
+// A label's text with its small grey technical term in brackets ("Secure connection (TLS)"),
+// or without it (withTerm=false) for looking up aliases by the plain label.
+function _settingsLabelText(el,withTerm=true){
+  if(!el) return '';
+  if(!el.querySelector||!el.querySelector('.tech-term')) return el.textContent.trim();
+  const copy=el.cloneNode(true);
+  copy.querySelectorAll('.tech-term').forEach(term=>term.replaceWith(withTerm?' ('+term.textContent.trim()+')':''));
+  return copy.textContent.replace(/\s+/g,' ').trim();
+}
 function _settingsWords(text){
   return String(text||'').normalize('NFKD').replace(/\p{M}/gu,'').toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu,' ').trim();
@@ -12901,12 +15135,12 @@ function _settingsSearchIndex(){
     if(el.classList.contains('settings-menu-sect')){
       section='Settings › '+el.textContent.trim();
     } else if(!el.hidden && el.style.display!=='none'){
-      const aliases={Profile:'account email avatar passkeys',Sessions:'active devices signed in logged in sessions',
-        'Password Safe':'password manager saved credentials','IRC Oper':'operator commands moderation',
+      const aliases={Profile:'account email avatar passkeys','Signed-in Devices':'active devices signed in logged in sessions revoke sign out',
+        'Password Safe':'password manager saved credentials','IRC Staff Tools':'irc oper operator network staff commands moderation',
         'Ignored Users':'ignore block mute users',Theme:'appearance look colors layout',
-        'IRCv3 Caps':'capabilities cap protocol',Certs:'certificate fingerprint TLS SSL SASL external','My Uploads':'files attachments shared media'};
-      const label=el.textContent.trim();
-      add(label,section,()=>el.click(),null,aliases[label]);
+        'Advanced Features':'server features ircv3 caps capabilities cap protocol',Certificates:'certs certificate fingerprint TLS SSL SASL external',
+        'Watched People':'monitor nick online offline watch notify','My Uploads':'files attachments shared media'};
+      add(_settingsLabelText(el),section,()=>el.click(),null,aliases[_settingsLabelText(el,false)]);
     }
   });
 
@@ -12929,13 +15163,13 @@ function _settingsSearchIndex(){
         if(!label)return;
         const id=row.querySelector('input[id],button[id],select[id],textarea[id]')?.id;
         const detail=description?row.querySelector(description):label.nextElementSibling;
-        add(label.textContent,section,open,row,[SETTINGS_SEARCH_ALIASES[id],detail?.textContent].filter(Boolean).join(' '),card);
+        add(_settingsLabelText(label),section,open,row,[SETTINGS_SEARCH_ALIASES[id],detail?.textContent].filter(Boolean).join(' '),card);
       });
     });
   }
   add('Custom notification sound','Notifications › Sounds',showNotifModal,'#a-sound-custom-row','upload audio mp3 sound url','#a-sound-style');
   add('Send a push test','Notifications',showNotifModal,'#notif-test-btn','test push notifications diagnostic');
-  add('X preview loading','Security › Behavior',showSecurityPanel,'.x-disclosure-settings','twitter x links disclosure media');
+  add('Previews of X (Twitter) posts','Security › Behavior',showSecurityPanel,'.x-disclosure-settings','twitter x links disclosure media preview loading');
   add('Private message protection','Security › Privacy',showPmProtectionPanel,null,'pm dm allow list whitelist notice cooldown');
   add('Reset appearance','Theme',showAppearanceModal,'.appear-reset','restore defaults colors reset theme');
   add('Create a custom theme','Theme',showAppearanceModal,'.theme-card-create','theme editor clone customize colors');
@@ -12945,10 +15179,10 @@ function _settingsSearchIndex(){
   for(const [key,theme] of Object.entries(loadAppearance().customThemes||{})){
     if(theme?.label)add(theme.label,'Theme › Your themes',showAppearanceModal,'#theme-grid [data-theme="'+CSS.escape('custom:'+key)+'"]');
   }
-  add('End-to-end encryption','Security',showEncryptPanel,null,'e2e e2ee encrypt key fingerprint DM encrypted channel');
+  add('End-to-end encryption','Security',showEncryptPanel,null,'e2e e2ee encrypt key fingerprint DM encrypted channel auto-encrypt auto encrypt');
 
   for(const [label,id,keywords] of SETTINGS_PROFILE_ITEMS){
-    if(label==='Last.fm' && _settingsProfileHasLastfm===false) continue;
+    if((label==='Last.fm'||label==='ListenBrainz') && _settingsProfileHasLastfm===false) continue;
     add(label,'Profile',showProfilePanel,'#'+id,keywords);
   }
   const adminButton=document.getElementById('admin-menu-btn');
@@ -12993,19 +15227,19 @@ function _settingsSearchIndex(){
   const networkName=network&&(network.config.label||network.config.server);
   const openNetwork=()=>network?editNetwork(network.config.id,false):showAddNetwork(false);
   const networkSection=networkName?'Networks › '+networkName:'Networks › Add network';
-  const staticLabels={'f-server':'IRC server','f-nick':'Nickname','f-sasl-method':'SASL authentication',
-    'f-perform':'Perform / On-connect commands','f-preset':'Network preset'};
+  const staticLabels={'f-server':'Server address','f-nick':'Nickname','f-sasl-method':'Sign in to your network account (SASL)',
+    'f-perform':'Commands to run when connected (perform)','f-preset':'Pick a network (preset)'};
   document.querySelectorAll('#modal-overlay .form-field').forEach(field=>{
     const control=field.querySelector('input[id],select[id],textarea[id]');
     if(!control)return;
-    const label=staticLabels[control.id]||field.querySelector('.form-label')?.textContent;
+    const label=staticLabels[control.id]||_settingsLabelText(field.querySelector('.form-label'));
     if(!label)return;
     const fallback=field.closest('#znc-fields')?'#f-mode':field.closest('#sasl-plain-fields')?'#f-sasl-method':
       control.id==='f-pass'?'#f-mode':control.id==='f-preset'&&network?'#f-server':null;
     add(label,networkSection,openNetwork,field,SETTINGS_SEARCH_ALIASES[control.id],fallback);
   });
   add(staticLabels['f-perform'],networkSection,openNetwork,'#f-perform',SETTINGS_SEARCH_ALIASES['f-perform']);
-  add('Network capabilities',networkSection,openNetwork,'#f-caps-grid','IRCv3 caps disable capability protocol');
+  add('Server features (IRCv3 capabilities)',networkSection,openNetwork,'#f-caps-grid','network capabilities caps disable capability protocol advanced');
   return entries;
 }
 
@@ -13191,7 +15425,13 @@ function setVaultUnlockNeeded(needed){
   if(banner) banner.hidden=!needed;
   const btn=document.getElementById('vault-lock-btn');
   if(btn){btn.textContent=needed?'🔒':'🔓';btn.title=needed?'Unlock vault':'Lock vault';}
-  if(!needed){_vaultWasUnlocked=true;_vaultUnlockForEncryption=false;}
+  // (The worker hears both: while the vault is locked, pushes show no message text.)
+  _swVaultLock(!!needed);
+  if(needed){ void _closeMessageNotifications(true); _a11yForgetAnnouncements(); }
+  if(typeof _ubSyncLock==='function') _ubSyncLock();   // (the update banner hides while locked)
+  if(!needed){_vaultWasUnlocked=true;_vaultUnlockForEncryption=false;
+    // A notification tapped while locked: followed now.
+    if(typeof _pendingNotifNav!=='undefined'&&_pendingNotifNav&&networks&&networks.length) setTimeout(()=>{ try{ if(!encryptionDeviceLocked()) _drainPendingNotifNav(); }catch(_){} },0);}
   if(!active) updateInputPlaceholder();
 }
 function showVaultForEncryptedChat(){
@@ -13209,7 +15449,7 @@ function deferVaultUnlock(){
   const vp2=document.getElementById('vault-pass2'); if(vp2) vp2.value='';
   document.getElementById('vault-overlay').classList.remove('show');
   _vaultUnlockForEncryption=false;
-  if(window.E2E) E2E._devicePromptPending=false;
+  if(window.E2E){ E2E._devicePromptPending=false; E2E._afterUnlock=null; }   // Later: a waiting "Encrypt this chat" is dropped
   if(typeof e2eNotePassphrase==='function') e2eNotePassphrase(null);
 }
 // ── DSE-3-3: plain http:// ─────────────────────────────────────────────────────
@@ -13382,6 +15622,9 @@ function _lockVaultNow(){
   // r9: before lock_vault, so an open notepad's last save still reaches the unlocked vault.
   _closeSecretPanels();
   flushPrefsToServer();wsend({type:'lock_vault'});for(const n of networks)wsend({type:'disconnect',id:n.config.id});
+  // Locked here at once (not when the server answers, which can take a while when reconnecting):
+  // this page and its service worker show no message text from now on.
+  setVaultUnlockNeeded(true);
   _showVaultLockedUi();
 }
 function _showVaultLockedUi(allowLater=false){
@@ -13403,7 +15646,8 @@ function _showVaultLockedUi(allowLater=false){
 // of carrying on with a vault the server can no longer decrypt.
 function _onVaultLocked(){
   if(typeof _vaultModeExists==='function') _vaultModeExists();   // a vault that was locked exists
-  _vaultLockAt=Date.now(); setVaultUnlockNeeded(true); _vaultUnlockForEncryption=false; _closeSecretPanels();
+  _vaultLockAt=Date.now(); _swVaultLock(true); setVaultUnlockNeeded(true); _vaultUnlockForEncryption=false; _closeSecretPanels();
+  try{ if(typeof _closeCoveringPanels==='function') _closeCoveringPanels(); }catch(_){}   // (windows with nothing to lose close, as for a tap)
   const overlay=document.getElementById('vault-overlay');
   if(!overlay.classList.contains('show')) _showVaultLockedUi();
   else{
@@ -13455,6 +15699,7 @@ function _devLockFlagMins(){ try{ return parseFloat((localStorage.getItem(_DEVLO
 // pointer and keyboard interaction; nothing in the app sets visibility:visible.
 (function(){ try{ const st=document.createElement('style'); st.textContent='body.cryptirc-device-locked #app{visibility:hidden!important}body.cryptirc-device-locked-ui>:not(#vault-overlay):not(#auth-screen):not(#boot-splash){visibility:hidden!important}'; (document.head||document.documentElement).appendChild(st); if(_devLockFlag()) document.body&&document.body.classList.add('cryptirc-device-locked'); }catch(_){} })();
 function _wipeE2EMemory(){
+  _a11yForgetAnnouncements();   // (decrypted text waiting to be read out goes with the keys)
   try{
     // r4 (verifier w3-web N6): deviceOnly — the server vault stays unlocked, so E2E writes
     // already queued (e.g. a ratchet state save) are still sent.
@@ -13505,16 +15750,58 @@ function _closeSecretPanels(){
 }
 // DS-8-3: tell the service worker, so a push notification shown while this device is
 // locked carries no message text (the page's own notifications are already redacted).
-function _swDeviceLock(locked){
+// The last activity and the auto-lock minutes, for the service worker (pushes after that time
+// show no message text: see sw.js deviceLocked).
+// (The auto-lock setting is read when the message is sent: another tab may have changed it.)
+function _swDeviceActivity(at,mins){
   try{
-    const post=r=>{ const w=r&&(r.active||r.waiting||r.installing); if(w) w.postMessage({type:'device_lock',locked:!!locked}); };
+    const post=r=>{ const w=r&&(r.active||r.waiting||r.installing); if(w) w.postMessage({type:'device_activity',at,mins:typeof getVaultAutoLock==='function'?getVaultAutoLock():(mins||0),v:_swVersion()}); };
     if(typeof swRegistration!=='undefined'&&swRegistration) post(swRegistration);
     else navigator.serviceWorker?.getRegistration('/cryptirc/').then(post).catch(()=>{});
   }catch(_){}
 }
+// Versions for what this page tells the worker: rising, so a late message is known as older.
+let _swV=0;
+function _swVersion(){ _swV=Math.max(Date.now(),_swV+1); return _swV; }
+// The vault locked (Lock vault, auto-lock, another device): pushes show no message text either.
+function _swVaultLock(locked){
+  try{
+    const post=r=>{ const w=r&&(r.active||r.waiting||r.installing); if(w) w.postMessage({type:'vault_lock',locked:!!locked,v:_swVersion()}); };
+    if(typeof swRegistration!=='undefined'&&swRegistration) post(swRegistration);
+    else navigator.serviceWorker?.getRegistration('/cryptirc/').then(post).catch(()=>{});
+  }catch(_){}
+}
+function _swDeviceLock(locked){
+  try{
+    const post=r=>{ const w=r&&(r.active||r.waiting||r.installing); if(w) w.postMessage({type:'device_lock',locked:!!locked,v:_swVersion()}); };
+    if(typeof swRegistration!=='undefined'&&swRegistration) post(swRegistration);
+    else navigator.serviceWorker?.getRegistration('/cryptirc/').then(post).catch(()=>{});
+  }catch(_){}
+}
+// Locking takes the message notifications already shown off the screen (their text).
+// previewsOnly: only the ones showing message text ("Unlock CryptIRC…" alerts stay: still unread).
+async function _closeMessageNotifications(previewsOnly){
+  try{
+    const reg=swRegistration||await navigator.serviceWorker?.getRegistration('/cryptirc/');
+    for(const n of (await reg?.getNotifications?.())||[]){
+      if(!String(n.tag||'').startsWith('cryptirc:')) continue;
+      if(previewsOnly){
+        const d=n.data||{}, body=String(n.body||'');
+        const hasText=typeof d.hasText==='boolean'?d.hasText:!/^\u{1F512} Unlock CryptIRC/u.test(body)&&!/Encrypted message$/.test(body);
+        if(!hasText) continue;
+        // (Swapped for the same alert without its text: quiet, still there to tap, still unread.)
+        n.close();
+        try{ await Promise.race([reg.showNotification(n.title||'CryptIRC',{body:_LOCKED_NOTE,tag:n.tag,silent:true,renotify:false,data:{...d,hasText:false}}),new Promise(r=>setTimeout(r,2000))]); }catch(_){}
+        continue;
+      }
+      n.close();
+    }
+  }catch(_){}
+}
 function _deviceLockNow(fromOtherTab,mins){
   if(!fromOtherTab){ try{localStorage.setItem(_DEVLOCK_KEY,'m'+(mins||''));}catch(_){} }
-  _swDeviceLock(true);
+  _swDeviceLock(true); void _closeMessageNotifications(true); _a11yForgetAnnouncements();
+  if(typeof _ubSyncLock==='function') _ubSyncLock();   // (the update banner hides while locked)
   if(!window._appShown) return;   // not logged in yet: applied at the next 'state'
   const first=!_deviceLocked;
   _deviceLocked=true; _devLockMins=mins||_devLockFlagMins()||_devLockMins;
@@ -13522,6 +15809,7 @@ function _deviceLockNow(fromOtherTab,mins){
   document.body.classList.add('cryptirc-device-locked','cryptirc-device-locked-ui');
   if(first){
     _closeSecretPanels();
+    try{ if(typeof _closeCoveringPanels==='function') _closeCoveringPanels(); }catch(_){}   // (windows with nothing to lose close)
     _wipeE2EMemory();
     for(const id of ['chat-area','split-chat-area']){ const a=document.getElementById(id); if(a) a.innerHTML=''; }
   }
@@ -13537,11 +15825,15 @@ function _deviceUnlock(){
   try{ localStorage.removeItem(_DEVLOCK_KEY); }catch(_){}
   try{ if(typeof e2eDeviceLockLifted==='function') e2eDeviceLockLifted(); }catch(_){}
   _swDeviceLock(false);
+  try{ if(typeof _swDeviceActivity==='function') _swDeviceActivity(Date.now(),typeof getVaultAutoLock==='function'?getVaultAutoLock():0); }catch(_){}
   document.body.classList.remove('cryptirc-device-locked','cryptirc-device-locked-ui');
   const dn=document.getElementById('vault-devlock-note'); if(dn) dn.style.display='none';
+  if(typeof _ubSyncLock==='function') _ubSyncLock();
   try{ renderSidebar(); renderChat(); updateTopbar(); if(typeof _splitActive!=='undefined'&&_splitActive) renderSplitChat(); }catch(_){}
   try{ tweetVaultUnlocked(); }catch(_){}
   try{ resetVaultAutoLock(); }catch(_){}
+  // A notification tapped while this device was locked: followed now.
+  try{ if(_pendingNotifNav&&networks&&networks.length&&!_vaultNeedsUnlock) _drainPendingNotifNav(); }catch(_){}
 }
 // Dispatcher wrapper (same pattern as the window.addMessage ignore wrapper): runs the
 // normal handler, then keeps a locked device locked. Only a VaultUnlocked that answers
@@ -13648,11 +15940,11 @@ async function showProfilePanel(){
   let ov=document.getElementById('profile-overlay');
   if(!ov){
     ov=document.createElement('div'); ov.id='profile-overlay';
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1000;display:none;align-items:center;justify-content:center;padding:16px;';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1000;display:none;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
     ov.addEventListener('click',e=>{ if(e.target===ov) closeProfilePanel(); });
     ov.innerHTML=`<div style="background:var(--bg1);border:1px solid var(--border);border-radius:14px;width:min(440px,94vw);max-height:min(90vh,90dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.6)">
       <div style="padding:16px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
-        <span style="font-weight:700;font-size:15px;color:var(--text);display:flex;align-items:center;gap:8px">👤 User Profile</span>
+        <span style="font-weight:700;font-size:15px;color:var(--text);display:flex;align-items:center;gap:8px">👤 Profile</span>
         <button type="button" class="ui-close profile-close" aria-label="Close"></button>
       </div>
       <div id="profile-body" style="padding:18px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div>
@@ -13661,17 +15953,20 @@ async function showProfilePanel(){
     document.body.appendChild(ov);
   }
   ov.style.display='flex'; ov.classList.add('show');
+  _overlayTrack('profile',ov,closeProfilePanel);
   return renderProfilePanel();
 }
 async function renderProfilePanel(){
   const body=document.getElementById('profile-body'); if(!body) return;
   body.innerHTML='<div style="color:var(--text3);font-size:12px;text-align:center;padding:24px">Loading…</div>';
-  let me={username:currentUser||'',email:'',admin:false};
+  let me={username:currentUser||'',email:'',admin:false}, loaded=false;
   try{
     const r=await fetch('/cryptirc/auth/me',{headers:{'Authorization':'Bearer '+sessionToken}});
-    if(r.ok){me=await r.json();_settingsProfileHasLastfm=!!me.lastfm_enabled;}
+    if(r.ok){me=await r.json();_settingsProfileHasLastfm=!!me.lastfm_enabled;loaded=true;}
   }catch(e){}
   if(!body.closest('#profile-overlay')?.classList.contains('show'))return;
+  // Not loaded: say so (it used to show "No email set" as if that were the account's state).
+  if(!loaded){ _loadFailed(body,'Could not load your account details.',renderProfilePanel); return; }
   const lbl='font-size:11px;color:var(--text3);text-transform:uppercase;letter-spacing:.06em;margin:0 0 10px';
   const card='background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:14px';
   const hasEmail=!!(me.email&&me.email.trim());
@@ -13699,15 +15994,26 @@ async function renderProfilePanel(){
     </div>
     ${me.lastfm_enabled?`
     <div style="${card}">
-      <div style="${lbl}">Last.fm 🎵</div>
-      <label style="font-size:11px;color:var(--text3);display:block;margin-bottom:4px">Last.fm username <span style="color:var(--text3)">— enables the /np now-playing command</span></label>
+      <div style="${lbl}">Now playing 🎵</div>
+      <label for="profile-lb-user" style="font-size:11px;color:var(--text3);display:block;margin-bottom:4px">ListenBrainz username <span style="color:var(--text3)">— free; shares what you play with /np</span></label>
       <div style="display:flex;gap:8px">
-        <input id="profile-lfm-user" type="text" value="${esc(me.lastfm_user||'')}" placeholder="your-lastfm-name" autocapitalize="none" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;background:var(--bg3);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:9px 11px;outline:none;box-sizing:border-box">
+        <input id="profile-lb-user" type="text" value="${esc(me.listenbrainz_user||'')}" placeholder="e.g. sam_listens" autocapitalize="none" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;background:var(--bg3);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:9px 11px;outline:none">
+        <button id="profile-lb-save" style="background:var(--accent);border:none;border-radius:8px;color:#04212a;font-weight:700;font-size:13px;padding:0 16px;cursor:pointer;flex:0 0 auto">Save</button>
+      </div>
+      <div style="font-size:11px;color:var(--text3);margin-top:6px">ListenBrainz can follow Spotify by itself (connect it in your ListenBrainz settings), and the Web Scrobbler browser extension sends YouTube Music, SoundCloud, Bandcamp and more. Make an account at listenbrainz.org.</div>
+      <div id="profile-lb-msg" style="font-size:11px;margin-top:6px;min-height:14px"></div>
+    </div>
+    <div style="${card}">
+      <div style="${lbl}">Last.fm 🎵</div>
+      <div style="font-size:11px;color:var(--text3);margin-bottom:6px">Last.fm now only shares what you play with a Last.fm Pro API key (yours, below, or the server's).</div>
+      <label style="font-size:11px;color:var(--text3);display:block;margin-bottom:4px">Last.fm username <span style="color:var(--text3)">— lets you share what you are listening to with /np</span></label>
+      <div style="display:flex;gap:8px">
+        <input id="profile-lfm-user" type="text" value="${esc(me.lastfm_user||'')}" placeholder="e.g. sam_listens" autocapitalize="none" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;background:var(--bg3);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:9px 11px;outline:none;box-sizing:border-box">
         <button id="profile-lfm-save" style="background:var(--accent);border:none;border-radius:8px;color:#04212a;font-weight:700;font-size:13px;padding:0 16px;cursor:pointer;flex:0 0 auto">Save</button>
       </div>
       <details style="margin-top:10px">
-        <summary style="font-size:11px;color:var(--text3);cursor:pointer">Advanced: use your own Last.fm API key</summary>
-        <input id="profile-lfm-key" type="text" placeholder="${me.lastfm_own_key?'•••• saved — leave blank to keep':'optional — overrides the server key'}" autocapitalize="none" autocomplete="off" spellcheck="false" style="width:100%;margin-top:8px;background:var(--bg3);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:9px 11px;outline:none;box-sizing:border-box">
+        <summary style="font-size:11px;color:var(--text3);cursor:pointer">Advanced: use your own Last.fm key <span class="tech-term">API key</span></summary>
+        <input id="profile-lfm-key" type="text" placeholder="${me.lastfm_own_key?'•••• saved — leave blank to keep':'Optional — used instead of the server’s key'}" autocapitalize="none" autocomplete="off" spellcheck="false" style="width:100%;margin-top:8px;background:var(--bg3);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;padding:9px 11px;outline:none;box-sizing:border-box">
         <div style="font-size:11px;color:var(--text3);margin-top:6px">Most people leave this blank. Make one at last.fm/api only if the server has no shared key.</div>
       </details>
       <div style="font-size:11px;color:var(--text3);margin-top:8px">Then type <b>/np</b> in any channel to share what you're playing. Clear the field and Save to disconnect.</div>
@@ -13724,7 +16030,7 @@ async function renderProfilePanel(){
       <div id="profile-passkeys" style="font-size:12px;color:var(--text3)">Loading…</div>
     </div>
     <div style="${card}" id="profile-mcp-card">
-      <div style="${lbl}">MCP access</div>
+      <div style="${lbl}">AI assistant access <span class="tech-term">MCP</span></div>
       <div id="profile-mcp" style="font-size:12px;color:var(--text3)">Loading…</div>
     </div>
     <div style="background:rgba(255,68,102,.06);border:1px solid rgba(255,68,102,.3);border-radius:10px;padding:16px">
@@ -13734,6 +16040,17 @@ async function renderProfilePanel(){
   body.querySelector('#profile-email-save').onclick=()=>saveProfileEmail();
   const lastfmSave=body.querySelector('#profile-lfm-save');
   if(lastfmSave) lastfmSave.onclick=()=>saveProfileLastfm();
+  const lbSave=body.querySelector('#profile-lb-save');
+  if(lbSave) lbSave.onclick=async()=>{
+    const inp=body.querySelector('#profile-lb-user'), msg=body.querySelector('#profile-lb-msg'); if(!inp) return;
+    lbSave.disabled=true; lbSave.textContent='Saving…';
+    try{
+      const r=await fetch('/cryptirc/auth/listenbrainz',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+sessionToken},body:JSON.stringify({user:inp.value.trim()})});
+      const d=await r.json().catch(()=>({}));
+      if(msg){ msg.textContent=d.message||(r.ok?'Saved.':'Failed'); msg.style.color=r.ok?'var(--join)':'var(--error)'; }
+    }catch(e){ if(msg){ msg.textContent='Network error'; msg.style.color='var(--error)'; } }
+    finally{ lbSave.disabled=false; lbSave.textContent='Save'; }
+  };
   body.querySelector('#profile-login-password').onclick=()=>{closeProfilePanel();showChangeClientPassword();};
   body.querySelector('#profile-vault-passphrase').onclick=()=>{closeProfilePanel();showChangePass();};
   body.querySelector('#profile-sessions').onclick=()=>{closeProfilePanel();showSessionManager();};
@@ -13755,7 +16072,7 @@ async function renderProfilePasskeys(note='') {
     const {available,passkeys}=await accountIntegrationApi('/cryptirc/auth/passkeys','GET');
     if(!box.isConnected) return;
     box.innerHTML=`
-      <div>${available?'Sign in with a passkey from your device or a compatible security key.':'Passkeys require a configured HTTPS origin.'}</div>
+      <div>${available?'Sign in with a passkey from your device or a compatible security key.':'Passkeys need this server to be set up with a secure (HTTPS) address.'}</div>
       ${passkeys.length?'<ul style="padding-left:18px">'+passkeys.map(k=>`<li style="margin:8px 0">${esc(k.name)} <button class="btn-sm" type="button" data-passkey-id="${esc(k.id)}">Remove</button></li>`).join('')+'</ul>':'<p>No passkeys added.</p>'}
       ${available&&passkeysSupported()?`<div style="display:grid;gap:6px">
         <input class="form-input" id="profile-passkey-name" type="text" maxlength="64" aria-label="Passkey name" placeholder="Passkey name" autocomplete="off">
@@ -13804,15 +16121,15 @@ async function renderProfileMcp(issued=null,note='') {
   try {
     const {available,active,endpoint}=await accountIntegrationApi('/cryptirc/api/mcp/token','GET');
     if(!box.isConnected) return;
-    if(!available){box.textContent='MCP access requires a configured HTTPS origin.';return;}
+    if(!available){box.textContent='AI assistant access needs this server to be set up with a secure (HTTPS) address.';return;}
     box.innerHTML=`
-      <div>A revocable token lets an AI client run IRC commands and change settings with your CryptIRC permissions.</div>
-      <label style="display:block;margin-top:8px">Server URL<input class="form-input" type="text" readonly value="${esc(endpoint)}"></label>
-      ${issued?`<label style="display:block;margin-top:6px">Bearer token · copy now<input class="form-input" type="text" readonly value="${esc(issued.token)}" autocomplete="off" spellcheck="false"></label>`:''}
+      <div>Make an access key that lets an AI app run IRC commands and change settings for you, with your CryptIRC permissions. You can turn the key off at any time.</div>
+      <label style="display:block;margin-top:8px">Address to give the AI app <span class="tech-term">server URL</span><input class="form-input" type="text" readonly value="${esc(endpoint)}"></label>
+      ${issued?`<label style="display:block;margin-top:6px">Access key · copy it now, it is shown only once <span class="tech-term">bearer token</span><input class="form-input" type="text" readonly value="${esc(issued.token)}" autocomplete="off" spellcheck="false"></label>`:''}
       <div style="display:grid;gap:6px;margin-top:8px">
         <input class="form-input" id="profile-mcp-password" type="password" aria-label="Current login password" placeholder="Current login password" autocomplete="current-password">
-        <button class="btn-sm" id="profile-mcp-create" type="button">${active?'Replace token':'Create token'}</button>
-        ${active?'<button class="btn-sm" id="profile-mcp-revoke" type="button">Revoke token</button>':''}
+        <button class="btn-sm" id="profile-mcp-create" type="button">${active?'Replace key':'Create key'}</button>
+        ${active?'<button class="btn-sm" id="profile-mcp-revoke" type="button">Turn off key</button>':''}
       </div>
       <div id="profile-mcp-status" role="status" style="margin-top:6px">${esc(note)}</div>`;
     const status=box.querySelector('#profile-mcp-status');
@@ -13821,22 +16138,22 @@ async function renderProfileMcp(issued=null,note='') {
       const input=box.querySelector('#profile-mcp-password');
       const password=input.value;
       if(!password){status.textContent='Enter your current login password.';return;}
-      if(active&&!window.confirm('Replace this token and disconnect clients using it?')) return;
+      if(active&&!window.confirm('Replace this key? AI apps using the old key are disconnected.')) return;
       input.value='';
       button.disabled=true;
       try {
         const data=await accountIntegrationApi('/cryptirc/api/mcp/token','POST',{password});
-        await renderProfileMcp(data,'Token created.');
+        await renderProfileMcp(data,'Key created.');
       } catch(e) { status.textContent=e.message; }
       finally { button.disabled=false; }
     });
     box.querySelector('#profile-mcp-revoke')?.addEventListener('click',async e=>{
-      if(!window.confirm('Revoke this token and disconnect clients using it?')) return;
+      if(!window.confirm('Turn off this key? AI apps using it are disconnected.')) return;
       const button=e.currentTarget;
       button.disabled=true;
       try {
         await accountIntegrationApi('/cryptirc/api/mcp/token','DELETE');
-        await renderProfileMcp(null,'Token revoked.');
+        await renderProfileMcp(null,'Key turned off.');
       } catch(e) { status.textContent=e.message;button.disabled=false; }
     });
   } catch(e) { box.textContent=e.message; }
@@ -13975,18 +16292,23 @@ async function saveProfileEmail(){
   finally{ if(btn){btn.disabled=false;btn.textContent='Save';} }
 }
 // Fetch + post a now-playing line to the current channel/PM. `who` empty = your own.
-async function doNowPlaying(conn_id,target,who){
+async function doNowPlaying(conn_id,target,who,provider=''){
   try{
-    const url='/cryptirc/api/lastfm/np'+(who?('?user='+encodeURIComponent(who)):'');
+    const q=new URLSearchParams(); if(who) q.set('user',who); if(provider) q.set('provider',provider);
+    const url='/cryptirc/api/lastfm/np'+(q.toString()?'?'+q:'');
     const r=await fetch(url,{headers:{'Authorization':'Bearer '+sessionToken}});
     const d=await r.json();
     if(!r.ok){ sysMsg(conn_id,target,d.error||'Last.fm lookup failed.','error'); return; }
-    const name=who?(d.user||who):getNick(conn_id);
-    const verb=d.now_playing?'is listening to':'last played';
-    const at=[d.artist,d.track].filter(Boolean).join(' – ');
-    if(!at){ sysMsg(conn_id,target,'Nothing to show for that user.','error'); return; }
-    // Strip control chars (incl CR/LF) so external track metadata can't inject IRC commands.
-    const line=('🎵 '+name+' '+verb+' '+at+(d.album?' ('+d.album+')':'')).replace(/[\u0000-\u001f]/g,' ');
+    // Strip control chars (incl CR/LF) so external track metadata can't inject IRC commands
+    // (or its own formatting); the bold below is added after.
+    const c=(v,max=90)=>{ const t=String(v||'').replace(/[\u0000-\u001f\u007f\u2028\u2029]/g,' ').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,'').replace(/\s+/g,' ').trim();
+      const a=Array.from(t); return a.length>max?a.slice(0,max-1).join('')+'…':t; };
+    const name=c(who?(d.user||who):getNick(conn_id)), track=c(d.track), artist=c(d.artist), album=c(d.album);
+    if(!track&&!artist){ sysMsg(conn_id,target,'Nothing to show for that user.','error'); return; }
+    const B='\x02';
+    // ♫ gh0st is listening to *Blinding Lights* by *The Weeknd* · After Hours
+    const what=track&&artist?`${B}${track}${B} by ${B}${artist}${B}`:`${B}${track||artist}${B}`;
+    const line=`♫ ${name} ${d.now_playing?'is listening to':'last played'} ${what}${album&&album!==track?' · '+album:''}`;
     await _sendChatLine(conn_id,target,line);   // #6: E2E like any typed message
   }catch(e){ sysMsg(conn_id,target,'Network error talking to Last.fm.','error'); }
 }
@@ -14112,9 +16434,11 @@ async function _e2eSendToTargets(conn_id,verb,to,text,opts){
   // r6: right after a reconnect E2E re-syncs (every target blocked meanwhile) — wait for it.
   try{ if(typeof _e2eResyncWait==='function'&&window.E2E&&E2E._resyncPending){ if(typeof _e2eKickResync==='function') _e2eKickResync(); await _e2eResyncWait(8000); } }catch(_){}
   const held=list.find(t=>_signalHeldDraftFor(conn_id,t));
+  // (A pinned contact without a session counts: a line to several nicks never goes to them in clear.)
   const anyE2E=typeof e2eTargetState==='function' && list.some(x=>e2eTargetState(x,{conn_id}).mode!=='none'||
     (typeof e2eSignalOptOutKey==='function'&&e2eSignalOptOutKey(x,conn_id))||
-    (typeof e2eExplicitPending==='function'&&e2eExplicitPending(x,conn_id)));
+    (typeof e2eExplicitPending==='function'&&e2eExplicitPending(x,conn_id))||
+    (list.length>1&&typeof e2ePinnedContact==='function'&&e2ePinnedContact(_e2eRealTarget(x),conn_id)));
   if(list.length<=1 || !anyE2E){
     let wire=null; const tails=[];
     if(list.length<=1){
@@ -14146,7 +16470,7 @@ async function _e2eSendToTargets(conn_id,verb,to,text,opts){
     if(st&&st.mode==='blocked'&&!st.waitable){
       if(st.signalDisabled) approval.holdSignal?.(conn_id,tg);
       try{ window.E2E.lastBlockReason=st.reason; }catch(_){}
-      _e2eBlockedWarn({e2eBlocked:true},approval.view,account); return false;
+      _e2eBlockedWarn({e2eBlocked:true},approval.view,account,null,tg); return false;
     }
     if(st&&st.mode==='none'&&!_plainChatPieces(conn_id,verb,tg,text)) return _plainTooLong(conn_id,tg);
   }
@@ -14160,7 +16484,13 @@ async function _e2eSendToTargets(conn_id,verb,to,text,opts){
     let w=null; const tails=[];
     try{ w=await e2eEncryptOutgoing(tg,text,conn_id,{verb,defer:tails,approval}); }
     catch(_){ showToast('🔒 Encryption failed — message not sent.'); return false; }
-    if(_e2eBlockedWarn(w,approval.view,account)) return false;
+    if(_e2eBlockedWarn(w,approval.view,account,null,tg)) return false;
+    // A pinned contact without a session never gets a line to several nicks in clear (nothing
+    // has been sent yet): writing to them on their own lets CryptIRC check encryption first.
+    if(!w&&typeof e2ePinnedContact==='function'&&e2ePinnedContact(_e2eRealTarget(tg),conn_id)){
+      try{ window.E2E.lastBlockReason=`Encryption with ${tg} isn't set up yet, so nothing was sent to anyone. Send your message to ${tg} on its own (in your chat with ${tg}) so CryptIRC can check it first.`; }catch(_){}
+      _e2eBlockedWarn({e2eBlocked:true},approval.view,account,null,tg); return false;
+    }
     // r4 (IRC-H1): a plaintext recipient gets the pieces the server will send.
     const pcs=w?null:_plainChatPieces(conn_id,verb,tg,text);
     if(!w&&!pcs) return _plainTooLong(conn_id,tg);
@@ -14175,10 +16505,17 @@ async function _e2eSendToTargets(conn_id,verb,to,text,opts){
       send([{type:'send',conn_id,raw:`${verb} ${tg} :${w}`},...tails.map(t=>({type:'send',conn_id:t.cid||conn_id,raw:t.raw}))],[tg],true);
       continue;
     }
-    for(const p of pcs) send([{type:'send',conn_id,raw:`${verb} ${tg} :${p}`}],[tg],false,p);
+    // (Lines of a send to several nicks are marked: the queue checks pinned contacts for them
+    // again when they leave, see _queuedPlainVerdict.)
+    for(const p of pcs){
+      const frame={type:'send',conn_id,raw:`${verb} ${tg} :${p}`};
+      if(list.length>1) _groupPlainFrames.add(frame);
+      send([frame],[tg],false,p);
+    }
   }
   return true;
 }
+const _groupPlainFrames=new WeakSet();
 // r7 (agy-flash p3 e2e.js:3603 + app.js:5533, codex/agy app.js:6305): ONE way to send a
 // chat line — typed text, a reply quote + its body, /me, /say, /query <msg>, /slap, the
 // emote / GIF / ASCII / UD commands. Every piece is prepared FIRST (encrypted with ALL its
@@ -14241,6 +16578,13 @@ async function _sendChat(conn_id,target,text,o){
   return true;
 }
 async function _sendChatLine(conn_id,target,text){ return _sendChat(conn_id,target,text); }
+async function doSetListenbrainz(conn_id,target,user){
+  try{
+    const r=await fetch('/cryptirc/auth/listenbrainz',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+sessionToken},body:JSON.stringify({user})});
+    const d=await r.json().catch(()=>({}));
+    sysMsg(conn_id,target,d.message||(r.ok?'Saved.':'Failed'),r.ok?'system':'error');
+  }catch(e){ sysMsg(conn_id,target,'Network error.','error'); }
+}
 async function doSetLastfm(conn_id,target,user){
   try{
     const r=await fetch('/cryptirc/auth/lastfm',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+sessionToken},body:JSON.stringify({user})});
@@ -14394,7 +16738,7 @@ function showPasswordPanel(){
   let ov=document.getElementById('pwsafe-overlay');
   if(!ov){
     ov=document.createElement('div');ov.id='pwsafe-overlay';
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1000;display:none;align-items:center;justify-content:center;padding:16px;';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1000;display:none;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
     ov.innerHTML=`<div id="pwsafe-box" style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(500px,94vw);max-height:min(88vh,88dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
       <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
         <span style="font-weight:700;font-size:14px;color:var(--text)">🔐 Password Safe</span>
@@ -14409,6 +16753,7 @@ function showPasswordPanel(){
     document.body.appendChild(ov);
   }
   ov.style.display='flex';ov.classList.add('show');
+  _overlayTrack('pwsafe',ov,()=>ov.querySelector('.pwsafe-close')?.click());
   renderPasswordPanel();
 }
 // SECURITY: delegated handler for the password-safe item controls. Reads the entry
@@ -14541,6 +16886,7 @@ function _onAccountDeleted(){
   const asked=_deleteAcctPendingAt>0 && Date.now()-_deleteAcctPendingAt<600000;
   _deleteAcctPendingAt=0;
   if(asked){
+    if(typeof _endLockScreens==='function') _endLockScreens();   // (the message is not left behind a lock screen)
     customAlert('Your account has been deleted.').then(async()=>{
       try{ await _wipeCryptircData(null); }catch(_){}
       _cryptircHardReload();
@@ -14602,23 +16948,23 @@ function resetNetworkForm(){
   renderCapsGrid([]);
 }
 const _ALL_CAPS=[
-  {id:'away-notify',label:'Away Notify',desc:'See when users go away/back'},
-  {id:'account-notify',label:'Account Notify',desc:'Account login/logout events'},
-  {id:'extended-join',label:'Extended Join',desc:'Show account+realname on join'},
-  {id:'server-time',label:'Server Time',desc:'Accurate server-side timestamps'},
-  {id:'multi-prefix',label:'Multi Prefix',desc:'Show all user prefixes (@+%)'},
-  {id:'cap-notify',label:'Cap Notify',desc:'Server advertises new caps'},
-  {id:'message-tags',label:'Message Tags',desc:'IRCv3 message metadata'},
-  {id:'batch',label:'Batch',desc:'Group related messages'},
-  {id:'echo-message',label:'Echo Message',desc:'Server echoes your messages back'},
-  {id:'invite-notify',label:'Invite Notify',desc:'See channel invites'},
-  {id:'setname',label:'Setname',desc:'Real-time realname changes'},
-  {id:'account-tag',label:'Account Tag',desc:'Account name in message tags'},
-  {id:'userhost-in-names',label:'Userhost in Names',desc:'Full user@host in NAMES'},
-  {id:'chghost',label:'Chghost',desc:'Host/ident change notifications'},
-  {id:'labeled-response',label:'Labeled Response',desc:'Match responses to commands'},
-  {id:'draft/typing',label:'Typing Indicators',desc:'See when someone is typing'},
-  {id:'standard-replies',label:'Standard Replies',desc:'Structured server replies'},
+  {id:'away-notify',label:'Away status',desc:'See when people step away or come back'},
+  {id:'account-notify',label:'Account sign-ins',desc:'See when people sign in to or out of their network account'},
+  {id:'extended-join',label:'Account on join',desc:'Show a person’s account and real name when they join'},
+  {id:'server-time',label:'Server times',desc:'Show the time the server got each message'},
+  {id:'multi-prefix',label:'All role symbols',desc:'Show every role symbol a person has (@ % +)'},
+  {id:'cap-notify',label:'Feature updates',desc:'Let the server announce features it adds or removes'},
+  {id:'message-tags',label:'Message extras',desc:'Extra details on messages; many features need this'},
+  {id:'batch',label:'Grouped messages',desc:'Keep related messages together'},
+  {id:'echo-message',label:'Copies of my messages',desc:'The server sends your messages back, so all your devices show them'},
+  {id:'invite-notify',label:'Invite alerts',desc:'See when someone is invited to a channel'},
+  {id:'setname',label:'Name changes',desc:'See when someone changes their real name'},
+  {id:'account-tag',label:'Account on messages',desc:'Show which account sent each message'},
+  {id:'userhost-in-names',label:'Full addresses',desc:'Get everyone’s full address with the user list'},
+  {id:'chghost',label:'Address changes',desc:'See when someone’s address or username changes'},
+  {id:'labeled-response',label:'Matched replies',desc:'Match each server reply to the command that asked for it'},
+  {id:'draft/typing',label:'Typing indicators',desc:'See when someone is typing'},
+  {id:'standard-replies',label:'Clear server errors',desc:'Errors and warnings from the server in a standard form'},
 ];
 function renderCapsGrid(disabledCaps){
   const grid=document.getElementById('f-caps-grid');if(!grid)return;
@@ -14627,7 +16973,7 @@ function renderCapsGrid(disabledCaps){
     const on=!disabledCaps.includes(cap.id);
     const el=document.createElement('label');
     el.style.cssText='display:flex;align-items:center;gap:5px;cursor:pointer;padding:3px 0;color:var(--text2);';
-    el.title=cap.desc;
+    el.title=cap.desc+' ('+cap.id+')';
     el.innerHTML=`<input type="checkbox" data-cap="${cap.id}" ${on?'checked':''} style="accent-color:var(--accent);margin:0;cursor:pointer"><span>${cap.label}</span>`;
     grid.appendChild(el);
   }
@@ -14642,7 +16988,7 @@ function showAddNetwork(focusLabel=true){
   // user can type immediately (especially important on Electron where focus-on-open
   // isn't automatic).
   document.body.classList.remove('force-no-select');
-  if(focusLabel)setTimeout(()=>{document.getElementById('f-label')?.focus();},50);
+  if(focusLabel) _a11yFocusField(document.getElementById('f-label'),50);
 }
 function editNetwork(id,focusLabel=true){
   const net=networks.find(n=>n.config.id===id);
@@ -14666,7 +17012,7 @@ function editNetwork(id,focusLabel=true){
     if(zn) zn.value=zncParsed.network;
     // Password intentionally not re-populated for security. Hint the user that
     // leaving it blank preserves the saved value.
-    if(zp){ zp.value=''; zp.placeholder='(leave blank to keep existing)'; }
+    if(zp){ zp.value=''; zp.placeholder='Leave blank to keep the saved one'; }
   } else {
     if(zp) zp.placeholder='';
   }
@@ -14710,7 +17056,7 @@ function editNetwork(id,focusLabel=true){
   document.getElementById('modal-overlay').classList.add('open');
   _overlayOpen('networkModal', closeModal);
   document.body.classList.remove('force-no-select');
-  if(focusLabel)setTimeout(()=>{document.getElementById('f-label')?.focus();},50);
+  if(focusLabel) _a11yFocusField(document.getElementById('f-label'),50);
 }
 function closeModal(){
   _overlayClose('networkModal');
@@ -14736,7 +17082,7 @@ function applyServerModeUi(){
   const znc=document.getElementById('znc-fields'); if(znc) znc.style.display=isZnc?'':'none';
   const passRow=document.getElementById('f-pass-row'); if(passRow) passRow.style.display=isZnc?'none':'';
   const saslSec=document.getElementById('f-sasl-section'); if(saslSec) saslSec.style.display=isZnc?'none':'';
-  const srvLbl=document.getElementById('f-server-label'); if(srvLbl) srvLbl.textContent=isZnc?'ZNC Host':'Server';
+  const srvLbl=document.getElementById('f-server-label'); if(srvLbl) srvLbl.textContent=isZnc?'ZNC address':'Server address';
 }
 // Pre-filled server presets for common IRC networks. Selecting one fills
 // Label, Server, Port, and TLS; other fields (nick, SASL, etc.) are left
@@ -14786,7 +17132,7 @@ function applyNetPreset(id){
   // then say so in the form instead of flipping it silently.
   const inv=document.getElementById('f-tls-invalid'); if(inv) inv.value=p.tlsInvalid?'true':'false';
   _updateTlsVerifyNote(p.tlsInvalid||'');
-  if(p.tlsInvalid) showToast('⚠ '+p.label+': certificate verification is off — '+p.tlsInvalid);
+  if(p.tlsInvalid) showToast('⚠ '+p.label+': the server certificate is not checked — '+p.tlsInvalid);
 }
 // ── TLS certificate-verification visibility (H2) ─────────────────────────────
 // A network with tls && tls_accept_invalid_certs dials with NO certificate or
@@ -14836,7 +17182,7 @@ function _updateTlsVerifyNote(reason){
   note.style.display=off?'':'none';
   if(off){
     const r=sel.dataset.tlsReason||'';
-    note.textContent='⚠ Certificate verification is OFF'+(r?' — '+r+'.':'.')+' The connection is still encrypted, but CryptIRC cannot confirm it is talking to the real server, so anyone on the network path could read your server, SASL, NickServ and oper passwords. Only use this for a server that really has a self-signed certificate (for example your own ZNC).';
+    note.textContent='⚠ The server certificate is not checked'+(r?' — '+r+'.':'.')+' The connection is still encrypted, but CryptIRC cannot confirm it is talking to the real server, so someone in between could read the passwords you send it (server, account, NickServ and staff passwords). Only use this for a server that really has a self-signed certificate, such as your own ZNC.';
   }
 }
 // Sidebar badge (rendered inside the network row by _renderSidebarNow). No inline
@@ -14844,7 +17190,7 @@ function _updateTlsVerifyNote(reason){
 // handles the click (and keeps it from also activating the row underneath).
 function _netTlsBadge(net){
   if(!net||!_netTlsOff(net.config)) return '';
-  return `<span class="net-tls-warn" data-tls-net="${esc(String(net.config.id))}" title="TLS certificate verification is OFF for this network — click for details" style="color:var(--warn);font-size:11px;margin-left:4px;cursor:pointer;flex-shrink:0">⚠</span>`;
+  return `<span class="net-tls-warn" data-tls-net="${esc(String(net.config.id))}" title="This network’s certificate is not checked (TLS verification off). Click for details" style="color:var(--warn);font-size:11px;margin-left:4px;cursor:pointer;flex-shrink:0">⚠</span>`;
 }
 function _tlsBadgeClick(id){ const n=networks.find(x=>String(x.config.id)===String(id)); if(n) _showTlsVerifyPopup([n],true); }
 document.addEventListener('click',e=>{
@@ -14877,22 +17223,22 @@ function _showTlsVerifyPopup(nets,fromBadge){
   const row=document.createElement('div'); row.style.cssText='display:flex;align-items:flex-start;gap:10px';
   const ico=document.createElement('span'); ico.style.cssText='font-size:22px;flex-shrink:0'; ico.textContent='⚠️';
   const col=document.createElement('div'); col.style.cssText='flex:1;min-width:0';
-  const h=document.createElement('div'); h.style.cssText='font-weight:700;margin-bottom:6px;color:var(--warn)'; h.textContent='Certificate verification is off';
+  const h=document.createElement('div'); h.style.cssText='font-weight:700;margin-bottom:6px;color:var(--warn)'; h.textContent='The server certificate is not checked';
   const body=document.createElement('div'); body.style.cssText='color:var(--text2);line-height:1.5;margin-bottom:10px;white-space:pre-wrap;word-break:break-word';
   if(fixable.length===nets.length){
-    body.textContent=names+(nets.length>1?' connect':' connects')+' without checking the server\'s TLS certificate, so someone on the network path could read your passwords. Older CryptIRC versions turned this off for every network preset.\n\n'+(nets.length>1?'These servers have':'This server has')+' a valid certificate, so verification can be turned back on. Your current connection stays up; the check applies from the next reconnect, and if it ever fails CryptIRC will offer to undo it.';
+    body.textContent=names+(nets.length>1?' connect':' connects')+' without checking the server\'s certificate (TLS), so someone in between could read your passwords. Older CryptIRC versions turned this off for every network preset.\n\n'+(nets.length>1?'These servers have':'This server has')+' a valid certificate, so verification can be turned back on. Your current connection stays up; the check applies from the next reconnect, and if it ever fails CryptIRC will offer to undo it.';
   } else {
     const p=nets.length===1?_presetForCfg(nets[0].config):null;
-    body.textContent=names+(nets.length>1?' connect':' connects')+' without checking the server\'s TLS certificate'+(p&&p.tlsInvalid?' ('+p.tlsInvalid+')':'')+'. The connection is encrypted, but someone on the network path could read your passwords. If the server has a valid certificate, edit the network and set "Accept Invalid TLS" to No.';
+    body.textContent=names+(nets.length>1?' connect':' connects')+' without checking the server\'s certificate (TLS)'+(p&&p.tlsInvalid?' ('+p.tlsInvalid+')':'')+'. The connection is encrypted, but someone in between could read your passwords. If the server has a valid certificate, edit the network and set "Allow unchecked certificates" to No.';
   }
   const btns=document.createElement('div'); btns.style.cssText='display:flex;gap:8px;flex-wrap:wrap';
   const mk=(label,primary,fn)=>{ const b=document.createElement('button'); b.textContent=label; b.style.cssText=primary?'background:var(--accent);color:#000;border:none;border-radius:6px;padding:7px 14px;cursor:pointer;font-family:var(--mono);font-weight:700;font-size:12px':'background:var(--bg4);color:var(--text2);border:1px solid var(--border);border-radius:6px;padding:7px 14px;cursor:pointer;font-family:var(--mono);font-size:12px'; b.addEventListener('click',fn); btns.appendChild(b); return b; };
   const dismiss=()=>{ const d=_tlsIdSet(_TLS_DISMISS_KEY); for(const n of nets) d.add(String(n.config.id)); _tlsIdSetSave(_TLS_DISMISS_KEY,d); _tlsStampSync(); popup.remove(); };
   if(fixable.length){
-    mk(fixable.length>1?'Turn verification on for all':'Turn verification on',true,()=>{
+    mk(fixable.length>1?'Check certificates for all':'Check the certificate',true,()=>{
       for(const n of fixable) _setNetTlsVerify(n,true);
       popup.remove(); renderSidebar();
-      showToast('🔒 Certificate verification turned on for '+fixable.map(n=>n.config.label||n.config.server).join(', ')+' (applies from the next reconnect)');
+      showToast('🔒 The certificate is now checked for '+fixable.map(n=>n.config.label||n.config.server).join(', ')+' (from the next reconnect)');
     });
   }
   if(nets.length===1) mk('Edit network',!fixable.length,()=>{ popup.remove(); editNetwork(nets[0].config.id); });
@@ -15061,11 +17407,23 @@ function _showEncryptPanel(){
   const methodControls=typeof _e2ePrefersSignal==='function';
   const body=document.getElementById('encrypt-panel-body');
   body._encryptionView=current;
+  // What this drawing reflects (every branch, the locked ones too): _encryptPanelFollow redraws when it changes.
+  body._encryptionSig=typeof _encryptPanelSig==='function'?_encryptPanelSig(current):'';
   const title=document.getElementById('encrypt-panel-title');
   if (!window.E2E?.keyReady && typeof e2eDmOptedIn==='function' && !e2eDmOptedIn() &&
       !(current&&typeof _isE2eConversation==='function'&&_isE2eConversation(target,conn_id))) {
     title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
-    body.innerHTML=`<div class="encrypt-note">Channels can still use a shared key: open the channel and choose Encryption there, or run /encrypt keygen.</div>`;
+    // A private chat: the lock still encrypts it (/encrypt on sets up or unlocks encryption on
+    // this device first, then continues with this contact).
+    const dmHere=target!=='status'&&!isChan;
+    body.innerHTML=(dmHere?`<div class="encrypt-section-title">This chat</div>
+      <div class="encrypt-status off"><span class="encrypt-status-icon">🔓</span>
+        <div><strong>Not encrypted</strong><br><span class="encrypt-status-detail">Messages go out like normal IRC.</span></div></div>
+      <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="on" data-encrypt-target="1">
+        <span class="encrypt-btn-icon">🔐</span><div class="encrypt-btn-text">Encrypt this chat<div class="encrypt-btn-sub">Sets up encryption on this device first, then asks ${esc(target)}'s CryptIRC for keys</div></div>
+      </button></div>`:'')+
+      `<div class="encrypt-note">Channels can still use a shared key: open the channel and choose Encryption there, or run /encrypt keygen.</div>`;
+    if(typeof _addEncryptCmdHints==='function') _addEncryptCmdHints(body);
     const overlay=document.getElementById('encrypt-overlay');
     _overlayOpen('encryptPanel', closeEncryptPanel);
     overlay.classList.add('show');
@@ -15075,10 +17433,13 @@ function _showEncryptPanel(){
     title.textContent=target==='status'?'Encryption':`Encryption — ${target}`;
     const setup=window.E2E?._recoverySetup;
     const required=!!window.E2E?._v2UpgradeRequired;   // DSE-8-1
-    body.innerHTML=`<div class="encrypt-status">${required?'⚠️ Encryption upgrade required: protect your old keyring with a recovery code':setup?'Set up an encryption recovery code':'🔒 Encrypted chats are locked on this device'}</div>
+    // While locked this device cannot tell for sure whether this chat is encrypted, so nothing
+    // here says it is (or is not): only that encryption is locked, with a key, not a lock, icon.
+    body.innerHTML=`<div class="encrypt-status">${required?'⚠️ Encryption upgrade required: protect your old keyring with a recovery code':setup?'Set up an encryption recovery code':'🔑 Encrypted chats are locked on this device'}</div>
       <div class="encrypt-actions"><button class="encrypt-btn" data-encrypt-cmd="unlock">${required?'Upgrade encryption':setup?'Set up recovery code':'Unlock encrypted chats'}</button></div>
-      <div class="encrypt-note">Use Sign Out before leaving a shared browser. If this browser saved a key before this setting was added, unlock with your recovery code to finish removing that saved copy.</div>`;
+      <div class="encrypt-note">On a shared computer, sign out when you are done, and unlock once with your recovery code to clear any key an older CryptIRC saved here.</div>`;
     if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
+    if(typeof _addEncryptCmdHints==='function') _addEncryptCmdHints(body);
     const overlay=document.getElementById('encrypt-overlay');
     _overlayOpen('encryptPanel', closeEncryptPanel);
     overlay.classList.add('show');
@@ -15098,35 +17459,42 @@ function _showEncryptPanel(){
       // The key replaced one this browser vouches for and nothing confirms the change.
       const heldChanged=held&&typeof _e2ePskChangeUnproven==='function'&&_e2ePskChangeUnproven(keySlot);
       const anyConn=!_e2eDmScope(keySlot)&&_e2eScopedPskSlot(keySlot,conn_id)!==keySlot;
+      // Sending held for another reason (checks after a reconnect, a locked or reloading engine).
+      const chanState=typeof e2eTargetState==='function'?e2eTargetState(_e2eRealTarget(target),{conn_id}):null;
+      const waits=!held&&chanState?.mode==='blocked';
       body.innerHTML=`
         <div class="encrypt-status on">
           <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Encrypted</strong><br><span class="encrypt-status-detail">${heldChanged?'Reading works. Sending waits: this key was changed, and this browser can\'t confirm that one of your own devices did it. Choose Send anyway if you changed the key yourself on a device with an older CryptIRC. If not, add the key code a member gives you, or rotate the key.':held?'Reading works. Sending waits: this key came from the server and can\'t be checked yet. '+(heldAuto?'It starts when another member writes here, or choose Send anyway.':'Choose Send anyway, or add the key code a member gives you. Rotating the key makes your future browsers start sending by themselves.'):'Messages in this channel are encrypted with a shared key'}</span></div>
+          <div><strong>${waits?'Encrypted, sending waits':'Encrypted'}</strong><br><span class="encrypt-status-detail">${waits?esc(chanState.reason||'Checking the key. Try again in a moment.'):heldChanged?'Reading works. Sending waits: this key was changed, and this browser can\'t confirm that one of your own devices did it. Choose Send anyway if you changed the key yourself on a device with an older CryptIRC. If not, add the key code a member gives you, or rotate the key.':held?'Reading works. Sending waits: this key came from the server and can\'t be checked yet. '+(heldAuto?'It starts when another member writes here, or choose Send anyway.':'Choose Send anyway, or add the key code a member gives you. Rotating the key makes your future browsers start sending by themselves.'):'Messages in this channel are encrypted with a shared key'}</span></div>
         </div>
         <div class="encrypt-actions">
           ${held?`<button class="encrypt-btn" data-encrypt-cmd="send-anyway">
             <span class="encrypt-btn-icon">📨</span>
             <div class="encrypt-btn-text">Send Anyway<div class="encrypt-btn-sub">Use this key for sending now (check with a member first)</div></div>
           </button>`:''}
-          ${anyConn?`<button class="encrypt-btn" data-encrypt-cmd="scope">
-            <span class="encrypt-btn-icon">📌</span>
-            <div class="encrypt-btn-text">Tie to This Connection<div class="encrypt-btn-sub">This key works on all your connections now</div></div>
-          </button>`:''}
           <button class="encrypt-btn" data-encrypt-cmd="share">
             <span class="encrypt-btn-icon">👁</span>
-            <div class="encrypt-btn-text">Show Key<div class="encrypt-btn-sub">Show the 32-word key in a dialog</div></div>
+            <div class="encrypt-btn-text">Show Key<div class="encrypt-btn-sub">Show the 32-word key</div></div>
           </button>
           <button class="encrypt-btn" data-encrypt-fn="copyKey">
             <span class="encrypt-btn-icon">📋</span>
-            <div class="encrypt-btn-text">Copy Key<div class="encrypt-btn-sub">Copy the 32-word key to clipboard</div></div>
+            <div class="encrypt-btn-text">Copy Key<div class="encrypt-btn-sub">Copy the 32-word key so you can paste it</div></div>
           </button>
+        </div>
+        <details class="encrypt-more"><summary>More</summary><div class="encrypt-actions">
+          ${anyConn?`<button class="encrypt-btn" data-encrypt-cmd="scope">
+            <span class="encrypt-btn-icon">📌</span>
+            <div class="encrypt-btn-text">Use Only on This Network<div class="encrypt-btn-sub">Right now this key works on all your networks</div></div>
+          </button>`:''}
           <button class="encrypt-btn" data-encrypt-cmd="rotate">
             <span class="encrypt-btn-icon">🔄</span>
-            <div class="encrypt-btn-text">Rotate Key<div class="encrypt-btn-sub">Make a new key. Every member must add the new key code; until then their messages still use the old key</div></div>
+            <div class="encrypt-btn-text">Replace Key<div class="encrypt-btn-sub">Make a new key. Every member must add the new key code; until then their messages still use the old key</div></div>
           </button>
+        </div></details>
+        <div class="encrypt-actions encrypt-stop">
           <button class="encrypt-btn danger" data-encrypt-cmd="off">
             <span class="encrypt-btn-icon">🔓</span>
-            <div class="encrypt-btn-text">Disable Encryption<div class="encrypt-btn-sub">Remove channel key and send messages in plaintext</div></div>
+            <div class="encrypt-btn-text">Stop Encrypting<div class="encrypt-btn-sub">Remove the channel key; your messages are sent unencrypted</div></div>
           </button>
         </div>`;
     } else if((heldNoKey=typeof e2eTargetState==='function'?e2eTargetState(_e2eRealTarget(target),{conn_id}):null)?.mode==='blocked'){
@@ -15141,11 +17509,11 @@ function _showEncryptPanel(){
         <div class="encrypt-actions">
           <button class="encrypt-btn" data-encrypt-fn="importKey">
             <span class="encrypt-btn-icon">📥</span>
-            <div class="encrypt-btn-text">Import Key<div class="encrypt-btn-sub">Enter the 32-word key a member gives you</div></div>
+            <div class="encrypt-btn-text">Enter a Key<div class="encrypt-btn-sub">Type the 32-word key a member gives you</div></div>
           </button>
           <button class="encrypt-btn danger" data-encrypt-cmd="off">
             <span class="encrypt-btn-icon">🔓</span>
-            <div class="encrypt-btn-text">Allow Plain Text Here<div class="encrypt-btn-sub">Send your messages to this channel without encryption</div></div>
+            <div class="encrypt-btn-text">Allow Unencrypted Messages Here<div class="encrypt-btn-sub">Send your messages to this channel without encryption</div></div>
           </button>
         </div>`;
       body.querySelector('.encrypt-status-detail').textContent=why;
@@ -15153,16 +17521,16 @@ function _showEncryptPanel(){
       body.innerHTML=`
         <div class="encrypt-status off">
           <span class="encrypt-status-icon">🔓</span>
-          <div><strong>Not Encrypted</strong><br><span class="encrypt-status-detail">Messages are sent in plaintext</span></div>
+          <div><strong>Not encrypted</strong><br><span class="encrypt-status-detail">Messages go out like normal IRC.</span></div>
         </div>
         <div class="encrypt-actions">
           <button class="encrypt-btn" data-encrypt-cmd="keygen">
             <span class="encrypt-btn-icon">🔑</span>
-            <div class="encrypt-btn-text">Generate Key<div class="encrypt-btn-sub">Create a new encryption key for this channel</div></div>
+            <div class="encrypt-btn-text">Make a Key<div class="encrypt-btn-sub">Create a new encryption key for this channel</div></div>
           </button>
           <button class="encrypt-btn" data-encrypt-fn="importKey">
             <span class="encrypt-btn-icon">📥</span>
-            <div class="encrypt-btn-text">Import Key<div class="encrypt-btn-sub">Enter a 32-word key shared by someone else</div></div>
+            <div class="encrypt-btn-text">Enter a Key<div class="encrypt-btn-sub">Type a 32-word key someone shared with you</div></div>
           </button>
         </div>
         <div class="encrypt-note">
@@ -15170,113 +17538,111 @@ function _showEncryptPanel(){
           Share the 32-word key over a trusted, encrypted connection with people who should have access.
         </div>`;
     }
+    body.insertAdjacentHTML('afterbegin','<div class="encrypt-section-title">This channel</div>');
   } else if(target!=='status') {
-    // DM
+    // DM. This chat first: where it stands, one main button, the rest under "Other ways to
+    // encrypt" / "More", and Stop last. The account's Auto-encrypt switch and this browser's
+    // settings follow under their own headings (_e2eRefreshDmPolicyControl, below).
     title.textContent=`Encryption — ${target}`;
     const name=_e2eUiName(target,conn_id);
     const hasPSK=E2E.channelKeys[_e2ePskSlot(name,conn_id)];
     const peerKey=_e2eDmKey(name,conn_id);
     const signalPreferred=methodControls&&_e2ePrefersSignal(peerKey);
     const session=E2E.dmSessions[peerKey];
-    const state=e2eTargetState(_e2eRealTarget(target),{conn_id});
+    const real=_e2eRealTarget(target);
+    const state=e2eTargetState(real,{conn_id});
     const disabledSignal=state.signalInventory||state.signalDisabled;
     const hasSignal=session||E2E.state?.dm[peerKey]?.on||disabledSignal;
+    const who=esc(target);
+    const btn=(attrs,icon,label,sub,cls='')=>`<button class="encrypt-btn${cls}" ${attrs}>
+            <span class="encrypt-btn-icon">${icon}</span>
+            <div class="encrypt-btn-text">${label}${sub?`<div class="encrypt-btn-sub">${sub}</div>`:''}</div>
+          </button>`;
+    const more=(label,items)=>items.trim()?`<details class="encrypt-more"><summary>${label}</summary><div class="encrypt-actions">${items}</div></details>`:'';
+    const status=(cls,icon,head,detail,extra='')=>`<div class="encrypt-section-title">This chat</div>
+        <div class="encrypt-status ${cls}">
+          <span class="encrypt-status-icon">${icon}</span>
+          <div><strong>${head}</strong><br><span class="encrypt-status-detail">${detail}</span>${extra}</div>
+        </div>`;
+    const suggest=methodControls&&_e2eSetupNick(real,target===_STATUS_NICK_Q)
+      ?btn('data-encrypt-cmd="suggest-signal"','💬',`Ask ${who} to use Signal`,'Sends them a request to encrypt this chat with Signal'):'';
+    const useSignal=methodControls?btn('data-encrypt-cmd="use-signal"','🔐','Use Signal for new messages','Instead of the shared key'):'';
+    const keygen=btn('data-encrypt-cmd="keygen"','🔑','Make a shared key',`A 32-word key you give ${who}`);
+    const importKey=btn('data-encrypt-fn="importKey"','📥','Enter a shared key',`A 32-word key ${who} gave you`);
+    const stop=(label,sub)=>`<div class="encrypt-actions encrypt-stop">${btn('data-encrypt-cmd="off" data-encrypt-target="1"','🔓',label,sub,' danger')}</div>`;
+    // What happens to the next message decides the label (never "Encrypted" for a chat whose
+    // messages go out unencrypted, never "Not encrypted" for one whose messages wait).
+    const blocked=state.mode==='blocked';
+    // Encrypted on purpose, nothing set up yet: messages wait, nothing goes out in plaintext.
+    const pending=!hasSignal&&!hasPSK&&typeof e2eExplicitPending==='function'&&e2eExplicitPending(real,conn_id);
     if(!disabledSignal&&!signalPreferred&&!hasPSK&&_e2eSharedKeyConfigured(name,conn_id)){
-      body.innerHTML=`
-        <div class="encrypt-status on">
-          <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Shared-key encryption</strong><br><span class="encrypt-status-detail">The shared key is missing on this device</span></div>
-        </div>
+      body.innerHTML=`${status('on','🔑','Shared key missing on this device','This chat uses a shared key. Enter it here to read and send.')}
         <div class="encrypt-actions">
           <button class="encrypt-btn" data-encrypt-fn="importKey">Import shared key</button>
-          ${methodControls?'<button class="encrypt-btn" data-encrypt-cmd="use-signal">Use Signal for new messages</button>':''}
-        </div>`;
-    } else if(!disabledSignal&&hasPSK&&!signalPreferred){
-      body.innerHTML=`
-        <div class="encrypt-status on">
-          <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Shared-key encryption</strong><br><span class="encrypt-status-detail">Both sides need the same shared key</span></div>
         </div>
+        ${more('Other ways to encrypt',useSignal+suggest)}
+        ${stop('Stop encrypting this chat',`Messages to ${who} go out like normal IRC`)}`;
+    } else if(!disabledSignal&&hasPSK&&!signalPreferred){
+      body.innerHTML=`${blocked?status('on','🔐','Encrypted with a shared key, sending waits',esc(state.reason||''))
+          :status('on','🔐','Encrypted with a shared key','Both of you need the same 32-word key.')}
         <div class="encrypt-actions">
-          ${methodControls?'<button class="encrypt-btn" data-encrypt-cmd="use-signal">Use Signal for new messages</button>':''}
-          <button class="encrypt-btn" data-encrypt-cmd="share">
-            <span class="encrypt-btn-icon">👁</span>
-            <div class="encrypt-btn-text">Show Key<div class="encrypt-btn-sub">Display the 32-word key</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-fn="copyKey">
-            <span class="encrypt-btn-icon">📋</span>
-            <div class="encrypt-btn-text">Copy Key<div class="encrypt-btn-sub">Copy the 32-word key to clipboard</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-cmd="rotate">
-            <span class="encrypt-btn-icon">🔄</span>
-            <div class="encrypt-btn-text">Rotate Key<div class="encrypt-btn-sub">Generate a new key</div></div>
-          </button>
-          <button class="encrypt-btn danger" data-encrypt-cmd="off">
-            <span class="encrypt-btn-icon">🔓</span>
-            <div class="encrypt-btn-text">Disable Encryption<div class="encrypt-btn-sub">Send messages in plaintext</div></div>
-          </button>
-        </div>`;
+          ${blocked&&state.pskUnconfirmed?btn('data-encrypt-cmd="send-anyway"','📨','Send Anyway','Use this key for sending now (check with them first)'):''}
+          ${btn('data-encrypt-cmd="share"','👁','Show Key','Display the 32-word key')}
+          ${btn('data-encrypt-fn="copyKey"','📋','Copy Key','Copy the 32-word key so you can paste it')}
+        </div>
+        ${more('More',useSignal+btn('data-encrypt-cmd="rotate"','🔄','Replace Key','Make a new key')+suggest)}
+        ${stop('Stop encrypting this chat','Remove the shared key and send normally')}`;
+    } else if(hasSignal&&state.mode==='none'){
+      body.innerHTML=`${status('off','🔓','Not encrypted',`Messages to ${who} go out like normal IRC. The saved encrypted session is kept.`)}
+        <div class="encrypt-actions">
+          ${btn('data-encrypt-cmd="on" data-encrypt-target="1"','🔐','Encrypt this chat again',`Uses Signal with ${who}`)}
+        </div>
+        ${more('More',btn('data-encrypt-cmd="verify" data-encrypt-target="1"','✓','Verify safety phrase',`Compare the words with ${who} to be sure it's them`)+
+          btn('data-encrypt-cmd="fingerprint"','🆔','Your fingerprint','Show the code that identifies your encryption keys'))}`;
     } else if(hasSignal){
       const restart=!!session&&!disabledSignal;
-      const detail=state.mode==='blocked'
+      const detail=blocked
         ? state.reason
-        : session?.x3dhPending ? 'Ready to send. An encrypted reply will confirm the Signal session.' : 'Using Signal encryption.';
+        : session?.x3dhPending ? 'Ready to send. An encrypted reply will confirm the Signal session.' : `Only you and ${target} can read it.`;
       // FBL-1-3: the chat keeps saying so while its session has no post-quantum protection.
-      const noPq=state.mode!=='blocked'&&typeof e2eDmSessionLacksPq==='function'&&e2eDmSessionLacksPq(name,conn_id)===true;
-      body.innerHTML=`
-        <div class="encrypt-status on">
-          <span class="encrypt-status-icon">🔐</span>
-          <div><strong>Signal encryption</strong><br><span class="encrypt-status-detail">${esc(detail)}</span>${noPq?'<br><span class="encrypt-status-detail" data-e2e-nopq>⚠️ Without post-quantum protection. Restart the Signal session to add it.</span>':''}</div>
-        </div>
+      const noPq=!blocked&&typeof e2eDmSessionLacksPq==='function'&&e2eDmSessionLacksPq(name,conn_id)===true;
+      const restartBtn=btn(`data-encrypt-cmd="${restart?'restart':'on'}" data-encrypt-target="1"`,'🔄',
+        disabledSignal?'Resume Signal':restart?'Restart Signal Session':'Start Signal session','Connect with this contact while keeping encryption on');
+      const verify=btn('data-encrypt-cmd="verify" data-encrypt-target="1"','✓','Verify safety phrase',`Compare the words with ${who} to be sure it's them`);
+      const fingerprint=btn('data-encrypt-cmd="fingerprint"','🆔','Your fingerprint','Show the code that identifies your encryption keys');
+      const useShared=signalPreferred&&hasPSK?'<button class="encrypt-btn" data-encrypt-cmd="use-shared-key">Use saved shared key for new messages</button>':'';
+      body.innerHTML=`${status('on','🔐',blocked?'Encrypted with Signal, not ready':'Encrypted with Signal',esc(detail),
+          noPq?'<br><span class="encrypt-status-detail" data-e2e-nopq>⚠️ Missing the newest protection (post-quantum). Restart the Signal session to add it.</span>':'')}
         <div class="encrypt-actions">
-          ${signalPreferred&&hasPSK?'<button class="encrypt-btn" data-encrypt-cmd="use-shared-key">Use saved shared key for new messages</button>':''}
-          <button class="encrypt-btn" data-encrypt-cmd="${restart?'restart':'on'}" data-encrypt-target="1">
-            <span class="encrypt-btn-icon">🔄</span>
-            <div class="encrypt-btn-text">${disabledSignal?'Resume Signal':restart?'Restart Signal Session':'Start Signal session'}<div class="encrypt-btn-sub">Connect with this contact while keeping encryption on</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-cmd="verify" data-encrypt-target="1">
-            <span class="encrypt-btn-icon">✓</span>
-            <div class="encrypt-btn-text">Verify Identity<div class="encrypt-btn-sub">Compare safety phrases to verify this person</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-cmd="fingerprint">
-            <span class="encrypt-btn-icon">🆔</span>
-            <div class="encrypt-btn-text">Your Fingerprint<div class="encrypt-btn-sub">Show your identity key fingerprint</div></div>
-          </button>
-          <button class="encrypt-btn danger" data-encrypt-cmd="off" data-encrypt-target="1">
-            <span class="encrypt-btn-icon">🔓</span>
-            <div class="encrypt-btn-text">${disabledSignal?'Confirm unencrypted chat':'End E2E Session'}<div class="encrypt-btn-sub">Stop encrypting messages to this user</div></div>
-          </button>
-        </div>`;
+          ${blocked?restartBtn:verify}
+        </div>
+        ${more('More',(blocked?verify:restartBtn)+fingerprint+useShared)}
+        ${stop(disabledSignal?'Confirm unencrypted chat':'Stop encrypting this chat',`Messages to ${who} go out like normal IRC`)}`;
+    } else if(pending||blocked){
+      body.innerHTML=`${pending?status('on','⏳','Encryption on, not set up yet',`Messages to ${who} wait until it is set up. Nothing is sent unencrypted.`)
+          :status('on','⏳','Encryption not ready',`${esc(state.reason||'Setting up encryption.')} Nothing is sent unencrypted.`)}
+        <div class="encrypt-actions">
+          ${btn('data-encrypt-cmd="on" data-encrypt-target="1"','🔐','Set up encryption',`Asks ${who}'s CryptIRC for keys (Signal)`)}
+        </div>
+        ${more('Other ways to encrypt',suggest+keygen+importKey)}
+        ${stop('Stop encrypting this chat',`Messages to ${who} go out like normal IRC`)}`;
+    } else if(typeof e2eMayAutoEncrypt==='function'&&e2eMayAutoEncrypt(target,conn_id)){
+      const why=typeof e2eDmOptedIn==='function'&&e2eDmOptedIn()?'Auto-encrypt is on':`You started encryption with ${who} before`;
+      body.innerHTML=`${status('off','🔓','Not encrypted yet',`${why}: your next message first checks whether ${who} can use encryption, and is encrypted if they can.`)}
+        <div class="encrypt-actions">
+          ${btn('data-encrypt-cmd="on" data-encrypt-target="1"','🔐','Encrypt this chat',`Uses Signal: asks ${who}'s CryptIRC for keys`)}
+        </div>
+        ${more('Other ways to encrypt',suggest+keygen+importKey)}`;
     } else {
-      body.innerHTML=`
-        <div class="encrypt-status off">
-          <span class="encrypt-status-icon">🔓</span>
-          <div><strong>Not Encrypted</strong><br><span class="encrypt-status-detail">Messages are sent in plaintext</span></div>
-        </div>
+      body.innerHTML=`${status('off','🔓','Not encrypted','Messages go out like normal IRC.')}
         <div class="encrypt-actions">
-          <button class="encrypt-btn" data-encrypt-cmd="keygen">
-            <span class="encrypt-btn-icon">🔑</span>
-            <div class="encrypt-btn-text">Shared Key (PSK)<div class="encrypt-btn-sub">Generate a key — share it with ${esc(target)} to encrypt DMs</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-fn="importKey">
-            <span class="encrypt-btn-icon">📥</span>
-            <div class="encrypt-btn-text">Import Key<div class="encrypt-btn-sub">Enter a 32-word key from ${esc(target)}</div></div>
-          </button>
-          <button class="encrypt-btn" data-encrypt-cmd="on" data-encrypt-target="1">
-            <span class="encrypt-btn-icon">🔐</span>
-            <div class="encrypt-btn-text">Signal E2E<div class="encrypt-btn-sub">Key exchange with ${esc(target)} through this server or over IRC</div></div>
-          </button>
-        </div>`;
+          ${btn('data-encrypt-cmd="on" data-encrypt-target="1"','🔐','Encrypt this chat',`Uses Signal: asks ${who}'s CryptIRC for keys`)}
+        </div>
+        ${more('Other ways to encrypt',suggest+keygen+importKey)}`;
     }
   } else {
     title.textContent='Encryption';
-    body.innerHTML='<div class="encrypt-note" style="text-align:center;padding:20px 0;">Select a channel or DM to manage encryption.</div>';
-  }
-  if(methodControls&&target!=='status'&&!isChan&&_e2eSetupNick(_e2eRealTarget(target),target===_STATUS_NICK_Q)){
-    const suggest=document.createElement('button');
-    suggest.type='button'; suggest.className='encrypt-btn'; suggest.dataset.encryptCmd='suggest-signal';
-    suggest.textContent='Ask to use Signal';
-    body.querySelector('.encrypt-actions')?.prepend(suggest);
+    body.innerHTML='<div class="encrypt-note" style="text-align:center;padding:20px 0;">Open a channel or private chat to set up its encryption.</div>';
   }
   if(!E2E.identityReady&&typeof e2eUpdateSetupButton==='function'){
     const actions=document.createElement('div');
@@ -15288,6 +17654,11 @@ function _showEncryptPanel(){
     actions.appendChild(button);body.prepend(actions);
   }
   if(typeof e2eRememberDeviceStatus==='function'){
+    // This browser's own settings, under their heading (the account's switch goes above it).
+    const heading=document.createElement('div');
+    heading.className='encrypt-section-title encrypt-device-title';
+    heading.textContent='This browser';
+    body.appendChild(heading);
     const actions=document.createElement('div');
     actions.className='encrypt-actions';
     const note=document.createElement('div');
@@ -15299,7 +17670,7 @@ function _showEncryptPanel(){
       if(remembered===null){note.textContent='Remembering is available after encryption finishes loading or upgrading.';return;}
       note.textContent=remembered
         ? 'This browser can reopen encrypted chats without the recovery code. Forgetting removes the saved key, not your current session or verified contacts.'
-        : 'Encryption keys stay in this session unless you choose to save a key for reopening. Use Sign Out on shared browsers.';
+        : 'Your encryption keys stay only in this session unless you choose to remember them on this browser. On a shared computer, sign out when you are done.';
       const button=document.createElement('button');
       button.type='button';button.className='encrypt-btn';
       button.dataset.encryptCmd=remembered?'forget-device':'remember-device';
@@ -15319,13 +17690,49 @@ function _showEncryptPanel(){
         rekey.textContent='Change recovery code';
         actions.appendChild(rekey);
       }
+      if(typeof _addEncryptCmdHints==='function') _addEncryptCmdHints(actions);
     }).catch(()=>{note.textContent='Could not check whether this browser remembers encryption.';});
   }
   if(typeof e2eAppendTroubleshooting==='function') e2eAppendTroubleshooting(body);
+  if(typeof _addEncryptCmdHints==='function') _addEncryptCmdHints(body);
   document.getElementById('encrypt-overlay').classList.add('show');
   _overlayOpen('encryptPanel', closeEncryptPanel);
 }
 function closeEncryptPanel(){_overlayClose('encryptPanel');document.getElementById('encrypt-overlay').classList.remove('show');}
+// The /encrypt command a panel button runs, shown under it so the menu and the commands match
+// (it is what encryptAction runs: the command, plus this chat's nick for data-encrypt-target).
+// None for buttons that have no command of their own (Copy Key, remembering this browser).
+const _ENCRYPT_CMD_HINTS=new Set(['on','restart','off','verify','fingerprint','keygen','share','rotate','scope',
+  'send-anyway','suggest-signal','use-signal','use-shared-key','new-recovery-code','unlock']);
+function _encryptCmdHint(btn){
+  if(btn.dataset.encryptFn==='importKey') return '/encrypt add <32 words> [scope:code]';
+  const cmd=btn.dataset.encryptCmd;
+  if(cmd==='forget-other-devices') return '/encrypt forget-device all';
+  if(!_ENCRYPT_CMD_HINTS.has(cmd)) return null;
+  const nick=btn.dataset.encryptTarget&&active?_e2eRealTarget(active.target):'';
+  return '/encrypt '+cmd+(nick?' '+nick:'');
+}
+function _addEncryptCmdHints(root){
+  for(const btn of root.querySelectorAll('button.encrypt-btn')){
+    if(btn.querySelector('.encrypt-btn-cmd')) continue;
+    const hint=_encryptCmdHint(btn);
+    if(!hint) continue;
+    // Unlock rewrites its own label while it runs: its command goes right below it instead.
+    if(btn.dataset.encryptCmd==='unlock'){
+      if(!btn.nextElementSibling?.classList.contains('encrypt-btn-cmd')){
+        const line=document.createElement('div');
+        line.className='encrypt-btn-cmd encrypt-cmd-below'; line.textContent=hint;
+        btn.after(line);
+      }
+      continue;
+    }
+    let text=btn.querySelector('.encrypt-btn-text');
+    if(!text){ text=document.createElement('div'); text.className='encrypt-btn-text'; text.append(...btn.childNodes); btn.append(text); }
+    const line=document.createElement('div');
+    line.className='encrypt-btn-cmd'; line.textContent=hint;
+    text.append(line);
+  }
+}
 // SECURITY: delegated handler for the encryption-panel buttons. The buttons carry
 // a fixed data-encrypt-cmd (share/rotate/off/keygen/verify/fingerprint/on) plus an
 // optional data-encrypt-target flag — never the PM nick interpolated into an inline
@@ -15333,20 +17740,134 @@ function closeEncryptPanel(){_overlayClose('encryptPanel');document.getElementBy
 // When the action needs the peer nick it uses active.target at click time (the panel
 // only ever targets the active DM, so this is identical behavior). Bound lazily on
 // first panel render (the body element lives below this script tag); idempotent.
+// The identity (fingerprint) the private chat is pinned to now ('' when none).
+function _encryptIdentityFp(view){
+  try{
+    const real=_e2eRealTarget(view.target);
+    if(/^[#&+!]/.test(real)||view.target==='status') return '';
+    // (The chat key /encrypt off acts on: this nick's own, not a contact it is linked to.)
+    const canon=_e2eCanon(real,view.conn_id)||_e2eK(real);
+    const k=typeof _e2eDmKeyExact==='function'?_e2eDmKeyExact(canon,view.conn_id):_e2eDmKey(canon,view.conn_id);
+    return E2E.trustStore?.[k]?.fingerprint||E2E.state?.trust?.[k]?.fp||'';
+  }catch(_){ return '?'; }
+}
+// The private chat's nick may be someone else: held (renamed, linked) or its key changed and
+// not confirmed yet.
+function _encryptIdentityDoubt(view){
+  try{
+    const real=_e2eRealTarget(view.target);
+    // (The server window is not a chat; the real nick "status" is, under its own buffer name.)
+    if(/^[#&+!]/.test(real)||view.target==='status') return false;
+    const k=_e2eDmKey(_e2eCanon(real,view.conn_id)||_e2eK(real),view.conn_id);
+    const pin=E2E.trustStore?.[k];
+    return !!((typeof _e2eHoldFor==='function'&&_e2eHoldFor(k))||pin?.keyChanged||pin?.pendingFingerprint);
+  }catch(_){ return true; }
+}
+// "Stop encrypting this chat" / "Disable Encryption" from the panel: asked first, naming the
+// chat and the network and what changes.
+async function _confirmEncryptOff(view){
+  if(!view) return false;
+  const real=_e2eRealTarget(view.target), chan=/^[#&+!]/.test(real);
+  const net=networks.find(n=>n.config.id===view.conn_id);
+  const where=net?.config?.label||net?.config?.server||'';
+  // A nick that may be someone else (renamed, held for an encrypted contact, or a changed key): said plainly.
+  const doubt=!chan&&_encryptIdentityDoubt(view)?`\n\nCryptIRC can't confirm that ${real} is who you think: turning encryption off means whoever uses the nick ${real} now gets your messages in clear.`:'';
+  const msg=chan
+    ? `Remove the shared key for ${real}${where?` on ${where}`:''}?\n\nYour messages to ${real} will go out like normal IRC, so the IRC server and everyone in the channel can read them. You need the key again to read its encrypted messages.`
+    : `Stop encrypting your chat with ${real}${where?` on ${where}`:''}?\n\nYour messages to ${real} will go out like normal IRC, so the IRC server can read them. To encrypt again, use the lock or /encrypt on ${real}.${doubt}`;
+  return !!(await customConfirm(msg,chan?'Remove key':'Stop encrypting','Cancel',true,chan?'Remove key':'Stop encrypting'));
+}
+// What an open panel shows depends on: the effective state of the next message, a setup
+// that waits, the saved session, the account's switch and whether its change is saved.
+function _encryptPanelSig(view){
+  try{
+    if(!view||!window.E2E) return '';
+    const real=_e2eRealTarget(view.target), st=view.target==='status'?{}:e2eTargetState(real,{conn_id:view.conn_id});
+    const k=/^[#&+!]/.test(real)||view.target==='status'?null:_e2eDmKey(_e2eUiName(view.target,view.conn_id),view.conn_id);
+    return JSON.stringify([st.mode,st.reason||'',st.readiness||'',!!st.gated,
+      k?!!E2E.dmSessions?.[k]:0,k?E2E.state?.dm?.[k]||null:0,
+      k&&typeof e2eExplicitPending==='function'?e2eExplicitPending(real,view.conn_id):0,
+      k&&typeof e2eMayAutoEncrypt==='function'?e2eMayAutoEncrypt(view.target,view.conn_id):0,
+      E2E.keyReady,E2E.dmPolicy?.enabled??null,!!E2E._dmPolicyPending]);
+  }catch(_){ return ''; }
+}
+// Called whenever encryption state changes or another chat is opened (updateE2EIndicator, also
+// from setActive): an open panel that no longer matches what it shows (another chat now open,
+// or this chat's state changed) is drawn again for the open chat (folds that were open stay
+// open). Not while a key is being typed in.
+let _encryptPanelFollowing=false;
+function _encryptPanelFollow(){
+  if(_encryptPanelFollowing) return;
+  const overlay=document.getElementById('encrypt-overlay'), body=document.getElementById('encrypt-panel-body');
+  if(!overlay?.classList.contains('show')||!body||body.querySelector('#encrypt-import-words')) return;
+  _encryptPanelFollowing=true;
+  setTimeout(()=>{
+    try{
+      if(!overlay.classList.contains('show')||body.querySelector('#encrypt-import-words')) return;
+      const sameChat=_encryptPanelCurrent(body);
+      if(sameChat&&_encryptPanelSig(body._encryptionView)===body._encryptionSig) return;
+      const open=sameChat?[...body.querySelectorAll('details[open] > summary')].map(s=>s.textContent):[];
+      showEncryptPanel();
+      for(const s of body.querySelectorAll('details > summary')) if(open.includes(s.textContent)) s.parentElement.open=true;
+    }finally{ _encryptPanelFollowing=false; }
+  },0);
+}
+// Panel actions about this browser, not about the open chat.
+const _ENCRYPT_BROWSER_CMDS=new Set(['reload','unlock','remember-device','forget-device','forget-other-devices','new-recovery-code']);
+// The panel still shows the chat that is open now (the same network and target).
+function _encryptPanelCurrent(body){
+  const view=body?._encryptionView;
+  return !!view&&!!active&&!isMessagesActive()&&!isUploadsActive()&&_sameConvAt(view.conn_id,view.target,active.conn_id,active.target);
+}
 function _bindEncryptDelegation(){
   const body=document.getElementById('encrypt-panel-body');
   if(!body||body._encryptDelegated)return;
   body._encryptDelegated=true;
-  body.addEventListener('click',function(e){
+  body.addEventListener('click',async function(e){
     const btn=e.target.closest('[data-encrypt-cmd],[data-encrypt-fn]');
     if(!btn||!body.contains(btn))return;
     const fn=btn.dataset.encryptFn;
+    const cmd=btn.dataset.encryptCmd;
+    // A panel left open while the view changed (a notification, another device) must not act
+    // on the chat that is open now: everything but this browser's own settings is redrawn
+    // for the open chat first, and the click is dropped.
+    if(!_ENCRYPT_BROWSER_CMDS.has(cmd)&&!_encryptPanelCurrent(body)){
+      showToast('The open chat changed. Check the Encryption panel again.');
+      showEncryptPanel();
+      return;
+    }
     if(fn==='copyKey'){copyChannelKey();return;}
     if(fn==='importKey'){showImportKeyUI();return;}
-    const cmd=btn.dataset.encryptCmd;
     if(!cmd)return;
-    if(['use-signal','use-shared-key','suggest-signal'].includes(cmd)&&body._encryptionView!==active){
-      showEncryptPanel();
+    // Turning encryption off is never one accidental tap, and it acts on the chat the question
+    // named (captured before it was asked), whatever is open when it is answered.
+    if(cmd==='off'){
+      const view={conn_id:active.conn_id,target:active.target};
+      const doubtAsked=_encryptIdentityDoubt(view);
+      const seenFp=_encryptIdentityFp(view);
+      if(!(await _confirmEncryptOff(view)))return;
+      // Another device accepted a replacement identity while the question was open: the user
+      // agreed to turn off the old one, so nothing changes.
+      if(_encryptIdentityFp(view)!==seenFp){
+        showToast(`${_e2eRealTarget(view.target)}'s encryption identity changed while you were asked. Nothing was changed.`);
+        if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel();
+        return;
+      }
+      // The command checks it once more at every step, against this one.
+      if(window.E2E&&seenFp) E2E._offApproved={cid:view.conn_id,target:String(_e2eRealTarget(view.target)).toLowerCase(),fp:seenFp,at:Date.now()};
+      // The nick came into doubt while the question was open (a key change, a hold): nothing
+      // changes; the lock menu shows the identity question first.
+      if(_encryptIdentityDoubt(view)&&!doubtAsked){
+        showToast(`CryptIRC can't confirm who ${_e2eRealTarget(view.target)} is right now. Nothing was changed.`);
+        if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel();
+        return;
+      }
+      // A message still waiting to be sent in that chat (pressed Send while it was checked) must
+      // not go out by itself once the chat is unencrypted: its wait ends; the text stays in the box.
+      const waiting=_composerSendAttempt;
+      if(waiting&&_sameConvAt(waiting.connId,waiting.target,view.conn_id,view.target)) _clearComposerSendAttempt();
+      await handleEncryptCommand(btn.dataset.encryptTarget?['off',view.target]:['off'],view.conn_id,view.target);
+      for(const delay of [500,2000]) setTimeout(()=>{ if(document.getElementById('encrypt-overlay').classList.contains('show'))showEncryptPanel(); },delay);
       return;
     }
     encryptAction(cmd, btn.dataset.encryptTarget&&active?active.target:undefined);
@@ -15356,7 +17877,7 @@ async function encryptAction(cmd,arg){
   if(cmd==='reload'){location.reload();return;}
   if(cmd==='forget-other-devices'){
     if(typeof e2eForgetRememberedDevices!=='function')return;
-    if(!(await customConfirm('Make every other browser forget its saved encryption key? They will need the recovery code to open encrypted chats again. To also sign them out, use Settings → Sessions.','Forget')))return;
+    if(!(await customConfirm('Make every other browser forget its saved encryption key? They will need the recovery code to open encrypted chats again. To also sign them out, use Settings → Signed-in Devices.','Forget')))return;
     const n=await e2eForgetRememberedDevices(null);
     showToast(n===null?'Could not confirm the change. Try again.':`${n} other browser${n===1?'':'s'} forgot the saved encryption key. If one of them is lost or in someone else's hands, also use "Change recovery code".`);
     return;
@@ -15400,6 +17921,11 @@ async function encryptAction(cmd,arg){
     }
     return;
   }
+  if(cmd==='new-recovery-code'&&(!active||isMessagesActive()||isUploadsActive())){
+    const conn=networks.find(n=>n.connected)?.config?.id||networks[0]?.config?.id;
+    await handleEncryptCommand([cmd],conn,'status');
+    return;
+  }
   if(!active||isMessagesActive()||isUploadsActive())return;
   const args=arg?[cmd,arg]:[cmd];
   await handleEncryptCommand(args,active.conn_id,active.target);
@@ -15413,7 +17939,7 @@ async function encryptAction(cmd,arg){
 function showImportKeyUI(){
   const body=document.getElementById('encrypt-panel-body');
   body.innerHTML=`
-    <div style="margin-bottom:12px;font-size:13px;color:var(--text2);">Enter the 32-word encryption key:</div>
+    <div style="margin-bottom:12px;font-size:13px;color:var(--text2);">Type or paste the 32-word encryption key:</div>
     <div class="encrypt-input-wrap">
       <textarea class="encrypt-input" id="encrypt-import-words" rows="3" placeholder="word1 word2 word3 ... word32" style="resize:vertical;"></textarea>
     </div>
@@ -15423,7 +17949,7 @@ function showImportKeyUI(){
       </button>
       <button class="encrypt-btn" style="flex:2;justify-content:center;background:var(--accent);color:#000;border-color:var(--accent);" id="encrypt-import-submit">
         <span class="encrypt-btn-icon">🔑</span>
-        <span class="encrypt-btn-text" style="text-align:center;font-weight:700;">Import Key</span>
+        <span class="encrypt-btn-text" style="text-align:center;font-weight:700;">Use This Key</span>
       </button>
     </div>
     <div class="encrypt-note">Get this key from someone who already has encryption enabled on this channel. Share it only through a secure channel (e.g. encrypted DM).</div>`;
@@ -15435,6 +17961,12 @@ async function doImportKey(){
   const raw=document.getElementById('encrypt-import-words').value.trim();
   if(!raw){return;}
   if(!active)return;
+  // The key is for the chat the panel was opened on: not for another one opened meanwhile.
+  if(!_encryptPanelCurrent(document.getElementById('encrypt-panel-body'))){
+    showToast('The open chat changed. Check the Encryption panel again.');
+    showEncryptPanel();
+    return;
+  }
   // Extract only valid mnemonic words from pasted text (handles extra text, emojis, channel names, etc.)
   const parts=raw.toLowerCase().split(/\s+/);
   const scopes=parts.filter(w=>w.startsWith('scope:'));
@@ -15619,7 +18151,7 @@ const THEMES={
   neontokyo:    {label:'Neon Tokyo',bg0:'#0c0814',bg1:'#120c1c',bg2:'#181024',bg3:'#1e142e',bg4:'#261a38',border:'#302044',border2:'#442e60',text:'#e0d0f0',text2:'#ff3388',text3:'#8844aa'},
   vaporwave:    {label:'Vaporwave',bg0:'#1a0e24',bg1:'#221434',bg2:'#2a1a40',bg3:'#32204c',bg4:'#3a2658',border:'#442e66',border2:'#5a3e80',text:'#e8d0ff',text2:'#ff71ce',text3:'#8a58aa'},
   bloodmoon:    {label:'Blood Moon',bg0:'#100404',bg1:'#180606',bg2:'#200a0a',bg3:'#2a0e0e',bg4:'#341212',border:'#401818',border2:'#582424',text:'#e0b8b8',text2:'#dd2222',text3:'#883030'},
-  arctic:       {label:'Arctic',bg0:'#0c1218',bg1:'#101820',bg2:'#141e28',bg3:'#1a2632',bg4:'#202e3c',border:'#283a4c',border2:'#384e64',text:'#e4eef4',text2:'#66bbdd',text3:'#4a7a90'},
+  arctic:       {label:'Arctic',bg0:'#0c1218',bg1:'#101820',bg2:'#141e28',bg3:'#1a2632',bg4:'#202e3c',border:'#283a4c',border2:'#384e64',text:'#e4eef4',text2:'#66bbdd',text3:'#6f9db3'/* was #4a7a90: too faint for small helper text */},
   goldenhour:   {label:'Golden Hour',bg0:'#141008',bg1:'#1a1610',bg2:'#221c14',bg3:'#2a2218',bg4:'#342a1e',border:'#3e3424',border2:'#584a34',text:'#e8dcc0',text2:'#ddaa44',text3:'#887040'},
   midnightpurple:{label:'Midnight Purple',bg0:'#0a0612',bg1:'#0e0a1a',bg2:'#140e24',bg3:'#1a1230',bg4:'#20183c',border:'#281e4c',border2:'#382a66',text:'#d0c0e8',text2:'#9966ff',text3:'#5a3aaa'},
   termgreen:    {label:'Terminal Green',bg0:'#040804',bg1:'#060c06',bg2:'#081208',bg3:'#0c180c',bg4:'#0e1e0e',border:'#142814',border2:'#1e381e',text:'#88ee88',text2:'#44bb44',text3:'#227722'},
@@ -16001,7 +18533,9 @@ const APPEAR_DEFAULTS={
   // Optional strftime-style timestamp format. '' = off, use the built-in look.
   // Opt-in only: nothing changes unless the user sets one (Appearance ▸ Display).
   tsFormat:'',
-  accent:'#00d4aa', accent2:'#0099ff', brightness:100, nickList:true, spellcheck:true, soundPM:true, soundMention:true, desktopNotif:true, notifSound:'lounge', notifSoundUrl:'', msgGap:4, inputH:36,
+  accent:'#00d4aa', accent2:'#0099ff', brightness:100, nickList:true, spellcheck:true, soundPM:true, soundMention:true, desktopNotif:true,
+  // Screen readers read out new messages in the open chat (_a11yAnnounceMessage).
+  srAnnounce:true, notifSound:'lounge', notifSoundUrl:'', msgGap:4, inputH:36,
   font:"'DM Sans',sans-serif", linkPreviews:true,
   // Unified "Messages" inbox tab — aggregates every DM/query from all networks
   // into one iMessage-style tab and hides the per-network PM rows. On by default.
@@ -16010,6 +18544,8 @@ const APPEAR_DEFAULTS={
   msgColorMode:'off', msgColorFg:4, msgColorBg:null,
   // Chat-bar button visibility, per platform (desktop/mobile). Shown by default.
   barUploadD:true, barUploadM:true, barPasteD:true, barPasteM:true, barColorD:false, barColorM:false,
+  // The message box's emoji button: computers only by default (phones have an emoji keyboard).
+  barEmojiD:true, barEmojiM:false,
   mobileChatSize:15, mobileNickW:60, mobileTimestamps:false,
   mobileTheme:'', mobileAccent:'', mobileAccent2:'',
   // Empty linkColor uses the theme link / Accent 2. Empty selfNickColor uses
@@ -16130,10 +18666,67 @@ function _applyPets(cfg){
   try{ _petsShown(cfg.petsMode) ? window.CryptIRCPets.setActive(_petsList(cfg.petsOn)) : window.CryptIRCPets.disableAll(); }catch(e){}
 }
 let _appearCache=null,_appearCacheTs=0;
+// The settings (and the changes still waiting, _appearPendingMem) are held in this page first,
+// then written to the browser's storage. While storage holds them this page reads them from
+// there; when it refuses them (full, blocked) this page keeps its own copy and reads that, so a
+// storage error never takes the settings back to an older value — read-out turned off stays off.
+// Another tab's write (the 'storage' event) is taken from storage again.
+let _appearMem=null, _appearPendingMem;
+function _appearRaw(){
+  if(_appearMem!==null) return _appearMem;
+  try{ return localStorage.getItem('cryptirc_appear'); }catch(_){ return null; }
+}
+// Two copies of the settings, each part from the one that changed it last: the switches by their
+// own stamps (_ks), the rest by the whole's stamp (_ts). On a tie, `a`.
+function _appearNewest(a,b){
+  const out=(Number(b._ts)||0)>(Number(a._ts)||0)?{...b}:{...a};
+  const ka=_appearKeyStamps(a), kb=_appearKeyStamps(b), ks={};
+  for(const k of _APPEAR_KEPT_KEYS){
+    const fromB=(kb[k]||0)>(ka[k]||0), src=fromB?b:a, t=fromB?kb[k]:ka[k];
+    if(k in src) out[k]=src[k]; else delete out[k];
+    if(t) ks[k]=t;
+  }
+  if(Object.keys(ks).length) out._ks=ks; else delete out._ks;
+  return out;
+}
+// Another tab wrote the settings (or the changes still waiting). What this page holds that is newer
+// than that write — its own copy (storage refused it) or the copy the write replaced — is kept,
+// part by part, and written back (or held in the page again if storage still refuses it). The same
+// content in another order is not written again (no back-and-forth between tabs).
+function _appearOtherTab(event){
+  const parse=v=>{ try{ const o=JSON.parse(v||'null'); return o&&typeof o==='object'&&!Array.isArray(o)?o:null; }catch(_){ return null; } };
+  const same=(x,y)=>JSON.stringify(_appearCanon(x))===JSON.stringify(_appearCanon(y));
+  if(event.key==='cryptirc_appear'){
+    const mine=parse(_appearMem!==null?_appearMem:event.oldValue), theirs=parse(event.newValue);
+    _appearMem=null;
+    if(!mine||!theirs) return;
+    const kept=_appearNewest(theirs,mine);
+    if(same(kept,theirs)) return;
+    _appearKeep(JSON.stringify(kept));
+    if(kept.srAnnounce===false&&typeof _a11yForgetAnnouncements==='function') _a11yForgetAnnouncements();
+    return;
+  }
+  // The changes still waiting. Held only in this page (storage refused them), so no other tab has
+  // seen them: another tab's write never ends their wait — only the server's copy of that change,
+  // or of a newer one, does (_appearMerge, per part). Each stays unless the write holds the same
+  // part changed at least as late; the rest of the write is taken.
+  const mine=_appearPendingMem;
+  _appearPendingMem=undefined;
+  if(!mine) return;
+  const theirs=parse(event.newValue)||{ts:0,keys:{}};
+  const out={ts:Number(theirs.ts)||0,keys:{...(theirs.keys||{})}};
+  if((Number(mine.ts)||0)>out.ts) out.ts=Number(mine.ts);
+  for(const [k,t] of Object.entries(mine.keys||{})) if(Number(t)>(Number(out.keys[k])||0)) out.keys[k]=Number(t);
+  if(!same(out,{ts:Number(theirs.ts)||0,keys:theirs.keys||{}})) _appearPendingSet(out);
+}
+function _appearKeep(json){
+  _appearMem=json; invalidateAppearCache();
+  try{ localStorage.setItem('cryptirc_appear',json); _appearMem=null; return true; }catch(_){ return false; }
+}
 function loadAppearance(){
   const now=Date.now();
   if(_appearCache&&now-_appearCacheTs<2000)return _appearCache;
-  try{_appearCache={...APPEAR_DEFAULTS,...JSON.parse(localStorage.getItem('cryptirc_appear')||'{}')};}
+  try{_appearCache={...APPEAR_DEFAULTS,...JSON.parse(_appearRaw()||'{}')};}
   catch{_appearCache={...APPEAR_DEFAULTS};}
   if(!['compact','expanded'].includes(_appearCache.xPreviewMode))_appearCache.xPreviewMode='expanded';
   _appearCacheTs=now;
@@ -16142,11 +18735,17 @@ function loadAppearance(){
 function invalidateAppearCache(){_appearCache=null;_appearCacheTs=0;}
 let _appearOversizeWarned=false;
 function _utf8Len(str){ try{ return new TextEncoder().encode(str).length; }catch(_){ return unescape(encodeURIComponent(str)).length; } }
+// Appearance saves carry a request id (unique per tab). The server confirms a save by sending the
+// stored copy to every session (its stamps confirm the change, _appearMerge); a save it could not
+// store is sent out to no one and refused to this socket alone, numbered ('save_refused'): the
+// change then stays waiting here (_appearPending) and goes out again after reconnecting.
+let _appearSaveSeq=Math.floor(Math.random()*2**40)*1024;
 function saveAppearance(cfg){
   invalidateAppearCache();
   cfg.xPreviewMode=cfg.xPreviewMode==='compact'?'compact':'expanded';
+  const change=_appearStamp(cfg);   // (the change stamps: see _appearStamp)
   const json=JSON.stringify(cfg);
-  try{localStorage.setItem('cryptirc_appear',json);}catch(e){}
+  _appearKeep(json);
   // The server silently drops appearance payloads over 4KB (main.rs). Sending one
   // anyway is worse than not sending: it gets dropped, then a later sync from the
   // server's last-good copy can overwrite what we just changed. So when oversized,
@@ -16155,14 +18754,202 @@ function saveAppearance(cfg){
   // (3900) so this is only a backstop for pathological configs.
   // #11: the server caps UTF-8 BYTES (settings.len() in Rust); json.length counts
   // UTF-16 units, so non-ASCII theme names/URLs passed here and were then dropped.
-  const bytes=_utf8Len(json);
-  if(bytes>4096){
-    try{console.warn('[appearance] config '+bytes+'B exceeds 4KB server cap — not syncing across devices');}catch(_){}
+  // (The limits are the server's: 4 KB for the settings apart from the switches, which have room
+  // of their own — _appearFits.)
+  if(!_appearFits(cfg)){
+    try{console.warn('[appearance] config exceeds the server’s 4KB cap — not syncing across devices');}catch(_){}
     if(!_appearOversizeWarned){ _appearOversizeWarned=true; try{showToast('Settings too large to sync across devices — saved on this device only');}catch(_){} }
+    // (The large part stays on this device. Its switch changes, and those made before it that
+    // still wait — read-out turned off offline, say — go out on the server's copy of the rest:
+    // _appearPayload. Only the server's copy of a change ends its wait.)
+    // (The large change itself waits too — its stamp: a copy from the server that only confirms
+    // the switches, or is older, never takes it back on this device; a newer change of the other
+    // settings from another device does.)
+    if(change.ts||Object.keys(change.keys).length){ const p=_appearPending()||{ts:0,keys:{}}; if(change.ts) p.ts=change.ts; Object.assign(p.keys,change.keys); _appearPendingSet(p); }
+    const small=_appearPayload();
+    if(small) wsend({type:'save_appearance',settings:small,req:++_appearSaveSeq});
     return;
   }
   _appearOversizeWarned=false;
-  wsend({type:'save_appearance',settings:json});
+  if(change.ts||Object.keys(change.keys).length){
+    const p=_appearPending()||{ts:0,keys:{}};
+    if(change.ts) p.ts=change.ts;
+    Object.assign(p.keys,change.keys);
+    _appearPendingSet(p);
+  }
+  wsend({type:'save_appearance',settings:json,req:++_appearSaveSeq});
+}
+// Change stamps (this browser's clock, ms): `_ts` for the settings as a whole, and `_ks` for each
+// switch of _APPEAR_KEPT_KEYS on its own (read-out, sounds, pop-ups, emoji button). A change waits
+// (_appearPending: the whole's stamp and each switch's) until the server has it: one made while
+// the connection is down goes out again after reconnecting, and a copy from the server never
+// replaces it unless that copy has it (the same stamp) or a newer change of the same part. So the
+// font changed on another device later on does not undo read-out turned off here, nor the other
+// way round. The server keeps the switches' stamps the same way (main.rs APPEARANCE_KEY_STAMPS).
+// (These switches are also the ones a browser on an older CryptIRC does not write when it saves
+// Appearance: the read-out and emoji-button switches are newer, the sound and pop-up switches it
+// dropped on every save. Synced settings without them keep the current value, here and on the
+// server, main.rs APPEARANCE_KEPT_KEYS.)
+const _APPEAR_KEPT_KEYS=['srAnnounce','barEmojiD','barEmojiM','soundPM','soundMention','desktopNotif','notifSound','notifSoundUrl'];
+const _APPEAR_PENDING_KEY='cryptirc_appear_pending', _APPEAR_PENDING_MAX_MS=7*864e5;
+function _appearCanon(v){ return Array.isArray(v)?v.map(_appearCanon):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,_appearCanon(v[k])])):v; }
+// The settings apart from the switches and stamps, comparable (defaults filled in, keys sorted).
+function _appearRest(o){
+  const c={...APPEAR_DEFAULTS,...o};
+  c.xPreviewMode=c.xPreviewMode==='compact'?'compact':'expanded';
+  for(const k of _APPEAR_KEPT_KEYS) delete c[k];
+  delete c._ts; delete c._ks;
+  return JSON.stringify(_appearCanon(c));
+}
+function _appearKeyStamps(o){
+  const out={}, ks=o&&o._ks;
+  if(ks&&typeof ks==='object'&&!Array.isArray(ks)) for(const k of _APPEAR_KEPT_KEYS){ const t=Number(ks[k]); if(t>0&&isFinite(t)) out[k]=t; }
+  return out;
+}
+// Stamps what this save changes, compared with the settings stored here: {ts, keys:{switch: ts}}.
+function _appearStamp(cfg){
+  let prev={}; try{ prev=JSON.parse(_appearRaw()||'{}')||{}; }catch(_){}
+  if(!prev||typeof prev!=='object') prev={};
+  const ks=_appearKeyStamps(prev);
+  for(const [k,t] of Object.entries(_appearKeyStamps(cfg))) if(!(ks[k]>=t)) ks[k]=t;
+  const now=Math.max(Date.now(),(Number(prev._ts)||0)+1,...Object.values(ks).map(t=>t+1));
+  const change={ts:0,keys:{}};
+  for(const k of _APPEAR_KEPT_KEYS){
+    if(!(k in cfg)) continue;
+    const was=k in prev?prev[k]:APPEAR_DEFAULTS[k];
+    if(JSON.stringify(cfg[k])!==JSON.stringify(was)){ ks[k]=now; change.keys[k]=now; }
+  }
+  if(_appearRest(cfg)!==_appearRest(prev)){ cfg._ts=now; change.ts=now; }
+  else if(Number(prev._ts)>0) cfg._ts=Number(prev._ts);
+  else delete cfg._ts;
+  if(Object.keys(ks).length) cfg._ks=ks; else delete cfg._ks;
+  return change;
+}
+function _appearPending(){
+  try{
+    const p=_appearPendingMem!==undefined?_appearPendingMem:JSON.parse(localStorage.getItem(_APPEAR_PENDING_KEY)||'null');
+    if(p&&typeof p==='object'&&(p.ts>0||(p.keys&&typeof p.keys==='object'&&Object.keys(p.keys).length))){
+      const newest=Math.max(Number(p.ts)||0,...Object.values(p.keys||{}).map(Number).filter(isFinite));
+      if(Date.now()-newest<_APPEAR_PENDING_MAX_MS) return {ts:Number(p.ts)||0,keys:{...(p.keys||{})}};
+    }
+  }catch(_){}
+  return null;
+}
+function _appearPendingSet(p){
+  _appearPendingMem=p&&(p.ts>0||Object.keys(p.keys||{}).length)?JSON.parse(JSON.stringify(p)):null;
+  try{ queueMicrotask(_appearSyncNote); }catch(_){}
+  try{
+    if(p&&(p.ts>0||Object.keys(p.keys||{}).length)) localStorage.setItem(_APPEAR_PENDING_KEY,JSON.stringify(p));
+    else localStorage.removeItem(_APPEAR_PENDING_KEY);
+    _appearPendingMem=undefined;   // (storage holds it: read from there)
+  }catch(_){}
+}
+// The settings stored here go to the server again (they hold every change still waiting).
+function _appearResendPending(){
+  if(!_appearPending()||!ws||ws.readyState!==1) return;
+  const json=_appearPayload();
+  if(json) wsend({type:'save_appearance',settings:json,req:++_appearSaveSeq});
+}
+// The server's last copy of the settings (as it sent it), for _appearPayload.
+let _appearServerCopy=null;
+// What goes to the server: the settings here; or, when they are over its 4 KB limit (a long
+// sound link, many custom themes), the server's last copy with the switches still waiting here
+// put in, each with its change stamp — so a switch change (read-out turned off) is never stranded
+// by a large setting. The rest of a large change stays on this device.
+// A switch changed here that has not reached the server yet (offline, say): the Notifications
+// window says so beside read-out — until then other devices keep the earlier setting (still read
+// out there). Empty otherwise (it is also the switch's description).
+function _appearSyncNote(){
+  const el=document.getElementById('a-switch-sync'); if(!el) return;
+  const p=_appearPending(), waiting=!!p&&Object.keys(p.keys||{}).some(k=>_APPEAR_KEPT_KEYS.includes(k));
+  el.textContent=waiting?'Not synced to your other devices yet: a change here (read-out, sounds or pop-ups) goes out as soon as the server can take it.':'';
+  el.hidden=!waiting;
+}
+// The server's limits (main.rs appearance_fits): 4 KB for the settings apart from the switches —
+// the custom sound link counts there too — and 1 KB of their own for the switches (small values)
+// with all the stamps: a switch change always fits, however full the rest or long the link.
+function _appearFits(o){
+  if(!o||typeof o!=='object') return false;
+  const rest={}, sw={};
+  for(const [k,v] of Object.entries(o)) (((_APPEAR_KEPT_KEYS.includes(k)&&k!=='notifSoundUrl')||k==='_ks')?sw:rest)[k]=v;
+  return _utf8Len(JSON.stringify(rest))<=4096&&_utf8Len(JSON.stringify(sw))<=1024;
+}
+function _appearPayload(){
+  const json=_appearRaw(); if(!json) return null;
+  let parsed=null; try{ parsed=JSON.parse(json); }catch(_){}
+  if(_appearFits(parsed)) return json;
+  // (Only on a copy the server sent: never on a guess, which would replace the rest there.)
+  const pend=_appearPending(); if(!pend||!Object.keys(pend.keys).length||!_appearServerCopy) return null;
+  const here=parsed||{};
+  // (Each switch on its own: one too large itself — the long sound link — stays here, waiting;
+  // the others still go.)
+  let base={...(_appearServerCopy||{})};
+  const hk=_appearKeyStamps(here);
+  let ks=_appearKeyStamps(base), any=false;
+  // (The sound choice goes with its link — both or neither: never "Custom" without it.)
+  const groups=[], sound=['notifSound','notifSoundUrl'];
+  for(const k of Object.keys(pend.keys)){
+    if(!_APPEAR_KEPT_KEYS.includes(k)) continue;
+    if(sound.includes(k)){ if(!groups.includes(sound)) groups.push(sound); }
+    else groups.push([k]);
+  }
+  for(const group of groups){
+    const next={...base}, nks={...ks};
+    for(const k of group){
+      if(k in here) next[k]=here[k]; else delete next[k];
+      if(hk[k]) nks[k]=hk[k];
+    }
+    if(Object.keys(nks).length) next._ks=nks; else delete next._ks;
+    if(!_appearFits(next)) continue;
+    base=next; ks=nks; any=true;
+  }
+  return any?JSON.stringify(base):null;
+}
+// A copy of the settings from the server, merged with the ones here: each part this device
+// changed and the copy does not have yet (an older stamp) stays as it is here; everything else
+// is the copy's. A switch the copy lacks (saved by an older CryptIRC) keeps its value here, and
+// so does a switch whose value here is stamped newer than the copy's, also after the server has
+// confirmed it (a copy written before that change is never taken over it).
+// Returns the settings to keep and whether a change here is still ahead of the copy.
+function _appearMerge(inc,cur){
+  const pend=_appearPending()||{ts:0,keys:{}};
+  const inKs=_appearKeyStamps(inc), curKs=_appearKeyStamps(cur);
+  let ahead=false;
+  let out;
+  if(pend.ts&&(Number(inc._ts)||0)<pend.ts){ out={...cur}; ahead=true; }
+  else { out={...inc}; pend.ts=0; }
+  const ks={};
+  for(const k of _APPEAR_KEPT_KEYS){
+    const p=pend.keys[k];
+    const older=(k in cur)&&(inKs[k]||0)<(curKs[k]||0);
+    const keepHere=p?(!(k in inc)||(inKs[k]||0)<p):(!(k in inc)&&(k in cur))||older;
+    if(keepHere){
+      if(k in cur) out[k]=cur[k]; else delete out[k];
+      if(curKs[k]) ks[k]=curKs[k];
+      if(p||older) ahead=true;
+    }else{
+      if(k in inc) out[k]=inc[k]; else delete out[k];
+      if(inKs[k]) ks[k]=inKs[k];
+      delete pend.keys[k];
+    }
+  }
+  if(Object.keys(ks).length) out._ks=ks; else delete out._ks;
+  _appearPendingSet(pend);
+  return {cfg:out,ahead};
+}
+// After (re)connecting the server's copy is asked for first: it decides whether a waiting change
+// is still the newest (then it is sent again) or a newer one from another device replaces it. With
+// no copy on the server at all (no answer), the waiting change is sent after a moment.
+let _appearLoadWait=null;
+// (_appearFirstCopy: this connection has not had the server's copy yet. When it comes — also later
+// than the 3 s wait, whose retry may have had no copy to go out on (_appearPayload) — a change
+// still waiting goes out again.)
+var _appearFirstCopy=false;
+function _appearAfterConnect(){
+  clearTimeout(_appearLoadWait); _appearLoadWait=null;
+  _appearFirstCopy=true;
+  if(!_appearPending()) return;
+  _appearLoadWait=setTimeout(()=>{ _appearLoadWait=null; _appearResendPending(); },3000);
 }
 function applyAppearance(){
   const el=id=>document.getElementById(id);
@@ -16230,6 +19017,8 @@ function applyAppearance(){
     barPasteM:  !el('a-bar-paste-m') ||el('a-bar-paste-m').classList.contains('on'),
     barColorD:  !el('a-bar-color-d') ||el('a-bar-color-d').classList.contains('on'),
     barColorM:  !el('a-bar-color-m') ||el('a-bar-color-m').classList.contains('on'),
+    barEmojiD:  el('a-bar-emoji-d') ? el('a-bar-emoji-d').classList.contains('on') : prev.barEmojiD!==false,
+    barEmojiM:  el('a-bar-emoji-m') ? el('a-bar-emoji-m').classList.contains('on') : prev.barEmojiM===true,
     // Unified Messages inbox tab (default on; absent element ⇒ keep default-on).
     msgsTab:    !el('a-msgs-tab')||el('a-msgs-tab').classList.contains('on'),
     // External media auto-load policy + allowlist hosts (absent element ⇒ keep prev).
@@ -16254,6 +19043,8 @@ function applyAppearance(){
     ghost:      el('a-ghost') ? el('a-ghost').value : _ghostMode(prev.ghost),
     fish:       el('a-fish') ? el('a-fish').value : _fishMode(prev.fish),
     alien:      el('a-alien') ? el('a-alien').value : _alienMode(prev.alien),
+    // Set in Notifications, not here: carried through (see _notifAppearPrefs).
+    ..._notifAppearPrefs(prev),
   };
   // Show/hide the custom radius slider based on shape
   const _radiusRow = el('a-media-radius-row');
@@ -16359,6 +19150,30 @@ function applyThemeCSS(cfg){
   foreground('--encrypt-off-text',_safeColor(t.error,SEMANTIC_DEFAULTS.error),'rgba(255,68,102,.1)',panelBg);
   foreground('--accent-text','#101510',accentColor,panelBg);
   const raisedBg=r.getPropertyValue('--bg4');
+  // Keyboard focus outline: the accent, moved toward black or white until it has at least
+  // 3:1 contrast with each surface it is drawn on. Two of them, as some themes pair a light
+  // chat with a dark sidebar: --focus-ring for the chat, header and windows, --focus-ring-side
+  // for the chat list, the user list and the message box. (The open chat's row, whose colour
+  // some themes draw strongly, uses its own text colour: see --ring in index.html.)
+  {
+    const shown=sel=>{
+      for(let n=document.querySelector(sel);n;n=n.parentElement){
+        const c=getComputedStyle(n).backgroundColor;
+        if(c&&c!=='transparent'&&!/^rgba\(.*,\s*0\)$/.test(c)) return c;
+      }
+      return chatBg;
+    };
+    const pick=surfaces=>{
+      const passes=c=>surfaces.every(bg=>readableTextColor(c,bg,3.2,chatBg)===c);
+      let ring=readableTextColor(accentColor,surfaces[0],3.2,chatBg);
+      for(let i=0;i<3&&!passes(ring);i++) for(const bg of surfaces) ring=readableTextColor(ring,bg,3.2,chatBg);
+      if(!passes(ring)) ring=['#ffffff','#000000'].map(c=>({c,n:surfaces.filter(bg=>readableTextColor(c,bg,3.2,chatBg)===c).length}))
+        .sort((a,b)=>b.n-a.n)[0].c;
+      return ring;
+    };
+    r.setProperty('--focus-ring',pick([panelBg,chatBg,controlBg,shown('#topbar'),shown('#chat-area')]));
+    r.setProperty('--focus-ring-side',pick([listBg,shown('#sidebar-scroll'),shown('#nick-list'),shown('#input-wrap')]));
+  }
   foreground('--raised-text',text,raisedBg,panelBg);
   foreground('--raised-muted',muted,raisedBg,panelBg);
   r.setProperty('--link',readableTextColor(_safeColor(link||accent2,'#0099ff'),chatBg));
@@ -16574,6 +19389,21 @@ function _applyBarButtons(cfg){
     if(d===false) css+=`@media(min-width:769px){#${id}{display:none!important}}`;
     if(m===false) css+=`@media(max-width:768px){#${id}{display:none!important}}`;
   }
+  // The emoji button: a touch-only device (no mouse or trackpad at all) counts as a phone at
+  // any width (a phone turned sideways is wider than 768px and still has its emoji keyboard);
+  // otherwise the width decides, like the other buttons. A touchscreen laptop with a
+  // trackpad is a computer. Applied again when a mouse or trackpad comes or goes.
+  let touchOnly=false;
+  try{ touchOnly=matchMedia('(pointer:coarse)').matches&&!matchMedia('(any-pointer:fine)').matches; }catch(_){}
+  if(touchOnly){ if(cfg.barEmojiM!==true) css+='#emoji-btn{display:none!important}'; }
+  else {
+    if(cfg.barEmojiD===false) css+='@media(min-width:769px){#emoji-btn{display:none!important}}';
+    if(cfg.barEmojiM!==true) css+='@media(max-width:768px){#emoji-btn{display:none!important}}';
+  }
+  if(!_applyBarButtons._watch){
+    _applyBarButtons._watch=true;
+    for(const q of ['(pointer:coarse)','(any-pointer:fine)']){ try{ matchMedia(q).addEventListener('change',()=>_applyBarButtons()); }catch(_){} }
+  }
   let st=document.getElementById('barbtn-css');
   if(!st){ st=document.createElement('style'); st.id='barbtn-css'; document.head.appendChild(st); }
   st.textContent=css;
@@ -16644,7 +19474,7 @@ function startAnimation(type){
 // is the single source of truth for what should run, so theme changes stay in
 // sync. Registered as dedicated listeners so existing visibility/focus handlers
 // are untouched.
-function _appActive(){return !document.hidden && document.hasFocus();}
+function _appActive(){return _pageFocused();}
 function _syncAnimToVisibility(){
   if(_appActive()){
     if(_desiredAnimType && _animCurType!==_desiredAnimType) startAnimation(_desiredAnimType);
@@ -17192,6 +20022,7 @@ function populateAppearanceModal(cfg){
     _bt('a-bar-upload-d',cfg.barUploadD); _bt('a-bar-upload-m',cfg.barUploadM);
     _bt('a-bar-paste-d',cfg.barPasteD);   _bt('a-bar-paste-m',cfg.barPasteM);
     _bt('a-bar-color-d',cfg.barColorD);   _bt('a-bar-color-m',cfg.barColorM);
+    _bt('a-bar-emoji-d',cfg.barEmojiD);   _bt('a-bar-emoji-m',cfg.barEmojiM===true);
     _bt('a-msgs-tab',cfg.msgsTab); }
   _renderMsgColorSection();
   { const _es=el('a-esheep'); if(_es){ _es.value=_esheepMode(cfg.esheep); } }
@@ -17290,7 +20121,7 @@ function populateAppearanceModal(cfg){
   // Theme cards
   const _tsInput=el('theme-search'); if(_tsInput) _tsInput.value='';
   const grid=el('theme-grid'); grid.innerHTML='';
-  const selectCard=(card)=>{grid.querySelectorAll('.theme-card').forEach(c=>c.classList.remove('active'));card.classList.add('active');applyAppearance();};
+  const selectCard=(card)=>{grid.querySelectorAll('.theme-card').forEach(c=>{c.classList.remove('active');c.setAttribute('aria-selected','false');});card.classList.add('active');card.setAttribute('aria-selected','true');applyAppearance();};
   // 1) User-created custom themes first (with an edit pencil). Labels are user
   //    input, so build them with textContent — never innerHTML — to avoid XSS.
   const custom=cfg.customThemes||{};
@@ -17337,6 +20168,7 @@ function populateAppearanceModal(cfg){
     card.onclick=()=>selectCard(card);
     grid.appendChild(card);
   }
+  _a11yThemeGrid(grid);
   // Custom themes own their accents. Explicit link and nickname preferences
   // remain available regardless of the selected theme.
   const _ch=el('a-colors-customhint');
@@ -17579,6 +20411,9 @@ function _renderPetsGrid(cfg){
     const nm=document.createElement('span'); nm.textContent=p.name;
     chip.appendChild(e); chip.appendChild(nm);
     chip.onclick=()=>{ if(full) return; _togglePet(p.id); };
+    chip.setAttribute('role','checkbox'); chip.setAttribute('aria-checked',String(isOn)); chip.setAttribute('aria-label',p.name);
+    if(full) chip.setAttribute('aria-disabled','true');
+    if(!_a11yTouchOnly()) chip.tabIndex=0;
     grid.appendChild(chip);
   }
   const cnt=document.getElementById('a-pets-count');
@@ -17695,6 +20530,7 @@ function filterThemeGrid(){
     card.classList.toggle('theme-card-hidden',!match);
     if(match) shown++;
   });
+  try{ _a11yThemeStop(grid); }catch(_){}   // (the Tab stop moves to a theme still shown)
   let empty=grid.querySelector('.theme-grid-empty');
   if(q&&shown===0){
     if(!empty){empty=document.createElement('div');empty.className='theme-grid-empty';grid.appendChild(empty);}
@@ -17713,11 +20549,29 @@ function closeAppearanceModal(){
   _overlayClose('appearance');
   document.getElementById('appearance-overlay').classList.remove('show');
 }
+// Synced settings arrived: an open Notifications or Appearance window shows those switches as
+// they now are (it was filled from the settings as they were when it opened).
+function _refreshSyncedSwitches(cfg){
+  const set=(id,on)=>{ const e=document.getElementById(id); if(e) e.classList.toggle('on',!!on); };
+  set('a-sr-announce',cfg.srAnnounce!==false);
+  set('a-sound-pm',cfg.soundPM!==false);
+  set('a-sound-mention',cfg.soundMention!==false);
+  set('a-desktop-notif',cfg.desktopNotif!==false);
+  set('a-bar-emoji-d',cfg.barEmojiD!==false);
+  set('a-bar-emoji-m',cfg.barEmojiM===true);
+}
+// The Notifications window's switches are stored with the appearance settings: Appearance
+// carries them through as they are, on every save and on Reset to Defaults, so a change there
+// never turns read-out, sounds or pop-ups back on (they default to on).
+function _notifAppearPrefs(prev){
+  return {srAnnounce:prev.srAnnounce!==false, soundPM:prev.soundPM!==false, soundMention:prev.soundMention!==false,
+    desktopNotif:prev.desktopNotif!==false, notifSound:prev.notifSound||'lounge', notifSoundUrl:prev.notifSoundUrl||''};
+}
 function resetAppearance(){
   // Preserve the user's hand-built custom themes across a defaults reset — they're
   // creations, not settings. (Their device-local background blobs stay in place too.)
   const prev=loadAppearance();
-  const cfg={...APPEAR_DEFAULTS, customThemes: prev.customThemes||{}};
+  const cfg={...APPEAR_DEFAULTS, customThemes: prev.customThemes||{}, ..._notifAppearPrefs(prev)};
   saveAppearance(cfg);
   populateAppearanceModal(cfg);
   applyThemeCSS(cfg);
@@ -17791,13 +20645,32 @@ function openThemeEditor(id,builtinKey){
     _teBgData=null;
   }
   _renderThemeEditor();
+  _teSnap=_teSnapshot();
   document.getElementById('theme-editor-overlay').classList.add('show');
-  if(typeof _overlayOpen==='function') _overlayOpen('theme-editor', closeThemeEditor);
+  if(typeof _overlayOpen==='function') _overlayOpen('theme-editor', ()=>requestCloseThemeEditor(true));
+}
+// Closing with the ✕, ← or Back asks first when there are unsaved changes (it used to throw
+// them away). Save and Delete close without asking.
+let _teSnap=null;
+function _teSnapshot(){ try{ return JSON.stringify([_teState,_teBgData||null]); }catch(_){ return null; } }
+function _teDirty(){ return !!_teState&&_teSnap!==null&&_teSnapshot()!==_teSnap; }
+let _teAsking=false;
+async function requestCloseThemeEditor(fromBack=false){
+  if(!document.getElementById('theme-editor-overlay')?.classList.contains('show')) return;
+  if(_teAsking) return;   // the question is already open
+  let keep=false;
+  if(_teDirty()){ _teAsking=true; try{ keep=!(await customConfirm('Discard your changes to this theme?','Discard','Keep editing')); }finally{ _teAsking=false; } }
+  if(keep){
+    // Back already took the editor off the back stack: it is open again.
+    if(fromBack&&typeof _overlayOpen==='function') _overlayOpen('theme-editor',()=>requestCloseThemeEditor(true));
+    return;
+  }
+  closeThemeEditor();
 }
 function closeThemeEditor(){
   if(typeof _overlayClose==='function') _overlayClose('theme-editor');
   document.getElementById('theme-editor-overlay').classList.remove('show');
-  _teState=null; _teBgData=null;
+  _teState=null; _teBgData=null; _teSnap=null;
 }
 function _renderThemeEditor(){
   const el=id=>document.getElementById(id);
@@ -18027,7 +20900,7 @@ function saveCustomTheme(){
 function deleteCustomTheme(){
   if(_teIsNew||!_teId){ closeThemeEditor(); return; }
   const id=_teId;
-  customConfirm('Delete this custom theme?').then(ok=>{
+  customConfirm('Delete this custom theme?','Delete theme').then(ok=>{
     if(!ok) return;
     const cfg=loadAppearance();
     const customThemes={...(cfg.customThemes||{})};
@@ -18082,7 +20955,25 @@ const EMOJIS=[
   {e:'🍺',n:'beer'},{e:'🍻',n:'beers'},{e:'☕',n:'coffee'},{e:'🍕',n:'pizza'},
   {e:'🐛',n:'bug'},{e:'🐍',n:'snake'},{e:'🦀',n:'crab'},{e:'🐧',n:'penguin'},{e:'🐳',n:'whale'},
 ];
-function toggleEmojiPicker(){
+function toggleEmojiPicker(ev){
+  // One emoji picker everywhere: the big one (search, categories, skin tones) used for reactions.
+  // The message box's emoji button: the chosen emoji goes in where the cursor is.
+  const inp=document.getElementById('msg-input');
+  if(!inp||inp.disabled) return;
+  if(typeof openReactionPicker==='function'){
+    if(typeof reactionPicker!=='undefined'&&reactionPicker){ closeReactionPicker(true); return; }
+    // A keyboard press (Enter/Space gives a click with no pointer position) moves focus into the picker.
+    const keyboard=!!ev&&ev.detail===0;
+    // Closing it gives the box its cursor back only if it had it (or the keyboard is in use):
+    // on a phone that would bring up the on-screen keyboard.
+    // (Recorded when the pointer went down: a mouse click can give the button the focus first.)
+    const hadCursor=document.activeElement===inp||(toggleEmojiPicker._hadCursorAt>Date.now()-1500&&toggleEmojiPicker._hadCursor);
+    toggleEmojiPicker._hadCursorAt=0;
+    // (A keyboard user who dismisses it lands back on the emoji button, not in the message box: an
+    // Enter meant to reopen it must not send the draft.)
+    void openReactionPicker({mode:'insert',keyboard,returnTo:(hadCursor||keyboard)?inp:null,
+      dismissTo:keyboard?document.getElementById('emoji-btn'):null}); return;
+  }
   const p=document.getElementById('emoji-picker');
   if(p.style.display==='none'){
     p.style.display='flex';
@@ -18103,13 +20994,27 @@ function renderEmojiGrid(filter){
     grid.appendChild(d);
   }
 }
-function insertEmoji(e){
+document.addEventListener('pointerdown',e=>{
+  if(!e.target?.closest?.('#emoji-btn')) return;
+  toggleEmojiPicker._hadCursor=document.activeElement===document.getElementById('msg-input');
+  toggleEmojiPicker._hadCursorAt=Date.now();
+},true);
+function insertEmoji(e,{focus=true}={}){
   const inp=document.getElementById('msg-input');
   if(inp.disabled)return;
-  const pos=inp.selectionStart||inp.value.length;
-  _setComposerText(inp,inp.value.slice(0,pos)+e+inp.value.slice(pos));
-  inp.focus();
-  document.getElementById('emoji-picker').style.display='none';
+  // Where the cursor is (also at the very start), replacing any selected text; the cursor
+  // ends up just after the emoji. A box that never had focus takes it at the end.
+  const len=inp.value.length;
+  const start=Number.isInteger(inp.selectionStart)?Math.min(inp.selectionStart,len):len;
+  const end=Number.isInteger(inp.selectionEnd)?Math.min(Math.max(inp.selectionEnd,start),len):start;
+  _setComposerText(inp,inp.value.slice(0,start)+e+inp.value.slice(end));
+  // The cursor goes back into the box only if it was there (or the keyboard is in use): on a
+  // phone that would bring up the on-screen keyboard.
+  if(focus) inp.focus();
+  try{ inp.setSelectionRange(start+e.length,start+e.length); }catch(_){}
+  // Same as typing it: the draft, the box's height and the send button follow.
+  inp.dispatchEvent(new Event('input',{bubbles:true}));
+  const small=document.getElementById('emoji-picker'); if(small) small.style.display='none';
 }
 document.getElementById('emoji-search')?.addEventListener('input',e=>renderEmojiGrid(e.target.value));
 // Close emoji picker on outside click
@@ -18118,6 +21023,40 @@ document.addEventListener('click',e=>{
   if(p&&p.style.display!=='none'&&!e.target.closest('#emoji-picker')&&!e.target.closest('#emoji-btn'))
     p.style.display='none';
 });
+// ─── The message box's suggestion lists (:emoji, @nick, #channel, /command) ───
+// Each list is made for one word of the box, recorded as `at`: the box's text then, where the word
+// starts and the cursor at its end (pos null: a list for the whole box, as /commands). The list
+// goes away as soon as the cursor moves or the text changes by other means (arrow keys, Home/End,
+// a click or tap, a selection, a draft put back): left open, Tab or Enter would complete a word
+// somewhere else and replace the text in between. A completion checks the word once more
+// (_pickerSame) and replaces that word only (_pickerReplace).
+function _pickerFollowCursor(inp,el,getAt,hide){
+  const follow=()=>{
+    const at=getAt(); if(!at||el.style.display==='none') return;
+    if(inp.value!==at.value||(at.pos!=null&&(inp.selectionStart!==at.pos||inp.selectionEnd!==at.pos))) hide();
+  };
+  for(const t of ['keyup','click','select','selectionchange']) inp.addEventListener(t,follow);
+  document.addEventListener('selectionchange',follow);
+}
+// The word ending at a plain cursor that `re` (anchored at the end) matches; group `g` is the word.
+function _pickerWord(inp,re,g=0){
+  const v=inp.value, pos=inp.selectionStart;
+  if(pos==null||pos!==inp.selectionEnd) return null;
+  const m=v.slice(0,pos).match(re); if(!m||m[g]==null) return null;
+  return {m,start:pos-m[g].length,pos,value:v};
+}
+// Still that word: at the same place, with the cursor at its end, in the same text.
+function _pickerSame(w,at){ return !!w&&!!at&&w.start===at.start&&w.pos===at.pos&&w.value===at.value; }
+// Replace that word — with the rest of it after the cursor (characters `more` matches) — by
+// `text`, plus a space unless one follows; the cursor goes after it. The text around it stays.
+function _pickerReplace(inp,at,text,more,space){
+  const v=at.value; let end=at.pos;
+  while(end<v.length&&more.test(v[end])) end++;
+  const after=v.slice(end), sep=space&&!/^\s/.test(after)?' ':'';
+  _setComposerText(inp,v.slice(0,at.start)+text+sep+after);
+  const caret=at.start+text.length+(space?1:0);
+  try{ inp.setSelectionRange(caret,caret); }catch(_){}
+}
 // Colon autocomplete
 (function(){
   const inp=document.getElementById('msg-input');
@@ -18126,15 +21065,16 @@ document.addEventListener('click',e=>{
   acEl.id='emoji-autocomplete';
   inp.parentNode.style.position='relative';
   inp.parentNode.appendChild(acEl);
-  let acIdx=-1;
+  let acIdx=-1, acAt=null, acMatches=[];   // (acAt: the :word the list is for; acMatches: the list as shown)
+  const hideAc=()=>{ acEl.style.display='none'; acIdx=-1; acAt=null; };
+  const acWord=()=>_pickerWord(inp,/:([a-z0-9_]{2,})$/);
   inp.addEventListener('input',()=>{
-    const v=inp.value, pos=inp.selectionStart;
-    const before=v.slice(0,pos);
-    const m=before.match(/:([a-z0-9_]{2,})$/);
-    if(!m){acEl.style.display='none';acIdx=-1;return;}
-    const q=m[1];
+    const w=acWord();
+    if(!w){hideAc();return;}
+    const q=w.m[1];
     const matches=EMOJIS.filter(em=>em.n.includes(q)).slice(0,8);
-    if(!matches.length){acEl.style.display='none';acIdx=-1;return;}
+    if(!matches.length){hideAc();return;}
+    acAt=w; acMatches=matches;
     acEl.style.display='block'; acIdx=0;
     acEl.innerHTML=matches.map((em,i)=>`<div class="emoji-ac-item${i===0?' active':''}" data-i="${i}">${em.e} :${em.n}:</div>`).join('');
     acEl.querySelectorAll('.emoji-ac-item').forEach(el=>{
@@ -18153,13 +21093,15 @@ document.addEventListener('click',e=>{
       });
     });
   });
+  _pickerFollowCursor(inp,acEl,()=>acAt,hideAc);
+  // The :word the list was made for, still under the cursor, becomes the emoji; nothing else changes.
   function completeEmoji(em){
-    const v=inp.value, pos=inp.selectionStart;
-    const before=v.slice(0,pos);
-    const idx=before.lastIndexOf(':');
-    _setComposerText(inp,before.slice(0,idx)+em.e+v.slice(pos));
+    const at=acAt;
+    if(!em||!_pickerSame(acWord(),at)){ hideAc(); return false; }
+    _pickerReplace(inp,at,em.e,/[a-z0-9_]/,false);
     inp.focus();
-    acEl.style.display='none';acIdx=-1;
+    hideAc();
+    return true;
   }
   inp.addEventListener('keydown',e=>{
     if(e.isComposing||e.keyCode===229)return;
@@ -18173,11 +21115,13 @@ document.addEventListener('click',e=>{
       if(acIdx>=0&&acIdx<items.length){
         e.preventDefault();
         e.stopImmediatePropagation();
-        const q=inp.value.slice(0,inp.selectionStart).match(/:([a-z0-9_]{2,})$/)?.[1]||'';
-        const matches=EMOJIS.filter(em=>em.n.includes(q)).slice(0,8);
-        if(matches[acIdx])completeEmoji(matches[acIdx]);
+        // (The item highlighted in the list as shown.)
+        completeEmoji(acMatches[acIdx]);
       }
     }
+    // Escape dismisses the suggestions (as for @nick and /command): Enter then sends the text
+    // as typed instead of completing one.
+    else if(e.key==='Escape'){e.stopImmediatePropagation();hideAc();}
   });
 })();
 
@@ -18190,6 +21134,15 @@ document.addEventListener('click',e=>{
   nacEl.style.cssText='position:absolute;bottom:100%;left:0;right:0;background:var(--bg1);border:1px solid var(--border);border-radius:6px;max-height:200px;overflow-y:auto;display:none;z-index:102;touch-action:pan-y;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;';
   inp.parentNode.appendChild(nacEl);
   let nacIdx=-1, nacNicks=[];   // nacNicks = the exact list as rendered (for keyboard completion)
+  // nacAt: the @word the list was made for — where it starts, the cursor at its end, the box's
+  // text then. A completion replaces that word only, and only while it is still under the cursor.
+  let nacAt=null;
+  const NICK_CHAR=/[a-zA-Z0-9_\-\[\]\\`^]/;
+  function nacWord(){
+    const w=_pickerWord(inp,/@([a-zA-Z0-9_\-\[\]\\`^]{0,20})$/);
+    return w&&{...w,q:w.m[1].toLowerCase()};
+  }
+  function hideNac(){ nacEl.style.display='none'; nacIdx=-1; nacAt=null; }
   // Most recently @-mentioned/addressed nick per channel (set in completeNick
   // below) — pinned first in the list so continuing a conversation surfaces
   // that person even if others have spoken more recently in a busy channel.
@@ -18223,19 +21176,18 @@ document.addEventListener('click',e=>{
     return names;
   }
   inp.addEventListener('input',()=>{
-    const v=inp.value, pos=inp.selectionStart;
-    const before=v.slice(0,pos);
-    const m=before.match(/@([a-zA-Z0-9_\-\[\]\\`^]{0,20})$/);
-    if(!m){nacEl.style.display='none';nacIdx=-1;return;}
-    const q=m[1].toLowerCase();
+    const w=nacWord();
+    if(!w){hideNac();return;}
+    const q=w.q;
     // Cap at 50 (not the old 10) so a bare "@" actually shows the whole
     // channel on anything but a very large room — the container already
     // scrolls (overflow-y:auto above), this just stops truncating who's
     // reachable that way. Still bounded so a huge channel can't dump an
     // unbounded DOM list.
     const nicks=getChannelNicks().filter(n=>n.toLowerCase().startsWith(q)).slice(0,50);
-    if(!nicks.length){nacEl.style.display='none';nacIdx=-1;nacNicks=[];return;}
+    if(!nicks.length){hideNac();nacNicks=[];return;}
     nacNicks=nicks;   // cache so keyboard Tab/Enter completes exactly the highlighted item
+    nacAt=w;
     nacEl.style.display='block'; nacIdx=0;
     nacEl.innerHTML=nicks.map((n,i)=>`<div class="emoji-ac-item${i===0?' active':''}" data-i="${i}" style="font-size:13px"><span class="nc${nickHash(n)}">${esc(n)}</span></div>`).join('');
     nacEl.querySelectorAll('.emoji-ac-item').forEach(el=>{
@@ -18257,14 +21209,18 @@ document.addEventListener('click',e=>{
       });
     });
   });
+  _pickerFollowCursor(inp,nacEl,()=>nacAt,hideNac);
+  // Replaces exactly the @word the list was made for — checked again here: still under the cursor,
+  // at the same place, the text unchanged — with the nick (the rest of that word after the cursor
+  // too); the text before and after it stays. Anything else completes nothing.
   function completeNick(nick){
-    const v=inp.value, pos=inp.selectionStart;
-    const before=v.slice(0,pos);
-    const idx=before.lastIndexOf('@');
-    _setComposerText(inp,before.slice(0,idx)+nick+' '+v.slice(pos));
+    const at=nacAt;
+    if(!nick||!_pickerSame(nacWord(),at)){ hideNac(); return false; }
+    _pickerReplace(inp,at,nick,NICK_CHAR,true);
     inp.focus();
-    nacEl.style.display='none';nacIdx=-1;
+    hideNac();
     if(active) _lastMentioned[bk(active.conn_id,active.target)]=nick;
+    return true;
   }
   inp.addEventListener('keydown',e=>{
     if(e.isComposing||e.keyCode===229)return;
@@ -18283,7 +21239,7 @@ document.addEventListener('click',e=>{
         if(nacNicks[nacIdx])completeNick(nacNicks[nacIdx]);
       }
     }
-    else if(e.key==='Escape'){e.stopImmediatePropagation();nacEl.style.display='none';nacIdx=-1;}
+    else if(e.key==='Escape'){e.stopImmediatePropagation();hideNac();}
   });
 })();
 
@@ -18300,15 +21256,17 @@ document.addEventListener('click',e=>{
   const wrap=inp.closest('#input-wrap');
   wrap.style.position='relative';
   wrap.appendChild(slashEl);
-  let slashIdx=-1;
+  let slashIdx=-1, slashAt=null;   // (slashAt: the box's text the list was made for — it is for the whole box)
+  const hideSlash=()=>{ slashEl.style.display='none'; slashIdx=-1; slashAt=null; };
 
   function updateSlash(){
     const v=inp.value;
-    if(!active||!v.startsWith('/')||v.includes(' ')){slashEl.style.display='none';slashIdx=-1;return;}
+    if(!active||!v.startsWith('/')||v.includes(' ')){hideSlash();return;}
     const q=v.slice(1).toLowerCase();
     const matches=q?cmds().filter(c=>c.cmd.startsWith(q)):cmds();
     const show=matches.slice(0,80);
-    if(!show.length){slashEl.style.display='none';slashIdx=-1;return;}
+    if(!show.length){hideSlash();return;}
+    slashAt={value:v,pos:null};
     slashEl.style.display='block'; slashIdx=0;
     slashEl.replaceChildren(...show.map((c,i)=>{
       const row=document.createElement('div');
@@ -18322,11 +21280,16 @@ document.addEventListener('click',e=>{
       el.addEventListener('pointerdown',e=>{e.preventDefault();completeSlash(show[+el.dataset.i]);});
     });
   }
+  // (Only while the box still holds the text the list was made for: a draft put back meanwhile
+  // is never replaced by a command.)
   function completeSlash(c){
+    if(!c||!slashAt||inp.value!==slashAt.value){ hideSlash(); return false; }
     _setComposerText(inp,'/'+c.cmd+' ');
     inp.focus();
-    slashEl.style.display='none';slashIdx=-1;
+    hideSlash();
+    return true;
   }
+  _pickerFollowCursor(inp,slashEl,()=>slashAt,hideSlash);
   inp.addEventListener('input',updateSlash);
   inp.addEventListener('keydown',e=>{
     if(e.isComposing||e.keyCode===229)return;
@@ -18355,13 +21318,18 @@ document.addEventListener('click',e=>{
       const matches=q?cmds().filter(c=>c.cmd.startsWith(q)):cmds();
       const show=matches.slice(0,80);
       const picked=show[slashIdx];
-      if(picked){
-        completeSlash(picked);
+      if(picked&&completeSlash(picked)){
         const argless = (picked.usage||'').trim() === '/'+picked.cmd;
         // Only a command typed out in full runs on this Enter: a prefix ("/c") just fills in
         // the suggestion, so the first suggestion (e.g. /clear, which deletes the chat's
         // saved history) never runs because it happens to be on top.
-        if(e.key==='Enter' && argless && q.trim()===picked.cmd){
+        // A recalled draft written in another chat: the command goes the way Send goes, which
+        // asks before running it here (a recalled /clear would delete this chat's history).
+        if(e.key==='Enter' && argless && q.trim()===picked.cmd && _composerOriginAsks()){
+          slashEl.style.display='none'; slashIdx=-1;
+          setTimeout(()=>{ void doSend(); },0);
+        }
+        else if(e.key==='Enter' && argless && q.trim()===picked.cmd){
           // Belt-and-suspenders against any other handler firing on this same
           // keydown event: synchronously clear inp.value FIRST so any
           // downstream `handleInput(inp.value)` call (main keydown, etc.) sees
@@ -18369,17 +21337,26 @@ document.addEventListener('click',e=>{
           // dispatch via setTimeout(0) so the rest of the current event
           // finishes before we actually fire the command.
           const cmdToRun = inp.value.replace(/\s+$/, '');
+          // The chat it was typed in: if another one opened meanwhile (a waiting tap), the
+          // command is not run there (/clear would delete that chat's history).
+          const typedIn = active ? {conn_id:active.conn_id,target:active.target} : null;
           _setComposerText(inp,'');
           setTimeout(()=>{
+            if(typedIn && !(active && _sameConvAt(active.conn_id,active.target,typedIn.conn_id,typedIn.target))){
+              try{ showToast(cmdToRun.split(/\s/)[0]+' was not run: another chat opened first.'); }catch(_){}
+              return;
+            }
             if(typeof handleInput === 'function') handleInput(cmdToRun);
+            // (The box is empty now: a tap waiting for it goes ahead, after the command ran here.)
+            try{ if(_tapWaiting) _runWaitingTap(); }catch(_){}
           }, 0);
         }
       }
     }
-    else if(e.key==='Escape'){e.stopImmediatePropagation();slashEl.style.display='none';slashIdx=-1;}
+    else if(e.key==='Escape'){e.stopImmediatePropagation();hideSlash();}
   });
   // Close on click outside
-  document.addEventListener('click',e=>{if(!e.target.closest('#slash-autocomplete')&&!e.target.closest('#msg-input'))slashEl.style.display='none';});
+  document.addEventListener('click',e=>{if(!e.target.closest('#slash-autocomplete')&&!e.target.closest('#msg-input'))hideSlash();});
 })();
 
 // ─── Giphy live picker ──────────────────────────────────────────────────────
@@ -18476,6 +21453,7 @@ async function _gifFetchDirect(prov,key,query,n){
     })).filter(x=>x.url);
   }catch(e){return [];}
 }
+let _gifTrayClose=null;   // the GIF tray's own close (set where the tray is built)
 async function giphyFetchTop(query){
   const list=await giphyFetchList(query,1);
   return (list[0]&&list[0].url)||null;
@@ -18487,6 +21465,7 @@ async function giphyFetchTop(query){
   const picker=document.createElement('div');
   picker.id='giphy-picker';
   picker.style.display='none';
+  _gifTrayClose=()=>close();
   const wrap=inp.closest('#input-wrap')||inp.parentNode;
   wrap.style.position='relative';
 
@@ -18516,6 +21495,7 @@ async function giphyFetchTop(query){
   let debounceTimer=null;
   let lastQuery='';
   let hideTimer=null;
+  let searchGen=0;     // a close drops the result of a search still on its way
   // Timestamp of the most recent thumb pick. Suppresses the stray synthetic
   // click iOS fires AFTER the on-tap keyboard dismissal shifts layout (that
   // click can land on body and would otherwise trigger the outside-click close).
@@ -18541,8 +21521,10 @@ async function giphyFetchTop(query){
   }
   function close(){
     clearTimeout(debounceTimer);
+    searchGen++;
     picker.classList.remove('open');
     items=[];idx=-1;lastQuery='';
+    if(grid){ grid.style.opacity=''; grid.style.pointerEvents=''; }
     // Tear the combobox ARIA back down so the shared input is a plain textbox again.
     ['role','aria-controls','aria-haspopup','aria-expanded','aria-activedescendant']
       .forEach(a=>inp.removeAttribute(a));
@@ -18578,7 +21560,7 @@ async function giphyFetchTop(query){
   }
   function renderLoading(q){
     qEl.textContent=q;
-    grid.innerHTML='';
+    grid.innerHTML=''; grid.style.opacity=''; grid.style.pointerEvents='';
     for(let i=0;i<LIMIT;i++){ const sk=document.createElement('div'); sk.className='giphy-skel'; grid.appendChild(sk); }
     items=[];idx=-1;
     show();
@@ -18610,7 +21592,7 @@ async function giphyFetchTop(query){
   }
   function renderResults(list,q){
     qEl.textContent=q;
-    grid.innerHTML='';
+    grid.innerHTML=''; grid.style.opacity=''; grid.style.pointerEvents='';
     items=[];idx=-1;
     if(!list.length){ showMsg('No results for “'+esc(q)+'”'); return; }
     for(const g of list){
@@ -18660,6 +21642,7 @@ async function giphyFetchTop(query){
   async function search(q){
     if(q===lastQuery)return;
     lastQuery=q;
+    const gen=searchGen;
     // The tray's idea of "is there a GIF source" comes from /api/gif/config,
     // fetched once at login. If that fetch was slow or failed, mode/availability
     // are still at their defaults and we would wrongly report "no API key" until
@@ -18667,6 +21650,7 @@ async function giphyFetchTop(query){
     if(!_gifCfgOk){
       _brand(); renderLoading(q);
       await _loadGifConfig();
+      if(gen!==searchGen) return;   // closed meanwhile
       if(_extractQuery(inp.value)!==q){ if(lastQuery===q)lastQuery=''; return; }
       // Still unknown: say so honestly (and clear lastQuery so a retry retries).
       if(!_gifCfgOk){ lastQuery=''; renderCfgError(); return; }
@@ -18677,6 +21661,7 @@ async function giphyFetchTop(query){
     _brand();
     renderLoading(q);
     const list=await giphyFetchList(q,LIMIT);
+    if(gen!==searchGen) return;   // closed meanwhile (Escape, ✕, Shift+Tab): nothing reopens it
     if(_extractQuery(inp.value)!==q){ if(lastQuery===q)lastQuery=''; return; }   // user moved on while the fetch was in flight; clear lastQuery so re-typing the same term re-fetches (no skeleton wedge)
     renderResults(list,q);
   }
@@ -18691,12 +21676,13 @@ async function giphyFetchTop(query){
     if(firstWord==='key'||firstWord==='rating')return null;
     return rest;
   }
-  // Close (X) button — clears the "/giphy ..." prefix so the picker doesn't
-  // immediately reopen on the next input event. Same iOS touchend fix as thumbs.
+  // Close (X) button — closes the results; the search words stay in the box, as with Escape
+  // (typing again opens the results again). Same iOS touchend fix as thumbs.
   const doClose=e=>{
     if(e){e.preventDefault();e.stopPropagation();}
-    if(_extractQuery(inp.value)!=null) inp.value='';
+    const hadFocus=document.activeElement===closeBtn;
     close();
+    if(hadFocus) inp.focus({preventScroll:true});
   };
   let _cbStart=null;
   closeBtn.addEventListener('touchstart',ev=>{const t=ev.touches[0];_cbStart={x:t.clientX,y:t.clientY};},{passive:true});
@@ -18711,6 +21697,14 @@ async function giphyFetchTop(query){
     if(!q){ if(picker.style.display!=='none')close(); return; }
     // DSE-6-2: no search-as-you-type from an encrypted chat; Enter runs /gif, which asks.
     if(_lookupProtected(active?.conn_id,active?.target)){ if(picker.style.display!=='none')close(); return; }
+    // Nor for words written in another chat (a recalled draft): its words go to the GIF service
+    // only once sending it here is approved — never while it is merely edited.
+    if(typeof _composerOrigin!=='undefined'&&_composerOrigin&&active&&!_sameConvAt(_composerOrigin.conn_id,_composerOrigin.target,active.conn_id,active.target)){
+      if(picker.style.display!=='none')close(); return;
+    }
+    // Results of other words are dimmed and can't be chosen until the new ones are shown.
+    if(q!==lastQuery){ grid.style.opacity='.35'; grid.style.pointerEvents='none'; }
+    else { grid.style.opacity=''; grid.style.pointerEvents=''; }   // (back to the words shown)
     debounceTimer=setTimeout(()=>search(q),300);
   });
   // Capture phase so we intercept Enter/Arrows BEFORE msg-input's own bubble
@@ -18734,6 +21728,10 @@ async function giphyFetchTop(query){
     else if(e.key==='ArrowDown'){e.preventDefault();e.stopImmediatePropagation();setActive(idx+cols);}
     else if(e.key==='ArrowUp'){e.preventDefault();e.stopImmediatePropagation();setActive(idx-cols);}
     else if(e.key==='Enter'){
+      // Results of an earlier search (the words changed, the new search not started yet): Enter
+      // sends none of them — it starts the search for the words now in the box instead.
+      const q=_extractQuery(inp.value);
+      if(q!==lastQuery){ e.preventDefault(); e.stopImmediatePropagation(); clearTimeout(debounceTimer); if(q) search(q); return; }
       const sel=items[idx];
       if(sel){e.preventDefault();e.stopImmediatePropagation();pick(sel);}
     }
@@ -18741,11 +21739,39 @@ async function giphyFetchTop(query){
   },true);
   async function pick(sel){
     if(!active)return;
+    // A result of earlier search words (the words changed, the new search not started yet) is
+    // never sent, by click or tap either.
+    if(_extractQuery(inp.value)!==lastQuery) return;
+    // (Not while the paste prompt asks how to paste: the message box sends nothing then.)
+    if(typeof _composerHeldByPaste==='function'&&_composerHeldByPaste()){ _composerHeldNote(); return; }
     const{conn_id,target}=active;
     if(target==='status'){ _statusWinRefuse(conn_id); return; }   // r3: not a conversation
     const url=sel.url;
+    // A /gif draft written in another chat asks first, as Send does (see _submitComposer).
+    if(typeof _composerOriginAsks==='function'&&_composerOriginAsks()){
+      const o=_composerOrigin, before=inp.value;
+      const here=target==='status'?'the server window':target, there=o.target==='status'?'the server window':o.target;
+      close();
+      const ok=await customConfirm(`This draft was written in ${there}. Send the GIF to ${here}?`,'Send here','Don’t send',true,'Send a draft to another chat');
+      if(!ok||inp.value!==before||!active||!_sameConvAt(conn_id,target,active.conn_id,active.target)) return;
+    }
+    const before=inp.value, origin=typeof _composerOrigin!=='undefined'?_composerOrigin:null;
     inp.value=''; close();
-    await _sendChat(conn_id,target,url);   // r7: queued + tracked
+    // (The box is empty now: the draft's chat is forgotten, as after any send.)
+    if(typeof _composerOrigin!=='undefined') _composerOrigin=null;
+    const sent=await _sendChat(conn_id,target,url);   // r7: queued + tracked
+    // Refused (encryption setup, a key check…): the words come back, with the chat they were
+    // written in, unless something else was typed meanwhile.
+    const still=!!active&&_sameConvAt(active.conn_id,active.target,conn_id,target);
+    if(sent===false&&inp.value===''&&still){
+      _setComposerText(inp,before);
+      if(typeof _composerOrigin!=='undefined') _composerOrigin=origin;
+    } else if(sent===false&&before.trim()&&typeof _histKeepDraft==='function'){
+      // (Something else was typed meanwhile, or another chat is open now: the refused words are
+      // kept with the lines set aside with Up, with the chat they were written in.)
+      _histKeepDraft({value:before,start:before.length,end:before.length,held:null,user:currentUser,rev:-1,
+        conv:origin?{conn_id:origin.conn_id,target:origin.target}:{conn_id,target}});
+    }
   }
   // Close on click outside. The <600ms guard suppresses the stray synthetic click
   // iOS fires after a thumb tap (by then the picker has shifted from keyboard
@@ -18813,7 +21839,7 @@ function operPrompt(title,fields,onSubmit){
     }
   }
   html+='<div class="oper-form-actions"><button class="oper-form-btn cancel" data-cryptirc-click="backToOper">Cancel</button>';
-  html+=`<button class="oper-form-btn" id="oper-submit">Execute</button></div></div>`;
+  html+=`<button class="oper-form-btn" id="oper-submit">Send</button></div></div>`;
   body.innerHTML=html;
   bindControls(body,{click:{backToOper:()=>renderOperMain()}});
   document.getElementById('oper-submit').onclick=()=>{
@@ -19075,14 +22101,14 @@ function renderOperMain(){
     html+=`<option value="${esc(net.config.id)}"${sel}>${esc(net.config.label||net.config.server)}</option>`;
   }
   html+='</select></div>';
-  html+='<div class="oper-section"><div class="oper-section-title">IRCd Type</div>';
+  html+='<div class="oper-section"><div class="oper-section-title">Server software <span class="tech-term">IRCd</span></div>';
   html+='<select class="oper-net-select" id="oper-ircd-select">';
   for(const[k,v] of Object.entries(OPER_IRCDS)){
     html+=`<option value="${k}"${_operIRCd===k?' selected':''}>${esc(v.label)}</option>`;
   }
   html+='</select></div>';
-  html+='<div class="oper-section"><div class="oper-section-title">Authenticate</div><div class="oper-grid">';
-  html+='<button class="oper-btn" data-oper-cmd="_operlogin">👑 OPER Login</button></div></div>';
+  html+='<div class="oper-section"><div class="oper-section-title">Sign in as staff</div><div class="oper-grid">';
+  html+='<button class="oper-btn" data-oper-cmd="_operlogin">👑 Staff sign-in (OPER)</button></div></div>';
   const ircd=OPER_IRCDS[_operIRCd];
   if(ircd){
     for(const cat of OPER_CATEGORIES){
@@ -19098,7 +22124,7 @@ function renderOperMain(){
   body.querySelector('#oper-ircd-select').onchange=event=>{_operIRCd=event.currentTarget.value;renderOperMain();};
   // Bind oper login
   const loginBtn=body.querySelector('[data-oper-cmd="_operlogin"]');
-  if(loginBtn) loginBtn.onclick=()=>{if(!_operConnId){showToast('Select a network first');return;}operPrompt('OPER Login',[{id:'name',label:'Oper name',placeholder:'admin'},{id:'pass',label:'Password',type:'password',placeholder:'oper password'}],v=>operSend(`OPER ${v.name} ${v.pass}`));};
+  if(loginBtn) loginBtn.onclick=()=>{if(!_operConnId){showToast('Select a network first');return;}operPrompt('Staff sign-in (OPER)',[{id:'name',label:'Staff login name',placeholder:'e.g. admin'},{id:'pass',label:'Password',type:'password',placeholder:'Staff password'}],v=>operSend(`OPER ${v.name} ${v.pass}`));};
   // Bind command buttons
   if(ircd){
     for(const cat of OPER_CATEGORIES){
@@ -19124,10 +22150,10 @@ function showCertWarning(conn_id){
     <div style="display:flex;align-items:flex-start;gap:10px">
       <span style="font-size:22px;flex-shrink:0">⚠️</span>
       <div style="flex:1">
-        <div style="font-weight:700;margin-bottom:6px;color:var(--warn)">SSL Certificate Error</div>
+        <div style="font-weight:700;margin-bottom:6px;color:var(--warn)">Certificate problem</div>
         <div style="color:var(--text2);line-height:1.5;margin-bottom:10px">
-          <strong>${esc(label)}</strong> is using a self-signed or untrusted SSL certificate. This is common with ZNC bouncers and private IRC servers.<br><br>
-          To connect, edit your network settings and set <strong>"Accept Invalid TLS"</strong> to <strong>Yes (self-signed)</strong>.
+          <strong>${esc(label)}</strong> uses a certificate that can’t be checked (self-signed or untrusted). This is common with ZNC bouncers and private IRC servers.<br><br>
+          To connect anyway, edit the network and set <strong>“Allow unchecked certificates”</strong> to <strong>Yes (self-signed)</strong>.
         </div>
         <div style="display:flex;gap:8px" id="cert-warn-btns"></div>
       </div>
@@ -19146,13 +22172,13 @@ function showCertWarning(conn_id){
   // now fails the check — let the user restore the previous behaviour in one click.
   if(net && _netTlsFixable({...net.config,tls_accept_invalid_certs:true}) && !net.config.tls_accept_invalid_certs && _tlsIdSet(_TLS_FLIPPED_KEY).has(String(conn_id))){
     const undoBtn=document.createElement('button');
-    undoBtn.textContent='Turn verification off again';undoBtn.style.cssText=dismissBtn.style.cssText;
+    undoBtn.textContent='Stop checking the certificate';undoBtn.style.cssText=dismissBtn.style.cssText;
     undoBtn.addEventListener('click',()=>{
       _setNetTlsVerify(net,false); popup.remove();
       { const d=_tlsIdSet(_TLS_DISMISS_KEY); d.add(String(conn_id)); _tlsIdSetSave(_TLS_DISMISS_KEY,d); _tlsStampSync(); }  // don't re-offer it
       // Re-dial so the restored setting is used now (the failing reconnect loop holds the old one).
       wsend({type:'disconnect',id:conn_id}); setTimeout(()=>wsend({type:'connect',id:conn_id}),1500);
-      showToast('Certificate verification turned off again for '+label+' — reconnecting');
+      showToast('The certificate is no longer checked for '+label+' — reconnecting');
     });
     btns.appendChild(undoBtn);
   }
@@ -19386,7 +22412,7 @@ const _VAULT_ACT_KEY='cryptirc_vault_activity_ts';
 const _VAULT_MAX_DELAY=2147483000; // setTimeout overflows past 2^31-1 ms and would fire at once
 // Minutes; fractional values allowed (/autolock 0.5 = 30 s). Anything else = off.
 function getVaultAutoLock(){const v=parseFloat(localStorage.getItem('cryptirc_vault_autolock')||'0');return (isFinite(v)&&v>0)?v:0;}
-function setVaultAutoLock(mins){localStorage.setItem('cryptirc_vault_autolock',String(mins));try{localStorage.setItem(_AUTOLOCK_NOTICE_KEY,'1');}catch(_){}resetVaultAutoLock();}
+function setVaultAutoLock(mins){localStorage.setItem('cryptirc_vault_autolock',String(mins));try{_swDeviceActivity(Date.now(),+mins||0);if(+mins>0)void _closeMessageNotifications(true);}catch(_){}try{localStorage.setItem(_AUTOLOCK_NOTICE_KEY,'1');}catch(_){}resetVaultAutoLock();}
 // One-time notice for devices that already had auto-lock set: it used to do nothing
 // (stuck on a confirm), now it really locks this device.
 const _AUTOLOCK_NOTICE_KEY='cryptirc_autolock_notice_v1';
@@ -19424,7 +22450,7 @@ function resetVaultAutoLock(){
   clearTimeout(_vaultAutoLockTimer); _vaultAutoLockTimer=null;
   const mins=getVaultAutoLock();
   if(!mins)return;
-  if(_vaultLastActivity-_vaultActShared>Math.min(15000,mins*15000)){ _vaultActShared=_vaultLastActivity; try{localStorage.setItem(_VAULT_ACT_KEY,String(_vaultLastActivity));}catch(_){} }
+  if(_vaultLastActivity-_vaultActShared>Math.min(15000,mins*15000)){ _vaultActShared=_vaultLastActivity; try{localStorage.setItem(_VAULT_ACT_KEY,String(_vaultLastActivity));}catch(_){} _swDeviceActivity(_vaultLastActivity,mins); }
   _vaultAutoLockTimer=setTimeout(_vaultAutoLockFire,Math.min(mins*60000,_VAULT_MAX_DELAY));
 }
 // Reset timer on any user interaction. Timers are frozen while a phone/tab is
@@ -19435,8 +22461,9 @@ function resetVaultAutoLock(){
   if(_vaultIdleMs()>=mins*60000 && !_vaultNeedsUnlock && !document.getElementById('vault-overlay')?.classList.contains('show')){ _vaultAutoLockFire(); return; }
   resetVaultAutoLock();
 },{passive:true}));
-// Start the countdown at load too (an untouched tab used to never arm the timer).
-if(getVaultAutoLock()) resetVaultAutoLock();
+// Start the countdown at load too (an untouched tab used to never arm the timer). The service
+// worker hears the setting either way (auto-lock off: it forgets the old time).
+if(getVaultAutoLock()) resetVaultAutoLock(); else { try{ _swDeviceActivity(Date.now(),0); }catch(_){} }
 
 // ─── Seen database ───────────────────────────────────────────────────────────
 // #16: null-prototype map — remote nicks like "__proto__" / "constructor" are keys.
@@ -19535,7 +22562,7 @@ function _markLaneHeld(){
 }
 // ─── 0.5.49: encryption setup progress ──────────────────────────────────────────
 // While a private chat's encryption is being set up, the composer shows
-// "🔐 Setting up encryption… ~N s" over a bar that fills, from real data: the pieces of the
+// "🔐 Starting encryption: getting keys… / Finishing encryption: sending your key… ~N s" over a bar that fills, from real data: the pieces of the
 // contact's key answer that arrived (e2e_bundle_progress, via e2eSetupRun), then the lines
 // of the offer and the first message still to go (this page's send queue and the server's
 // send lane: irc_send_lane / send_lane {pending, eta_ms}). Then "Encrypted ✓" for a moment.
@@ -19627,10 +22654,18 @@ function _encSetupCompute(now){
   view.frac=run.offerBase+(1-run.offerBase)*Math.min(0.97,Math.max(byLines,byTime));
   return view;
 }
+// What the step is doing now: getting the contact's keys, checking them, then (once a
+// message is sent) sending our side of the key exchange.
+function _encSetupStepText(view){
+  if(view.phase==='offer') return 'Finishing encryption: sending your key…';
+  if(view.phase==='wait-offer') return 'Finishing encryption: preparing your message…';
+  if(view.phase==='installing') return 'Starting encryption: checking keys…';
+  return 'Starting encryption: getting keys…';
+}
 function _encSetupText(view){
   if(view.done) return '🔐 Encrypted ✓';
   const secs=view.eta==null?null:Math.max(1,Math.ceil(view.eta/1000));
-  return '🔐 Setting up encryption…'+(secs?` ~${secs} s`:'');
+  return '🔐 '+_encSetupStepText(view)+(secs?` ~${secs} s`:'');
 }
 function _encSetupDetail(view){
   const r=view.run;
@@ -19659,7 +22694,13 @@ function _encSetupPaint(view){
   box.classList.toggle('done',!!view.done);
   if(!box.classList.contains('show')){ box.classList.add('show'); wrap?.classList.add('e2e-setup-shown'); }
   // The live region speaks once at the start of each setup step and once at its end.
-  if(!view.done&&box.dataset.run!==view.key){ box.dataset.run=view.key; live.textContent=`Setting up encryption with ${view.run.nick}.`; }
+  // (Again when it moves on to sending our key: a new step for the listener.)
+  // Spoken once per step, with the words on screen.
+  const step=view.phase==='offer'?'send':view.phase==='wait-offer'?'prepare':'start';
+  const spoken=view.key+'\n'+step;
+  if(!view.done&&box.dataset.run!==spoken){ box.dataset.run=spoken;
+    live.textContent=step==='send'?`Finishing encryption with ${view.run.nick}: sending your key.`:
+      step==='prepare'?`Finishing encryption with ${view.run.nick}: preparing your message.`:`Starting encryption with ${view.run.nick}.`; }
   if(view.done&&box.dataset.doneRun!==view.key){ box.dataset.doneRun=view.key; live.textContent=`Encrypted chat with ${view.run.nick} is set up.`; }
 }
 function encSetupRender(){
@@ -20016,8 +23057,13 @@ function _queuedPlainVerdict(msg,m=_queuedChatMatch(msg)){
   }
   if(typeof e2eTargetState!=='function') return 'send';                 // no engine: wsend's backstop refuses
   let hold=false;
+  const several=m[2].split(',').filter(Boolean).length>1||(typeof _groupPlainFrames!=='undefined'&&_groupPlainFrames.has(msg));
   for(const t of m[2].split(',')){
     if(!t) continue;
+    // A line to several nicks never leaves in clear to a pinned contact without a session (the
+    // same check the send makes, again when the queued line leaves).
+    if(several&&typeof e2ePinnedContact==='function'&&e2ePinnedContact(t,msg.conn_id))
+      return {refuse:true,target:t,restoreDraft:true,reason:`encryption with ${t} isn't set up yet; send to ${t} on its own`};
     let st=null; try{ st=e2eTargetState(t,{conn_id:msg.conn_id}); }catch(_){ return {refuse:true,target:t,reason:'its E2E state could not be checked'}; }
     // Queued as ordinary IRC because the chat was not encrypted, and it is now (turned on
     // here or on another device): the typed text goes back to the composer instead.
@@ -20040,6 +23086,26 @@ function _queuedPlainVerdict(msg,m=_queuedChatMatch(msg)){
 
 // ─── Session manager ─────────────────────────────────────────────────────────
 function closeSessionsPanel(){_overlayClose('sessionsPanel');document.getElementById('sessions-overlay').classList.remove('show');}
+// A window whose list could not load: the reason and a Try again button (it used to be small
+// red text, or "Loading…" for ever when the server never answered).
+function _loadFailed(el,message,retry){
+  if(!el) return;
+  el.textContent='';
+  const box=document.createElement('div');
+  box.style.cssText='padding:24px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:12px';
+  const text=document.createElement('div');
+  text.style.cssText='color:var(--error);font-size:13px';
+  text.textContent=message;
+  const again=document.createElement('button');
+  again.type='button'; again.textContent='Try again';
+  again.style.cssText='padding:8px 18px;border-radius:8px;border:1px solid var(--border2);background:var(--bg3);color:var(--text);cursor:pointer;font:inherit;min-height:var(--btn-min,36px)';
+  again.onclick=()=>{ try{ retry(); }catch(_){} };
+  box.append(text,again); el.append(box);
+}
+// Still showing its "Loading…" after `ms`: no answer came (e.g. the connection dropped).
+function _loadWatch(el,marker,ms,message,retry){
+  setTimeout(()=>{ if(el&&el.isConnected&&el.firstElementChild===marker) _loadFailed(el,message,retry); },ms);
+}
 async function showSessionManager(){
   const list=document.getElementById('sessions-list');
   list.innerHTML='<div style="color:var(--text3);font-size:12px;padding:20px;text-align:center">Loading...</div>';
@@ -20060,43 +23126,25 @@ async function showSessionManager(){
       row.innerHTML=`<span style="font-size:16px;flex-shrink:0">${s.current?'🟢':'⚪'}</span>
         <div style="flex:1;min-width:0">
           <div style="color:var(--text)">${esc(s.prefix)} ${s.current?'<span style="color:var(--accent);font-size:10px">(this device)</span>':''}</div>
-          <div style="font-size:10px;color:var(--text3)">Active ${agoStr} · Created ${created.toLocaleDateString()}</div>
+          <div style="font-size:10px;color:var(--text3)">Last used ${agoStr} · Signed in ${created.toLocaleDateString()}</div>
         </div>
-        ${s.current?'':'<button class="revoke-session" style="background:none;border:1px solid var(--border);color:var(--error);padding:3px 8px;border-radius:4px;cursor:pointer;font-size:10px;flex-shrink:0;font-family:var(--mono)">Revoke</button>'}`;
+        ${s.current?'':'<button class="revoke-session" title="Revoke this session" style="background:none;border:1px solid var(--border);color:var(--error);padding:3px 8px;border-radius:4px;cursor:pointer;font-size:10px;flex-shrink:0;font-family:var(--mono)">Sign out</button>'}`;
       if(!s.current) row.querySelector('.revoke-session').onclick=()=>revokeSession(s.prefix);
       list.appendChild(row);
     }
-  }catch(e){list.innerHTML='<div style="color:var(--error);font-size:12px;padding:20px;text-align:center">Failed to load sessions.</div>';}
+  }catch(e){_loadFailed(list,'Could not load your sessions.',showSessionManager);}
 }
 async function revokeSession(prefix){
-  if(!(await customConfirm('Revoke this session? The device will be logged out.','Revoke')))return;
+  if(!(await customConfirm('Sign this device out? It will need to sign in again.','Sign out')))return;
   try{
     const r=await fetch('/cryptirc/auth/sessions/revoke',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${sessionToken}`},body:JSON.stringify({prefix})});
-    if(!r.ok) showToast('Could not revoke that session (HTTP '+r.status+')');
-  }catch(_){ showToast('Network error — session not revoked'); }
+    if(!r.ok) showToast('Could not sign that device out (HTTP '+r.status+')');
+  }catch(_){ showToast('Network error — the device was not signed out'); }
   showSessionManager();
 }
 
 // ─── IRCv3 Caps panel ────────────────────────────────────────────────────────
-const _IRCV3_CAPS=[
-  {cap:'away-notify',label:'Away Notify',desc:'Get notified when users go away or return'},
-  {cap:'account-notify',label:'Account Notify',desc:'Get notified when users log in/out of services'},
-  {cap:'extended-join',label:'Extended Join',desc:'Show account and realname on join'},
-  {cap:'server-time',label:'Server Time',desc:'Accurate timestamps from the server'},
-  {cap:'multi-prefix',label:'Multi Prefix',desc:'Show all nick prefixes (@%+ etc)'},
-  {cap:'cap-notify',label:'Cap Notify',desc:'Get notified of new/removed server capabilities'},
-  {cap:'message-tags',label:'Message Tags',desc:'IRCv3 message metadata (required for many features)'},
-  {cap:'batch',label:'Batch',desc:'Group related messages together'},
-  {cap:'echo-message',label:'Echo Message',desc:'Server echoes your messages back (multi-device sync)'},
-  {cap:'invite-notify',label:'Invite Notify',desc:'Get notified when someone is invited to a channel'},
-  {cap:'setname',label:'Set Name',desc:'Real-time realname change notifications'},
-  {cap:'account-tag',label:'Account Tag',desc:'Attach account name to messages'},
-  {cap:'userhost-in-names',label:'Userhost in NAMES',desc:'Full user@host in NAMES reply'},
-  {cap:'chghost',label:'Change Host',desc:'Real-time hostname/username change notifications'},
-  {cap:'labeled-response',label:'Labeled Response',desc:'Match server responses to specific commands'},
-  {cap:'draft/typing',label:'Typing Indicators',desc:'See when someone is typing'},
-  {cap:'standard-replies',label:'Standard Replies',desc:'Structured error/warning messages from server'},
-];
+const _IRCV3_CAPS=_ALL_CAPS.map(c=>({cap:c.id,label:c.label,desc:c.desc}));
 
 function showCapsPanel(){
   const sel=document.getElementById('caps-net-select');
@@ -20126,7 +23174,7 @@ function renderCapsToggles(){
     const row=document.createElement('div');
     row.style.cssText='display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);';
     row.innerHTML=`<div style="flex:1;min-width:0">
-      <div style="font-size:12px;color:var(--text);font-weight:500">${c.label}</div>
+      <div style="font-size:12px;color:var(--text);font-weight:500">${c.label} <span class="tech-term">${c.cap}</span></div>
       <div style="font-size:10px;color:var(--text3)">${c.desc}</div>
     </div>
     <button class="appear-toggle${on?' on':''}" data-cap="${c.cap}"></button>`;
@@ -20135,7 +23183,7 @@ function renderCapsToggles(){
   }
   const note=document.createElement('div');
   note.style.cssText='padding:10px 0 0;font-size:10px;color:var(--text3);';
-  note.textContent='Changes apply on next connect. Reconnect the network for changes to take effect.';
+  note.textContent='Changes apply the next time this network connects.';
   list.appendChild(note);
 }
 
@@ -20157,14 +23205,17 @@ function toggleCap(btn,connId,cap){
 // ─── Uploads panel ───────────────────────────────────────────────────────────
 async function showUploadsPanel(){
   const list=document.getElementById('uploads-list');
+  // "Delete all" only when there is something to delete.
+  const delAll=document.getElementById('uploads-delete-all'); if(delAll) delAll.hidden=true;
   list.innerHTML='<div style="color:var(--text3);font-size:12px;padding:20px;text-align:center">Loading...</div>';
   document.getElementById('uploads-overlay').classList.add('show');
   _overlayOpen('uploadsPanel', closeUploadsPanel);
   try{
     const r=await fetch('/cryptirc/uploads',{headers:{'Authorization':`Bearer ${sessionToken}`}});
+    if(!r.ok) throw new Error('HTTP '+r.status);   // a failed load is not "No uploads yet"
     const d=await r.json();
     if(!d.files||!d.files.length){list.innerHTML='<div style="color:var(--text3);font-size:12px;padding:20px;text-align:center">No uploads yet.</div>';return;}
-    list.innerHTML='';
+    list.innerHTML=''; if(delAll) delAll.hidden=false;
     const totalSize=d.files.reduce((a,f)=>a+f.size,0);
     const summary=document.createElement('div');
     summary.style.cssText='font-size:11px;color:var(--text3);padding:4px 0 8px;border-bottom:1px solid var(--border);margin-bottom:6px;';
@@ -20183,7 +23234,7 @@ async function showUploadsPanel(){
       row.querySelector('.upload-del-btn').addEventListener('click',()=>deleteUpload(f.filename));
       list.appendChild(row);
     }
-  }catch(e){list.innerHTML='<div style="color:var(--error);font-size:12px;padding:20px;text-align:center">Failed to load uploads.</div>';}
+  }catch(e){_loadFailed(list,'Could not load your uploads.',showUploadsPanel);}
 }
 function closeUploadsPanel(){_overlayClose('uploadsPanel');document.getElementById('uploads-overlay').classList.remove('show');}
 async function deleteUpload(filename){
@@ -20210,7 +23261,9 @@ function formatBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFi
   let chEl=document.createElement('div');chEl.id='chan-autocomplete';
   chEl.style.cssText='position:absolute;bottom:100%;left:0;right:0;background:var(--bg1);border:1px solid var(--border);border-radius:6px;max-height:200px;overflow-y:auto;display:none;z-index:102;touch-action:pan-y;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;';
   inp.parentNode.appendChild(chEl);
-  let chIdx=-1;
+  let chIdx=-1, chAt=null, chList=[];   // (chAt: the #word the list is for; chList: the list as shown)
+  const hideCh=()=>{ chEl.style.display='none'; chIdx=-1; chAt=null; };
+  const chWord=()=>_pickerWord(inp,/(^|\s)(#[a-zA-Z0-9_\-]{0,30})$/,2);
   function getAllChannels(){
     const out=[];
     for(const net of (typeof networks!=='undefined'?networks:[])){
@@ -20219,12 +23272,12 @@ function formatBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFi
     return [...new Set(out)];
   }
   inp.addEventListener('input',()=>{
-    const v=inp.value,pos=inp.selectionStart,before=v.slice(0,pos);
-    const m=before.match(/(^|\s)(#[a-zA-Z0-9_\-]{0,30})$/);
-    if(!m||m[2].length<2){chEl.style.display='none';chIdx=-1;return;}
-    const q=m[2].toLowerCase();
+    const w=chWord();
+    if(!w||w.m[2].length<2){hideCh();return;}
+    const q=w.m[2].toLowerCase();
     const chans=getAllChannels().filter(c=>c.toLowerCase().startsWith(q)).slice(0,10);
-    if(!chans.length){chEl.style.display='none';chIdx=-1;return;}
+    if(!chans.length){hideCh();return;}
+    chAt=w; chList=chans;
     chEl.style.display='block';chIdx=0;
     chEl.innerHTML=chans.map((c,i)=>`<div class="emoji-ac-item${i===0?' active':''}" data-i="${i}" style="font-size:13px;color:var(--text2)">${esc(c)}</div>`).join('');
     chEl.querySelectorAll('.emoji-ac-item').forEach(el=>{
@@ -20243,11 +23296,15 @@ function formatBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFi
       });
     });
   });
+  _pickerFollowCursor(inp,chEl,()=>chAt,hideCh);
+  // The #word the list was made for, still under the cursor, becomes the channel; nothing else changes.
   function completeChan(ch){
-    const v=inp.value,pos=inp.selectionStart,before=v.slice(0,pos);
-    const m=before.match(/(^|\s)(#[a-zA-Z0-9_\-]{0,30})$/);
-    if(m){_setComposerText(inp,before.slice(0,before.length-m[2].length)+ch+' '+v.slice(pos));inp.focus();}
-    chEl.style.display='none';chIdx=-1;
+    const at=chAt;
+    if(!ch||!_pickerSame(chWord(),at)){ hideCh(); return false; }
+    _pickerReplace(inp,at,ch,/[a-zA-Z0-9_\-]/,true);
+    inp.focus();
+    hideCh();
+    return true;
   }
   inp.addEventListener('keydown',e=>{
     if(e.isComposing||e.keyCode===229)return;
@@ -20256,10 +23313,10 @@ function formatBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFi
     // stopImmediatePropagation — see slash-picker comment for the why.
     if(e.key==='ArrowDown'){e.preventDefault();e.stopImmediatePropagation();chIdx=Math.min(chIdx+1,items.length-1);items.forEach((el,i)=>el.classList.toggle('active',i===chIdx));}
     else if(e.key==='ArrowUp'){e.preventDefault();e.stopImmediatePropagation();chIdx=Math.max(chIdx-1,0);items.forEach((el,i)=>el.classList.toggle('active',i===chIdx));}
-    else if(e.key==='Tab'||e.key==='Enter'){if(chIdx>=0&&chIdx<items.length){e.preventDefault();e.stopImmediatePropagation();const chans=getAllChannels().filter(c=>c.toLowerCase().startsWith(((inp.value.slice(0,inp.selectionStart).match(/(^|\s)(#[a-zA-Z0-9_\-]{0,30})$/)||[])[2]||'').toLowerCase())).slice(0,10);if(chans[chIdx])completeChan(chans[chIdx]);}}
-    else if(e.key==='Escape'){e.stopImmediatePropagation();chEl.style.display='none';chIdx=-1;}
+    else if(e.key==='Tab'||e.key==='Enter'){if(chIdx>=0&&chIdx<items.length){e.preventDefault();e.stopImmediatePropagation();completeChan(chList[chIdx]);}}   // (the item highlighted in the list as shown)
+    else if(e.key==='Escape'){e.stopImmediatePropagation();hideCh();}
   });
-  document.addEventListener('click',e=>{if(!e.target.closest('#chan-autocomplete')&&!e.target.closest('#msg-input'))chEl.style.display='none';});
+  document.addEventListener('click',e=>{if(!e.target.closest('#chan-autocomplete')&&!e.target.closest('#msg-input'))hideCh();});
 })();
 
 // ─── ASCII art generator ─────────────────────────────────────────────────────
@@ -20457,12 +23514,12 @@ function renderStatsChannelList(){
   _bindStatsDelegation();   // idempotent; binds the delegated row/clear listener once
   const body=document.getElementById('chanstats-body');
   // Enable/disable toggle + refresh
-  let html='<div class="appear-section"><div class="appear-row"><div><span class="appear-label">Enable channel stats</span><div style="font-size:10px;color:var(--text3)">Track message counts per nick across sessions</div></div>';
+  let html='<div class="appear-section"><div class="appear-row"><div><span class="appear-label">Count channel messages</span><div style="font-size:10px;color:var(--text3)">Count how many messages each person sends, kept across visits</div></div>';
   html+=`<button class="appear-toggle${_chanStatsEnabled?' on':''}" id="cst-toggle" data-stats-toggle></button></div>`;
-  html+=`<div class="appear-row"><div><span class="appear-label">Sync from server</span><div style="font-size:10px;color:var(--text3)">Pull latest stats from all your devices</div></div>`;
+  html+=`<div class="appear-row"><div><span class="appear-label">Update from the server</span><div style="font-size:10px;color:var(--text3)">Get the latest counts from all your devices</div></div>`;
   html+=`<button data-stats-refresh style="background:var(--bg3);border:1px solid var(--border);color:var(--text2);padding:5px 12px;border-radius:6px;cursor:pointer;font-family:var(--mono);font-size:11px;display:flex;align-items:center;gap:4px"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>Refresh</button></div></div>`;
   if(!_chanStatsEnabled){
-    html+='<div class="cst-empty">Stats tracking is disabled. Enable it above to start collecting channel statistics.</div>';
+    html+='<div class="cst-empty">Counting is off. Turn it on above to start counting channel messages.</div>';
     body.innerHTML=html;return;
   }
   // Build channel list sorted by total messages
@@ -20739,16 +23796,31 @@ function _smartPasteApplyExpire(){
   sel.value=_smartPasteExpire();
   if(!sel.value) sel.value='0';
 }
+// The chat the text was pasted in: the link or the text goes there, whatever chat is open
+// by the time it is ready (also after a failed try).
+let _smartPasteOrigin=null;
+function _smartPasteHere(origin){ return !!(origin&&active&&active.conn_id===origin.conn_id&&_sameConv(active.target,origin.target)); }
+// Not the open chat any more: the result is copied (or shown in a box to copy) instead.
+async function _deliverElsewhere(origin,value,what){
+  const copied=typeof copyTextToClipboard==='function'?await copyTextToClipboard(value):false;
+  if(copied){ showToast(`${what} for ${origin.target} is copied. Paste it there.`); return; }
+  await customConfirm(`${what} for ${origin.target} (copy it from here):\n\n${value}`,'Done','Close');
+}
 function smartPasteYes(){
   document.getElementById('smart-paste-dialog').classList.remove('show');
+  _overlayClose('smartPaste');
   if(!_smartPasteText||!active)return;
-  if(!_chatAllowsPublicContent(active)){
+  if(!_chatAllowsPublicContent(_smartPasteOrigin||active)){
     smartPasteNo();
-    showToast('Server-hosted pastes are unavailable in encrypted chats. Your text is in the composer.');
+    showToast('Sharing text as a link is not available in encrypted chats. Your text is in the message box.');
     return;
   }
   const text=_smartPasteText,type=_smartPasteType;
   _smartPasteText='';
+  // The link belongs to the chat the text was pasted in (another chat may be open when it is
+  // ready); taken with the text, so a newer paste prompt keeps its own.
+  const origin=_smartPasteOrigin||{conn_id:active.conn_id,target:active.target};
+  _smartPasteOrigin=null;
   const sel=document.getElementById('sp-expire');
   // Re-validate on read too: the dialog markup could be missing on an older
   // cached index.html even though this app.js is fresh (they're separate
@@ -20768,28 +23840,45 @@ function smartPasteYes(){
     body:JSON.stringify({content:text,language:type,content_type:type,expires_in:expSecs,password:null})
   }).then(async r=>{
     const d=await r.json().catch(()=>({})),inp=document.getElementById('msg-input');
-    if(!r.ok||!d.url){_smartPasteFailed(text,type,d.error||d.message||('HTTP '+r.status));return;}
-    _setComposerText(inp,d.url);
-    const kindLabel=type==='html'?'HTML app paste':type==='markdown'?'Markdown paste':'Paste';
-    showToast(expSecs?`${kindLabel} created (expires in ${expLabel.toLowerCase()}) — URL in input bar`:`${kindLabel} created — URL in input bar`);
-  }).catch(()=>{_smartPasteFailed(text,type,'network error');});
+    if(!r.ok||!d.url){_smartPasteFailed(text,type,d.error||d.message||('HTTP '+r.status),origin);return;}
+    const kindLabel=type==='html'?'Web page link':type==='markdown'?'Formatted text link':'Link';
+    if(!_smartPasteHere(origin)){ await _deliverElsewhere(origin,d.url,'The link'); return; }   // another chat's draft is left alone
+    // Added to what is typed (it used to replace the whole draft).
+    const v=inp.value;
+    _setComposerText(inp,v&&!/\s$/.test(v)?v+' '+d.url:v+d.url);
+    showToast(expSecs?`${kindLabel} ready in the message box (expires in ${expLabel.toLowerCase()})`:`${kindLabel} ready in the message box`);
+  }).catch(()=>{_smartPasteFailed(text,type,'network error',origin);});
 }
 // A failed paste must not lose the multi-line text: the chat input is a single-line
 // <input>, so writing it back there stripped every newline. Re-open the dialog with
 // the original text instead — the user can retry, or pick "No" to paste it into the
 // input as before.
-function _smartPasteFailed(text,type,why){
-  _smartPasteText=text; _smartPasteType=type;
+function _smartPasteFailed(text,type,why,origin){
+  // A newer paste prompt is open: it stays; this text is copied for its own chat instead.
+  if(_smartPasteText&&document.getElementById('smart-paste-dialog')?.classList.contains('show')){
+    showToast('Could not make the link ('+why+').');
+    void customConfirm(`Your pasted text for ${(origin||active||{target:'this chat'}).target} (copy it from here):\n\n${text}`,'Done','Close');
+    return;
+  }
+  _smartPasteText=text; _smartPasteType=type; if(origin) _smartPasteOrigin=origin;
   const dlg=document.getElementById('smart-paste-dialog');
-  if(dlg) dlg.classList.add('show');
+  if(dlg){ dlg.classList.add('show'); try{ _gifTrayClose?.(); }catch(_){} _overlayOpen('smartPaste',smartPasteCancel,dlg); }
   else { const inp=document.getElementById('msg-input'); if(inp) _setComposerText(inp,text); }
-  showToast('Paste failed ('+why+') — your text is kept, try again or choose No');
+  showToast('Could not make the link ('+why+'). Your text is kept: try again, or choose Paste as text');
+}
+// The prompt's ✕: nothing is pasted (paste again to choose).
+function smartPasteCancel(){
+  document.getElementById('smart-paste-dialog').classList.remove('show');
+  _overlayClose('smartPaste');
+  _smartPasteText=''; _smartPasteOrigin=null;
 }
 function smartPasteNo(){
   document.getElementById('smart-paste-dialog').classList.remove('show');
-  const input=document.getElementById('msg-input');
-  _setComposerText(input,input.value+_smartPasteText);
-  _smartPasteText='';
+  _overlayClose('smartPaste');
+  const input=document.getElementById('msg-input'), text=_smartPasteText, origin=_smartPasteOrigin;
+  _smartPasteText=''; _smartPasteOrigin=null;
+  if(origin&&!_smartPasteHere(origin)){ void _deliverElsewhere(origin,text,'The text'); return; }
+  _setComposerText(input,input.value+text);
 }
 
 // Import active KeepNick preferences written by older clients. The server only
@@ -20871,6 +23960,7 @@ function gatherPreferences(){
     pmCooldown: parseInt(localStorage.getItem('cryptirc_pm_cooldown')||'24'),
     pmNotify: localStorage.getItem('cryptirc_pm_notify')!=='false',
     pmDeliverFirst: localStorage.getItem('cryptirc_pm_deliver_first')!=='false',
+    pmOff: localStorage.getItem('cryptirc_pm_off')==='true',
     _pmSettingsTs: parseInt(localStorage.getItem('cryptirc_pm_settings_ts')||'0'),
     pmNet: loadPmNet(),
     _pmNetTs: parseInt(localStorage.getItem('cryptirc_pm_net_ts')||'0'),
@@ -21104,6 +24194,7 @@ function _onServerError(message){
   // A refused send (too many comma-separated recipients — F9): the server sent nothing.
   if(/^Too many recipients\b/i.test(m)){ toast('⚠ '+m); return; }
   // Refused AI key/token save (e.g. over 32 KB), or the provider-key store failed.
+  // (Which save it was is told by its own numbered refusal, 'save_refused': this is the wording only.)
   if(/^AI key\b/i.test(m)){ toast('AI key not saved — '+m.replace(/^AI key(\/token)?:?\s*/i,'')); return; }
   // Delete-account password check refused because the server's KDF pool is busy.
   if(/^Server busy\b/i.test(m)){
@@ -21121,7 +24212,8 @@ function _onServerError(message){
   if(/slow down\b/i.test(m)){ toast(m); return; }
   // Non-prefs saves (notepad / stats / password safe / bot config), over-size frames
   // and files moved aside as corrupt: show the server's own wording, at most every 5 s.
-  if(/^(Notepad|Stats|Password safe|Bot config|Message too large)\b|save failed|not saved|not processed|\.corrupt\./i.test(m) && !/^Preferences/i.test(m)){
+  // (A Save bots the server refused: which one is told by its numbered refusal, 'save_refused'.)
+  if(/^(Notepad|Stats|Password safe|Bot config|Message too large)\b|save failed|not saved|partly saved|not processed|\.corrupt\./i.test(m) && !/^Preferences/i.test(m)){
     toast(m);
     return;
   }
@@ -21501,6 +24593,7 @@ function restorePreferences(p){
         if(p.pmCooldown!=null) localStorage.setItem('cryptirc_pm_cooldown',String(p.pmCooldown));
         if(p.pmNotify!=null) localStorage.setItem('cryptirc_pm_notify',p.pmNotify?'true':'false');
         if(p.pmDeliverFirst!=null) localStorage.setItem('cryptirc_pm_deliver_first',p.pmDeliverFirst?'true':'false');
+        if(p.pmOff!=null) localStorage.setItem('cryptirc_pm_off',p.pmOff?'true':'false');
         localStorage.setItem('cryptirc_pm_settings_ts',String(serverTs));
       }
     }
@@ -21859,20 +24952,20 @@ function _favMenuItems(connId,target,isChannel){
   ];
   if(_canPopOut()){
     const det=isDetached(connId,target);
-    items.push({text: det?'⧉ Reattach':'⧉ Pop Out', action: ()=> det?reattachView(connId,target):detachView(connId,target)});
+    items.push({text: det?'⧉ Reattach':'⧉ Open in its own window', action: ()=> det?reattachView(connId,target):detachView(connId,target)});
   }
   if(!isChannel){
     const pmAllowed=isPmAllowedFor(connId,target);
     items.push({
-      text: pmAllowed?'🛡 Remove PM allow':'🛡 Allow PMs',
+      text: pmAllowed?'🛡 Stop always allowing private messages':'🛡 Always allow private messages',
       action: ()=>{
-        if(pmAllowed){removePmAllow(target,connId); showToast(`${target} removed from PM allow list`);}
-        else {addPmAllow(target,connId); showToast(`PMs from ${target} will now bypass protection`);}
+        if(pmAllowed){removePmAllow(target,connId); showToast(`${target} removed from your allowed senders`);}
+        else {addPmAllow(target,connId); showToast(`${target} can always send you private messages now`);}
       },
     });
   }
   if(isChannel){
-    items.push({text:'⚙ Channel Modes',action:()=>openChanModes(connId,target)});
+    items.push({text:'⚙ Channel settings',action:()=>openChanModes(connId,target)});
     items.push({text:'Leave',action:()=>wsend({type:'part_channel',conn_id:connId,channel:target}),style:'color:#f87171'});
   } else {
     items.push({text:'Close',action:()=>{toggleFavorite(connId,target);closeQuery(connId,target.toLowerCase());},style:'color:#f87171'});
@@ -22104,6 +25197,7 @@ function showLinksOverlay(){
   document.getElementById('links-body').innerHTML='<div style="color:var(--text3);padding:20px;text-align:center">Waiting for server response...</div>';
   document.getElementById('links-count').textContent='';
   document.getElementById('links-overlay').style.display='flex';
+  _overlayTrack('links',document.getElementById('links-overlay'),closeLinksOverlay);
   window._linksData=[];
 }
 function closeLinksOverlay(){document.getElementById('links-overlay').style.display='none';window._linksData=null;}
@@ -22247,8 +25341,16 @@ function loadMuted(){try{return JSON.parse(localStorage.getItem('cryptirc_muted'
 // old (muted) key would resurrect it on the next merge, so a channel you un-muted
 // (to resume push) silently stayed muted across devices.
 function saveMuted(m){try{localStorage.setItem('cryptirc_muted',JSON.stringify(m));stampPreference('cryptirc_muted_ts');}catch(e){} savePrefsToServer();}
-function isMuted(key){return !!loadMuted()[key];}
-function toggleMute(key){const m=loadMuted();if(m[key])delete m[key];else m[key]=true;saveMuted(m);_syncMutedChannelsToServer();renderSidebar();}
+// A chat's mute key is "<network>/<chat name>": the name compares as IRC does on that network
+// (its CASEMAPPING), so muting #Help also silences a line addressed to #help.
+function _muteKeysFor(m,key){
+  const i=key.indexOf('/');
+  if(i<0||key.startsWith('net:')) return m[key]?[key]:[];
+  const conn=key.slice(0,i), fold=_chanKeyFold(conn), name=fold(key.slice(i+1));
+  return Object.keys(m).filter(k=>m[k]&&k.length>i&&k.slice(0,i+1)===conn+'/'&&fold(k.slice(i+1))===name);
+}
+function isMuted(key){return _muteKeysFor(loadMuted(),key).length>0;}
+function toggleMute(key){const m=loadMuted();const was=_muteKeysFor(m,key);if(was.length){for(const k of was)delete m[k];}else m[key]=true;saveMuted(m);_syncMutedChannelsToServer();renderSidebar();}
 // True when a channel/PM buffer is silenced — the buffer itself or its whole
 // network is muted. Used to suppress mention ALERTS (notices inbox, red/taskbar
 // badge, sound, popup) for muted targets while leaving non-muted targets normal.
@@ -22275,7 +25377,10 @@ function _syncMutedChannelsToServer(){
     try{ localStorage.setItem('cryptirc_netmute_migrated','1'); }catch(_){}
   }
   const chans=[], nets=[];
-  for(const k in m){ if(!m[k])continue; if(k.startsWith('net:')) nets.push(k.slice(4)); else chans.push(k); }
+  // (The private chat with the user named "status" is muted for pushes under the IRC nick the
+  // server sees, not the app's own name for that chat.)
+  const pushKey=k=>{ const i=k.indexOf('/'); return i>=0&&k.slice(i+1)===_STATUS_NICK_Q ? k.slice(0,i+1)+'status' : k; };
+  for(const k in m){ if(!m[k])continue; if(k.startsWith('net:')) nets.push(k.slice(4)); else chans.push(pushKey(k)); }
   const curC=(_notifPrefs.muted_channels||[]).slice().sort().join('\n');
   const curN=(_notifPrefs.muted_networks||[]).slice().sort().join('\n');
   const nextC=chans.slice().sort().join('\n'), nextN=nets.slice().sort().join('\n');
@@ -22350,19 +25455,20 @@ async function _pushSettingsPutNow(patch){
 // server's own `enabled` flag, re-read before every change is sent). With push off
 // the mirror is cleared, and it is cleared/refilled together with the on/off switch.
 let _pushFiltersSent=null,_pushFiltersTimer=null,_pushFiltersLastReal=null;
-const _PUSH_FILTERS_EMPTY={ignore:[],pm_protect:{enabled:false,cooldown_hours:24,deliver_first:true,allow:[]},pm_protect_net:{}};
+const _PUSH_FILTERS_EMPTY={ignore:[],pm_protect:{enabled:false,cooldown_hours:24,deliver_first:true,allow:[],off:false},pm_protect_net:{}};
 function _gatherPushFilters(){
   const cd=v=>{ const n=parseInt(v,10); return Number.isFinite(n)&&n>0?n:24; };
   const net={};
   for(const [cid,n] of Object.entries(loadPmNet()||{})){
     if(!n||!n.override) continue;
     net[cid]={enabled:!!n.enabled,cooldown_hours:cd(n.cooldown),deliver_first:n.deliverFirst!==false,
-      allow:Array.isArray(n.allowList)?n.allowList.map(x=>String(x).toLowerCase()):[]};
+      allow:Array.isArray(n.allowList)?n.allowList.map(x=>String(x).toLowerCase()):[],off:n.off===true};
   }
   return {
     ignore:[...ignoreList].map(x=>String(x).toLowerCase()).sort(),
     pm_protect:{enabled:localStorage.getItem('cryptirc_block_pms')==='true',cooldown_hours:cd(localStorage.getItem('cryptirc_pm_cooldown')||'24'),
-      deliver_first:localStorage.getItem('cryptirc_pm_deliver_first')!=='false',allow:[...pmAllowList].map(x=>String(x).toLowerCase()).sort()},
+      deliver_first:localStorage.getItem('cryptirc_pm_deliver_first')!=='false',allow:[...pmAllowList].map(x=>String(x).toLowerCase()).sort(),
+      off:localStorage.getItem('cryptirc_pm_off')==='true'},
     pm_protect_net:net,
   };
 }
@@ -22409,6 +25515,7 @@ function openFloatDd(anchorBtn,items){
   }
   el.classList.add('open');
   el._anchorBtn=anchorBtn;
+  _a11yPopupOpened(el,anchorBtn,{label:'Options',close:closeFloatDd,items:'.float-dropdown-item'});
   const r=anchorBtn.getBoundingClientRect();
   // 0×0 anchors come from openFloatDdAt (right-click cursor); real buttons (kebabs)
   // have non-zero size. Cursor → align menu's LEFT edge to cursor (drops down-right).
@@ -22443,7 +25550,7 @@ function openFloatDd(anchorBtn,items){
 }
 function closeFloatDd(){
   const el=document.getElementById('float-dropdown');
-  if(el){el.classList.remove('open');el._anchorBtn=null;el.innerHTML='';}
+  if(el){const was=el.classList.contains('open');el.classList.remove('open');el._anchorBtn=null;if(was)_a11yPopupClosed(el);el.innerHTML='';}
 }
 function toggleFloatDd(anchorBtn,items){
   const el=_floatDd();
@@ -22462,7 +25569,7 @@ function _netMenuItems(id,label){
     {text:'⚡ Connect',action:()=>wsend({type:'connect',id})},
     {text:'✕ Disconnect',action:()=>wsend({type:'disconnect',id})},
     {text:muted?'🔔 Unmute':'🔇 Mute',action:()=>toggleMute('net:'+id)},
-    {text:'✕ Close All PMs',action:()=>closeAllPMs(id)},
+    {text:'✕ Close all private chats',action:()=>closeAllPMs(id)},
     {text:'✎ Edit',action:()=>editNetwork(id)},
     {text:'🗑 Remove',action:()=>removeNetwork(id,label),style:'color:#f87171'},
   ];
@@ -22481,19 +25588,19 @@ function _chanMenuItems(connId,target,kind){
   ];
   if(_canPopOut()){
     const det=isDetached(connId,target);
-    items.push({text: det?'⧉ Reattach':'⧉ Pop Out', action: ()=> det?reattachView(connId,target):detachView(connId,target)});
+    items.push({text: det?'⧉ Reattach':'⧉ Open in its own window', action: ()=> det?reattachView(connId,target):detachView(connId,target)});
   }
   if(kind==='pm'){
     const pmAllowed=isPmAllowedFor(connId,target);
     items.push({
-      text: pmAllowed?'🛡 Remove PM allow':'🛡 Allow PMs',
+      text: pmAllowed?'🛡 Stop always allowing private messages':'🛡 Always allow private messages',
       action: ()=>{
-        if(pmAllowed){removePmAllow(target,connId); showToast(`${target} removed from PM allow list`);}
-        else {addPmAllow(target,connId); showToast(`PMs from ${target} will now bypass protection`);}
+        if(pmAllowed){removePmAllow(target,connId); showToast(`${target} removed from your allowed senders`);}
+        else {addPmAllow(target,connId); showToast(`${target} can always send you private messages now`);}
       },
     });
   }
-  if(kind==='channel') items.push({text:'⚙ Channel Modes',action:()=>openChanModes(connId,target)});
+  if(kind==='channel') items.push({text:'⚙ Channel settings',action:()=>openChanModes(connId,target)});
   if(kind==='channel') items.push({text:'Leave',action:()=>wsend({type:'part_channel',conn_id:connId,channel:target}),style:'color:#f87171'});
   else items.push({text:'Close',action:()=>closeQuery(connId,target),style:'color:#f87171'});
   return items;
@@ -22509,23 +25616,23 @@ let _cm=null, _cmRefreshT=null;
 // registered at Services" and is set by Services only — the op-settable join
 // restriction is +R (uppercase): "only registered users may join".
 const _CM_FLAGS=[
-  ['n','No external messages','Block messages from users who are not in the channel'],
+  ['n','Only members can write','Block messages from people who are not in the channel'],
   ['t','Topic locked','Only channel operators may change the topic'],
-  ['m','Moderated','Only voiced (+v) users and operators may speak'],
-  ['i','Invite only','Users must be invited (or match the +I list) to join'],
-  ['R','Registered only','Only registered (Services-identified) users may join'],
-  ['z','TLS only','Only users connected over SSL/TLS may join'],
-  ['s','Secret','Hide the channel from /LIST and /WHOIS, as if it does not exist'],
-  ['p','Private','Hidden from /LIST (still visible in members /WHOIS)'],
-  ['c','Block colors','Reject messages containing mIRC/ANSI color codes'],
-  ['S','Strip colors','Strip color codes from messages instead of blocking them'],
-  ['C','Block CTCPs','Reject CTCPs sent to the channel'],
-  ['T','Block channel notices','Reject NOTICEs sent to the channel'],
-  ['N','No nick changes','Prevent users from changing nick while in the channel'],
-  ['G','Filter bad words','Censor words from the network badword list'],
-  ['Q','No kicks','Disallow /KICK (force kicks through Services)'],
+  ['m','Moderated','Only people allowed to speak (voiced, +v) and operators may write'],
+  ['i','Invite only','People must be invited (or be on the invite list, +I) to join'],
+  ['R','Registered only','Only people signed in to a registered nickname may join'],
+  ['z','Secure connections only','Only people on a secure connection (TLS) may join'],
+  ['s','Secret','Hide the channel from the channel list and from WHOIS, as if it does not exist'],
+  ['p','Private','Hidden from the channel list (members still show it in WHOIS)'],
+  ['c','Block colors','Reject messages that contain color codes'],
+  ['S','Strip colors','Remove color codes from messages instead of blocking them'],
+  ['C','Block app requests','Reject automatic app requests (CTCP) sent to the channel'],
+  ['T','Block channel notices','Reject notices (NOTICE) sent to the channel'],
+  ['N','No name changes','Stop people from changing their nickname while in the channel'],
+  ['G','Filter bad words','Hide words from the network’s bad-word list'],
+  ['Q','No kicks','Nobody can kick (only network services can)'],
 ];
-const _CM_LISTS=[['b','Bans','🚫'],['e','Exempts','✅'],['I','Invex','✉']];
+const _CM_LISTS=[['b','Bans','🚫'],['e','Ban exceptions','✅'],['I','Invite list','✉']];
 function _cmIsOp(connId,target){return /[~&@]/.test(getMyPrefix(connId,target));}
 function _cmMatch(conn_id,channel){return _cm&&_cm.connId===conn_id&&String(_cm.target).toLowerCase()===String(channel||'').toLowerCase();}
 function openChanModes(connId,target){
@@ -22718,20 +25825,20 @@ function cmRender(){
   const ro=!_cm.isOp;
   const prevAdd=(document.getElementById('cm-add-input')||{}).value||'';
   const known=new Set(_CM_FLAGS.map(f=>f[0]));
-  let h=`<div class="cm-box"><div class="cm-header"><span class="cm-title">⚙ Channel Modes — ${esc(_cm.target)}</span><button class="cm-close" id="cm-close-btn" aria-label="Close">✕</button></div><div class="cm-body">`;
-  if(ro)h+=`<div class="cm-readonly">👁 You are not a channel operator — view only.</div>`;
-  h+=`<div class="cm-section"><div class="cm-section-title">Modes</div>`;
+  let h=`<div class="cm-box"><div class="cm-header"><span class="cm-title">⚙ Channel Settings — ${esc(_cm.target)}</span><button class="cm-close" id="cm-close-btn" aria-label="Close">✕</button></div><div class="cm-body">`;
+  if(ro)h+=`<div class="cm-readonly">👁 You are not a channel operator, so you can only look.</div>`;
+  h+=`<div class="cm-section"><div class="cm-section-title">Settings <span class="tech-term">modes</span></div>`;
   for(const [c,label,sub] of _CM_FLAGS){
     h+=`<label class="cm-toggle"><input type="checkbox" data-flag="${c}"${_cm.flags.has(c)?' checked':''}${ro?' disabled':''}><span class="cm-switch"></span><span class="cm-toggle-label">${esc(label)}<div class="cm-toggle-sub">${esc(sub)}</div></span><span class="cm-flag">+${c}</span></label>`;
   }
   for(const c of _cm.flags){ if(!known.has(c)&&c!=='k'&&c!=='l'){ h+=`<label class="cm-toggle"><input type="checkbox" data-flag="${esc(c)}" checked${ro?' disabled':''}><span class="cm-switch"></span><span class="cm-toggle-label">Mode +${esc(c)}</span><span class="cm-flag">+${esc(c)}</span></label>`; } }
   h+=`</div>`;
-  h+=`<div class="cm-section"><div class="cm-section-title">Channel key (+k)</div><div class="cm-row"><input class="cm-input" id="cm-key-input" placeholder="no key set" value="${esc(_cm.key)}"${ro?' disabled':''}><button class="cm-btn" id="cm-key-set"${ro?' disabled':''}>Set</button><button class="cm-btn" id="cm-key-clear"${ro||!_cm.key?' disabled':''}>Clear</button></div></div>`;
-  h+=`<div class="cm-section"><div class="cm-section-title">User limit (+l)</div><div class="cm-row"><input class="cm-input" id="cm-limit-input" type="number" min="1" inputmode="numeric" placeholder="no limit" value="${esc(_cm.limit)}"${ro?' disabled':''}><button class="cm-btn" id="cm-limit-set"${ro?' disabled':''}>Set</button><button class="cm-btn" id="cm-limit-clear"${ro||!_cm.limit?' disabled':''}>Clear</button></div></div>`;
-  h+=`<div class="cm-section"><div class="cm-tabs">`;
-  for(const [l,label,icon] of _CM_LISTS){ h+=`<div class="cm-tab${_cm.tab===l?' active':''}" data-tab="${l}">${icon} ${label} <span class="cm-count">${_cm.collecting[l]?'…':_cm.lists[l].length}</span></div>`; }
-  h+=`</div><div class="cm-list" id="cm-list">${cmListHtml()}</div>`;
-  if(!ro)h+=`<div class="cm-add"><input class="cm-input" id="cm-add-input" placeholder="nick!user@host" value="${esc(prevAdd)}"><button class="cm-btn primary" id="cm-add-btn">Add</button></div>`;
+  h+=`<div class="cm-section"><div class="cm-section-title">Password to join <span class="tech-term">key, +k</span></div><div class="cm-row"><input class="cm-input" id="cm-key-input" placeholder="No password set" value="${esc(_cm.key)}"${ro?' disabled':''}><button class="cm-btn" id="cm-key-set"${ro?' disabled':''}>Set</button><button class="cm-btn" id="cm-key-clear"${ro||!_cm.key?' disabled':''}>Clear</button></div></div>`;
+  h+=`<div class="cm-section"><div class="cm-section-title">Most people allowed in <span class="tech-term">limit, +l</span></div><div class="cm-row"><input class="cm-input" id="cm-limit-input" type="number" min="1" inputmode="numeric" placeholder="No limit" value="${esc(_cm.limit)}"${ro?' disabled':''}><button class="cm-btn" id="cm-limit-set"${ro?' disabled':''}>Set</button><button class="cm-btn" id="cm-limit-clear"${ro||!_cm.limit?' disabled':''}>Clear</button></div></div>`;
+  h+=`<div class="cm-section"><div class="cm-tabs" role="tablist" aria-label="Lists">`;
+  for(const [l,label,icon] of _CM_LISTS){ h+=`<div class="cm-tab${_cm.tab===l?' active':''}" data-tab="${l}" role="tab" aria-selected="${_cm.tab===l}" aria-controls="cm-list"${_a11yTabAttr(_cm.tab===l?0:-1)}><span aria-hidden="true">${icon}</span> ${label} <span class="cm-count">${_cm.collecting[l]?'…':_cm.lists[l].length}</span></div>`; }
+  h+=`</div><div class="cm-list" id="cm-list" role="tabpanel">${cmListHtml()}</div>`;
+  if(!ro)h+=`<div class="cm-add"><input class="cm-input" id="cm-add-input" placeholder="e.g. nick!*@* or *!*@host" value="${esc(prevAdd)}"><button class="cm-btn primary" id="cm-add-btn">Add</button></div>`;
   h+=`</div></div>`;
   ov.innerHTML=h;
   ov.querySelector('#cm-close-btn').addEventListener('click',closeChanModes);
@@ -22745,6 +25852,15 @@ function cmRender(){
     ov.querySelectorAll('.cm-del').forEach(b=>b.addEventListener('click',()=>cmRemoveEntry(b.dataset.mask)));
   }
   ov.querySelectorAll('.cm-tab').forEach(t=>t.addEventListener('click',()=>cmSwitchTab(t.dataset.tab)));
+  // ←/→ between the list tabs (the tab keeps focus after the panel redraws).
+  ov.querySelector('.cm-tabs')?.addEventListener('keydown',e=>{
+    if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight') return;
+    const tabs=_CM_LISTS.map(x=>x[0]), i=tabs.indexOf(_cm?.tab);
+    e.preventDefault();
+    const next=tabs[(i+(e.key==='ArrowRight'?1:tabs.length-1))%tabs.length];
+    cmSwitchTab(next);
+    ov.querySelector(`.cm-tab[data-tab="${next}"]`)?.focus();
+  });
   const _nb=ov.querySelector('.cm-body'); if(_nb)_nb.scrollTop=_cmScroll;
 }
 // Close when tapping the dark backdrop (not the box)
@@ -22871,15 +25987,16 @@ function showNickMenu(e,nick){
   const ch=conv?conv.target:'';
   const closeAfter=()=>{closeNickMenu();if(isMobile)closeNickPanelMobile();};
   const items=[
-    {label:'Whois',     action:()=>{if(conv){if(!window._pendingWhois)window._pendingWhois={};window._pendingWhois[conv.conn_id]=nick;wsend({type:'send',conn_id:conv.conn_id,raw:`WHOIS ${nick}`});closeAfter();}}},
-    {label:'Query',     action:()=>{if(conv){closeAfter();setActive(conv.conn_id,_dmTarget(nick));closeSidebar();}}},
+    {label:'Info', title:'WHOIS', action:()=>{if(conv){if(!window._pendingWhois)window._pendingWhois={};window._pendingWhois[conv.conn_id]=nick;wsend({type:'send',conn_id:conv.conn_id,raw:`WHOIS ${nick}`});closeAfter();}}},
+    {label:'Private message', title:'Query', action:()=>{if(conv){closeAfter();setActive(conv.conn_id,_dmTarget(nick));closeSidebar();}}},
     {label:'Mention',   action:()=>insertNick(nick)},
-    {label:'Slap',      action:async()=>{if(!conv)return;if(conv.target==='status'){_statusWinRefuse(conv.conn_id);return;}const st=`slaps ${nick} around a bit with a large trout`;await _sendChat(conv.conn_id,conv.target,`\x01ACTION ${st}\x01`,{kind:'action'});}},   // r7: queued + tracked
-    {label:loadMonitor()[nick.toLowerCase()]?'Unmonitor':'Monitor', action:()=>{const k=nick.toLowerCase();if(loadMonitor()[k]){monitorRemove(nick);showToast(`Removed ${nick} from monitor`);}else{monitorAdd(nick);showToast(`Added ${nick} to monitor`);}}},
+    {label:'Copy nickname', action:async()=>{const ok=typeof copyTextToClipboard==='function'?await copyTextToClipboard(nick):false;showToast(ok?`Copied ${nick}`:'Could not copy the nickname');}},
+    {label:'Slap with a trout', title:'/slap', action:async()=>{if(!conv)return;if(conv.target==='status'){_statusWinRefuse(conv.conn_id);return;}const st=`slaps ${nick} around a bit with a large trout`;await _sendChat(conv.conn_id,conv.target,`\x01ACTION ${st}\x01`,{kind:'action'});}},   // r7: queued + tracked
+    {label:loadMonitor()[nick.toLowerCase()]?'Stop watching':'Watch when online', title:'MONITOR', action:()=>{const k=nick.toLowerCase();if(loadMonitor()[k]){monitorRemove(nick);showToast(`Stopped watching ${nick}`);}else{monitorAdd(nick);showToast(`Watching ${nick}: you will see when they come online`);}}},
     {label:'📝 Note', action:async()=>{const notes=loadUserNotes();const existing=notes[nick.toLowerCase()]||'';const n=await customPrompt(`Note for ${nick}:`,existing);if(n!==null){if(n.trim())notes[nick.toLowerCase()]=n.trim();else delete notes[nick.toLowerCase()];saveUserNotes(notes);showToast(n.trim()?`Note saved for ${nick}`:`Note removed for ${nick}`);}}},
-    {label:isIgnored(nick)?'Unignore':'Ignore nick', action:()=>{if(isIgnored(nick)){removeIgnore(nick);showToast(`Unignored ${nick}`);}else{addIgnore(nick);showToast(`Ignoring ${nick}`);}}},
-    {label:'Ignore by mask', action:async()=>{const mask=await customPrompt(`Ignore mask for ${nick}:\n\nExamples:\n  ${nick}!*@*  (nick only)\n  *!*@*.host.com  (by host)\n  *!user@*  (by username)`,`${nick}!*@*`);if(mask&&mask.trim()){addIgnore(mask.trim());showToast(`Ignoring ${mask.trim()}`);}}},
-    {label:(conv&&isPmAllowedFor(conv.conn_id,nick))?'🛡 Remove PM allow':'🛡 Allow PMs', action:()=>{const cid=conv?.conn_id;if(cid&&isPmAllowedFor(cid,nick)){removePmAllow(nick,cid);showToast(`${nick} removed from PM allow list`);}else{addPmAllow(nick,cid);showToast(`PMs from ${nick} will now bypass protection`);}}},
+    {label:isIgnored(nick)?'Stop ignoring':'Ignore', action:()=>{if(isIgnored(nick)){removeIgnore(nick);showToast(`No longer ignoring ${nick}`);}else{addIgnore(nick);showToast(`Ignoring ${nick}`);}}},
+    {label:'Ignore by address…', title:'Ignore by mask (nick!user@host)', action:async()=>{const mask=await customPrompt(`Ignore everyone who matches a pattern (a "mask": nickname!username@address, where * means anything).\n\nExamples:\n  ${nick}!*@*  this nickname\n  *!*@*.host.com  anyone from that address\n  *!user@*  that username`,`${nick}!*@*`);if(mask&&mask.trim()){addIgnore(mask.trim());showToast(`Ignoring ${mask.trim()}`);}}},
+    {label:(conv&&isPmAllowedFor(conv.conn_id,nick))?'🛡 Stop always allowing private messages':'🛡 Always allow private messages', action:()=>{const cid=conv?.conn_id;if(cid&&isPmAllowedFor(cid,nick)){removePmAllow(nick,cid);showToast(`${nick} removed from your allowed senders`);}else{addPmAllow(nick,cid);showToast(`${nick} can always send you private messages now`);}}},
   ];
   // Channel power options — only show if we have sufficient power and in a channel
   if(isChan&&myPower>=2){
@@ -22900,27 +26017,27 @@ function showNickMenu(e,nick){
   }
   if(isChan&&myPower>=2){
     items.push({label:'─────',action:()=>{}});
-    items.push({label:'+Voice',action:()=>sendRaw(`MODE ${ch} +v ${nick}`)});
-    items.push({label:'-Voice',action:()=>sendRaw(`MODE ${ch} -v ${nick}`)});
+    items.push({label:'Let speak',title:'+v (voice)',action:()=>sendRaw(`MODE ${ch} +v ${nick}`)});
+    items.push({label:'Stop letting speak',title:'-v (voice)',action:()=>sendRaw(`MODE ${ch} -v ${nick}`)});
   }
   if(isChan&&myPower>=3){
-    items.push({label:'+Half-Op',action:()=>sendRaw(`MODE ${ch} +h ${nick}`)});
-    items.push({label:'-Half-Op',action:()=>sendRaw(`MODE ${ch} -h ${nick}`)});
-    items.push({label:'+Op',action:()=>sendRaw(`MODE ${ch} +o ${nick}`)});
-    items.push({label:'-Op',action:()=>sendRaw(`MODE ${ch} -o ${nick}`)});
+    items.push({label:'Make half-operator',title:'+h (half-op)',action:()=>sendRaw(`MODE ${ch} +h ${nick}`)});
+    items.push({label:'Remove half-operator',title:'-h (half-op)',action:()=>sendRaw(`MODE ${ch} -h ${nick}`)});
+    items.push({label:'Make operator',title:'+o (op)',action:()=>sendRaw(`MODE ${ch} +o ${nick}`)});
+    items.push({label:'Remove operator',title:'-o (op)',action:()=>sendRaw(`MODE ${ch} -o ${nick}`)});
   }
   if(isChan&&myPower>=4){
-    items.push({label:'+Admin',action:()=>sendRaw(`MODE ${ch} +a ${nick}`)});
-    items.push({label:'-Admin',action:()=>sendRaw(`MODE ${ch} -a ${nick}`)});
+    items.push({label:'Make admin',title:'+a',action:()=>sendRaw(`MODE ${ch} +a ${nick}`)});
+    items.push({label:'Remove admin',title:'-a',action:()=>sendRaw(`MODE ${ch} -a ${nick}`)});
   }
   if(isChan&&myPower>=5){
-    items.push({label:'+Owner',action:()=>sendRaw(`MODE ${ch} +q ${nick}`)});
-    items.push({label:'-Owner',action:()=>sendRaw(`MODE ${ch} -q ${nick}`)});
+    items.push({label:'Make owner',title:'+q',action:()=>sendRaw(`MODE ${ch} +q ${nick}`)});
+    items.push({label:'Remove owner',title:'-q',action:()=>sendRaw(`MODE ${ch} -q ${nick}`)});
   }
   for(const it of items){
     const el=document.createElement('div');
     el.className='nick-ctx-item';
-    if(it.label.startsWith('───')){el.className='nick-ctx-sep';el.textContent='';} else {el.textContent=it.label;}
+    if(it.label.startsWith('───')){el.className='nick-ctx-sep';el.textContent='';el.setAttribute('role','separator');} else {el.textContent=it.label;if(it.title)el.title=it.title;el.dataset.menuitem='';}
     el.addEventListener('click',()=>{if(!it.label.startsWith('───')){it.action();closeNickMenu();if(isMobile)closeNickPanelMobile();}});
     menu.appendChild(el);
   }
@@ -22978,8 +26095,10 @@ function showNickMenu(e,nick){
     menu.style.top=Math.max(8,(window.innerHeight-mr.height)/2)+'px';
     nickCtx=menu;
     nickCtx._overlay=overlay;
+    if(typeof _a11yNickMenuReady==='function') _a11yNickMenuReady(menu,e,nick);
   } else {
     document.body.appendChild(menu);
+    if(typeof _a11yNickMenuReady==='function') _a11yNickMenuReady(menu,e,nick);
     const r=menu.getBoundingClientRect();
     // e may be a TouchEvent (no clientX/Y on the event itself) on touch tablets
     // wider than the mobile breakpoint — fall back to the touch point, then center.
@@ -22996,9 +26115,28 @@ function showNickMenu(e,nick){
   }
   }catch(err){console.error('showNickMenu error:',err);}
 }
-function closeNickMenu(){if(nickCtx){if(nickCtx._overlay)nickCtx._overlay.remove();nickCtx.remove();nickCtx=null;}}
+function closeNickMenu(){if(nickCtx){const m=nickCtx;if(typeof _a11yPopupClosed==='function')_a11yPopupClosed(m);if(m._overlay)m._overlay.remove();m.remove();if(nickCtx===m)nickCtx=null;}}
+// The nick menu for screen readers and the keyboard: its name, items and the row it came from.
+function _a11yNickMenuReady(menu,e,nick){
+  for(const h of menu.querySelectorAll('.nick-ctx-head,.nick-ctx-mhead')){ h.setAttribute('aria-hidden','true'); for(const b of h.querySelectorAll('button')) b.tabIndex=-1; }
+  const from=e?.target?.closest?.('.nick-entry,[data-nick]')||null;
+  _a11yPopupOpened(menu,from,{label:nick,close:closeNickMenu,items:'.nick-ctx-item'});
+}
+// The phone's user list (a drawer like the chat list) is on the Back stack while it is open,
+// so Back closes it instead of leaving the app. Opened from the open chat list, it takes over
+// that list's history entry (the list closes and the user list opens in the same moment). Its
+// one close routine serves the ✕, the backdrop, a swipe and Back.
+function openNickPanelMobile(){
+  const np=document.getElementById('nick-panel'), bd=document.getElementById('sidebar-backdrop');
+  if(!np||np.classList.contains('open')) return;
+  closeSidebar();
+  np.classList.add('open'); bd?.classList.add('show');
+  _overlayOpen('nickPanel',closeNickPanelMobile);
+  _a11yDrawerOpened(np);
+}
 function closeNickPanelMobile(){
   const np=document.getElementById('nick-panel');
+  _overlayClose('nickPanel');
   if(np&&np.classList.contains('open')){np.classList.remove('open');document.getElementById('sidebar-backdrop').classList.remove('show');}
 }
 // Print the open conversation: load its older history first (page by page, up to what
@@ -23091,7 +26229,7 @@ function _printTranscript(connId,target,buf){
 function showTopicMenu(e){
   if(e) e.stopPropagation();
   const m=document.getElementById('topic-menu');
-  if(m.classList.contains('open')){m.classList.remove('open');return;}
+  if(m.classList.contains('open')){closeTopicMenu();return;}
   if(!active){return;}
   const{conn_id,target}=active;
   const isChan=target.startsWith('#')||target.startsWith('&');
@@ -23103,6 +26241,14 @@ function showTopicMenu(e){
   // button is a real element with an .onclick closure capturing the value as a
   // plain JS variable, so the data never enters a code/JS-string context.
   m.innerHTML='';
+  // Its name and a ✕ on top (the menu also closes on a tap outside or on any item).
+  {const head=document.createElement('div');head.className='topic-menu-head';
+   const name=document.createElement('span');name.textContent=target==='status'?'Server':target;
+   const x=document.createElement('button');x.type='button';x.className='ui-close';x.setAttribute('aria-label','Close menu');
+   x.onclick=event=>{event.stopPropagation();closeTopicMenu();};
+   // (For screen readers the menu is named after the chat; Escape closes it.)
+   head.setAttribute('aria-hidden','true');x.tabIndex=-1;
+   head.append(name,x);m.append(head);}
   // Helper: build a topic-menu button. `label` is set via textContent (no HTML
   // injection); `fn` runs on click and closeTopicMenu() is always called after.
   const _mkItem=(label,fn,danger)=>{
@@ -23123,29 +26269,29 @@ function showTopicMenu(e){
     const muteKey=conn_id+'/'+target;
     const muted=isMuted(muteKey);
     _mkItem(muted?'🔔 Unmute':'🔇 Mute',()=>toggleMute(muteKey));
-    _mkItem('⚙ Channel Modes',()=>openChanModes(conn_id,target));
-    _mkItem('📋 Channel list',()=>openChanList(conn_id));
+    _mkItem('⚙ Channel settings',()=>openChanModes(conn_id,target)).title='Channel modes';
+    _mkItem('🗂 Browse channels',()=>openChanList(conn_id)).title='Channel list (/list)';
     _mkItem('🖨 Print conversation',()=>void printConversation(conn_id,target));
     _mkItem('🗑 Clear History',()=>clearBufHistory(conn_id,target));
     _mkItem('🚪 Leave channel',()=>leaveCurrentChannel(),true);
   } else if(isPM){
-    _mkItem('🔍 Whois',()=>wsend({type:'send',conn_id,raw:'WHOIS '+target}));
+    _mkItem('🔍 Info',()=>wsend({type:'send',conn_id,raw:'WHOIS '+target})).title='WHOIS';
     const pmAllowed=isPmAllowedFor(conn_id,target);
-    _mkItem(pmAllowed?'🛡 Remove PM allow':'🛡 Allow PMs',()=>{
-      if(pmAllowed){removePmAllow(target,conn_id);showToast(target+' removed from PM allow list');}
-      else{addPmAllow(target,conn_id);showToast('PMs from '+target+' will now bypass protection');}
+    _mkItem(pmAllowed?'🛡 Stop always allowing private messages':'🛡 Always allow private messages',()=>{
+      if(pmAllowed){removePmAllow(target,conn_id);showToast(target+' removed from your allowed senders');}
+      else{addPmAllow(target,conn_id);showToast(target+' can always send you private messages now');}
     });
     const ignored=isIgnored(target);
-    _mkItem(ignored?'👂 Unignore':'🚫 Ignore user',()=>{ignored?removeIgnore(target):addIgnore(target);});
+    _mkItem(ignored?'👂 Stop ignoring':'🚫 Ignore',()=>{ignored?removeIgnore(target):addIgnore(target);});
     const muteKey=conn_id+'/'+target;
     const muted=isMuted(muteKey);
     _mkItem(muted?'🔔 Unmute':'🔇 Mute conversation',()=>toggleMute(muteKey));
     const fav=isFavorite(conn_id,target);
     _mkItem(fav?'★ Unfavorite':'☆ Favorite',()=>toggleFavorite(conn_id,target));
-    _mkItem('📋 Channel list',()=>openChanList(conn_id));
+    _mkItem('🗂 Browse channels',()=>openChanList(conn_id)).title='Channel list (/list)';
     _mkItem('🖨 Print conversation',()=>void printConversation(conn_id,target));
     _mkItem('🗑 Clear History',()=>clearBufHistory(conn_id,target));
-    _mkItem('✕ Close PM',()=>leaveCurrentChannel(),true);
+    _mkItem('✕ Close private chat',()=>leaveCurrentChannel(),true);
   } else if(target==='status'){
     // Status window — network management options
     const net=networks.find(n=>n.config.id===conn_id);
@@ -23154,7 +26300,7 @@ function showTopicMenu(e){
     // Join-channel button opened the prompt AFTER closing the menu; preserve order
     // by closing first then prompting (closeTopicMenu also runs again harmlessly).
     _mkItem('📺 Join channel',event=>{closeTopicMenu();promptJoinChannel(conn_id,event.pointerType==='touch');});
-    _mkItem('📋 List channels',()=>openChanList(conn_id));
+    _mkItem('🗂 Browse channels',()=>openChanList(conn_id)).title='Channel list (/list)';
     _mkItem('🚫 Ignored users',()=>showIgnorePanel());
     const netMuted=isMuted('net:'+conn_id);
     _mkItem(netMuted?'🔔 Unmute network':'🔇 Mute network',()=>toggleMute('net:'+conn_id));
@@ -23171,9 +26317,14 @@ function showTopicMenu(e){
   m.style.right=Math.max(8,window.innerWidth-r.right)+'px';
   m.style.left='auto';
   m.classList.add('open');
+  const trigger=e?.target?.closest?.('#topic-menu-btn,#topic-inline')||btn;
+  if(typeof _a11yPopupOpened==='function') _a11yPopupOpened(m,trigger,{label:(target==='status'?'Server':target)+' options',close:closeTopicMenu,items:'.topic-menu-item'});
 }
 function closeTopicMenu(){
-  document.getElementById('topic-menu').classList.remove('open');
+  const m=document.getElementById('topic-menu');
+  const was=m.classList.contains('open');
+  m.classList.remove('open');
+  if(was&&typeof _a11yPopupClosed==='function') _a11yPopupClosed(m);
 }
 async function leaveCurrentChannel(){
   if(!active)return;
@@ -23196,8 +26347,9 @@ function viewFullTopic(){
   let ov=document.getElementById('topic-overlay');
   if(!ov){
     ov=document.createElement('div');ov.id='topic-overlay';
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:20px;';
-    ov.onclick=()=>ov.remove();
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:max(20px,calc(8px + var(--sat,0px))) 20px max(20px,calc(8px + var(--sab,0px)));';
+    // Only a tap on the dimmed backdrop closes it (a tap in the topic text, e.g. to select it, did too).
+    ov.onclick=e=>{if(e.target===ov)ov.remove();};
     document.body.appendChild(ov);
   }
   const box=document.createElement('div');
@@ -23207,11 +26359,13 @@ function viewFullTopic(){
   box.innerHTML=`<button type="button" class="ui-close ui-close-corner" aria-label="Close"></button><div style="font-size:11px;color:var(--text3);margin-bottom:8px;padding-right:36px;text-transform:uppercase;letter-spacing:.05em">Topic — ${esc(active.target)}</div>${parseMircColors(topic)}`;
   box.querySelector('.ui-close').onclick=e=>{e.stopPropagation();ov.remove();};
   ov.innerHTML='';ov.appendChild(box);
+  _overlayTrack('topic',ov,()=>ov.remove());
 }
 let _finishCustomPrompt=null;
 function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,cancelLabel='Cancel',onCancelClick=null,{focusInput=true}={}){
-  // Replacing a dialog settles its caller without triggering its Cancel button.
-  _finishCustomPrompt?.(null);
+  // Replacing a dialog settles its caller without triggering its Cancel button (the new one
+  // takes over its place on the Back stack).
+  _finishCustomPrompt?.(null,'replace');
   return new Promise(resolve=>{
     const ov=document.getElementById('custom-prompt-overlay');
     const msg=document.getElementById('custom-prompt-msg');
@@ -23230,11 +26384,18 @@ function customPrompt(message,defaultValue,isPassword,clearOnClose=isPassword,ca
     inp.type=isPassword?'password':'text';
     inp.value=defaultValue||'';
     ov.classList.add('open');
+    // On the Back stack like every window: Back or Escape closes this question, not the
+    // window under it.
+    const slot=typeof _overlayStack!=='undefined'?_overlayStack.find(o=>o.name==='customPrompt'):null;
+    if(slot) slot.closeFn=()=>finish(null,'back');
+    else if(typeof _overlayOpen==='function') _overlayOpen('customPrompt',()=>finish(null,'back'),ov);
     if(focusInput){inp.focus();inp.select();}
     else document.getElementById('custom-prompt-box').focus();
     // For password prompts, clear the shared input's value on close so the secret
     // doesn't linger in the live DOM for later scripts/inspection to read.
-    function finish(val){_finishCustomPrompt=null;ov.classList.remove('open');ok.onclick=null;cancel.onclick=null;if(closeX){closeX.onclick=null;closeX.hidden=true;}cancel.textContent='Cancel';inp.onkeydown=null;if(clearOnClose)inp.value='';resolve(val);}
+    function finish(val,how){_finishCustomPrompt=null;ov.classList.remove('open');ok.onclick=null;cancel.onclick=null;if(closeX){closeX.onclick=null;closeX.hidden=true;}cancel.textContent='Cancel';inp.onkeydown=null;if(clearOnClose)inp.value='';
+      if(how!=='replace'&&typeof _overlayClose==='function') _overlayClose('customPrompt');   // (no-op after Back: already taken off)
+      resolve(val);}
     _finishCustomPrompt=finish;
     ok.onclick=()=>finish(inp.value);
     cancel.onclick=event=>{finish(null);if(event&&onCancelClick) onCancelClick();};
@@ -23256,7 +26417,7 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
   cancelLabel = cancelLabel || 'Cancel';
   return new Promise(resolve=>{
     const ov=document.createElement('div');
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10001;display:flex;align-items:center;justify-content:center;padding:20px;';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10001;display:flex;align-items:center;justify-content:center;padding:max(20px,calc(8px + var(--sat,0px))) 20px max(20px,calc(8px + var(--sab,0px)));';
     const box=document.createElement('div');
     box.style.cssText='background:var(--bg2);border:1px solid var(--border2);border-radius:10px;padding:20px;width:min(420px,92vw);max-height:min(80vh,80dvh);overflow-y:auto;box-shadow:0 8px 30px rgba(0,0,0,.5);';
     const msgDiv=document.createElement('div');
@@ -23267,18 +26428,21 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
     const cancelBtn=document.createElement('button');
     cancelBtn.type='button';
     cancelBtn.textContent=cancelLabel;
-    cancelBtn.style.cssText='padding:8px 20px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--bg4);color:var(--text2);min-height:36px;';
+    cancelBtn.style.cssText='padding:8px 20px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--bg4);color:var(--text2);min-height:var(--btn-min,36px);';
     const okBtn=document.createElement('button');
     okBtn.type='button';
     okBtn.textContent=okLabel;
-    okBtn.style.cssText='padding:8px 20px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--accent);color:#000;min-height:36px;';
+    okBtn.style.cssText='padding:8px 20px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--accent);color:#000;min-height:var(--btn-min,36px);';
     btnRow.appendChild(cancelBtn); btnRow.appendChild(okBtn);
     box.appendChild(msgDiv); box.appendChild(btnRow);
+    // A question for screen readers: named by its text (or by the approval it asks for).
+    msgDiv.id='confirm-msg-'+((customConfirm._ids=(customConfirm._ids||0)+1));
+    box.setAttribute('role','alertdialog');
+    box.setAttribute('aria-modal','true');
     if(explicitApproval){
-      box.setAttribute('role','alertdialog');
-      box.setAttribute('aria-modal','true');
       box.setAttribute('aria-label',approvalLabel);
-    }
+      box.setAttribute('aria-describedby',msgDiv.id);
+    } else box.setAttribute('aria-labelledby',msgDiv.id);
     // ✕ = Cancel (done(false), like Cancel, Escape and the backdrop). Not on an explicit
     // approval: whether to send in clear is a deliberate choice of one of the two buttons.
     // Appended last so the buttons keep their order (and their indexes) in the box.
@@ -23295,8 +26459,9 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
     ov.appendChild(box); document.body.appendChild(ov);
     _confirmDialogs.push(ov);
     const openedAt=Date.now(), keyArmMs=500;
+    let destructive=false;
     const keyH=(e)=>{
-      if(_confirmDialogs.at(-1)!==ov||e.defaultPrevented) return;
+      if(_confirmDialogs.at(-1)!==ov||e.defaultPrevented||ov.inert) return;   // (not while behind the lock screen)
       if(e.key==='Escape'){e.preventDefault();e.stopPropagation();done(false);}
       else if(explicitApproval&&e.key==='Tab'){
         e.preventDefault();e.stopImmediatePropagation();
@@ -23308,22 +26473,43 @@ function customConfirm(message, okLabel, cancelLabel, explicitApproval=false, ap
         e.preventDefault();e.stopImmediatePropagation();
         if(e.repeat||Date.now()-openedAt<keyArmMs) return;
         if(document.activeElement===okBtn||document.activeElement===cancelBtn) done(document.activeElement===okBtn);
-      } else if(e.key==='Enter'){e.preventDefault();e.stopPropagation();if(e.repeat) return;done(document.activeElement!==cancelBtn);}
+      } else if(e.key==='Enter'){
+        // Enter presses the focused button: OK approves, Cancel or the ✕ cancels (the ✕ used
+        // to approve). With focus outside the question, an ordinary question takes Enter as
+        // before; one that deletes or removes something needs its button.
+        e.preventDefault();e.stopPropagation();if(e.repeat) return;
+        if(document.activeElement===okBtn) done(true);
+        else if(document.activeElement===cancelBtn||document.activeElement===closeX) done(false);
+        else if(!destructive&&!box.contains?.(document.activeElement)) done(true);
+      } else if(e.key==='Tab'){
+        // Tab stays inside the question.
+        const order=[closeX,cancelBtn,okBtn].filter(Boolean);
+        const at=order.indexOf(document.activeElement);
+        e.preventDefault();e.stopImmediatePropagation();
+        order[(at<0?0:at+(e.shiftKey?order.length-1:1))%order.length].focus();
+      }
     };
     // A time-limited decision can expire beneath another open dialog.
     const expiry=expiresAt ? setTimeout(()=>done(false,true),Math.max(0,expiresAt-Date.now())) : null;
-    function done(val,expired=false){
+    // Back cancels the question (and leaves the window under it open).
+    const backName='question-'+(customConfirm._seq=(customConfirm._seq||0)+1);
+    if(typeof _overlayOpen==='function') _overlayOpen(backName,()=>done(false,false,true),ov);
+    function done(val,expired=false,fromBack=false){
       const at=_confirmDialogs.indexOf(ov);
-      if(at<0||(!expired&&at!==_confirmDialogs.length-1)) return;
+      if(at<0||(!expired&&!fromBack&&at!==_confirmDialogs.length-1)) return;
       clearTimeout(expiry);
-      _confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();resolve(val);
+      _confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();
+      if(!fromBack&&typeof _overlayClose==='function') _overlayClose(backName);
+      resolve(val);
     }
     cancelBtn.onclick=()=>done(false);
     if(closeX) closeX.onclick=()=>done(false);
     okBtn.onclick=()=>done(true);
     ov.onclick=(e)=>{if(e.target===ov)done(false);};
     document.addEventListener('keydown',keyH,true);
-    if(explicitApproval) cancelBtn.focus();
+    // Something that deletes or removes starts on Cancel, so a stray Enter does nothing harmful.
+    destructive=/\b(delete|remove|revoke|sign out|log ?out|leave|discard|clear|ban|kick|forget|reset|wipe|lose)\b/i.test(String(okLabel||''));
+    if(explicitApproval||destructive) cancelBtn.focus();
     else setTimeout(()=>{if(_confirmDialogs.at(-1)===ov)okBtn.focus();},50);
   });
 }
@@ -23333,7 +26519,7 @@ customConfirm.supportsExplicitApproval=true;
 function customAlert(message){
   return new Promise(resolve=>{
     const ov=document.createElement('div');
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10001;display:flex;align-items:center;justify-content:center;padding:20px;';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:10001;display:flex;align-items:center;justify-content:center;padding:max(20px,calc(8px + var(--sat,0px))) 20px max(20px,calc(8px + var(--sab,0px)));';
     const box=document.createElement('div');
     box.style.cssText='background:var(--bg2);border:1px solid var(--border2);border-radius:10px;padding:20px;width:min(420px,92vw);max-height:min(80vh,80dvh);overflow-y:auto;box-shadow:0 8px 30px rgba(0,0,0,.5);';
     const msgDiv=document.createElement('div');
@@ -23342,10 +26528,15 @@ function customAlert(message){
     const btnRow=document.createElement('div');
     btnRow.style.cssText='display:flex;justify-content:flex-end;';
     const okBtn=document.createElement('button');
+    okBtn.type='button';
     okBtn.textContent='OK';
     okBtn.style.cssText='padding:8px 24px;border-radius:8px;border:none;cursor:pointer;font-size:12px;font-weight:500;font-family:var(--mono);background:var(--accent);color:#000;min-height:36px;';
     btnRow.appendChild(okBtn);
     box.appendChild(msgDiv); box.appendChild(btnRow);
+    msgDiv.id='alert-msg-'+((customAlert._ids=(customAlert._ids||0)+1));
+    box.setAttribute('role','alertdialog');
+    box.setAttribute('aria-modal','true');
+    box.setAttribute('aria-labelledby',msgDiv.id);
     // ✕ dismisses it exactly like OK / Escape / the backdrop (done()).
     box.style.position='relative';
     msgDiv.style.paddingRight='34px';
@@ -23359,14 +26550,22 @@ function customAlert(message){
     // dismissing an alert shown over a confirm does not also confirm it.
     _confirmDialogs.push(ov);
     const keyH=(e)=>{
-      if(_confirmDialogs.at(-1)!==ov||e.defaultPrevented) return;
+      if(_confirmDialogs.at(-1)!==ov||e.defaultPrevented||ov.inert) return;   // (not while behind the lock screen)
       if(e.key==='Escape'||e.key==='Enter'){e.preventDefault();e.stopPropagation();done();}
     };
-    function done(){const at=_confirmDialogs.indexOf(ov);if(at>=0)_confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();resolve();}
-    okBtn.onclick=done;
-    closeX.onclick=done;
+    // On the Back stack too: Back dismisses the message, not the window under it.
+    const backName='message-'+(customAlert._seq=(customAlert._seq||0)+1);
+    function done(fromBack){
+      const at=_confirmDialogs.indexOf(ov);if(at<0)return;
+      _confirmDialogs.splice(at,1);document.removeEventListener('keydown',keyH,true);ov.remove();
+      if(typeof _overlayClose==='function') _overlayClose(backName);   // (no-op after Back)
+      resolve();
+    }
+    okBtn.onclick=()=>done();
+    closeX.onclick=()=>done();
     ov.onclick=(e)=>{if(e.target===ov)done();};
     document.addEventListener('keydown',keyH,true);
+    if(typeof _overlayOpen==='function') _overlayOpen(backName,()=>done(true),ov);
     setTimeout(()=>okBtn.focus(),50);
   });
 }
@@ -23466,6 +26665,7 @@ function openSidebar(){
   document.getElementById('sidebar').classList.add('open');
   document.getElementById('sidebar-backdrop').classList.add('show');
   _overlayOpen('sidebar', closeSidebar);
+  _a11yDrawerOpened(document.getElementById('sidebar'));
 }
 function closeSidebar(){
   _overlayClose('sidebar');
@@ -23480,8 +26680,8 @@ function toggleNickPanel(){
   const bd=document.getElementById('sidebar-backdrop');
   const btn=document.getElementById('nick-toggle');
   if(isMobileView()){
-    if(np.classList.contains('open')){np.classList.remove('open');bd.classList.remove('show');}
-    else{closeSidebar();np.classList.add('open');bd.classList.add('show');}
+    if(np.classList.contains('open')) closeNickPanelMobile();
+    else openNickPanelMobile();
   } else {
     np.classList.toggle('collapsed');
     const collapsed=np.classList.contains('collapsed');
@@ -23526,18 +26726,26 @@ function showCertModal(){
   _overlayOpen('certModal', closeCertModal);
 }
 function closeCertModal(){_overlayClose('certModal');document.getElementById('cert-modal-overlay').classList.remove('open');}
-function generateCert(){if(!_certConnId)return;document.getElementById('cert-none-state').style.display='none';document.getElementById('cert-has-state').style.display='none';document.getElementById('cert-loading').style.display='';wsend({type:'generate_cert',conn_id:_certConnId});}
-async function deleteCert(){if(!_certConnId)return;if(!(await customConfirm('Delete this certificate?\n\nMake sure to run: /msg NickServ CERT DEL <fingerprint> first.','Delete')))return;wsend({type:'delete_cert',conn_id:_certConnId});document.getElementById('cert-none-state').style.display='';document.getElementById('cert-has-state').style.display='none';const net=networks.find(n=>n.config.id===_certConnId);if(net){net.has_cert=false;net.cert_fingerprint=null;}updateCertBtn();}
+function generateCert(){if(!_certConnId)return;document.getElementById('cert-none-state').style.display='none';document.getElementById('cert-has-state').style.display='none';document.getElementById('cert-loading').style.display='';
+  // Not sent (no connection): Generate comes back instead of "Generating…" for ever.
+  if(wsend({type:'generate_cert',conn_id:_certConnId})===false){document.getElementById('cert-loading').style.display='none';document.getElementById('cert-none-state').style.display='';showToast('Not connected. Try again when connected.');return;}
+  // No answer within 20 s (e.g. the connection dropped after sending): Generate comes back.
+  const certReq=generateCert._req=(generateCert._req||0)+1, certConn=_certConnId;
+  setTimeout(()=>{if(generateCert._req!==certReq||_certConnId!==certConn)return;const l=document.getElementById('cert-loading');if(l&&l.style.display!=='none'){l.style.display='none';document.getElementById('cert-none-state').style.display='';showToast('No answer from the server. Close and reopen this window to see if the certificate was made, then try again.');}},20000);}
+async function deleteCert(){if(!_certConnId)return;if(!(await customConfirm('Delete this certificate?\n\nFirst unlink it from your NickServ account: /msg NickServ CERT DEL <fingerprint>','Delete')))return;wsend({type:'delete_cert',conn_id:_certConnId});document.getElementById('cert-none-state').style.display='';document.getElementById('cert-has-state').style.display='none';const net=networks.find(n=>n.config.id===_certConnId);if(net){net.has_cert=false;net.cert_fingerprint=null;}updateCertBtn();}
 function copyCertFp(){const fp=document.getElementById('cert-fingerprint').textContent;if(!fp)return;navigator.clipboard?.writeText(fp).then(()=>{const el=document.getElementById('cert-fingerprint');el.style.color='var(--join)';setTimeout(()=>el.style.color='',1500);});}
 function autoCertAdd(){
   const fp=document.getElementById('cert-fingerprint').textContent;
   if(!fp||!_certConnId)return;
   wsend({type:'send',conn_id:_certConnId,raw:`PRIVMSG NickServ :CERT ADD ${fp}`});
-  showToast('Sent CERT ADD to NickServ');
+  showToast('Asked NickServ to link this certificate (CERT ADD)');
   closeCertModal();
 }
-function onCertInfo(ev){document.getElementById('cert-loading').style.display='none';document.getElementById('cert-none-state').style.display='none';document.getElementById('cert-has-state').style.display='';document.getElementById('cert-fingerprint').textContent=ev.fingerprint;document.getElementById('cert-pem').value=ev.cert_pem;_certConnId=ev.conn_id;const net=networks.find(n=>n.config.id===ev.conn_id);if(net){net.has_cert=true;net.cert_fingerprint=ev.fingerprint;}updateCertBtn();}
-function updateCertBtn(){const btn=document.getElementById('cert-menu-btn');if(!btn)return;if(!active){btn.style.display='none';return;}const net=networks.find(n=>n.config.id===active.conn_id);btn.style.display=net?'block':'none';}
+function onCertInfo(ev){
+  // A late reply for another network (or for a window since closed) never fills this one.
+  if(ev&&ev.conn_id&&_certConnId&&String(ev.conn_id).toLowerCase()!==String(_certConnId).toLowerCase())return;
+  document.getElementById('cert-loading').style.display='none';document.getElementById('cert-none-state').style.display='none';document.getElementById('cert-has-state').style.display='';document.getElementById('cert-fingerprint').textContent=ev.fingerprint;document.getElementById('cert-pem').value=ev.cert_pem;_certConnId=ev.conn_id;const net=networks.find(n=>n.config.id===ev.conn_id);if(net){net.has_cert=true;net.cert_fingerprint=ev.fingerprint;}updateCertBtn();}
+function updateCertBtn(){const btn=document.getElementById('cert-menu-btn');if(!btn)return;if(!active){btn.style.display='none';return;}const net=networks.find(n=>n.config.id===active.conn_id);btn.style.display=net?'':'none';}
 
 // ─── Push Notifications ───────────────────────────────────────────────────────
 let _notifPrefs = null;
@@ -23616,6 +26824,7 @@ async function showNotifModal() {
   if(spm){cfg.soundPM!==false?spm.classList.add('on'):spm.classList.remove('on');}
   if(smn){cfg.soundMention!==false?smn.classList.add('on'):smn.classList.remove('on');}
   if(dnt){cfg.desktopNotif!==false?dnt.classList.add('on'):dnt.classList.remove('on');}
+  document.getElementById('a-sr-announce')?.classList.toggle('on',cfg.srAnnounce!==false);
   const sss=document.getElementById('a-sound-style');
   if(sss){
     sss.innerHTML=NOTIF_SOUNDS.map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
@@ -23651,6 +26860,9 @@ function addHighlightWord(){
   const word=inp.value.trim().toLowerCase();
   if(!word)return;
   const words=getHighlightWords();
+  // The same limits as the server's pushes (notifications.rs MAX_HIGHLIGHT_WORDS / _CHARS).
+  if([...word].length>200){showToast('A word can be 200 characters at most.');return;}
+  if(!words.includes(word)&&words.length>=200){showToast('You can have 200 words at most. Remove one first.');return;}
   if(!words.includes(word)){words.push(word);localStorage.setItem('cryptirc_highlight_words',JSON.stringify(words));stampPreference('cryptirc_highlight_words_ts');savePrefsToServer();}
   inp.value='';renderHighlightTags();
 }
@@ -23668,10 +26880,25 @@ function renderHighlightTags(){
   // HTML-attribute-escaped data-hl-word and remove via a delegated listener — never
   // interpolated into an inline-handler JS-string (#10). The attribute decodes back
   // to the exact word for dataset.hlWord.
-  c.innerHTML=words.map(w=>`<span class="hl-tag">${esc(w)}<button class="hl-tag-x" data-hl-word="${esc(w)}">&times;</button></span>`).join('');
+  c.innerHTML=words.map(w=>`<span class="hl-tag">${esc(w)}<button type="button" class="hl-tag-x" data-hl-word="${esc(w)}" aria-label="Remove ${esc(w)}">&times;</button></span>`).join('');
   if(!c._hlDelegated){
     c._hlDelegated=true;
-    c.addEventListener('click',e=>{const b=e.target.closest('.hl-tag-x[data-hl-word]');if(b&&c.contains(b))removeHighlightWord(b.dataset.hlWord);});
+    // (How the last press began: a touch tap is not a keyboard press.)
+    c.addEventListener('pointerdown',e=>{ c._hlPointer=e.pointerType||''; });
+    c.addEventListener('click',e=>{
+      const b=e.target.closest('.hl-tag-x[data-hl-word]'); if(!b||!c.contains(b)) return;
+      // Focus on the removed word's button goes on to the next one (the last: the one before),
+      // or, from the keyboard, to the word field when none is left. After a touch tap the field
+      // is not focused (that would open the on-screen keyboard): the Add button next to it is.
+      const had=document.activeElement===b, at=[...c.querySelectorAll('.hl-tag-x')].indexOf(b);
+      const touch=e.detail>0&&c._hlPointer==='touch';
+      removeHighlightWord(b.dataset.hlWord);
+      if(!had) return;
+      const left=[...c.querySelectorAll('.hl-tag-x')];
+      const next=left[Math.min(at,left.length-1)];
+      const field=document.getElementById('notif-highlight-input');
+      if(next) next.focus(); else if(!touch) field?.focus(); else field?.nextElementSibling?.focus();
+    });
   }
 }
 function closeNotifModal() {
@@ -23723,22 +26950,23 @@ async function saveNotifPrefs() {
 }
 
 function renderNotifModal() {
+  try{ _appearSyncNote(); }catch(_){}
   const desktop = window.electronAPI?.isElectron;
   const perm = desktop ? null : window.Notification?.permission || 'default';
   const badge = document.getElementById('notif-status-badge');
   const banner = document.getElementById('notif-permission-banner');
   badge.className = 'notif-status-badge ' + (desktop ? 'default' : perm);
-  badge.textContent = desktop ? '⬤ Web Push is browser-only' : perm === 'granted' ? '⬤ Notifications allowed' : perm === 'denied' ? '⬤ Notifications blocked' : '⬤ Permission not yet granted';
+  badge.textContent = desktop ? '⬤ Push alerts work in a browser only' : perm === 'granted' ? '⬤ Notifications allowed' : perm === 'denied' ? '⬤ Notifications blocked' : '⬤ Not allowed yet';
 
   if (desktop) {
     banner.className = 'notif-permission-banner show';
-    banner.textContent = 'Desktop popups use native notifications. To set up Web Push, open CryptIRC in a browser.';
+    banner.textContent = 'The desktop app shows its own pop-ups. To get push alerts while it is closed (Web Push), open CryptIRC in a browser.';
   } else if (perm === 'denied') {
     banner.className = 'notif-permission-banner show denied';
     banner.textContent = '🚫 Notifications are blocked in your browser settings. To enable them, open your browser settings and allow notifications for this site.';
   } else if (perm === 'default' && _notifPrefs?.enabled) {
     banner.className = 'notif-permission-banner show';
-    banner.textContent = '⚠ Notification permission has not been granted. Click Enable to prompt.';
+    banner.textContent = '⚠ Your browser has not allowed notifications yet. Turn Push alerts off and on to be asked again.';
   } else { banner.className = 'notif-permission-banner'; }
 
   document.getElementById('notif-enabled').checked = !!_notifPrefs?.enabled;
@@ -23769,6 +26997,12 @@ function renderNotifNetworkList() {
   }
 }
 
+function saveScreenReaderPref(on){
+  const cfg=loadAppearance();
+  cfg.srAnnounce=!!on;
+  saveAppearance(cfg);
+  if(!on) _a11yForgetAnnouncements();
+}
 function saveNotifSoundPrefs(){
   // Save sound/desktop notif settings without touching theme sliders
   const cfg=loadAppearance();
@@ -24028,7 +27262,7 @@ async function notifDiagTest(type){
 
   if(desktop){
     if(type!=='basic' && type!=='silent'){
-      log('This test is browser-only. Use Basic Popup to test native desktop notifications.');
+      log('This test is browser-only. Use Simple pop-up to test native desktop notifications.');
       return;
     }
     if(typeof window.electronAPI.showNotification!=='function'){
@@ -24078,13 +27312,13 @@ async function notifDiagTest(type){
 async function sendTestNotification() {
   if (!sessionToken) return;
   if (!pushSubscription) {
-    showToast('No push subscription — enable notifications first');
+    showToast('Turn on Push alerts first');
     return;
   }
   try {
     const r = await fetch('/cryptirc/push/test', {method:'POST', headers:{'Authorization':'Bearer '+sessionToken}});
     if (r.ok) showToast('Test notification sent!');
-    else showToast('Test failed — try disabling and re-enabling notifications');
+    else showToast('The test did not go through. Turn Push alerts off and on, then try again.');
   } catch(e) { showToast('Test notification failed'); }
 }
 
@@ -24105,7 +27339,11 @@ async function registerPwa() {
   if ('serviceWorker' in navigator) {
     try {
       swRegistration = await navigator.serviceWorker.register('/cryptirc/sw.js', {scope: '/cryptirc/'});
-      _swDeviceLock(_devLockFlag());   // DS-8-3: the worker learns this device's lock state
+      // DS-8-3: the worker learns this device's lock state and auto-lock setting (also a worker that
+      // takes over later, after an update).
+      const snapshot=()=>{ _swDeviceLock(_devLockFlag()); _swDeviceActivity(Date.now(),getVaultAutoLock()); };
+      snapshot();
+      navigator.serviceWorker.addEventListener('controllerchange',()=>{ try{ snapshot(); }catch(_){} });
       // Check if already subscribed
       pushSubscription = await swRegistration.pushManager.getSubscription();
       // If the user has enabled notifications but we have no subscription, re-subscribe
@@ -24207,75 +27445,194 @@ function getChannelNonVoiced(conn_id, channel) {
 // Pending nav intent from a notification click — executed when networks are loaded.
 let _pendingNotifNav = null;
 
-function _findJumpRow(ts,from,match){
+function _findJumpRow(ts,from,match,{exactOnly=false}={}){
   const rows=[...document.querySelectorAll('#chat-area .msg-row')];
-  if(match?.id>0){const exact=rows.find(r=>Number(r.dataset.msgId)===Number(match.id));if(exact)return exact;}
+  if(match?.id>0){const exact=rows.find(r=>Number(r.dataset.msgId)===Number(match.id));if(exact)return exact;if(exactOnly)return null;}
   const sender=stripPfx(String(from||'')).toLowerCase();
-  return rows.find(r=>Number(r.dataset.ts)===Number(ts) &&
+  // With the line's id, a row that has another id is another line (two lines in one second);
+  // only a row whose id is not known can be it by sender and time.
+  const otherLine=r=>match?.id>0&&(Number(r.dataset.msgId)||0)>0;
+  return rows.find(r=>!otherLine(r)&&Number(r.dataset.ts)===Number(ts) &&
     (!sender || stripPfx(r.dataset.from||'').toLowerCase()===sender) &&
     (typeof match?.text!=='string' || r._jumpText===match.text ||
      (match.textTrunc && typeof r._jumpText==='string' && r._jumpText.startsWith(match.text))));
 }
+let _jumpFlashGen=0;
 function _refreshJumpHighlight(){
   const j=_messageJump;
   if(!j || j.serial!==_messageJumpSerial || !active || bk(active.conn_id,active.target)!==j.key)return;
   const remaining=j.until-Date.now();
   if(remaining<=0)return;
-  const row=_findJumpRow(j.ts,j.from,j.match);
+  const row=_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)});
   if(!row)return;
-  row.classList.add('flash');
-  setTimeout(()=>{if(_messageJumpSerial===j.serial)row.classList.remove('flash');},remaining);
+  // Each highlight takes off only itself: a tap's highlight done again when the app shows is not
+  // ended by the timer of the pass made while it was hidden (or by a mention's own timer).
+  const gen=++_jumpFlashGen;
+  row.classList.add('flash'); row._jumpFlash=gen;
+  setTimeout(()=>{ if(row._jumpFlash!==gen) return; row._jumpFlash=0; if(_messageJumpSerial===j.serial) row.classList.remove('flash'); },remaining);
 }
 function _restoreMessageJump(){
   _refreshJumpHighlight();
   const j=_messageJump;
   if(!j || !_jumpAnchor || j.serial!==_messageJumpSerial || !active || bk(active.conn_id,active.target)!==j.key)return;
-  const row=_findJumpRow(j.ts,j.from,j.match);
+  const row=_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)});
   if(row){row.scrollIntoView({behavior:'auto',block:'center'});_markProgrammaticScroll(document.getElementById('chat-area'));updateScrollBtn();}
 }
-function jumpToMessage(conn_id,target,ts,from,match){
+// Scroll a found message to the middle of the chat and highlight it (Search, Notices and taps).
+// A tap's highlight lasts 5 s and counts from when the app is on screen: a tap that brings the
+// app back from the background can be followed while the page is still hidden, so the scroll and
+// highlight are done again when it shows (unless you moved the chat or opened another one).
+let _jumpOnVisible=null;
+function _revealJumpRow(row,j){
+  row.closest('.status-condensed')?.classList.add('expanded');
+  _cancelScrollForce(); _jumpAnchor=true; _jumpAnchorBk=j.key;
+  _jumpAnchorTs=Date.now(); _userScrolledAway=true;
+  row.scrollIntoView({behavior:'auto',block:'center'});
+  const area=document.getElementById('chat-area');_markProgrammaticScroll(area);
+  _messageJump={serial:j.serial,key:j.key,ts:j.ts,from:j.from,match:j.match,live:!!j.live,until:Date.now()+(j.live?5000:3000)};
+  _refreshJumpHighlight();updateScrollBtn();
+  _jumpOnVisible=document.hidden?{...j,at:Date.now()}:null;
+}
+document.addEventListener('visibilitychange',()=>{
+  const j=_jumpOnVisible;
+  if(document.hidden||!j) return;
+  _jumpOnVisible=null;
+  // Shortly after the page shows (other resume work, e.g. a catch-up render, runs first); if
+  // the line is not on the page then (a redraw as the app wakes), it is waited for a while.
+  const shown=Date.now();
+  const tryReveal=()=>{
+    if(j.serial!==_messageJumpSerial||!active||bk(active.conn_id,active.target)!==j.key||_chatGestureAt>j.at||Date.now()-j.at>120000) return;
+    const row=_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)});
+    if(row){ _revealJumpRow(row,j); return; }
+    if(Date.now()-shown<15000) setTimeout(tryReveal,250);
+  };
+  setTimeout(tryReveal,150);
+});
+// opts.live: a notification tap (a new message): when it is not loaded yet it is waited for in the
+// live chat. Search and Notices jumps (older lines) load a history window instead.
+function jumpToMessage(conn_id,target,ts,from,match,opts){
   if(!conn_id||!target)return;
+  const live=!!opts?.live;
+  // Locked (vault or this device): nothing of the chat can be shown yet. The tap is kept and
+  // followed right after unlocking (it used to leave the chat stuck in a history view).
+  if((typeof _vaultNeedsUnlock!=='undefined'&&_vaultNeedsUnlock)||(typeof encryptionDeviceLocked==='function'&&encryptionDeviceLocked())){
+    // (with its number: a newer tap meanwhile, waiting for a draft say, is not replaced by it)
+    // (with its arrival time and chat-on-screen flag too)
+    const a=live&&opts?._tapNo===undefined&&_tapArrival&&_tapArrival.no===_liveTapSerial?_tapArrival:null;
+    _pendingNotifNav={conn_id,target,ts,from,match,live,_tapNo:live?(opts?._tapNo??(a?a.no:++_liveTapSerial)):undefined,
+      _tapAt:opts?._tapAt??a?.at,_tapSameChat:opts?._tapSameChat??a?.sameChat}; return;
+  }
+  // A tap while the web connection is still connecting or signing in (an app waking): the chat
+  // opens once it has signed in, within the tap's minute. Opening it asks the server for its
+  // history, and a request before sign-in makes the server close the connection.
+  // (Not signed in yet, whatever the socket is doing — an old one closing, a new one opening.)
+  // Signed in, the tap goes the way any tap goes: it waits for an open window, a reply or a draft
+  // written meanwhile for another chat (checked then, not when the tap came). Not signed in within
+  // the minute: the chat is not opened (it couldn't ask for its history) and the app says so.
+  // One tap at a time: a newer tap ends an older one still waiting (it never pulls the app back
+  // to its chat afterwards). The tap keeps its first deadline however often it waits.
+  let tapOpts=opts;
+  if(live){
+    if(opts?._tapNo===undefined){
+      // The tap that arrived through _afterCoverGone (and is still the newest) keeps its number and
+      // arrival time; a jump that came another way is a new tap now.
+      const a=_tapArrival&&_tapArrival.no===_liveTapSerial?_tapArrival:null;
+      tapOpts={...opts,_tapNo:a?a.no:++_liveTapSerial,_tapUntil:Date.now()+60000,_tapAt:a?a.at:Date.now(),
+        _tapSameChat:a?a.sameChat:(!!active&&_sameConvAt(active.conn_id,active.target,conn_id,target))};
+      if(a) _tapArrival=null;
+    }
+    else if(opts._tapNo!==_liveTapSerial) return;
+  }
+  // Checked each time the tap goes on (also after waiting for a window or a draft meanwhile).
+  if(live&&typeof ws!=='undefined'&&ws&&!_wsAuthed){
+    const again=()=>{
+      if(tapOpts._tapNo!==_liveTapSerial) return;
+      if(!_wsAuthed){
+        if(Date.now()<tapOpts._tapUntil){ setTimeout(again,100); return; }
+        try{ showToast('Not connected — tap the notification again once connected.'); }catch(_){}
+        return;
+      }
+      _afterCoverGone(()=>jumpToMessage(conn_id,target,ts,from,match,tapOpts),{conn_id,target},tapOpts._tapNo);
+    };
+    setTimeout(again,100); return;
+  }
+  // A message newer than an older-history window of this chat (left there by an earlier tap or
+  // search) is found in the live chat: that window is dropped, not reopened.
+  {
+    const key=bk(conn_id,target), tsN=Number(ts);
+    const newestOf=rows=>{ let n=-Infinity; for(const m of rows||[]){ const t=Number(m&&m.ts); if(Number.isFinite(t)&&t>n) n=t; } return n; };
+    if(Number.isFinite(tsN)){
+      const saved=conversationHistory.get(key);
+      if(saved&&tsN>newestOf(saved.rows)){ try{ _pskRetireHistoryRows(key,saved.rows); }catch(_){} conversationHistory.delete(key); }
+      if(_historyView?.bk===key&&tsN>newestOf(buffers[key])) _exitHistoryView();
+    }
+  }
   ++_messageJumpSerial; _messageJump=null;
   if(!networks?.some(n=>n.config.id===conn_id)){
     // Networks already loaded and this one isn't among them → it was removed. Don't
     // re-stash forever (every later state drain re-stashed it); just say so.
     if(networks&&networks.length){ if(_pendingNotifNav&&_pendingNotifNav.conn_id===conn_id) _pendingNotifNav=null; showToast('That network is no longer configured'); return; }
-    _pendingNotifNav={conn_id,target,ts,from,match};return;
+    _pendingNotifNav={conn_id,target,ts,from,match,live,_tapNo:live?tapOpts?._tapNo:undefined,_tapAt:tapOpts?._tapAt,_tapSameChat:tapOpts?._tapSameChat};return;
   }
   setActive(conn_id,target,{keepNotices:!!match?.notice});
   const serial=_messageJumpSerial, tsNum=Number(ts), started=Date.now();
+  // Scrolling counts from the tap itself when it is for the chat that was on screen then (a tap
+  // that waited for sign-in does not pull you back after you scrolled that chat meanwhile).
+  const gestureSince=(tapOpts?._tapSameChat&&tapOpts._tapAt)||started;
   document.querySelectorAll('#chat-area .flash').forEach(r=>r.classList.remove('flash'));
   if(ts==null||ts===''||!Number.isFinite(tsNum))return;
   const lk=conn_id+'/'+target;
-  let windowLoaded=false,offlineWaited=0;
+  let windowLoaded=false,offlineWaited=0,askedOn=null;
+  // A tap (live) waits up to a minute for its message: an app that was closed or asleep first
+  // connects, signs in and catches up. It stops waiting once you scroll the chat yourself.
+  const waitFor=live?60000:25000;
   const tick=()=>{
     if(serial!==_messageJumpSerial || !isActive(conn_id,target))return;
-    const row=_findJumpRow(tsNum,from,match);
+    if(live&&_chatGestureAt>gestureSince)return;   // you moved the chat yourself meanwhile
+    // A tap that names its line waits for exactly that line (another line of the sender in the
+    // same second, without an id yet, is not it); sender and time only for a tap without an id.
+    const row=_findJumpRow(tsNum,from,match,{exactOnly:live&&match?.id>0});
     if(row){
-      row.closest('.status-condensed')?.classList.add('expanded');
-      _cancelScrollForce(); _jumpAnchor=true; _jumpAnchorBk=bk(conn_id,target);
-      _jumpAnchorTs=Date.now(); _userScrolledAway=true;
-      row.scrollIntoView({behavior:'auto',block:'center'});
-      const area=document.getElementById('chat-area');_markProgrammaticScroll(area);
-      _messageJump={serial,key:bk(conn_id,target),ts:tsNum,from,match,until:Date.now()+3000};
-      _refreshJumpHighlight();updateScrollBtn();
+      _revealJumpRow(row,{serial,key:bk(conn_id,target),ts:tsNum,from,match,live});
       if(match?.noticeKey)markNoticesRead(conn_id,target,match.noticeKey);
       return;
     }
-    if(Date.now()-started>25000){showToast('History is taking too long — try the notice again');return;}
+    if(Date.now()-started>waitFor){ if(!live) showToast('History is taking too long — try the notice again'); return; }
     const work=_processingLogs.get(lk);
     if(work?.count || (_pendingLogs.has(lk) && Date.now()-(_pendingLogs.get(lk)||0)<12000)){
       setTimeout(tick,100);return;
     }
     _pendingLogs.delete(lk);
+    // The tapped message is at or after the newest loaded line (a new message the catch-up or
+    // its decryption has not shown yet): wait for it here, in the live chat. A history window
+    // would end at that message and hide everything after it, replies included.
+    {
+      const buf=getBuf(conn_id,target);
+      const times=buf.map(m=>Number(m&&m.ts)).filter(Number.isFinite);
+      const oldest=times.length?Math.min(...times):Infinity;
+      if(live&&!windowLoaded&&(!times.length||tsNum>=oldest)){
+        if(Date.now()-started<waitFor){setTimeout(tick,250);return;}
+        return;   // not arrived: the chat is open at its newest lines, as after any tap
+      }
+    }
     if(!windowLoaded){
-      if(!(ws&&ws.readyState===1)){
-        if((offlineWaited+=100)<6000){setTimeout(tick,100);return;}
+      if(!(ws&&ws.readyState===1&&(_wsAuthed||!live))){
+        // (A tap waits its full minute for the connection too: an app waking from sleep
+        // reconnects first.)
+        if(live ? Date.now()-started<waitFor : (offlineWaited+=100)<6000){setTimeout(tick,100);return;}
         showToast('Not connected — try the notice again');return;
       }
       const replaced=_replaceHistoryWindow(conn_id,target,()=>wsend({type:'get_logs',conn_id,target,limit:300,before:Math.floor(tsNum)+1}));
       if(!replaced){renderChat();showToast('Not connected — try again');return;}
-      windowLoaded=true;setTimeout(tick,100);return;
+      windowLoaded=true;askedOn=ws;setTimeout(tick,100);return;
+    }
+    // The connection dropped after the history was asked for (its answer is lost): ask again on
+    // the new connection, within the same wait.
+    if(askedOn!==ws||!(ws&&ws.readyState===1)){
+      // (Asked again only once the new connection has signed in: a request before that would
+      // make the server close it.)
+      if(Date.now()-started<waitFor){ if(ws&&ws.readyState===1&&_wsAuthed&&askedOn!==ws) windowLoaded=false; setTimeout(tick,250); return; }
+      showToast('Not connected — try the notice again');return;
     }
     showToast('Message no longer in history');
   };
@@ -24329,27 +27686,172 @@ function _exitHistoryView(){
 }
 
 // Called by the state handler once networks are loaded, to drain any pending nav.
+// What lies over the chat and would hide where a tapped notification leads.
+function _closeCoveringPanels(){
+  const tries=[()=>closeMentionsPanel(),()=>closeSearchPanel(),()=>closeSettingsMenu(),()=>closeTopicMenu(),()=>closeNickMenu(),
+    ()=>closeNickPanelMobile(),()=>closeChatMessageActions(),()=>closeReactionPicker(),()=>{ if(isMobileView()) closeSidebar(); }];
+  for(const t of tries){ try{ t(); }catch(_){} }
+  // Every other window that has nothing to lose closes too (top first); one with unsaved work or
+  // an open question stays (see _afterCoverGone).
+  for(const o of [..._overlayStack].reverse()){
+    // (A message, text question or paste prompt shown on top stays there, as before it was on the stack.)
+    if(_TAP_KEEPS.test(o.name)||/^(customPrompt|message-|smartPaste)/.test(o.name)||typeof o.closeFn!=='function') continue;
+    try{ o.closeFn(); }catch(_){}
+  }
+}
+// Windows a tap never closes: unsaved work or a question waiting for an answer.
+const _TAP_KEEPS=/^(notepad|notepad-closing|theme-editor|networkModal|uploadConfirm|paste|pwsafe|profile|adminUserDetail|adminPanel|botPanel|operPanel|certModal|encryptPanel|translation$|question-|customPrompt$|smartPaste$|message-\d+$)/;
+// A reply being written (its quote shown, text in the box) holds a tap too: opening another chat
+// would leave the reply's words in the box, ready to go to that chat instead.
+function _replyInProgress(){ return !!_replyTo&&!!document.getElementById('msg-input')?.value.trim(); }
+function _tapBlocked(dest){ return _overlayStack.some(o=>_TAP_KEEPS.test(o.name))||_replyInProgress()||_tapHeldByText(dest); }
+// A tap opens another chat only once the message box is empty (sent, cleared or set aside with
+// Up), or when it is for the chat on screen: words written for this chat (a draft, a cancelled
+// reply, "Paste as text") never move to the tapped one. Choosing a chat yourself (the list,
+// Alt+arrows) keeps the box as it always has.
+let _tapWaitingFor=null;
+// (var, kept if set: the startup link numbers its tap before this line runs.)
+var _liveTapSerial=_liveTapSerial||0;   // the newest tap's number (see _afterCoverGone, jumpToMessage)
+var _tapArrival=_tapArrival||null;   // the newest tap's number, arrival time and chat-on-screen flag
+function _tapHeldByText(dest){
+  const d=dest!==undefined?dest:(_tapWaiting?_tapWaitingFor:undefined);
+  if(d===undefined) return false;
+  const text=document.getElementById('msg-input')?.value.trim();
+  if(!text) return false;
+  // (The careful comparison: two names that only fold together in the browser, e.g. "#Ä" and
+  // "#ä" on a network that keeps them apart, are different chats here.)
+  return !(d&&active&&_sameConvAt(active.conn_id,active.target,d.conn_id,d.target));
+}
+// What still holds a waiting tap, in the words of what to do about it.
+function _tapHoldMessage(dest){
+  if(_overlayStack.some(o=>_TAP_KEEPS.test(o.name))) return 'Finish or close the open window to see the message you tapped.';
+  if(_replyInProgress()) return 'Send your reply, or cancel it and clear the message box, to see the message you tapped.';
+  return 'Send or clear your message to see the message you tapped.';
+}
+// A tap's chat opens once nothing covers it any more: not behind a window you still see.
+let _tapWaiting=null;
+// `tapNo`: the tap's number when it comes back here after waiting (for sign-in); none for a tap
+// arriving now, which gets the next number — a tap that is no longer the newest does nothing.
+function _afterCoverGone(run,dest,tapNo){
+  dest=dest||null;
+  if(tapNo===undefined){
+    tapNo=++_liveTapSerial;
+    // (When it arrived, and whether for the chat on screen then: kept through every wait, so a
+    // scroll after the tap still cancels its jump — see jumpToMessage.)
+    _tapArrival={no:tapNo,at:Date.now(),sameChat:!!(dest&&active&&_sameConvAt(active.conn_id,active.target,dest.conn_id,dest.target))};
+  }
+  else if(tapNo!==_liveTapSerial) return;
+  if(!_tapBlocked(dest)){ _tapWaiting=null; _tapWaitingFor=null; run(); return; }
+  _tapWaiting=run; _tapWaitingFor=dest;
+  // (Checked again every half second too: a box emptied by the app itself — a GIF sent from the
+  // picker, say — fires no input event.)
+  clearInterval(_afterCoverGone._poll);
+  _afterCoverGone._poll=setInterval(()=>{
+    if(!_tapWaiting){ clearInterval(_afterCoverGone._poll); return; }
+    if(!_tapBlocked()) _runWaitingTap();
+  },500);
+  const msg=_tapHoldMessage(dest); _runWaitingTap._told=msg;
+  try{ showToast(msg); }catch(_){}
+}
+// (Clearing the reply's words from the box lets a waiting tap go ahead as well.)
+document.addEventListener('input',e=>{ if(e.target?.id==='msg-input'&&_tapWaiting) _runWaitingTap(); },true);
+function _runWaitingTap(){
+  // A moment later, and only if nothing covers the chat then: one question closing is often
+  // followed at once by the next (a passphrase change asks twice); the tap waits for that too.
+  if(!_tapWaiting) return;
+  clearTimeout(_runWaitingTap._t);
+  _runWaitingTap._t=setTimeout(()=>{
+    if(!_tapWaiting) return;
+    if(_tapBlocked()){
+      // (Something else holds it now, e.g. the reply was cancelled with its words left in the
+      // box: say what is left to do, once for each new reason.)
+      const msg=_tapHoldMessage();
+      if(!_overlayStack.some(o=>_TAP_KEEPS.test(o.name))&&_runWaitingTap._told!==msg){
+        _runWaitingTap._told=msg;
+        try{ showToast(msg); }catch(_){}
+      }
+      return;
+    }
+    const r=_tapWaiting; _tapWaiting=null; _tapWaitingFor=null; _runWaitingTap._told=null;
+    try{ r(); }catch(_){}
+  },300);
+}
 function _drainPendingNotifNav(){
   if(!_pendingNotifNav) return;
   const p = _pendingNotifNav;
   _pendingNotifNav = null;
-  jumpToMessage(p.conn_id, p.target, p.ts, p.from,p.match);
+  // (A tap kept through a lock keeps its number: if a newer tap came meanwhile, this one does nothing.)
+  const tapOpts=p._tapNo!==undefined?{_tapNo:p._tapNo,_tapUntil:Date.now()+60000,_tapAt:p._tapAt,_tapSameChat:p._tapSameChat}:{};
+  const go=()=>jumpToMessage(p.conn_id, p.target, p.ts, p.from,p.match,{live:!!p.live,...tapOpts});
+  // (a tap: not behind a window you still see, and never carrying a draft to another chat)
+  if(p.live) _afterCoverGone(go,{conn_id:p.conn_id,target:p.target},p._tapNo); else go();
 }
 
+// A tapped notification brings the app to the front, and on an iPhone that can happen before
+// the service worker has run its click handler: the click it records (and its postMessage,
+// which a waking page can miss) come a moment later. So the record is read again a few times
+// over the next seconds (each read takes and deletes it, so it acts once).
+// For a minute after a notification is shown: read the tap record every second while this page
+// is on screen (a tap on a banner while the app is already open brings no visibility change).
+let _notifTapWatch=0;
+function _watchNotifTaps(ms=30*60000){
+  clearInterval(_notifTapWatch);
+  const until=Date.now()+ms;
+  _notifTapWatch=setInterval(()=>{ if(Date.now()>until){ clearInterval(_notifTapWatch); return; } if(!document.hidden) void _readNotifClickCache(); },2000);
+}
+function _readNotifClickCacheSoon(){
+  clearTimeout(_notifClickPoll);
+  const delays=[0,300,800,1600,3000,5000];
+  let i=0;
+  const next=()=>{ void _readNotifClickCache(); if(++i<delays.length) _notifClickPoll=setTimeout(next,delays[i]-delays[i-1]); };
+  next();
+}
+let _notifClickPoll=0;
 // Reads SW-cached notification click intent (fallback for when postMessage is
 // lost due to iOS PWA wake races / Electron reloads). Safe to call repeatedly.
+// One tap is followed once: the service worker's message and the cache bridge carry the same
+// click id (`t`).
+// (Recent click ids, and the newest one followed: an older click's record read late is ignored.)
+const _notifClicksHandled=new Set(); let _notifClickNewest=0, _notifCacheReading=false;
+function _notifClickSeen(t){
+  if(t==null) return false;
+  if(_notifClicksHandled.has(t)||Number(t)<_notifClickNewest) return true;
+  _notifClicksHandled.add(t); if(_notifClicksHandled.size>20) _notifClicksHandled.delete(_notifClicksHandled.values().next().value);
+  _notifClickNewest=Math.max(_notifClickNewest,Number(t)||0);
+  return false;
+}
 async function _readNotifClickCache(){
-  if(!('caches' in self)) return;
+  if(!('caches' in self)||_notifCacheReading) return;
+  _notifCacheReading=true;
+  try{ await _readNotifClickCacheOnce(); } finally { _notifCacheReading=false; }
+}
+async function _readNotifClickCacheOnce(){
+  // A popped-out chat window, or a window you are not looking at, never takes a tap's record:
+  // it belongs to the window the tap brought up.
+  if(typeof _detMode!=='undefined'&&_detMode) return;
+  if(document.hidden||(!_touchOnly&&!document.hasFocus())) return;
   try{
     const cache = await caches.open('cryptirc-notif-intent');
-    const resp = await cache.match('/__notif_click__');
-    if(!resp) return;
-    const data = await resp.json();
-    // Only honor recent intents (within 60 seconds) to avoid stale navigation
-    if(!data.t || Date.now()-data.t > 60000){ await cache.delete('/__notif_click__'); return; }
-    await cache.delete('/__notif_click__');
-    if(data.conn_id && data.target){
-      _pendingNotifNav = {conn_id:data.conn_id, target:data.target, ts:data.ts?parseInt(data.ts)||data.ts:null, from:data.from||null};
+    // Every tap's own record (sw.js /__notif_click__/<t>; an older worker's single
+    // /__notif_click__ too): each is deleted once read, the newest recent one is followed.
+    const keys = (await cache.keys()).filter(r=>{ try{ return new URL(r.url).pathname.startsWith('/__notif_click__'); }catch(_){ return false; } });
+    let newest = null;
+    for(const req of keys){
+      const resp = await cache.match(req);
+      const data = resp ? await resp.json().catch(()=>null) : null;
+      await cache.delete(req);
+      // Only honor recent intents (within 60 seconds) to avoid stale navigation
+      if(!data || !data.t || Date.now()-data.t > 60000) continue;
+      if(typeof data.conn_id!=='string'||!data.conn_id||typeof data.target!=='string'||!data.target) continue;   // (e.g. Monitor: no chat)
+      if(!newest || data.t > newest.t) newest = data;
+    }
+    if(!newest || _notifClickSeen(newest.t)) return;
+    if(newest.conn_id && newest.target){
+      try{ _closeCoveringPanels(); }catch(_){}
+      // (Numbered when recovered: a tap that arrives later, while the app is still starting, stays the
+      // newest and is the one that opens.)
+      _pendingNotifNav = {conn_id:newest.conn_id, target:_tapTarget(newest.target,newest.from), ts:newest.ts?parseInt(newest.ts)||newest.ts:null, from:newest.from||null, match:Number(newest.msg_id)>0?{id:Number(newest.msg_id)}:undefined, live:true,
+        _tapNo:++_liveTapSerial, _tapAt:Date.now(), _tapSameChat:false};
       if(networks && networks.length) _drainPendingNotifNav();
     }
   }catch(e){}
@@ -24368,6 +27870,8 @@ try{
     try{
       const cache=await caches.open('cryptirc-notif-intent');
       if(e.data.t!=null){
+        // This tap's own record (a newer tap has its own and is kept).
+        await cache.delete('/__notif_click__/'+e.data.t);
         const resp=await cache.match('/__notif_click__');
         if(!resp) return;
         const d=await resp.json().catch(()=>null);
@@ -24517,7 +28021,12 @@ function _applyRecoveredPmThreads(ev){
     if(queries.has(lc)||_strangerOverflow(id,target)||(closedQueries[id+'|'+lc]||0)>=ts) continue;
     // Protection also covers history surfaced while offline. Where only the
     // first PM is allowed, leave manual history access subject to the usual UI.
-    if(pm.enabled&&!isPmAllowedFor(id,nick)) continue;
+    if(pm.enabled&&!isPmAllowedFor(id,nick)){
+      // Private messages turned off: whoever tried while this browser was away is listed too.
+      if(pm.off&&!loadPmBlocked().some(e=>e&&e.conn_id===String(id)&&String(e.from||'').toLowerCase()===String(nick).toLowerCase()&&e.ts===ts))
+        recordBlockedPm(id,nick,'(wrote while you were away; not delivered)',ts);
+      continue;
+    }
     clearQueryClosed(id,lc);
     queries.set(lc,target);
     changed=true;
@@ -24527,25 +28036,31 @@ function _applyRecoveredPmThreads(ev){
     if(isMessagesActive()) renderMessagesView();
   }
 }
+// "Turn off private messages" (off): everyone who is not on the allow list is blocked, every
+// message, and the server sends each of them one short automatic reply (also while no browser
+// is open), so this page sends none itself.
+function _pmOffApplied(pm){ return pm.off?{...pm,enabled:true,deliverFirst:false,notify:false}:pm; }
 function getPmSettings(conn_id){
   const net=loadPmNet();
   const n=conn_id?net[conn_id]:null;
   if(n&&n.override){
-    return {
+    return _pmOffApplied({
       enabled:       !!n.enabled,
       cooldown:      parseInt(n.cooldown||24),
       notify:        n.notify!==false,
       deliverFirst:  n.deliverFirst!==false,
+      off:           n.off===true,
       source:        'network',
-    };
+    });
   }
-  return {
+  return _pmOffApplied({
     enabled:      localStorage.getItem('cryptirc_block_pms')==='true',
     cooldown:     parseInt(localStorage.getItem('cryptirc_pm_cooldown')||'24'),
     notify:       localStorage.getItem('cryptirc_pm_notify')!=='false',
     deliverFirst: localStorage.getItem('cryptirc_pm_deliver_first')!=='false',
+    off:          localStorage.getItem('cryptirc_pm_off')==='true',
     source:       'global',
-  };
+  });
 }
 // Returns true if the nick is allowed for this network.
 // Network override allow list takes priority; otherwise falls through to global list.
@@ -24614,7 +28129,7 @@ function removeIgnore(mask) {
 }
 function showIgnorePanel(){
   const ov=document.createElement('div');
-  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:500;display:flex;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(400px,94vw);max-height:min(80vh,80dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6);';
   function render(){
@@ -24625,9 +28140,10 @@ function showIgnorePanel(){
     </div>
     <div style="padding:12px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch">
       <div style="display:flex;gap:6px;margin-bottom:12px">
-        <input id="ignore-add-input" placeholder="nick, nick!*@host, *!*@*.isp.com" style="flex:1;padding:6px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:13px;outline:none">
+        <input id="ignore-add-input" aria-describedby="ignore-add-help" placeholder="Nickname, e.g. spammer42" style="flex:1;padding:6px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:13px;outline:none">
         <button data-ignore-add style="padding:6px 12px;background:var(--accent);color:#000;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:13px">Add</button>
-      </div>`;
+      </div>
+      <div id="ignore-add-help" style="font-size:11px;color:var(--text3);margin:-6px 0 12px;line-height:1.5">Type a nickname to hide everything that person says. To catch more names, use a pattern where * means anything <span class="tech-term">mask: nick!*@host, *!*@*.isp.com</span></div>`;
     if(!list.length){
       html+=`<div style="color:var(--text3);text-align:center;padding:20px 0;font-size:13px">No ignored users</div>`;
     } else {
@@ -24667,8 +28183,8 @@ function showIgnorePanel(){
   const close=()=>{ if(ov.parentNode) ov.remove(); _overlayClose('ignorePanel'); };
   ov.onclick=e=>{ if(e.target===ov || (e.target.closest && e.target.closest('[data-ov-close]'))) close(); };
   document.body.appendChild(ov);
-  _overlayOpen('ignorePanel', close);
-  setTimeout(()=>{ const inp=box.querySelector('#ignore-add-input'); if(inp) inp.focus(); },100);
+  _overlayOpen('ignorePanel', close, ov);
+  _a11yFocusField(box.querySelector('#ignore-add-input'),100);
 }
 
 // Tracks which "scope" the PM Protection panel is currently showing: null = Global, or conn_id
@@ -24684,7 +28200,7 @@ function pmNetPatch(conn_id, patch){
 
 function showPmProtectionPanel(){
   const ov=document.createElement('div');
-  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1100;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:1100;display:flex;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)));';
   const box=document.createElement('div');
   box.style.cssText='background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(460px,94vw);max-height:min(88vh,88dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6);';
 
@@ -24697,14 +28213,16 @@ function showPmProtectionPanel(){
     const overriding=!isGlobal&&!!(netData&&netData.override);
 
     // Values being edited
-    let enabled, cooldown, notify, deliverFirst, list;
+    let enabled, cooldown, notify, deliverFirst, list, pmOff=false;
     if(isGlobal){
+      pmOff=localStorage.getItem('cryptirc_pm_off')==='true';
       enabled=localStorage.getItem('cryptirc_block_pms')==='true';
       cooldown=parseInt(localStorage.getItem('cryptirc_pm_cooldown')||'24');
       notify=localStorage.getItem('cryptirc_pm_notify')!=='false';
       deliverFirst=localStorage.getItem('cryptirc_pm_deliver_first')!=='false';
       list=[...pmAllowList].sort();
     } else if(overriding){
+      pmOff=netData.off===true;
       enabled=!!netData.enabled;
       cooldown=parseInt(netData.cooldown||24);
       notify=netData.notify!==false;
@@ -24715,7 +28233,7 @@ function showPmProtectionPanel(){
     }
 
     // Build network selector options
-    let selOpts=`<option value="__global__">🌐 Global (default)</option>`;
+    let selOpts=`<option value="__global__">🌐 All networks (default)</option>`;
     for(const n of networks){
       const id=n.config.id;
       const label=n.config.label||n.config.server||id;
@@ -24724,25 +28242,25 @@ function showPmProtectionPanel(){
     }
 
     let html=`<div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0">
-      <span style="font-weight:700;font-size:14px;color:var(--text)">🛡 PM Protection</span>
+      <span style="font-weight:700;font-size:14px;color:var(--text)">🛡 Private Message Protection</span>
       <button type="button" class="ui-close" data-ov-close aria-label="Close"></button>
     </div>
     <div style="padding:14px 20px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch">
 
       <div style="margin-bottom:14px">
-        <label style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;display:block;margin-bottom:6px">Settings Scope</label>
+        <label style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;display:block;margin-bottom:6px">These settings are for</label>
         <select id="pm-prot-scope" style="width:100%;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:13px;outline:none">
           ${selOpts}
         </select>
-        <div style="font-size:10px;color:var(--text3);margin-top:4px">${isGlobal?'Default rules applied to all networks unless overridden.':'Per-network rules — overrides Global when enabled.'}</div>
+        <div style="font-size:11px;color:var(--text3);margin-top:4px">${isGlobal?'The rules every network uses, unless you give a network its own.':'Rules just for this network. When on, they replace the rules for all networks.'}</div>
       </div>`;
 
     if(!isGlobal){
       html+=`<div style="margin-bottom:14px;padding:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px">
         <div style="display:flex;align-items:center;justify-content:space-between">
           <div>
-            <div style="font-size:13px;color:var(--text);font-weight:600">Override global for this network</div>
-            <div style="font-size:11px;color:var(--text3);margin-top:2px">${overriding?'Using custom settings below':'Using global defaults'}</div>
+            <div style="font-size:13px;color:var(--text);font-weight:600">Give this network its own rules</div>
+            <div style="font-size:11px;color:var(--text3);margin-top:2px">${overriding?'Using the rules below':'Using the rules for all networks'}</div>
           </div>
           <button class="appear-toggle${overriding?' on':''}" id="pm-prot-override"></button>
         </div>
@@ -24751,19 +28269,26 @@ function showPmProtectionPanel(){
 
     if(isGlobal || overriding){
       html+=`<div style="margin-bottom:14px;padding:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px">
+          <span style="font-size:13px;color:var(--text);font-weight:600">Turn off private messages</span>
+          <button class="appear-toggle${pmOff?' on':''}" id="pm-prot-off" aria-label="Turn off private messages" aria-pressed="${pmOff}"></button>
+        </div>
+        <div style="font-size:11px;color:var(--text3)">Nobody can message you privately, except people on your allow list. Anyone who tries gets one short automatic reply (also while CryptIRC is closed) and is listed under Recent blocked messages below.</div>
+      </div>
+      <div style="margin-bottom:14px;padding:12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
-          <span style="font-size:13px;color:var(--text);font-weight:600">Enable PM Protection</span>
+          <span style="font-size:13px;color:var(--text);font-weight:600">Turn on protection</span>
           <button class="appear-toggle${enabled?' on':''}" id="pm-prot-enable"></button>
         </div>
-        <div style="font-size:11px;color:var(--text3)">When enabled, strangers DMing you will be blocked based on the rules below.</div>
+        <div style="font-size:11px;color:var(--text3)">When on, private messages from strangers are blocked by the rules below.</div>
       </div>
 
       <div style="margin-bottom:14px">
         <div style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">Options</div>
         <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px 8px 0 0;border-bottom:none">
           <div>
-            <div style="font-size:12px;color:var(--text);font-weight:500">Cooldown</div>
-            <div style="font-size:10px;color:var(--text3)">How long to block repeat DMs from the same user</div>
+            <div style="font-size:12px;color:var(--text);font-weight:500">Block for</div>
+            <div style="font-size:11px;color:var(--text3)">How long more messages from the same person stay blocked</div>
           </div>
           <select id="pm-prot-cooldown" style="background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:11px;padding:4px 6px;font-family:var(--mono)">
             <option value="1">1 hour</option>
@@ -24776,24 +28301,24 @@ function showPmProtectionPanel(){
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-bottom:none">
           <div>
-            <div style="font-size:12px;color:var(--text);font-weight:500">Notify sender</div>
-            <div style="font-size:10px;color:var(--text3)">Send a NOTICE explaining why they were blocked</div>
+            <div style="font-size:12px;color:var(--text);font-weight:500">Tell the sender</div>
+            <div style="font-size:11px;color:var(--text3)">Tell them why they were blocked <span class="tech-term">NOTICE</span></div>
           </div>
           <button class="appear-toggle${notify?' on':''}" id="pm-prot-notify"></button>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:0 0 8px 8px">
           <div>
-            <div style="font-size:12px;color:var(--text);font-weight:500">Deliver first message</div>
-            <div style="font-size:10px;color:var(--text3)">Let the first message through, drop the rest during cooldown</div>
+            <div style="font-size:12px;color:var(--text);font-weight:500">Let the first message through</div>
+            <div style="font-size:11px;color:var(--text3)">You see their first message; the rest are blocked for the time above</div>
           </div>
           <button class="appear-toggle${deliverFirst?' on':''}" id="pm-prot-deliver"></button>
         </div>
       </div>
 
       <div>
-        <div style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">${isGlobal?'Global Allow List':'Network Allow List'} <span style="color:var(--text3);font-weight:400;text-transform:none;font-size:10px">— these users bypass protection</span></div>
+        <div style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:8px">${isGlobal?'Always Allowed':'Always Allowed on This Network'} <span style="color:var(--text3);font-weight:400;text-transform:none;font-size:11px">— these people are never blocked</span></div>
         <div style="display:flex;gap:6px;margin-bottom:10px">
-          <input id="pm-allow-input" placeholder="nick" style="flex:1;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:13px;outline:none">
+          <input id="pm-allow-input" aria-label="Nickname to always allow" placeholder="Nickname" style="flex:1;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;color:var(--text);font-family:var(--mono);font-size:13px;outline:none">
           <button id="pm-allow-add-btn" style="padding:8px 14px;background:var(--accent);color:#000;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:13px">+ Add</button>
         </div>
         <!-- allow list items rendered via DOM API below -->
@@ -24802,8 +28327,8 @@ function showPmProtectionPanel(){
     } else {
       html+=`<div style="padding:24px;background:var(--bg2);border:1px dashed var(--border);border-radius:8px;text-align:center;color:var(--text3);font-size:12px">
         <div style="margin-bottom:6px;font-size:24px">🌐</div>
-        This network is using <b style="color:var(--text)">Global</b> settings.<br>
-        Toggle "Override global" above to customize.
+        This network uses the rules for <b style="color:var(--text)">all networks</b>.<br>
+        Turn on “Give this network its own rules” above to change them.
       </div>`;
     }
 
@@ -24813,7 +28338,7 @@ function showPmProtectionPanel(){
     const blockedShow=[...blockedFiltered].reverse();
     html+=`<div style="margin-top:16px">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-        <div style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em">Recent Blocked Messages <span style="color:var(--text3);font-weight:400;text-transform:none;font-size:10px">— max ${PM_BLOCKED_MAX}, scrollable</span></div>
+        <div style="font-size:11px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em">Recently Blocked Messages <span style="color:var(--text3);font-weight:400;text-transform:none;font-size:11px">— the last ${PM_BLOCKED_MAX}</span></div>
         ${blockedShow.length?`<button id="pm-blocked-clear" style="padding:3px 8px;background:none;border:1px solid var(--border);color:var(--text3);border-radius:4px;cursor:pointer;font-size:10px">Clear</button>`:''}
       </div>
       <!-- blocked list rendered via DOM API below -->
@@ -24831,7 +28356,7 @@ function showPmProtectionPanel(){
         if(!list.length){
           const empty=document.createElement('div');
           empty.style.cssText='color:var(--text3);text-align:center;padding:20px 0;font-size:13px;background:var(--bg2);border:1px dashed var(--border);border-radius:6px';
-          empty.textContent='No users in allow list';
+          empty.textContent='No one yet';
           allowHolder.appendChild(empty);
         } else {
           const listWrap=document.createElement('div');
@@ -24914,7 +28439,7 @@ function showPmProtectionPanel(){
               const arr=loadPmBlocked().filter(bb=>!(bb.from.toLowerCase()===nick.toLowerCase()&&bb.conn_id===conn));
               savePmBlocked(arr);
               try{localStorage.removeItem('bp:'+conn+':'+nick.toLowerCase());}catch(e){}
-              showToast(`${nick} allowed — they can PM you now`);
+              showToast(`${nick} allowed — they can send you private messages now`);
               render();
             });
           })(b.from||'', b.conn_id||'');
@@ -24950,6 +28475,22 @@ function showPmProtectionPanel(){
       const willOverride=!overriding;
       pmNetPatch(_pmPanelScope,{override:willOverride});
       render();
+    });
+
+    // ── Wire up "Turn off private messages" ──
+    const offBtn=box.querySelector('#pm-prot-off');
+    if(offBtn) offBtn.addEventListener('click',()=>{
+      offBtn.classList.toggle('on');
+      const v=offBtn.classList.contains('on');
+      offBtn.setAttribute('aria-pressed',String(v));
+      if(isGlobal){
+        localStorage.setItem('cryptirc_pm_off',v?'true':'false');
+        stampPreference('cryptirc_pm_settings_ts');
+        savePrefsToServer();
+      } else {
+        pmNetPatch(_pmPanelScope,{off:v});
+      }
+      showToast(v?'Private messages are off. People who write to you get a short automatic reply.':'Private messages are on again.');
     });
 
     // ── Wire up enable toggle ──
@@ -25010,7 +28551,7 @@ function showPmProtectionPanel(){
         pn[_pmPanelScope].allowList.push(vl);
         savePmNet(pn);
       }
-      showToast(`✓ ${v} added to allow list`);
+      showToast(`✓ ${v} is always allowed now`);
       addInp.value='';
       render();
     };
@@ -25034,7 +28575,7 @@ function showPmProtectionPanel(){
   const close=()=>{ if(ov.parentNode) ov.remove(); _pmPanelScope=null; _overlayClose('pmProtection'); };
   ov.onclick=e=>{ if(e.target===ov || (e.target.closest && e.target.closest('[data-ov-close]'))) close(); };
   document.body.appendChild(ov);
-  _overlayOpen('pmProtection', close);
+  _overlayOpen('pmProtection', close, ov);
 }
 
 function isIgnored(nick, prefix) {
@@ -25154,9 +28695,9 @@ const _HELP_DATA=[
   {name:'gif', aliases:['giphy'], args:'<search> | key <api key> | rating <g|pg|pg-13|r>', cat:'chat', desc:'Send a GIF; type "/gif " with a space for a live picker',
     detail:'"/gif cat" sends the top match. Type "/gif " and keep typing to pick one from a live list. "/gif" alone shows the provider and whether a key is set. Some servers need your own free Giphy or Tenor key: "/gif key <key>".',
     examples:['/gif happy dance','/gif rating pg'], keys:'giphy tenor animation image'},
-  {name:'np', aliases:['nowplaying'], args:'[last.fm user] | set <last.fm user> | clear', cat:'chat', desc:'Share the song you are listening to (Last.fm)',
-    detail:'Set your Last.fm user once with "/np set <user>". Then "/np" posts what you are playing to this chat, and "/np <user>" posts what someone else is playing. "/np clear" forgets your user.',
-    examples:['/np set mylastfm','/np'], keys:'music song lastfm now playing'},
+  {name:'np', aliases:['nowplaying'], args:'[name] | lfm <Last.fm name> | lb <ListenBrainz name> | set <Last.fm name> | clear', cat:'chat', desc:'Share the song you are listening to (ListenBrainz or Last.fm)',
+    detail:'Link your free ListenBrainz account once with "/np lb <name>" (it can follow Spotify, YouTube Music in the browser, Jellyfin and more), or Last.fm with "/np set <name>" (Last.fm now needs a Pro API key for this). Then "/np" posts what you are playing to this chat, and "/np <name>" what someone else is playing (ListenBrainz first; "/np lfm <name>" asks Last.fm). "/np clear" forgets both.',
+    examples:['/np lb mylistenbrainz','/np'], keys:'music song listenbrainz lastfm now playing spotify'},
   // ── Channels ──
   {name:'join', aliases:['j'], args:'<#channel>[,#more] [key]', cat:'channels', top:1, desc:'Join a channel (the # is added if you leave it out)',
     detail:'Join several channels at once with commas. A key you type is saved for the next time you join.',
@@ -25225,8 +28766,10 @@ const _HELP_DATA=[
     {name:'clock-reset', args:'', desc:'After this browser\'s clock was ahead: check shared-key messages by its clock again (asks first)'},
     {name:'fingerprint', aliases:['fp'], args:'', desc:'Show your own identity fingerprint'},
     {name:'unlock', args:'', desc:'Unlock encrypted chats on this device'},
-    {name:'enable', args:'', desc:'Encrypt private messages with other CryptIRC users automatically (whole account)'},
-    {name:'disable', args:'', desc:'Stop encrypting private messages automatically (whole account)'},
+    {name:'auto', args:'on | off', desc:'Auto-encrypt private messages with other CryptIRC users (whole account). Off keeps chats that are encrypted now encrypted',
+      examples:['/encrypt auto on','/encrypt auto off'], keys:'auto-encrypt automatic'},
+    {name:'enable', args:'', desc:'Same as /encrypt auto on'},
+    {name:'disable', args:'', desc:'Same as /encrypt auto off'},
     {name:'confirm-new', args:'on | off', desc:'Choose whether you confirm each new encrypted contact yourself (this device)'},
     {name:'classic', args:'<nick>', desc:'When asked: set up this chat without post-quantum protection, this once'},
     {name:'peer-off', args:'<nick>', desc:'Confirm that your contact keeps encryption off, and send to them normally'},
@@ -25581,6 +29124,10 @@ function _helpRenderReference(body){
     ['Ctrl+I','Italic text formatting'],
     ['Ctrl+O','Reset all formatting'],
     ['Escape','Close autocomplete / overlays (in Help: clear the search, then close)'],
+    ['Alt+↑ / Alt+↓','Previous / next chat in the chat list (also while typing a message)'],
+    ['Alt+Shift+↑ / Alt+Shift+↓','Previous / next chat with unread messages'],
+    ['↑ / ↓ in the chat list','Move between chats; Enter opens one, Shift+F10 shows its options'],
+    ['Tab / Shift+Tab','Move between controls; inside a window, Tab stays in that window'],
   ]);
   table('Features',[
     ['257 themes','64 animated (canvas effects) + 193 static — hit ✎ on any theme card to customize it'],
@@ -25591,7 +29138,7 @@ function _helpRenderReference(body){
     ['Auto-rejoin','Rejoin channels automatically after being kicked'],
     ['Channel keys','Saved +k keys auto-sent on join (/key to manage)'],
     ['KeepNick','CryptIRC remembers and reclaims your nick after reconnecting'],
-    ['Smart paste','Multi-line paste auto-offers pastebin creation, with an expiry choice'],
+    ['Smart paste','Pasting long text offers to share it as a link, with an expiry choice'],
     ['Read markers','"New messages" divider when switching channels'],
     ['Split view','View two channels side by side (/split)'],
     ['User notes','Private notes on nicks (right-click → Note)'],
@@ -25599,19 +29146,19 @@ function _helpRenderReference(body){
     ['URL shortener','Built-in /shorten command creates short links'],
     ['Channel stats','Top talkers dashboard (/chanstats)'],
     ['Link previews','Images, YouTube cards, and metadata previews'],
-    ['Pastebin','Share text snippets with password & expiration'],
+    ['Share text as a link','Share long text as a link, with an optional password and expiry'],
     ['File uploads','Drag-and-drop or paperclip button'],
     ['Encrypted notepad','Private auto-saving notes (vault encrypted)'],
     ['Push notifications','Desktop & mobile push for DMs and mentions'],
-    ['Nick monitoring','Track when users come online/offline'],
+    ['Watched people','See when people come online or go offline (/monitor)'],
     ['Multi-device sync','Settings, themes, unread sync across devices'],
     ['Typing indicators','See when someone is typing (IRCv3)'],
-    ['Client TLS certs','ECDSA P-256 certs for SASL EXTERNAL'],
+    ['Sign-in certificates','Sign in to NickServ with a certificate instead of a password (SASL EXTERNAL)'],
     ['ZNC playback','Detects and batches ZNC buffer playback'],
     ['Audio player','Inline playback for mp3/ogg/flac/wav links'],
     ['Image lightbox','Click images to zoom — pinch/scroll/double-tap'],
     ['Message expiry','Auto-delete old messages (/expire hours)'],
-    ['Session manager','View and revoke active sessions (Settings → Sessions)'],
+    ['Signed-in devices','See the devices signed in to your account and sign any of them out (Settings → Signed-in Devices)'],
     ['Vault auto-lock','Auto-lock vault after idle (/autolock minutes)'],
     ['Seen database','Track when nicks were last active (/seen nick)'],
     ['Rate limiter','Client-side flood protection (/ratelimit ms)'],
@@ -25621,7 +29168,7 @@ function _helpRenderReference(body){
 
   const about=_helpEl('section','help-about');
   about.appendChild(_helpEl('div','help-about-name','CryptIRC'));
-  about.appendChild(_helpEl('div','help-about-sub','End-to-end encrypted IRC client'));
+  about.appendChild(_helpEl('div','help-about-sub','IRC client with optional end-to-end encryption'));
   const credits=_helpEl('div','help-about-credits');
   credits.append('Designed & developed by ',_helpEl('strong','help-accent','gh0st'),document.createElement('br'),
     _helpEl('strong',null,'Hallucinate'),' — co-designer, QA testing & feature ideas');
@@ -25811,6 +29358,106 @@ function _checkFrontendId(id){
     _showUpdateBanner();
   }catch(_){}
 }
+// The session ended (refused, signed out, account gone): the sign-in form is shown on top. A lock
+// screen (vault or device) goes away with it — unlocking needs a session — and with it the inert
+// behind it; focus goes to the sign-in form (its first field where focus moves, else the form).
+function _endLockScreens(){
+  const ov=document.getElementById('vault-overlay');
+  if(ov) ov.classList.remove('show','on-demand');
+  if(typeof _lockInertSync==='function') _lockInertSync();   // (at once, not after the observer)
+}
+// What stays open from the ended session (a window, a question) is kept under the sign-in form and
+// inert until the next sign-in starts (showApp → _signInShown(false)).
+const _SIGNIN_KEEP=new Set(['auth-screen','boot-splash','a11y-live','generic-toast']);
+function _signInShown(on){
+  if(on){
+    document.body.classList.add('cryptirc-signed-out');
+    for(const el of [...document.body.children]){
+      if(_SIGNIN_KEEP.has(el.id)||/^(SCRIPT|STYLE|TEMPLATE)$/.test(el.tagName)||el.inert) continue;
+      el.inert=true; el.dataset.signoutInert='1';
+      if(!el.hasAttribute('aria-hidden')){ el.setAttribute('aria-hidden','true'); el.dataset.signoutAria='1'; }
+    }
+  } else {
+    document.body.classList.remove('cryptirc-signed-out');
+    for(const el of document.querySelectorAll('body > [data-signout-inert]')){
+      el.inert=false; delete el.dataset.signoutInert;
+      if(el.dataset.signoutAria){ el.removeAttribute('aria-hidden'); delete el.dataset.signoutAria; }
+    }
+  }
+}
+function _showSignIn(){
+  _endLockScreens();
+  const a=document.getElementById('auth-screen'); if(!a) return;
+  a.style.display='flex';
+  _signInShown(true);
+  setTimeout(()=>{
+    if(a.style.display==='none'||a.contains(document.activeElement)) return;
+    const f=[...a.querySelectorAll('input:not([type=hidden])')].find(x=>x.offsetParent!==null);
+    if(f&&_a11yMovesFocus()) f.focus({preventScroll:true});
+    else { if(!a.hasAttribute('tabindex')) a.tabIndex=-1; a.focus({preventScroll:true}); }
+  },0);
+}
+// The vault / device lock screen (#vault-overlay shown): everything behind it is inert and hidden
+// from screen readers (the conversation behind is only covered visually otherwise), and focus
+// goes into it — its passphrase field where focus moves (a computer, or after keyboard use),
+// else the lock box itself (no on-screen keyboard comes up by itself). Restored when it closes.
+// (The question dialog and the lock screen's own parts stay usable; anything added on top later,
+// like a toast, is left alone.)
+// The lock screen is always on top (index.html: #vault-overlay.show) and the only usable part:
+// windows that stay open under it (unsaved work; the others close, see _onVaultLocked and
+// _deviceLockNow) and questions — also ones that open while it is up — are inert until unlock.
+const _LOCK_KEEP=new Set(['vault-overlay','auth-screen','boot-splash','a11y-live','generic-toast']);
+let _lockInertOn=false, _lockBodyWatch=null;
+function _lockInertEl(el){
+  if(_LOCK_KEEP.has(el.id)||/^(SCRIPT|STYLE|TEMPLATE)$/.test(el.tagName)||el.inert) return;
+  el.inert=true; el.dataset.lockInert='1';
+  if(!el.hasAttribute('aria-hidden')){ el.setAttribute('aria-hidden','true'); el.dataset.lockAria='1'; }
+}
+function _lockInertSync(){
+  const ov=document.getElementById('vault-overlay'); if(!ov) return;
+  const locked=ov.classList.contains('show');
+  if(locked===_lockInertOn) return;
+  _lockInertOn=locked;
+  if(locked){
+    for(const el of [...document.body.children]) _lockInertEl(el);
+    _lockBodyWatch=new MutationObserver(ms=>{ for(const m of ms) for(const n of m.addedNodes) if(n.nodeType===1&&n.parentNode===document.body) _lockInertEl(n); });
+    _lockBodyWatch.observe(document.body,{childList:true});
+    const box=ov.querySelector('.vault-box');
+    if(box){ box.setAttribute('role','dialog'); box.setAttribute('aria-modal','true'); box.setAttribute('aria-labelledby','vault-title'); }
+    setTimeout(()=>{
+      if(!ov.classList.contains('show')||ov.contains(document.activeElement)) return;
+      const vp=document.getElementById('vault-pass');
+      if(_a11yMovesFocus()&&vp&&_a11yShown(vp)) vp.focus({preventScroll:true});
+      else if(box){ if(!box.hasAttribute('tabindex')) box.tabIndex=-1; box.focus({preventScroll:true}); }
+    },0);
+  } else {
+    if(_lockBodyWatch){ _lockBodyWatch.disconnect(); _lockBodyWatch=null; }
+    for(const el of document.querySelectorAll('body > [data-lock-inert]')){
+      el.inert=false; delete el.dataset.lockInert;
+      if(el.dataset.lockAria){ el.removeAttribute('aria-hidden'); delete el.dataset.lockAria; }
+    }
+  }
+}
+const _lockWatched=new WeakSet();
+function _lockInertWatch(){
+  const ov=document.getElementById('vault-overlay'); if(!ov||_lockWatched.has(ov)) return;
+  _lockWatched.add(ov);
+  new MutationObserver(_lockInertSync).observe(ov,{attributes:true,attributeFilter:['class']});
+  _lockInertSync();
+}
+if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_lockInertWatch); else _lockInertWatch();
+// While the vault or this device is locked the banner (and any question in it) is hidden; it
+// comes back, as the plain offer, after unlocking (see _ubSyncLock).
+function _ubLocked(){ try{ return !!_vaultNeedsUnlock||encryptionDeviceLocked(); }catch(_){ return false; } }
+function _ubSyncLock(){
+  const b=document.getElementById('update-banner'); if(!b||_ubReloading) return;
+  if(_ubLocked()){
+    if(b.style.display!=='none'||b.dataset.lockHidden){
+      _ubFill(b,'CryptIRC was updated —',[['Reload',()=>_reloadForUpdate(false),1]]);   // (no question kept behind the lock)
+      b.style.display='none'; b.dataset.lockHidden='1';
+    }
+  } else if(b.dataset.lockHidden){ delete b.dataset.lockHidden; _showUpdateBanner(); }
+}
 function _showUpdateBanner(){
   if(_ubReloading) return;
   let b=document.getElementById('update-banner');
@@ -25820,6 +29467,7 @@ function _showUpdateBanner(){
     document.body.appendChild(b);
   }
   _ubFill(b,'CryptIRC was updated —',[['Reload',()=>_reloadForUpdate(false),1]]);
+  if(_ubLocked()){ b.style.display='none'; b.dataset.lockHidden='1'; return; }
   b.style.display='flex';
 }
 // The banner's content: a text and its buttons ([label, handler, primary]), then the ×.
@@ -25935,32 +29583,62 @@ function _reloadAskText(o){
   if(o.pw) it.push('a Password Safe change isn’t saved yet');
   if(o.np) it.push('a notepad change couldn’t be saved (not connected)');
   if(o.npu) it.push('the notepad has text that hasn’t been saved (its saved notes never loaded, so it is not sent)');
+  if(o.kept?.length) it.push(_histUnsentPhrase(o.kept));
   if(o.draft&&o.cross) it.push(`the reply you are typing for ${o.cross} can’t be kept`);
-  if(o.draft&&!o.cross&&o.noStore) it.push(o.noStore==='locked'?'the text you are typing for an encrypted chat can’t be kept (encryption is locked here, so it can’t be stored safely)':'the text you are typing can’t be kept (the browser refused to store it)');
+  if(o.draft&&!o.cross&&o.noChat) it.push('the text you are typing can’t be kept (no chat is open to keep it for)');
+  if(o.draft&&!o.cross&&!o.noChat&&o.noStore) it.push(o.noStore==='locked'?'the text you are typing for an encrypted chat can’t be kept (encryption is locked here, so it can’t be stored safely)':'the text you are typing can’t be kept (the browser refused to store it)');
   if(!it.length) return 'Reload now? The text you are typing is kept.';
-  return `${it.join(' and ')} — reloading now loses ${(o.n>1||it.length>1)?'them':'it'}.${o.draft&&!o.cross&&!o.noStore?' Your typed text is kept.':''}`;
+  return `${it.join(' and ')} — reloading now loses ${(o.n>1||(o.kept?.length||0)>1||it.length>1)?'them':'it'}.${o.draft&&!o.cross&&!o.noChat&&!o.noStore?' Your typed text is kept.':''}`;
 }
 // `acc`: the losses the question just answered with "Reload anyway" named ({notepad, draftLost}).
 async function _reloadForUpdate(force,acc){
   acc=acc||{};
   const inp=document.getElementById('msg-input');
-  const draftOf=()=>inp&&inp.value&&inp.value.trim()?inp.value:'';
+  // The draft the reload keeps: the one the user is writing, taken when it runs (a line shown by
+  // Up is not it — the draft set aside is).
+  const draftOf=()=>{ const t=_composerRealDraft().value; return t&&t.trim()?t:''; };
   const pwDirty=()=>typeof _pwSafeDirty!=='undefined'&&!!_pwSafeDirty;
   const crossReply=()=>(typeof _replyTo!=='undefined'&&_replyTo&&active&&!_sameConvAt(_replyTo.conn_id,_replyTo.target,active.conn_id,active.target))?_replyTo.target:'';
   const np=()=>document.getElementById('notepad-area');
   // a notepad edit whose save did not go out (no autosave pending any more)
-  const npFailed=()=>!!np()&&_notepadLoaded&&_notepadEdited&&!_notepadSaveTimer;
+  const npFailed=()=>!!np()&&_notepadLoaded&&((_notepadEdited&&!_notepadSaveTimer)||_notepadUnconfirmed());
   // text typed into a notepad whose load never arrived: never sent (it could overwrite notes
   // the user never saw) — so it is unsaved work the reload would lose
   const npUnloaded=()=>!!np()&&_notepadEdited&&!_notepadLoaded;
+  // What happens to the draft (kept for its chat, lost as a reply for another chat, lost as not
+  // storable, or no draft): the question says it, and "Reload anyway" goes ahead only while it is
+  // still so — a reply picked, a chat switched or a lock meanwhile asks again, never drops it.
+  const fateOf=()=>{
+    const d=draftOf(); if(!d) return 'none';
+    if(!active) return 'nochat';   // (no open chat to keep it for: the welcome screen)
+    const c=crossReply(); if(c) return 'reply:'+c;
+    try{ if(_reloadDraftLocked()) return 'locked'; }catch(_){ return 'locked'; }
+    return 'keep:'+(active?bk(active.conn_id,active.target):'');
+  };
   // Each question is built fresh and "Reload anyway" accepts exactly the losses it names.
   const ask=(extra)=>{ const bb=document.getElementById('update-banner'); if(!bb) return false;
-    const o=Object.assign({n:_pendingSendCount(),pw:pwDirty(),np:npFailed(),npu:npUnloaded(),draft:draftOf(),cross:crossReply()},extra||{});
-    if(o.draft&&!o.cross&&!o.noStore&&_reloadDraftLocked()) o.noStore='locked';   // FBL-6-5
-    const next={notepad:!!(o.np||o.npu),draftLost:!!(o.draft&&!o.cross&&o.noStore)};
+    const o=Object.assign({n:_pendingSendCount(),pw:pwDirty(),np:npFailed(),npu:npUnloaded(),draft:draftOf(),cross:crossReply(),kept:_histUnsentLines()},extra||{});
+    if(o.draft&&!active) o.noChat=true;
+    if(o.draft&&!o.cross&&!o.noStore&&_reloadDraftLocked()) o.noStore='locked';   // FBL-6-5 (none with no chat open: noChat says it)
+    // (After a failed store the question is about exactly that text: other text typed since is
+    // asked about again, it may store now.)
+    const next={notepad:!!(o.np||o.npu),npRev:_notepadRev,draftLost:!!(o.draft&&!o.cross&&(o.noStore||o.noChat)),kept:o.kept.length,fate:extra?.noStore?'stored-failed:'+o.draft:fateOf()};
     _ubFill(bb,_reloadAskText(o),[['Reload anyway',()=>_reloadForUpdate(true,next),1],['Wait',()=>_showUpdateBanner(),0]]); return true; };
+  // Never with Notepad open: closing it first saves it (or asks), so a reload cannot race it.
+  if(document.getElementById('notepad-overlay')){
+    const bb=document.getElementById('update-banner');
+    if(bb) _ubFill(bb,'Close the Notepad first, so your notes are saved. Then reload.',[['OK',()=>_showUpdateBanner(),1]]);
+    else showToast('Close the Notepad first, then reload.');
+    return;
+  }
   const n=_pendingSendCount(), pw=pwDirty();
-  if(!force&&(n||pw||npFailed()||npUnloaded()||draftOf())&&ask()) return;
+  // Typed into the notepad after the question: "Reload anyway" did not accept losing that.
+  if(force&&acc.notepad&&acc.npRev!==_notepadRev) acc={...acc,notepad:false};
+  if(!force&&(n||pw||npFailed()||npUnloaded()||draftOf()||_histUnsentLines().length)&&ask()) return;
+  // More lines set aside since the question than it named, or the draft's fate changed: asked again.
+  if(force&&_histUnsentLines().length>(acc.kept||0)&&ask()) return;
+  const fateNow=()=>acc.fate?.startsWith('stored-failed:')?'stored-failed:'+draftOf():fateOf();
+  if(force&&acc.fate&&fateNow()!==acc.fate&&ask()) return;
   // From here the reload runs: no button can pretend to postpone it (Wait / × disabled, and a
   // reconnect leaves the banner alone), and nothing can be typed that the reload would lose
   // (input and notepad read-only).
@@ -25983,11 +29661,14 @@ async function _reloadForUpdate(force,acc){
   const abort=(extra)=>{ _ubReloading=false; setRO(false); ask(extra); };
   // more unsent work than when Reload was confirmed (lines queued meanwhile)
   if(_pendingSendCount()>n||(!pw&&pwDirty())){ abort(); return; }
-  // the notepad save still did not go out (not connected)
-  if((!_flushNotepad()||npUnloaded())&&!acc.notepad){ abort(); return; }
-  const draft=draftOf();
+  // the notepad save still did not go out (not connected), or the server has not confirmed it
+  // (a few seconds; an unconfirmed save is not a saved one)
+  if((!_flushNotepad()||npUnloaded()||!(await _notepadAckWait(4000)))&&!(acc.notepad&&acc.npRev===_notepadRev)){ abort(); return; }
+  // (The draft's fate changed while the reload was getting ready: back to the question.)
+  if(force&&acc.fate&&fateNow()!==acc.fate){ abort(); return; }
+  const real=_composerRealDraft(), draft=real.value&&real.value.trim()?real.value:'';
   if(draft&&active&&!crossReply()&&!acc.draftLost){
-    try{ await _saveReloadDraft(active,draft); }
+    try{ await _saveReloadDraft(real.chat||active,draft,real.held,real.origin,real.from); }
     catch(e){ abort({noStore:e&&e.message===_RELOAD_DRAFT_LOCKED?'locked':true}); return; }   // e.g. storage full: the text would be lost
   }
   window._updateReloading=true;   // a detached window does not say "bye" to the main window for this reload
@@ -26006,8 +29687,8 @@ var _reloadDraft=null;
 // stored sealed under the account's E2E key ({s} instead of {v}), never in clear. Without
 // that key here (encryption locked) it is not stored: the Reload question says so first.
 const _RELOAD_DRAFT_LOCKED='reload-draft-locked';
-function _reloadDraftView(view){
-  const held=_heldSignalDraft?.user===currentUser?_heldSignalDraft:null;
+function _reloadDraftView(view,heldDraft=_heldSignalDraft){
+  const held=heldDraft?.user===currentUser?heldDraft:null;
   return {held,c:held?.connId??view.conn_id,g:held?.target??view.target};
 }
 // FB2-6-5: also a draft typed in another window that names an encrypted chat (/msg bob …).
@@ -26020,17 +29701,24 @@ function _reloadDraftProtected(c,g,draft){
 function _reloadDraftLocked(){
   try{
     if(!active) return false;
-    const {held,c,g}=_reloadDraftView(active), draft=document.getElementById('msg-input')?.value;
-    return (!!held||_reloadDraftProtected(c,g,draft))&&!_sealKey();
+    const real=typeof _composerRealDraft==='function'?_composerRealDraft():{value:document.getElementById('msg-input')?.value,held:_heldSignalDraft};
+    const {held,c,g}=_reloadDraftView(real.chat||active,real.held), draft=real.value, o=!held?real.origin:null;
+    return (!!held||_reloadDraftProtected(c,g,draft)||(!!o&&_reloadDraftProtected(o.conn_id,o.target,draft)))&&!_sealKey();
   }
   catch(_){ return true; }
 }
-async function _saveReloadDraft(view,draft){
+async function _saveReloadDraft(view,draft,heldDraft=_heldSignalDraft,origin=null,from=null){
   // The same input element follows the user between views. A held message
   // belongs to its original conversation even when the update starts elsewhere.
-  const {held,c,g}=_reloadDraftView(view);
+  const {held,c,g}=_reloadDraftView(view,heldDraft);
   const record={c,g,t:Date.now()};
-  if(held||_reloadDraftProtected(c,g,draft)){
+  // A draft written in another chat (put back here with Up) keeps that chat across the reload: it
+  // is asked about again before it is sent here, and stored as carefully as that chat needs.
+  const o=!held&&origin&&typeof origin.conn_id==='string'&&typeof origin.target==='string'?origin:null;
+  if(o) record.o={c:o.conn_id,g:o.target,...(o.enc==='on'||o.enc==='unknown'?{e:o.enc}:{})};
+  // (Text an encrypted chat's entry put in the box: that chat comes back with it, for Up's rule.)
+  if(!held&&from&&typeof from.conn_id==='string'&&typeof from.target==='string'&&(from.enc==='on'||from.enc==='unknown')) record.f={c:from.conn_id,g:from.target,e:from.enc};
+  if(held||_reloadDraftProtected(c,g,draft)||(o&&_reloadDraftProtected(o.conn_id,o.target,draft))){
     const sealed=await _sealText('reload-draft',draft);
     if(sealed===null) throw new Error(_RELOAD_DRAFT_LOCKED);
     record.s=sealed;
@@ -26058,7 +29746,13 @@ function _restoreReloadDraft(conn_id,target){
     try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){}
   };
   const put=text=>{
-    if(!d.heldFor){ i.value=text; remove(); return; }
+    if(!d.heldFor){
+      i.value=text;
+      // (Written in another chat: that chat comes back with it.)
+      if(d.o&&typeof d.o.c==='string'&&typeof d.o.g==='string'&&typeof _composerOriginFor==='function') _composerOriginFor({conv:{conn_id:d.o.c,target:d.o.g},enc:d.o.e==='on'||d.o.e==='unknown'?d.o.e:null});
+      _boxFrom=d.f&&typeof d.f.c==='string'&&typeof d.f.g==='string'&&(d.f.e==='on'||d.f.e==='unknown')?{conn_id:d.f.c,target:d.f.g,enc:d.f.e,value:text}:null;
+      remove(); return;
+    }
     const user=currentUser;
     if(user&&typeof _e2eSha256Hex==='function') void _e2eSha256Hex(user).then(hash=>{
       if(_reloadDraft!==d||currentUser!==user||window._cryptircWiping) return;
@@ -26333,13 +30027,13 @@ function _updateNewsVerPill(){
     pill.textContent=_verLabel(); pill.classList.remove('outdated'); pill.title=''; return;
   }
   if(c<0){
-    pill.textContent='Latest version: v'+latest+' — update available';
+    pill.textContent='Update available (v'+latest+')';
     pill.classList.add('outdated');
-    pill.title='You are running v'+CRYPTIRC_VERSION+'; v'+latest+' is out.';
+    pill.title='You have v'+CRYPTIRC_VERSION+'; v'+latest+' is out.';
   } else {
-    pill.textContent='Latest version: v'+latest+' ✓';
+    pill.textContent='Up to date (v'+latest+') ✓';
     pill.classList.remove('outdated');
-    pill.title='You are running v'+CRYPTIRC_VERSION+' — up to date.';
+    pill.title='You have v'+CRYPTIRC_VERSION+', the latest version.';
   }
 }
 function _markNewsSeen(){ var l=_newsLatestId(); if(l){ try{ localStorage.setItem('cryptirc_news_seen',l); }catch(e){} } _updateNewsDot(); }
@@ -26657,7 +30351,7 @@ async function showAdminPanel(){
     if(window._ssTimer) clearInterval(window._ssTimer);
     window._ssTimer=setInterval(_ssRefresh,4000);
   }catch(e){
-    body.innerHTML='<div style="color:var(--error);padding:24px;text-align:center">Couldn\'t load admin data. Try again.</div>';
+    _loadFailed(body,'Could not load the admin data.',showAdminPanel);
   }
 }
 
@@ -26669,7 +30363,7 @@ function showUserDetail(uname){
   let ov=document.getElementById('admin-detail-overlay');
   if(!ov){
     ov=document.createElement('div'); ov.id='admin-detail-overlay';
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:1100;display:none;align-items:center;justify-content:center;padding:16px';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:1100;display:none;align-items:center;justify-content:center;padding:max(16px,calc(8px + var(--sat,0px))) 16px max(16px,calc(8px + var(--sab,0px)))';
     ov.addEventListener('click',e=>{ if(e.target===ov) closeUserDetail(); });
     document.addEventListener('keydown',e=>{ if(e.key==='Escape'){ const o=document.getElementById('admin-detail-overlay'); if(o&&o.classList.contains('show')){ e.stopPropagation(); closeUserDetail(); } } });
     ov.innerHTML='<div style="background:var(--bg1);border:1px solid var(--border);border-radius:16px;width:min(420px,94vw);max-height:min(90vh,90dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.65)"><div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-shrink:0"><span style="font-family:var(--sans);font-weight:700;font-size:13px;color:var(--text2);text-transform:uppercase;letter-spacing:.08em">User</span><button type="button" class="ui-close admin-detail-close" aria-label="Close"></button></div><div id="admin-detail-body" style="padding:18px;overflow-y:auto;flex:1;-webkit-overflow-scrolling:touch"></div></div>';
@@ -26753,7 +30447,10 @@ function showBotPanel(){
   body.innerHTML='<div style="color:var(--text3);text-align:center;padding:24px">Loading…</div>';
   document.getElementById('bot-overlay').classList.add('show');
   _overlayOpen('botPanel', closeBotPanel);
-  wsend({type:'load_bot_config'});   // server replies with a bot_config event → _renderBotPanel
+  _botSaves=_botSaves.filter(s=>s.state==='wait');   // (a fresh panel: choices of lost or refused saves left with the old one)
+  const sent=wsend({type:'load_bot_config'});   // server replies with a bot_config event → _renderBotPanel
+  if(sent===false) _loadFailed(body,'Not connected to the server.',showBotPanel);
+  else _loadWatch(body,body.firstElementChild,15000,'No answer from the server.',showBotPanel);
 }
 function closeBotPanel(){ _overlayClose('botPanel'); document.getElementById('bot-overlay').classList.remove('show'); }
 // Each bot's private owner slash command(s), shown on its card so you know how to
@@ -26847,6 +30544,10 @@ function _botDefCard(key,title,emoji,def,dtrig,example){
 }
 function _renderBotPanel(cfg){
   _botCfg=cfg||{};
+  // A key or token pasted but not saved yet stays across a redraw (for the same service only:
+  // a key typed for one service is never kept under another).
+  const _keyProv=document.querySelector('#bot-body [data-ai="provider"]')?.value;
+  const _keyVals=['ai-key-input','ai-codex-input'].map(id=>[id,document.getElementById(id)?.value||'']).filter(([,v])=>v);
   const body=document.getElementById('bot-body'); if(!body) return;
   body.innerHTML=`
     <div class="adm-card">
@@ -26866,15 +30567,45 @@ function _renderBotPanel(cfg){
       clearAiHistory:()=>{wsend({type:'clear_ai_history'});showToast('AI history cleared');},
       insertAiSample:()=>_aiInsertSample()
     },
-    change:{changeAiProvider:()=>_aiProviderChange()}
+    change:{changeAiProvider:()=>_aiProviderChange(true),
+      pickAiModel:()=>_pickModelChoice(document.querySelector('[data-ai-modelchoice]'),document.querySelector('[data-ai="model"]'))}
   });
   for(const checkbox of body.querySelectorAll('[data-bot-allchans]')){
     checkbox.onchange=()=>_botToggleAllChans(checkbox.dataset.botAllchans,checkbox);
   }
+  if(_keyVals.length&&body.querySelector('[data-ai="provider"]')?.value===_keyProv)
+    for(const [id,v] of _keyVals){ const e=document.getElementById(id); if(e&&!e.value) e.value=v; }
+  _botConfirmed=_botPanelJson();   // (the panel as drawn from the server's copy: the baseline edits differ from)
   setTimeout(_aiProviderChange,0);   // sync custom-URL row + key status to the selected provider
 }
-function _aiModelHint(p){return ({openai:'gpt-4o-mini',anthropic:'claude-sonnet-4-5',xai:'grok-2-latest',google:'gemini-2.0-flash',perplexity:'sonar',openrouter:'openai/gpt-4o-mini',groq:'llama-3.3-70b-versatile',mistral:'mistral-small-latest','openai-codex':'gpt-5',custom:'model-name'})[p]||'model-name';}
-const AI_PROVIDER_OPTIONS=[['openai','OpenAI (ChatGPT)'],['anthropic','Anthropic (Claude)'],['xai','xAI (Grok)'],['google','Google (Gemini)'],['perplexity','Perplexity'],['openrouter','OpenRouter'],['groq','Groq'],['mistral','Mistral'],['openai-codex','ChatGPT — Sign in (OAuth / Codex)'],['custom','Custom (OpenAI-compatible)']];
+function _aiModelHint(p){return ({openai:'gpt-4o-mini',anthropic:'claude-sonnet-4-5',xai:'grok-2-latest',google:'gemini-2.0-flash',perplexity:'sonar',openrouter:'openai/gpt-4o-mini',groq:'llama-3.3-70b-versatile',mistral:'mistral-small-latest',deepseek:'deepseek-v4-pro','openai-codex':'gpt-5',custom:'model-name'})[p]||'model-name';}
+// Models offered as a list for a provider (Translation and AI bots). "Other model…" shows the
+// box to type any other model name. The box is what is saved; the list fills it in.
+const AI_MODEL_CHOICES={
+  deepseek:[['deepseek-v4-pro','DeepSeek V4 Pro (best quality)'],['deepseek-flash','DeepSeek Flash (fastest, cheapest)']],
+};
+function _syncModelChoice(select,input,provider,{fresh=false}={}){
+  if(!select||!input) return;
+  const choices=AI_MODEL_CHOICES[provider];
+  if(!choices){ select.hidden=true; input.hidden=false; return; }
+  select.replaceChildren(...choices.map(([id,label])=>new Option(label,id)),new Option('Other model…',''));
+  const known=id=>choices.some(([c])=>c===id);
+  // A model from another provider (the bots' box is shared across providers) or none: the first.
+  if(!input.value.trim()||(fresh&&!known(input.value.trim()))) input.value=choices[0][0];
+  select.value=known(input.value.trim())?input.value.trim():'';
+  select.hidden=false; input.hidden=select.value!=='';
+}
+function _pickModelChoice(select,input){
+  if(!select||!input) return;
+  // A typed "Other model…" name is kept while a preset is tried, and comes back with Other.
+  const preset=id=>[...select.options].some(o=>o.value&&o.value===id);
+  if(select.value){ if(!input.hidden&&input.value.trim()&&!preset(input.value.trim())) input._other=input.value; input.value=select.value; input.hidden=true; return; }
+  input.hidden=false; input.value=input._other||'';
+  // (Focus into the box where focus moves: not after a tap on a touch screen, where it would bring
+  // up the keyboard before the user taps the box.)
+  if(typeof _a11yFocusField==='function') _a11yFocusField(input); else input.focus();
+}
+const AI_PROVIDER_OPTIONS=[['openai','OpenAI (ChatGPT)'],['anthropic','Anthropic (Claude)'],['xai','xAI (Grok)'],['google','Google (Gemini)'],['perplexity','Perplexity'],['openrouter','OpenRouter'],['groq','Groq'],['mistral','Mistral'],['deepseek','DeepSeek'],['openai-codex','ChatGPT — Sign in (OAuth / Codex)'],['custom','Custom (OpenAI-compatible)']];
 // ─── Translation ────────────────────────────────────────────────────────────
 const TRANSLATION_CLOUD='google-translate';
 const TRANSLATION_SERVICE_ALIASES=new Set(['ns','userserv','us','cs','ms','os','hs','bs']);
@@ -26890,6 +30621,36 @@ const translationLive=new WeakSet();
 let translationChat=null;
 let translationGeneration=0;
 let translationCredentialUpdate=null;
+// AI key saves (Translation and Bots) are confirmed one by one: each carries a request id (unique
+// per tab) that the server echoes, to this socket only, once that very save is stored. Until then
+// the pasted key stays in its field (to save again), and a dropped connection says it is
+// unconfirmed — "a key exists" is never taken for "this key was saved".
+// (Translation's save — translationCredentialUpdate {provider,set,req,key} and its outcome:
+// confirmed, lost or refused — outlives Save settings and the window closing: reopened, the
+// window shows it and the key not yet confirmed is back in its field. Only signing out or
+// locking the vault forgets it, with the key.)
+let _aiKeySaveSeq=Math.floor(Math.random()*2**40)*1024, _aiKeyBotPending=null;
+function _translationKeyOpen(){ const u=translationCredentialUpdate; return !!u&&!u.confirmed&&!u.lost&&u.refused==null; }
+// Whether the Translation window shows this provider now (else a toast tells the outcome).
+function _translationShows(provider){ return !!document.getElementById('translation-panel')?.open&&!translationChat&&translationFields().provider?.value===provider; }
+function _aiKeyEndWait(){
+  if(_translationKeyOpen()){
+    const u=translationCredentialUpdate; u.lost=true;
+    try{ refreshTranslationCredential(); }catch(_){}
+    if(!_translationShows(u.provider)) try{ showToast(u.set?'The connection dropped before the Translation key was confirmed. Open Translation to save it again.':'The connection dropped before the Translation key was removed. Open Translation to try again.'); }catch(_){}
+  }
+  if(_aiKeyBotPending){
+    _aiKeyBotPending=null;
+    try{ showToast('The connection dropped before the AI key was confirmed. It is still in its field: save it again when connected.'); }catch(_){}
+  }
+}
+// The server refused one of this tab's key saves: its numbered refusal ('save_refused', sent to
+// this socket only) names it by request id — never another device's refusal, never a guess.
+function _aiKeyRefused(req,reason){
+  const t=translationCredentialUpdate;
+  if(t&&t.req===req&&!t.confirmed){ t.refused=reason||'the server refused it'; t.lost=false; try{ refreshTranslationCredential(); }catch(_){} }
+  if(_aiKeyBotPending?.req===req) _aiKeyBotPending=null;   // (its key stays in the field; the toast says why)
+}
 
 function translationLanguage(tag){
   if(!/^[a-z]{2,8}(?:-[a-z0-9]{1,8})*$/i.test(tag)||tag.length>35||tag.toLowerCase()==='und')return '';
@@ -26959,6 +30720,9 @@ function _lookupProtected(conn_id,target){
   if(!conn_id||!target||target==='status'||conn_id===CHAN_LIST_CONN||isUploadsConn(conn_id)) return false;
   return translationProtected({connId:conn_id,target,outgoing:true});
 }
+// Lookups are decided by the chat on screen: in an encrypted chat they ask first, naming the
+// service. (Words from an encrypted chat are recalled only there — Up's rule — so a recalled draft
+// shown in another chat is a plain chat's.)
 async function _lookupConfirmed(conn_id,target,service){
   if(!_lookupProtected(conn_id,target)) return true;
   if(!_e2eKnown()){ sysMsg(conn_id,target,'Still checking whether this chat is encrypted. Nothing was looked up; try again in a moment.','error'); return false; }
@@ -27193,12 +30957,12 @@ function translationProviderConfig(settings){
     custom_base:settings.provider==='custom'?selected.custom_base||'':'',
   };
 }
-function clearTranslationData(){
+function clearTranslationData(forgetKeySave=true){
   ++translationGeneration;
   for(const {controller} of translationPending.values())controller.abort();
   translationPending.clear();
   translationCache.clear();
-  translationCredentialUpdate=null;
+  if(forgetKeySave) translationCredentialUpdate=null;   // (signing out, locking: the key goes too)
   for(const node of document.querySelectorAll('.translation-action'))node._resetTranslation?.();
   closeTranslationPanel();
 }
@@ -27244,7 +31008,9 @@ function mountTranslation(root,text,ctx,label){
   const result=document.createElement('span');
   result.className='translation-result';
   result.hidden=true;
-  result.setAttribute('aria-live','polite');
+  // Read out only when the user asked for it (Translate pressed): an automatic translation is not
+  // announced (read-out of new messages has its own switch and rules, and they do not cover it).
+  result.setAttribute('aria-live','off');
   const busy=()=>button.disabled;
   const reset=()=>{
     button.disabled=false;
@@ -27260,6 +31026,7 @@ function mountTranslation(root,text,ctx,label){
   root.appendChild(action);
   async function run(manual){
     if(busy()||!action.isConnected)return;
+    result.setAttribute('aria-live',manual?'polite':'off');
     if(!result.hidden){
       result.hidden=true;
       button.textContent='Show translation';
@@ -27377,7 +31144,7 @@ function closeTranslationPanel(){
 }
 window.addEventListener('storage',event=>{
   if(!currentUser||event.key!==translationKey())return;
-  clearTranslationData();
+  clearTranslationData(false);
   renderChat();
   renderSplitChat();
 });
@@ -27413,17 +31180,27 @@ function openTranslationPanel(chat){
       .map(([id,label])=>new Option(label,id,id===settings.provider,id===settings.provider)));
     const list=document.getElementById('translation-languages');
     if(!list.options.length)list.replaceChildren(...TRANSLATION_LANGUAGES.map(([code,label])=>new Option(label,code)));
+    fields.provider._models={}; delete fields.provider.dataset.prev; fields.model._other='';   // (a fresh window: the saved settings)
     populateTranslationProvider();
     if(_wsAuthed)wsend({type:'load_bot_config'});
   }
-  if(!panel.open)panel.showModal();
+  if(!panel.open){panel.showModal();_overlayTrack('translation',panel,closeTranslationPanel);}
 }
 function populateTranslationProvider(){
   const fields=translationFields();
   const provider=fields.provider.value;
   const cfg=translationSettings().providers[provider]||{};
+  // A model typed (not saved yet) for one service is kept while you look at another in this
+  // window, as Bots does; the window opening afresh starts from the saved settings.
+  const panelModels=fields.provider._models||(fields.provider._models={});
+  const before=fields.provider.dataset.prev;
+  if(before&&before!==provider&&before!==TRANSLATION_CLOUD) panelModels[before]=fields.model.value;
+  fields.provider.dataset.prev=provider;
   fields.modelRow.hidden=provider===TRANSLATION_CLOUD;
-  fields.model.value=cfg.model||translationModel(provider);
+  fields.model.value=panelModels[provider]??(cfg.model||translationModel(provider));
+  _syncModelChoice(fields.modelChoice,fields.model,provider);
+  { const label=document.querySelector('#translation-panel label[for="translation-model"],#translation-panel label[for="translation-model-choice"]');
+    if(label){ const list=!fields.modelChoice?.hidden; label.textContent=list?'Model':'Model ID'; label.htmlFor=list?'translation-model-choice':'translation-model'; } }
   fields.baseRow.hidden=provider!=='custom';
   fields.base.value=cfg.custom_base||'';
   fields.credential.placeholder=provider==='openai-codex'?'Paste your Codex auth.json':'Paste API key';
@@ -27431,19 +31208,41 @@ function populateTranslationProvider(){
   fields.google.hidden=provider!==TRANSLATION_CLOUD;
   fields.codex.hidden=provider!=='openai-codex';
   fields.perplexity.hidden=provider!=='perplexity';
-  refreshTranslationCredential();
+  refreshTranslationCredential(true);
 }
-function refreshTranslationCredential(){
+// The key's state beside its field, and the outcome of this window's last key save for the
+// service shown. shown: the window was just (re)filled for this service — a key not confirmed
+// yet goes back into the field, and a save still waiting says so again.
+function refreshTranslationCredential(shown=false){
   const panel=document.getElementById('translation-panel');
   if(!panel)return;
   const fields=translationFields();
   const set=(window._aiKeysSet||[]).includes(fields.provider.value);
-  fields.keyState.textContent=set?'Saved in vault':fields.provider.value==='custom'?'Optional for this provider':'No credential saved';
+  let state=set?'Saved in vault':fields.provider.value==='custom'?'Optional for this provider':'No credential saved';
   fields.removeKey.disabled=!set;
-  if(translationCredentialUpdate?.provider===fields.provider.value&&translationCredentialUpdate.set===set){
-    fields.notice.textContent=set?'Credential saved.':'Credential removed.';
-    translationCredentialUpdate=null;
+  // Saved (or removed) only when the server confirmed that very change; then the field empties.
+  const u=translationCredentialUpdate;
+  if(u?.provider===fields.provider.value){
+    const was=set?'Saved in vault — ':'';
+    if(u.confirmed){
+      fields.notice.textContent=u.set?'Credential saved.':'Credential removed.';
+      if(fields.credential.value===u.key) fields.credential.value='';
+      translationCredentialUpdate=null;
+    }else{
+      if(shown&&u.set&&!fields.credential.value) fields.credential.value=u.key;
+      if(u.refused!=null){
+        state=u.set?was+'the new key was not saved':set?'Saved in vault — not removed':state;
+        fields.notice.textContent=(u.set?'Not saved: ':'Not removed: ')+u.refused+(u.set?'. The key is still in the field.':'.');
+      }else if(u.lost){
+        state=u.set?was+'the new key is not confirmed':set?'Saved in vault — removal not confirmed':state;
+        fields.notice.textContent=u.set?'Not confirmed: the connection dropped before the new credential was saved. Paste it (or keep it in the field) and save again.':'Not confirmed: the connection dropped before the credential was removed. Try again.';
+      }else{
+        state=u.set?was+'saving the new key…':'Removing…';
+        if(shown||!fields.notice.textContent) fields.notice.textContent=u.set?'Saving credential to the vault…':'Removing the shared credential…';
+      }
+    }
   }
+  fields.keyState.textContent=state;
 }
 function saveTranslationCredential(remove){
   const fields=translationFields();
@@ -27454,10 +31253,11 @@ function saveTranslationCredential(remove){
   if(!remove&&provider==='openai-codex'){
     try{JSON.parse(key);}catch(_){fields.notice.textContent='Paste the complete Codex auth.json.';return;}
   }
-  if(wsend({type:'save_ai_key',provider,key})===false){fields.notice.textContent='Connection lost. Try again.';return;}
-  translationCredentialUpdate={provider,set:!remove};
+  const req=++_aiKeySaveSeq;
+  if(wsend({type:'save_ai_key',provider,key,req})===false){fields.notice.textContent='Connection lost. Try again.';return;}
+  translationCredentialUpdate={provider,set:!remove,req,key};
   translationCache.clear();
-  fields.credential.value='';
+  // (The field keeps the key until the server confirms this save: see refreshTranslationCredential.)
   fields.notice.textContent=remove?'Removing the shared credential…':'Saving credential to the vault…';
 }
 function readTranslationSettings(fields){
@@ -27513,7 +31313,7 @@ function saveTranslationPanel(event){
       settings.chats=Object.fromEntries(Object.entries(settings.chats).slice(-150));
     }else settings=readTranslationSettings(fields);
     if(!storeTranslationSettings(settings))return;
-    clearTranslationData();
+    clearTranslationData(false);   // (a key save still waiting is kept: see translationCredentialUpdate)
     renderChat();
     renderSplitChat();
     showToast('Translation settings saved');
@@ -27536,7 +31336,7 @@ function _aiCard(ai){
       </select>
     </div>
     <div class="adm-row" data-ai-customrow style="${prov==='custom'?'':'display:none'}"><span class="l">Custom base URL</span><input class="adm-in" data-ai="custom_base" value="${esc(ai.custom_base||'')}" placeholder="https://host/v1"></div>
-    <div class="adm-row"><span class="l">Model</span><input class="adm-in" data-ai="model" value="${esc(ai.model||'')}" placeholder="${esc(_aiModelHint(prov))}"></div>
+    <div class="adm-row"><span class="l">Model</span><select class="adm-sel" data-ai-modelchoice data-cryptirc-change="pickAiModel" aria-label="Model" hidden></select><input class="adm-in" data-ai="model" value="${esc(ai.model||'')}" placeholder="${esc(_aiModelHint(prov))}" aria-label="Model name"></div>
     <div class="adm-row" data-ai-keyrow style="${prov==='openai-codex'?'display:none':''}"><span class="l">API key</span><input class="adm-in" type="password" id="ai-key-input" placeholder="paste your API key"></div>
     <div class="adm-row" data-ai-codexrow style="${prov==='openai-codex'?'align-items:flex-start':'display:none'}"><span class="l">ChatGPT token</span><textarea class="adm-in" id="ai-codex-input" rows="3" style="resize:vertical;font-family:var(--mono,monospace);font-size:11px" placeholder='Paste the JSON from ~/.codex/auth.json (run "codex login" or "npm i -g @openai/codex" first)'></textarea></div>
     <div class="adm-row"><span class="l"></span><span style="display:flex;gap:8px;align-items:center;flex:0 0 auto"><button class="adm-save" style="padding:6px 12px" data-cryptirc-click="saveAiKey">${prov==='openai-codex'?'Import token':'Save key'}</button><span id="ai-key-status" style="font-size:11px;color:var(--text3)">no key</span></span></div>
@@ -27567,17 +31367,36 @@ function _aiCard(ai){
     ${_botScopeHtml('ai',ai)}
    </div>`;
 }
-function _aiProviderChange(){
+function _aiProviderChange(picked=false){
   const ps=document.querySelector('[data-ai="provider"]'); if(!ps) return;
   const prov=ps.value;
   const codex=prov==='openai-codex';
   const cr=document.querySelector('[data-ai-customrow]'); if(cr) cr.style.display=prov==='custom'?'':'none';
-  const m=document.querySelector('[data-ai="model"]'); if(m&&!m.value) m.placeholder=_aiModelHint(prov);
+  const m=document.querySelector('[data-ai="model"]');
+  // Each provider keeps its own model while you switch between them here (the bot saves one).
+  const before=ps.dataset.prev||prov;
+  if(m&&picked===true&&before!==prov){
+    ps._models=ps._models||{}; ps._models[before]=m.value;
+    m.value=ps._models[prov]||'';
+  }
+  ps.dataset.prev=prov;
+  if(m) m.placeholder=_aiModelHint(prov);
+  // (A model remembered for this provider, an "Other model…" one included, is kept as it is.)
+  _syncModelChoice(document.querySelector('[data-ai-modelchoice]'),m,prov,{fresh:picked===true&&!(ps._models&&ps._models[prov])});
+  // A key typed for one provider is never saved under the next one picked.
+  if(picked===true){ for(const id of ['ai-key-input','ai-codex-input']){ const e=document.getElementById(id); if(e) e.value=''; } }
   // Codex uses a token-import textarea instead of the API-key field.
   const kr=document.querySelector('[data-ai-keyrow]'); if(kr) kr.style.display=codex?'none':'';
   const cxr=document.querySelector('[data-ai-codexrow]'); if(cxr) cxr.style.display=codex?'':'none';
   const kh=document.querySelector('[data-ai-keyhint]'); if(kh) kh.style.display=codex?'none':'';
   const cxh=document.querySelector('[data-ai-codexhint]'); if(cxh) cxh.style.display=codex?'':'none';
+  _aiKeyStatus();
+}
+// Whether a key is saved for the provider shown (refreshed alone when the server reports its keys:
+// the model choice, an "Other model…" being typed included, is left as it is).
+function _aiKeyStatus(){
+  const prov=document.querySelector('[data-ai="provider"]')?.value; if(!prov) return;
+  const codex=prov==='openai-codex';
   const keySet=(window._aiKeysSet||[]).includes(prov);
   const st=document.getElementById('ai-key-status'); if(st){st.textContent=keySet?(codex?'token saved ✓':'key saved ✓'):(codex?'not signed in':'no key');st.style.color=keySet?'#3fb950':'var(--text3)';}
   const ki=document.getElementById('ai-key-input'); if(ki) ki.placeholder=keySet?'•••••• saved — blank keeps it':'paste your API key';
@@ -27586,6 +31405,83 @@ function _aiInsertSample(){
   const t=document.querySelector('[data-ai="context"]');
   if(t) t.value='You are a friendly, concise assistant in an IRC channel. Answer in 1–2 short lines suitable for chat — be helpful and to the point, and avoid long paragraphs or markdown.';
 }
+// Bots settings: what the open panel shows against what the server has. The model, for one tab:
+//  • Baseline (_botConfirmed): the panel as the server last confirmed it — as drawn from a copy
+//    of its config, or as sent by a save whose own confirmation came (the newest such save by
+//    generation: _botConfirmedRev). Nothing unconfirmed ever becomes it. The panel has edits of
+//    its own when it differs from the baseline.
+//  • Outstanding saves (_botSaves, oldest first): every Save sent, {req, json (the panel as sent),
+//    at, state}. 'wait': its answer can still come. 'lost': it can not any more (the connection
+//    dropped, or 20 s passed) — the server may or may not have stored it. 'refused': the server
+//    said no (its refusal, 'save_refused', names the save by request id and comes to this tab
+//    only: another device's refusal never counts). A save leaves the list when its confirmation comes; a lost or refused save also
+//    leaves it once a save sent after it is confirmed (the server stores saves in the order sent,
+//    so the later one is what it keeps).
+//  • A copy of the server's config (bot_config; rev: its generation):
+//      – with the request id of a listed save (any state): that save's confirmation. "Bots saved";
+//        its generation is this tab's own; if it is the newest confirmed, its json is the baseline.
+//      – every copy is held while any save waits: until the confirmations name their generations,
+//        a copy cannot be told from this tab's own.
+//      – once nothing waits: the newest copy of all (held or arrived) is the latest known config
+//        (_botCfg); one older than a copy already applied changes nothing. The open panel is drawn
+//        from it only if the panel holds no choice the server has not confirmed: no lost or refused
+//        save is listed and the panel equals the baseline. Otherwise the panel is kept as it is —
+//        even when its choice equals the settings from before any save — and a copy that is not
+//        this tab's own is announced as another tab's change (not after a lost save: the user was
+//        told already, and this tab's own copies can no longer be told apart).
+//  • A disconnect: every waiting save is lost (the user is told when the newest one sent is
+//    among them); copies held are kept as the latest known config but not drawn while a lost save
+//    is listed. After a server restart generations count again from the start.
+//  • Reopening the panel starts afresh: it is loaded from the server, lost and refused saves are
+//    forgotten (their choices left the panel with it).
+// (Request ids are unique per tab: a random base per page, so two tabs never number alike.)
+let _botSaveSeq=Math.floor(Math.random()*2**40)*1024, _botSaves=[], _botHeld=[];
+let _botConfirmed=null, _botConfirmedRev=null, _botConfirmedReq=0, _botAppliedRev=0, _botOwnRevs=new Set();
+function _botPrune(){ _botSaves=_botSaves.filter(s=>s.state==='wait'||s.req>_botConfirmedReq); }
+function _botConfirm(save,rev){
+  _botSaves.splice(_botSaves.indexOf(save),1);
+  if(rev!==null) _botOwnRevs.add(rev);
+  try{ showToast('Bots saved'); }catch(_){}
+  const newest=rev!==null&&_botConfirmedRev!==null?rev>=_botConfirmedRev:save.req>_botConfirmedReq;
+  if(newest){ _botConfirmed=save.json; _botConfirmedRev=rev; }
+  if(save.req>_botConfirmedReq) _botConfirmedReq=save.req;
+  _botPrune();
+}
+// Nothing waits: the newest copy held or arrived is applied (drawn if the panel has no choice of its own).
+function _botShowNewest(){
+  const held=_botHeld.splice(0); if(!held.length) return;
+  const show=held.reduce((a,b)=>(b.rev??-1)>=(a.rev??-1)?b:a);
+  if(show.rev!==null&&show.rev<_botAppliedRev) return;   // (nothing newer than what is shown)
+  if(show.rev!==null) _botAppliedRev=show.rev;
+  const other=!(show.rev!==null&&_botOwnRevs.has(show.rev));
+  _botCfg=show.cfg;
+  // The open panel is drawn from this copy unless that would replace a choice of its own: an
+  // edit not saved, a save not confirmed, or a key or token filled in for the service shown (it
+  // belongs to that service). The copy is still kept; another tab's change is said so.
+  if(!document.getElementById('bot-overlay')?.classList.contains('show')) return;
+  const now=_botPanelJson();
+  const keyHere=['ai-key-input','ai-codex-input'].some(id=>document.getElementById(id)?.value);
+  const provHere=document.querySelector('#bot-body [data-ai="provider"]')?.value;
+  const keyAtRisk=keyHere&&provHere!==undefined&&String(show.cfg?.ai?.provider||provHere)!==provHere;
+  const clean=now===null||(!_botSaves.length&&now===_botConfirmed);
+  if(clean&&!keyAtRisk){ _renderBotPanel(_botCfg); _botConfirmedRev=show.rev; }
+  else if(other&&!_botSaves.some(s=>s.state==='lost')) try{ showToast('Bots were changed in another tab or device — your unsaved changes here are kept.'); }catch(_){}
+}
+// The connection dropped: no waiting save's confirmation can come (only that connection could
+// bring it). The user is told when the newest save sent is unconfirmed; its choice stays protected.
+function _botEndWait(){
+  const waiting=_botSaves.filter(s=>s.state==='wait');
+  if(!waiting.length) return;
+  for(const s of waiting) s.state='lost';
+  _botPrune();
+  if(!_botSaves.length){ try{ _botShowNewest(); }catch(_){} return; }   // (only saves a later confirmed one replaced)
+  try{ showToast('Bots: the connection dropped before the save was confirmed. Check the bot settings after reconnecting, and save again if they were not kept.'); }catch(_){}
+  // (Copies held meanwhile are kept as the latest known config, not drawn over the panel.)
+  const held=_botHeld.splice(0);
+  const newest=held.reduce((a,b)=>!a||(b.rev??-1)>=(a.rev??-1)?b:a,null);
+  if(newest){ _botCfg=newest.cfg; if(newest.rev!=null) _botAppliedRev=Math.max(_botAppliedRev,newest.rev); }
+}
+function _botPanelJson(){ try{ return JSON.stringify(_collectBotCfg()); }catch(_){ return null; } }
 function saveAiKey(){
   const ps=document.querySelector('[data-ai="provider"]'); if(!ps) return;
   const codex=ps.value==='openai-codex';
@@ -27593,8 +31489,12 @@ function saveAiKey(){
   const key=(el||{}).value||'';
   if(!key.trim()){showToast(codex?'Paste your ~/.codex/auth.json first':'Enter a key first');return;}
   if(codex){ try{ JSON.parse(key); }catch(_){ showToast('That doesn’t look like valid JSON — paste the whole auth.json'); return; } }
-  wsend({type:'save_ai_key',provider:ps.value,key});
-  if(el) el.value='';
+  // Not sent (the connection is down): the key stays in the box and the user is told, as in
+  // Translation.
+  const req=++_aiKeySaveSeq;
+  if(!_wsAuthed||wsend({type:'save_ai_key',provider:ps.value,key,req})===false){ showToast('Connection lost — the key was not saved. It is still in the box: try again when connected.'); return; }
+  // (The key stays in its field until the server confirms this save: see 'ai_keys_set'.)
+  _aiKeyBotPending={req,key,codex,field:el?.id||''};
   showToast(codex?'Importing ChatGPT token…':'Saving AI key…');
 }
 function _readAiDef(){
@@ -27710,10 +31610,10 @@ function _botScopeRead(key){
   if(!ch.length && _botScopeEmpty) _botScopeEmpty.push(key);
   return ch;
 }
-function saveBotConfig(){
-  _botScopeEmpty=[];
-  try{
-  const cfg={
+// The bots panel's settings as they are shown now (what Save bots sends). Throws if the panel is
+// incomplete.
+function _collectBotCfg(){
+  return {
     enabled: document.getElementById('bot-master').classList.contains('on'),
     weather:   _readBotDef('weather'),
     ud:        _readBotDef('ud'),
@@ -27737,6 +31637,11 @@ function saveBotConfig(){
     ai:        _readAiDef(),
     enforce:   _readEnforce(),
   };
+}
+function saveBotConfig(){
+  _botScopeEmpty=[];
+  try{
+  const cfg=_collectBotCfg();
   const empty=_botScopeEmpty||[];
   if(empty.length){
     const cards=empty.map(k=>document.querySelector(`[data-bot-allchans="${k}"]`)?.closest('.adm-card')).filter(Boolean);
@@ -27745,8 +31650,22 @@ function saveBotConfig(){
     showToast('Bots NOT saved — no channels selected for: '+names.join(', ')+'. Tick at least one channel, or “All channels”.');
     return;
   }
-  wsend({type:'save_bot_config', config:JSON.stringify(cfg)});
-  showToast('Bots saved');
+  // The AI chatbot needs a model (an empty "Other model…" box would save a bot that can't answer).
+  if(cfg.ai&&cfg.ai.enabled&&!String(cfg.ai.model||'').trim()){
+    const m=document.querySelector('[data-ai="model"]');
+    try{ m?.closest('.adm-card')?.scrollIntoView({block:'center',behavior:'smooth'}); if(m&&!m.hidden) m.focus({preventScroll:true}); }catch(_){}
+    showToast('Bots NOT saved — the AI chatbot needs a model. Pick one from the list or type its name.');
+    return;
+  }
+  // Not sent (the connection is down): the edits stay in the panel and the user is told. Sent:
+  // "Bots saved" once the server confirms it (its copy comes back, see 'bot_config').
+  const req=++_botSaveSeq;
+  if(wsend({type:'save_bot_config', config:JSON.stringify(cfg), req})===false){
+    showToast('Connection lost — bots NOT saved. Your changes are still here: save again when connected.');
+    return;
+  }
+  _botSaves.push({req,json:_botPanelJson(),at:Date.now(),state:'wait'});
+  showToast('Saving bots…');
   }catch(e){
     // Never fail silently: a throw while collecting the 21 sub-configs used to abort
     // before the request AND before the toast, so the panel looked like it had saved
@@ -28229,6 +32148,8 @@ function scrollBottom(){
   _iosFlushScroll(a);
   updateScrollBtn();
 }
+// The "Jump to latest" button: the user's own move (a tap still waiting for its message stops).
+function jumpToLatest(){ _chatGestureAt=Date.now(); scrollForce(); }
 function scrollForce(){
   const a=document.getElementById('chat-area');
   if(!a)return;
@@ -28265,6 +32186,9 @@ let _upTravel=0;
 // While a real scroll gesture is in flight, auto-pinning is suspended so an
 // arriving message cannot drag the view out from under the user's fingers.
 let _userGestureUntil=0;
+// When the user last scrolled the chat themselves (wheel, touch, scroll keys): a tapped
+// notification still waiting for its message stops waiting then (it never yanks the view).
+let _chatGestureAt=0;
 // The scroll position WE last wrote. Identity, not a time window: an earlier
 // version suppressed detection for 350ms after any programmatic scroll, but
 // every arriving message pins the view, so in a busy channel that window was
@@ -28378,23 +32302,29 @@ document.addEventListener('DOMContentLoaded',()=>{
     // the bottom between the user's wheel notches, the geometry never shows them
     // more than a notch off-bottom, and they simply cannot leave.
     if(e.deltaY<=-8){ _userScrolledAway=true; _upTravel=0; }
-    _userGestureUntil=Date.now()+450;
+    _userGestureUntil=Date.now()+450; _chatGestureAt=Date.now();
   },{passive:true});
-  ca.addEventListener('touchstart',()=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450; },{passive:true});
-  ca.addEventListener('touchmove',()=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450; },{passive:true});
+  // (A touch counts as moving the chat — cancelling a notification's jump — only once it has moved
+  // far enough to scroll; tapping a message while the chat loads does not.)
+  let _touchY0=null;
+  ca.addEventListener('touchstart',e=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450; _touchY0=e.touches?.[0]?.clientY??null; },{passive:true});
+  ca.addEventListener('touchmove',e=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450;
+    const y=e.touches?.[0]?.clientY; if(_touchY0==null||y==null||Math.abs(y-_touchY0)>10) _chatGestureAt=Date.now(); },{passive:true});
   // Classic-scrollbar drag/track-click: the mousedown lands on the element but
   // in the gutter past the content box (offsetX >= clientWidth). Content clicks
   // deliberately do NOT release — a click to select/copy text isn't a scroll.
-  ca.addEventListener('mousedown',e=>{ if(e.target===ca && e.offsetX>=ca.clientWidth) _releaseJumpAnchor(); });
+  ca.addEventListener('mousedown',e=>{ if(e.target===ca && e.offsetX>=ca.clientWidth){ _releaseJumpAnchor(); _chatGestureAt=Date.now(); } });
   // Keyboard scrolling: #chat-area is a non-focusable div, so a keydown listener
   // on it never fires (events go to the focused element / <body>). Listen at the
   // document level for keys that scroll, ignoring them while the user is typing
   // in an input/textarea/contenteditable (there they edit text, not scroll chat).
   document.addEventListener('keydown',e=>{
-    if(!_jumpAnchor) return;
     const t=e.target;
     if(t && (t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable)) return;
-    if(['PageUp','PageDown','Home','End',' ','ArrowUp','ArrowDown'].includes(e.key)) _releaseJumpAnchor();
+    // Keys that scroll the chat: on the page itself or in the chat (not arrow keys moving
+    // through the chat list, a menu or a window).
+    if(t && t!==document.body && t!==document.documentElement && !t.closest?.('#chat-area')) return;
+    if(['PageUp','PageDown','Home','End',' ','ArrowUp','ArrowDown'].includes(e.key)){ _releaseJumpAnchor(); _chatGestureAt=Date.now(); }
   });
 });
 
@@ -29080,6 +33010,9 @@ function toggleMonitorPush(){
   savePrefsToServer();
 }
 function monitorAlert(nick,status){
+  // In-app alerts and push notifications are two separate switches (turning in-app alerts
+  // off used to stop the push notifications too).
+  if(isMonitorPushOn()) wsend({type:'monitor_push',nick,status});
   if(!isMonitorNotifsOn())return;
   // In-app toast
   const color=status==='online'?'var(--join)':'var(--error)';
@@ -29094,10 +33027,6 @@ function monitorAlert(nick,status){
   t.style.opacity='1';
   clearTimeout(t._timer);
   t._timer=setTimeout(()=>{t.style.opacity='0';},4000);
-  // Push notification (lock screen)
-  if(isMonitorPushOn()){
-    wsend({type:'monitor_push',nick,status});
-  }
 }
 // Refresh online status for all monitored nicks (called after names update)
 function monitorRefreshOnline(){
@@ -29132,8 +33061,8 @@ function showMonitorPanel(){
   if(!entries.length){
     list.innerHTML=`<div style="color:var(--text3);padding:40px 20px;text-align:center">
       <div style="font-size:32px;margin-bottom:12px;opacity:.4">👁</div>
-      <div style="font-size:13px;margin-bottom:8px">No monitored nicks</div>
-      <div style="font-size:11px;line-height:1.6">Click a nick → Monitor, or type<br><code style="color:var(--accent)">/monitor &lt;nick&gt;</code></div>
+      <div style="font-size:13px;margin-bottom:8px">No one watched yet</div>
+      <div style="font-size:11px;line-height:1.6">Tap a name and choose Watch when online, or type<br><code style="color:var(--accent)">/monitor &lt;nick&gt;</code></div>
     </div>`;
   } else {
     // Refresh online status from channel names before displaying
@@ -29164,12 +33093,12 @@ function showMonitorPanel(){
         <div class="monitor-card-body">
           <div class="monitor-row"><span class="monitor-label">Network</span><span class="monitor-val">${esc(e.network||'—')}</span></div>
           <div class="monitor-row"><span class="monitor-label">Channel</span><span class="monitor-val">${esc(e.channel||'—')}</span></div>
-          <div class="monitor-row"><span class="monitor-label">Last Active</span><span class="monitor-val">${ago}${e.lastSeen?' · '+lastDate:''}</span></div>
-          ${e.lastMsg?`<div class="monitor-row monitor-msg-row" data-monitor-act="viewmsg"><span class="monitor-label">Last Msg</span><span class="monitor-val monitor-msg">${esc(e.lastMsg.slice(0,60))}${e.lastMsg.length>60?'…':''}</span></div>`:''}
+          <div class="monitor-row"><span class="monitor-label">Last active</span><span class="monitor-val">${ago}${e.lastSeen?' · '+lastDate:''}</span></div>
+          ${e.lastMsg?`<div class="monitor-row monitor-msg-row" data-monitor-act="viewmsg"><span class="monitor-label">Last message</span><span class="monitor-val monitor-msg">${esc(e.lastMsg.slice(0,60))}${e.lastMsg.length>60?'…':''}</span></div>`:''}
         </div>
         <div class="monitor-card-actions">
-          <button class="monitor-action-btn" data-monitor-act="query">💬 Query</button>
-          <button class="monitor-action-btn" data-monitor-act="whois">🔍 Whois</button>
+          <button class="monitor-action-btn" data-monitor-act="query" title="Query">💬 Message</button>
+          <button class="monitor-action-btn" data-monitor-act="whois" title="WHOIS">🔍 Info</button>
           <button class="monitor-action-btn monitor-remove" data-monitor-act="remove">✕ Remove</button>
         </div>`;
       list.appendChild(d);
@@ -29211,7 +33140,7 @@ function monitorViewMsg(nick){
   let ov=document.getElementById('monitor-msg-overlay');
   if(!ov){
     ov=document.createElement('div');ov.id='monitor-msg-overlay';
-    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1100;display:flex;align-items:center;justify-content:center;padding:20px;';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1100;display:flex;align-items:center;justify-content:center;padding:max(20px,calc(8px + var(--sat,0px))) 20px max(20px,calc(8px + var(--sab,0px)));';
     ov.onclick=()=>ov.remove();
     document.body.appendChild(ov);
   }

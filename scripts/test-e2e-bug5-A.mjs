@@ -91,7 +91,9 @@ test('the account\'s other device opens a Signal reaction made on this one (and 
   assert.equal(await open(phone, wire, 'mallory'), undefined, 'not from us');
   assert.equal(await open(phone, wire, 'alice', '#chan'), undefined, 'not a channel');
   // A changed ciphertext or header does not open.
-  const forged = wire.replace(/\.(\d+)\.([A-Za-z0-9_-]+)$/, (_, n, c) => `.${n}.${c.slice(0, -2)}${c.slice(-2) === 'AA' ? 'AB' : 'AA'}`);
+  // Change a character in the middle: the last ones can carry only base64 padding bits, and
+  // changing those leaves the same bytes (the forgery then opened, about 1 run in 50).
+  const forged = wire.replace(/\.(\d+)\.([A-Za-z0-9_-]+)$/, (_, n, c) => `.${n}.${c.slice(0, 8)}${c[8] === 'A' ? 'B' : 'A'}${c.slice(9)}`);
   assert.equal(await open(phone, forged), undefined, 'a forged ciphertext');
   // The real echo opens on the phone, which never sent it.
   assert.equal(await open(phone, wire), plain(1));
@@ -178,7 +180,12 @@ test('the phone shows its own account\'s reaction made on the desktop, and a tap
   assert.deepEqual(JSON.parse(JSON.stringify(p.shown())), [], 'order kept');
 });
 
-test('a shared-key reaction from the account\'s other device shows too; an echo that does not open shows nothing', async () => {
+test('a shared-key echo the server calls ours is shown as ours, as in 0.5.49; an echo that does not open shows nothing', async () => {
+  // codex-rx28: our own reaction made on another browser of the account in a shared-key chat
+  // shows here, as in 0.5.49 (one made on an older browser showed nowhere else). It is not proof
+  // that it is ours — any holder of the key could seal one naming us — so it never goes into the
+  // account's record, which the account's other browsers trust as ours (test-e2e-rx-away.mjs,
+  // codex-rx2 #5).
   const psk = page({ opened: plain(0), mode: 'psk' });
   await psk.run(`receiveSealedReaction(${JSON.stringify(echo('e2r1p:' + 'A'.repeat(60)))})`);
   await psk.settle();

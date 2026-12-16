@@ -73,13 +73,14 @@ function makeSelect(options) {
   };
 }
 
-async function run({ stored, pick, selectPresent = true, options = OPTIONS, encrypted = false }) {
+async function run({ stored, pick, selectPresent = true, options = OPTIONS, encrypted = false, switchTo = null }) {
   const store = new Map();
   if (stored !== undefined) store.set('cryptirc_smartpaste_expire', stored);
 
   const sel = selectPresent ? makeSelect(options) : null;
   const dialog = { classList: { add() {}, remove() {} }, querySelector: () => ({ set textContent(_) {} }) };
   const input = { value: '' };
+  const copied = [];
   const sent = [];
   const toasts = [];
   let prefsSaved = 0;
@@ -105,6 +106,13 @@ async function run({ stored, pick, selectPresent = true, options = OPTIONS, encr
     showToast: m => toasts.push(m),
     // Lives outside the extracted block; the real one also clears a pending send attempt.
     _setComposerText: (el, t) => { el.value = t; },
+    // Lives outside the extracted block (the real one also folds IRC case).
+    _sameConv: (a, b) => String(a).toLowerCase() === String(b).toLowerCase(),
+    // Live outside the extracted block: the prompt is a window on the Back stack (it opens and
+    // closes there); the stack itself is not what this test checks.
+    _overlayOpen: () => {},
+    _overlayClose: () => {},
+    copyTextToClipboard: async t => { copied.push(t); return true; },
     savePrefsToServer: () => { prefsSaved++; },
     fetch: (url, opts) => {
       sent.push({ url, body: JSON.parse(opts.body) });
@@ -128,13 +136,22 @@ async function run({ stored, pick, selectPresent = true, options = OPTIONS, encr
   sandbox.__open();                                   // dialog opens -> applies stored pref
   if (pick !== undefined && sel) sel.value = pick;    // user picks from the dropdown
   sandbox.__yes();
+  // Another chat opened while the link is made (the link must not land in its draft).
+  if (switchTo) sandbox.active = switchTo;
   // Let fetch -> .json() -> .then(...) settle before asserting on the toast/input.
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  for (let i = 0; i < 6; i++) await Promise.resolve();
 
-  return { sent, toasts, store, prefsSaved, sel, input };
+  return { sent, toasts, store, prefsSaved, sel, input, copied };
 }
 
 async function main() {
+console.log('\n# 0. The link stays with the chat it was made in');
+{
+  const r = await run({ switchTo: { conn_id: 1, target: '#other' } });
+  eq(r.input.value, '', 'another chat open: its draft is not touched');
+  eq(r.copied[0], 'https://x/paste/abc', 'the link is copied instead');
+  eq(r.toasts[0], 'The link for #x is copied. Paste it there.', 'and the toast names the chat it belongs to');
+}
 console.log('\n# 1. Regression oracle — untouched default must match pre-change behaviour');
 {
   const r = await run({});
@@ -144,7 +161,7 @@ console.log('\n# 1. Regression oracle — untouched default must match pre-chang
   eq(r.sent[0].body.password, null, 'password still null');
   eq(r.sent[0].body.content, 'a\nb\nc\nd\ne', 'content sent verbatim');
   eq(r.sent[0].url, '/cryptirc/paste', 'posts to the base-path-relative /paste route');
-  eq(r.toasts[0], 'Paste created — URL in input bar', 'toast unchanged when never-expires');
+  eq(r.toasts[0], 'Link ready in the message box', 'toast unchanged when never-expires');
   eq(r.sel.value, '0', 'dropdown defaults to Never');
 }
 
@@ -156,9 +173,9 @@ for (const opt of OPTIONS) {
   eq(r.store.get('cryptirc_smartpaste_expire'), String(want), `"${opt.text}" persisted`);
   ok(r.prefsSaved === 1, `"${opt.text}" triggers a prefs sync`);
   // Toast wording: expiring pastes say so, "Never" keeps the original message.
-  if (want) ok(r.toasts[0] === `Paste created (expires in ${opt.text.toLowerCase()}) — URL in input bar`,
+  if (want) ok(r.toasts[0] === `Link ready in the message box (expires in ${opt.text.toLowerCase()})`,
     `"${opt.text}" toast names the lifetime`, r.toasts[0]);
-  else eq(r.toasts[0], 'Paste created — URL in input bar', '"Never" keeps the plain toast');
+  else eq(r.toasts[0], 'Link ready in the message box', '"Never" keeps the plain toast');
   // Reopening the dialog restores that choice.
   const r2 = await run({ stored: String(want) });
   eq(r2.sel.value, String(want), `"${opt.text}" is re-selected on the next open`);
@@ -182,7 +199,7 @@ for (const bad of ['', 'abc', '-1', '99999999999999999999', '3600; DROP', '1e9',
   if (r) {
     eq(r.sent.length, 1, 'paste is still created without the dropdown');
     eq(r.sent[0].body.expires_in, 0, 'falls back to no expiry');
-    eq(r.toasts[0], 'Paste created — URL in input bar', 'falls back to the plain toast');
+    eq(r.toasts[0], 'Link ready in the message box', 'falls back to the plain toast');
   }
 }
 {
@@ -191,7 +208,7 @@ for (const bad of ['', 'abc', '-1', '99999999999999999999', '3600; DROP', '1e9',
   eq(r.sent[0].body.expires_in, 0, 'integer with no matching <option> -> 0');
 }
 
-console.log('\n# 4. "Paste as Text" is unaffected');
+console.log('\n# 4. "Send as text" is unaffected');
 {
   const r = await run({ encrypted: true });
   eq(r.sent.length, 0, 'an encrypted chat never creates a server-hosted paste');
@@ -204,6 +221,7 @@ console.log('\n# 4. "Paste as Text" is unaffected');
     localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) },
     location: { pathname: '/cryptirc/' }, sessionToken: 't', active: {}, showToast() {}, savePrefsToServer() {},
     _setComposerText: (el, t) => { el.value = t; },
+    _overlayClose: () => {},   // (the prompt's Back-stack entry, see above)
     fetch: () => { throw new Error('smartPasteNo must not hit the network'); },
     JSON, String, Number, RegExp, Object, Array, Promise, parseInt, console,
   };

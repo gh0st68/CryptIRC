@@ -73,11 +73,16 @@ test('batch recovery stages plaintext until the last opening has completed', () 
 
 test('received PSK reactions retain their opening guard through publication and storage', () => {
   const reactions = readFileSync(new URL('../static/reactions.js', import.meta.url), 'utf8');
-  const start = reactions.indexOf('async function receiveSealedReaction(');
+  // (The live receive path of someone else's reaction: openLiveSealed.)
+  const start = reactions.indexOf('function openLiveSealed(');
   const body = reactions.slice(start, reactions.indexOf('\n}',start));
   const load = body.indexOf('await loadReactionHistory(true)?.ready');
   const check = body.indexOf('!publicationCurrent()',load);
-  assert.ok(load >= 0 && check > load && body.indexOf('applyChatReaction(ev.conn_id,target,data.ref') > check);
+  // (Applied, also when the server kept it as a row, by applySealedOp, which hands the guard to
+  // the store write.)
+  assert.ok(load >= 0 && check > load && body.indexOf('sealedCommitOpened(ev.conn_id,target,0,ev.from,data,publicationCurrent,true)') > check);
+  const apply = reactions.slice(reactions.indexOf('async function applySealedOps('));
+  assert.match(apply.slice(0, apply.indexOf('\n}')), /const live = \(\) => \(!current \|\| current\(\)\)[^\n]*\n[\s\S]*updateReactionHistory\([\s\S]*\},false,live\);/);
   assert.match(body, /result\.pskCurrent\?\.\(\)/);
   assert.match(reactions,/store=>\s*current\(\) \? \(contents\.length \? store\.put/);
 });

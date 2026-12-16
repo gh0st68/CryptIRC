@@ -22,9 +22,9 @@ main('account', async () => {
     acct.page = page;
     return settles(() => question(page), 20000);
   };
-  check('first run: q1 is asked "Encrypt your private messages?"', await firstRun(q1, 'q1'));
+  check('first run: q1 is asked "Turn on auto-encrypt?"', await firstRun(q1, 'q1'));
   await q1.page.evaluate(`document.querySelector('#e2e-dm-question [data-choice="on"]').click()`);
-  check('"Turn on encryption": the setting is on', await settles(() => q1.page.evaluate('E2E.dmPolicy?.enabled===true&&E2E.dmPolicy.asked'), 20000));
+  check('"Turn on auto-encrypt": the setting is on', await settles(() => q1.page.evaluate('E2E.dmPolicy?.enabled===true&&E2E.dmPolicy.asked'), 20000));
   // Turning on leads to the recovery code set-up (or the user starts it).
   if (!await settles(() => q1.page.evaluate("document.getElementById('custom-prompt-overlay').classList.contains('open')"), 8000))
     await q1.page.evaluate('void e2ePromptDeviceUnlock()');

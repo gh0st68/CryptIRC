@@ -210,6 +210,8 @@ pub struct IrcConnection {
     /// Live 001 may precede a coalesced snapshot. Adopt its next epoch without
     /// clearing live evidence, but only on this IPC link (never across an outage).
     pub live_registration_link: Option<u64>,
+    /// A bouncer's playback that it marks itself without a batch (see BouncerPlayback).
+    pub(crate) bouncer_playback: BouncerPlayback,
     /// During an Attach replay only: the (nick, user@host) we had when each replayed line
     /// arrived, as 069f376 tracked it in `nick` — set from the snapshot, moved by replayed
     /// self NICK / JOIN / CHGHOST lines under the same ident rule, cleared at AttachComplete.
@@ -463,7 +465,7 @@ impl IrcConnection {
             casemapping: CaseMapping::default(), server_casemapping: None,
             dial_endpoint: Some((server.to_string(), port)),
             statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), join_delay: Default::default(), chanmodes: ChanModes::default(),
-            whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 1, cap_ls_done: true, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
+            whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 1, cap_ls_done: true, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, bouncer_playback: Default::default(), replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
         }
     }
 
@@ -556,10 +558,20 @@ impl IrcConnection {
         self.user_joins.contains(&k) || self.cfg.auto_join.iter().any(|a| self.casemapping.fold(a) == k)
     }
 
-    /// Record the CASEMAPPING the server announced (see `server_casemapping`).
+    /// Record the CASEMAPPING irc_core reports for this connection (see `server_casemapping`):
+    /// its working rule, which until the network's 005 is irc_core's own default. Never
+    /// saved as the network's rule (codex-rx14: a fresh dial's default replaced the ASCII rule
+    /// the network had announced, and Clear History then erased another chat).
     pub fn note_server_casemapping(&mut self, cm: CaseMapping) {
         self.server_casemapping = Some(cm);
-        known_casemappings().insert(self.conn_id.clone(), cm);
+    }
+
+    /// Record the CASEMAPPING the network ANNOUNCED (an ISUPPORT token: a 005 line, or the
+    /// 005 tokens irc_core kept for this session): the rule history, clears and reaction
+    /// records go by, kept across restarts (known_casemappings).
+    pub fn note_announced_casemapping(&mut self, cm: CaseMapping) {
+        self.server_casemapping = Some(cm);
+        if known_casemappings().insert(self.conn_id.clone(), cm) != Some(cm) { save_known_casemappings(); }
     }
 
     /// Adopt a (new) CASEMAPPING and re-key every channel-keyed map under it. Channels
@@ -689,11 +701,34 @@ pub(crate) fn existing_key_slot(keys: &HashMap<String, String>, channel: &str, c
     keys.keys().find(|k| cm.fold(k) == folded).cloned().unwrap_or(lc)
 }
 
-/// The last CASEMAPPING each connection's server announced (this process), so a part
-/// while the connection is down still decides key slots by the server's rule.
+/// The last CASEMAPPING each connection's server announced, so a part while the connection is
+/// down still decides key slots by the server's rule. Kept across restarts (codex-rx12: a
+/// network offline when this server starts still clears a chat's reaction record by its own
+/// rule): `known-casemappings.json` in the data directory (network ids and rule names only).
 fn known_casemappings() -> &'static dashmap::DashMap<String, CaseMapping> {
     static M: std::sync::OnceLock<dashmap::DashMap<String, CaseMapping>> = std::sync::OnceLock::new();
     M.get_or_init(dashmap::DashMap::new)
+}
+static CASEMAPPING_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+fn casemapping_token(cm: CaseMapping) -> &'static str {
+    match cm { CaseMapping::Rfc1459 => "rfc1459", CaseMapping::StrictRfc1459 => "strict-rfc1459", CaseMapping::Ascii => "ascii" }
+}
+/// At start: the rules learnt before (see known_casemappings).
+pub(crate) fn load_known_casemappings(data_dir: &str) {
+    let path = std::path::PathBuf::from(data_dir).join("known-casemappings.json");
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes) {
+            for (conn, token) in map { known_casemappings().entry(conn).or_insert(CaseMapping::from_token(&token)); }
+        }
+    }
+    let _ = CASEMAPPING_FILE.set(path);
+}
+fn save_known_casemappings() {
+    let Some(path) = CASEMAPPING_FILE.get() else { return };
+    let map: std::collections::BTreeMap<String, &str> = known_casemappings().iter().map(|e| (e.key().clone(), casemapping_token(*e.value()))).collect();
+    let Ok(bytes) = serde_json::to_vec(&map) else { return };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() { let _ = std::fs::rename(&tmp, path); }
 }
 pub(crate) fn known_casemapping(conn_id: &str) -> Option<CaseMapping> {
     known_casemappings().get(conn_id).map(|v| *v)
@@ -866,7 +901,7 @@ fn log_spellings() -> &'static dashmap::DashMap<String, HashMap<String, String>>
 /// fold, but its lines are logged under the ONE spelling it is tracked with — the logger's
 /// directories are case-preserving, so logging each incoming spelling (`#Chan`, `#CHAN`,
 /// `#cHaN`…) made a new exempt directory per variant. One chosen channel = one directory.
-async fn existing_log_target(state: &AppState, conn_id: &str, target: &str) -> Option<String> {
+pub(crate) async fn existing_log_target(state: &AppState, conn_id: &str, target: &str) -> Option<String> {
     if target == "status" || target == OVERFLOW_TARGET { return Some(target.to_string()); }
     let conn = state.connections.get(conn_id).map(|c| c.clone());
     if let Some(conn) = conn {
@@ -913,7 +948,7 @@ async fn route_own_log_target<'a>(state: &AppState, username: &str, conn_id: &st
         Err(first) => {
             if first {
                 warn!("[{}] own lines to new log targets over today's budget — further ones go to {}", conn_id, OVERFLOW_TARGET);
-                state.send_to_user(username, ServerEvent::IrcMessage {
+                state.send_to_user(username, ServerEvent::IrcMessage { history: false,
                     replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: "status".into(),
                     text: format!("⚠ Logging limited: you wrote to too many new names on this network today. Your further lines to new names are saved under {} — open it with /query {}. Nothing is lost; known conversations and your channels are logged as usual.", OVERFLOW_TARGET, OVERFLOW_TARGET),
                     ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
@@ -937,7 +972,7 @@ async fn route_log_target<'a>(state: &AppState, username: &str, conn_id: &str, t
         Err(first) => {
             if first {
                 warn!("[{}] new log targets over today's budget — further new conversations go to {}", conn_id, OVERFLOW_TARGET);
-                state.send_to_user(username, ServerEvent::IrcMessage {
+                state.send_to_user(username, ServerEvent::IrcMessage { history: false,
                     replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: "status".into(),
                     text: format!("⚠ Logging limited: too many new conversations from this network today. Further private messages from new nicks (and lines for unknown channels) are saved under {} — open it with /query {}. Nothing is lost; known conversations and your channels are logged as usual.", OVERFLOW_TARGET, OVERFLOW_TARGET),
                     ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
@@ -948,6 +983,28 @@ async fn route_log_target<'a>(state: &AppState, username: &str, conn_id: &str, t
     }
 }
 
+/// A line is pushed only while it is news: not bouncer or chathistory playback (a batch) and not
+/// older than this by its server time, measured now (a line the web process gets late, e.g. after
+/// a restart, is not news either) (seconds).
+const LIVE_PUSH_MAX_AGE: i64 = 120;
+/// A line whose server time is more than this before it arrived (playback a bouncer sends
+/// without a batch, say) is marked `history` for the browser: shown as usual, but not read out
+/// to a screen reader as new (seconds). Measured here, between the server's clock and ours.
+const LIVE_ANNOUNCE_MAX_AGE: i64 = 60;
+/// A bouncer's playback that it marks itself without a batch: ZNC (without the batch cap)
+/// brackets each conversation's buffer with "Buffer Playback..." and "Playback Complete." from
+/// `***!znc@znc.in`. The conversations being played back now, and since when; a bracket never
+/// closed counts for at most PLAYBACK_MAX_SECS. (Batched playback, chathistory and
+/// znc.in/playback, carries its batch tag and is history already.)
+#[derive(Default, Debug, Clone)]
+pub(crate) struct BouncerPlayback { open: HashSet<String>, since: i64 }
+const PLAYBACK_MAX_SECS: i64 = 300;
+/// The bouncer's own sender on a line: ZNC's playback marks (`***`) and modules (`*status`,
+/// `*playback`, …). A lone `*` is this app's own status sender, not a bouncer.
+fn bouncer_sender(p: &cryptirc::ircproto::IrcLine) -> bool {
+    matches!(p.command.as_str(), "PRIVMSG" | "NOTICE")
+        && p.prefix.as_deref().and_then(|s| s.split('!').next()).is_some_and(|n| n.len() > 1 && n.starts_with('*'))
+}
 /// r7: the window around the receive time in which a server-time tag is believed (see
 /// dispatch_line).
 const SERVER_TIME_MAX_PAST: i64 = 7 * 86_400;
@@ -974,6 +1031,86 @@ pub(crate) async fn log_own_line(state: &AppState, username: &str, conn_id: &str
     log_line_as(state, username, conn_id, target, ts, from, text, kind, true, Some(target), None).await
 }
 
+/// `name` folded under the connection's case rules (ASCII when it is gone).
+/// The network's case rule as its server announced it in ISUPPORT (on this connection, or
+/// before — kept across restarts), or None when it never was. Never irc_core's working
+/// default before the 005 of a fresh dial (codex-rx14).
+pub(crate) async fn casemapping_for(_state: &AppState, conn_id: &str) -> Option<CaseMapping> {
+    known_casemapping(conn_id)
+}
+
+pub(crate) async fn fold_for(state: &AppState, conn_id: &str, name: &str) -> String {
+    match state.connections.get(conn_id).map(|c| c.clone()) {
+        Some(conn) => conn.lock().await.casemapping.fold(name),
+        None => name.to_ascii_lowercase(),
+    }
+}
+
+/// Whether a line of this conversation (any ASCII case of its name) is still held.
+fn held_spelling(username: &str, conn_id: &str, target: &str) -> Option<String> {
+    held_logs().get(username)?.lines.iter().find(|l| l.conn_id == conn_id && l.target.eq_ignore_ascii_case(target)
+        && !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.target.clone())
+}
+
+/// Whether a line of this conversation is still held that a new line of `kind` waits behind: any
+/// for a hidden row; an ordinary line only for an ordinary one — it never waits for an encrypted
+/// reaction (rule 0: messages are saved as in 0.5.49, whatever happens to reactions).
+fn conversation_held(username: &str, conn_id: &str, target: &str, kind: &str) -> bool {
+    let hidden = crate::logs::is_hidden_kind(kind);
+    held_logs().get(username).is_some_and(|h| h.lines.iter().any(|l| l.conn_id == conn_id && l.target.eq_ignore_ascii_case(target)
+        && (hidden || !crate::logs::is_hidden_kind(&l.kind))))
+}
+
+/// Whether the directory a hidden row of `target` is written to exists (exactly that spelling).
+async fn hidden_dir_exists(state: &AppState, conn_id: &str, target: &str) -> bool {
+    state.logger.logged_spelling(conn_id, target).await.is_some_and(|name| name == target)
+}
+
+/// A hidden row (logs::is_hidden_kind: an encrypted reaction, or a browser's result for one)
+/// in the conversation it belongs to, through the same path as its messages: the same id
+/// sequence, in arrival order, held while the vault is locked (written at the next unlock,
+/// before anything newer). Only where the conversation is already logged (under the spelling
+/// it is logged with): a hidden row never starts one. None: not kept (no such conversation);
+/// Some(0): held for now; Some(id): written.
+#[allow(clippy::too_many_arguments)]
+/// (`recipient`: the nick a private row was addressed to on IRC — ours then, which may not be
+/// ours now: a shared-key reaction is opened with it, codex-rx15.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn log_hidden_line(state: &AppState, username: &str, conn_id: &str, target: &str, ts: i64, from: &str, text: &str, kind: &str,
+                                    recipient: Option<&str>) -> Option<u64> {
+    if !crate::logs::is_hidden_kind(kind) || target == OVERFLOW_TARGET { return None; }
+    let preferred = existing_log_target(state, conn_id, target).await.unwrap_or_else(|| target.to_string());
+    // Under the network's own case rules (`[bob]` and `{bob}` are one nick on most networks).
+    let mapping = match state.connections.get(conn_id).map(|c| c.clone()) {
+        Some(conn) => conn.lock().await.casemapping,
+        None => cryptirc::ircproto::CaseMapping::default(),
+    };
+    let name = match state.logger.logged_spelling_as(conn_id, &preferred, |s: &str| mapping.fold(s)).await {
+        Some(name) => name,
+        // Its messages only in a directory of an older format: kept under its name, in the
+        // current one (codex-rx16).
+        None if state.logger.has_history(conn_id, &preferred).await => preferred.clone(),
+        // No directory yet, but the chat's first message is held (the vault is locked): the
+        // reaction is held behind it, under its spelling, and written after it at the flush.
+        None => match held_spelling(username, conn_id, &preferred) {
+            Some(name) => name,
+            None => {
+                // (Neither: a flush may be writing that message right now — out of the queue, not
+                // yet on disk. Once it is done, looked for again, codex-rx22.)
+                { let lock = flush_lock(username); let _done = lock.lock().await; }
+                match state.logger.logged_spelling_as(conn_id, &preferred, |s: &str| mapping.fold(s)).await {
+                    Some(name) => name,
+                    None if state.logger.has_history(conn_id, &preferred).await => preferred.clone(),
+                    None => held_spelling(username, conn_id, &preferred)?,
+                }
+            }
+        },
+    };
+    // A flood fills a conversation's hidden rows at most once a day (logs::RX_BUDGET_BYTES).
+    if !state.logger.hidden_budget_ok(conn_id, &name).await { return None; }
+    Some(log_line_as(state, username, conn_id, &name, ts, from, text, kind, false, recipient, None).await)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &str, ts: i64, from: &str, text: &str, kind: &str, own: bool, wire_target: Option<&str>, pm_prefix: Option<&str>) -> u64 {
     // A message the user wrote in private: PM protection answers that person's key requests
@@ -987,26 +1124,24 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
         route_log_target(state, username, conn_id, target, text).await
     };
     let (target, text): (&str, &str) = (target.as_ref(), text.as_ref());
-    let shared = text.starts_with("sd8~");
+    // (A shared-key line, or a shared-key reaction: opened with the nick it was addressed to and
+    // the network it came on.)
+    let shared = text.starts_with("sd8~") || text.starts_with("e2r1p:");
     let irc_recipient = wire_target.filter(|name| shared && !target.starts_with(['#','&','+','!']) && !name.is_empty());
-    let mut irc_network = shared.then(|| crate::e2e::network_name(conn_id)).flatten();
+    let irc_network = shared.then(|| crate::e2e::network_name(conn_id)).flatten();
     let ctx = ACK_CTX.try_with(|c| c.get()).ok();
     let replay = ctx.map_or(false, |c| c.replay);
     if state.crypto.is_unlocked(username).await {
         if held_logs().contains_key(username) {
             // r5: the daemon's replayed copy of a line still held from an earlier link is
-            // written now, once — drop the held copy.
+            // written now, once — in the held copy's own place in the queue (codex-rx21: taken
+            // out and written after the rest, a reaction held behind a chat's first message was
+            // written before the chat existed, and dropped).
             if replay {
-                if let Some(mut h) = held_logs().get_mut(username) {
-                    if let Some(i) = h.lines.iter().position(|l| l.same(conn_id, target, ts, from, text, kind, irc_recipient)) {
-                        if let Some(old) = h.lines.remove(i) {
-                            let ow = old.weight();
-                            irc_network = old.irc_network;
-                            h.bytes -= ow;
-                            HELD_BYTES.fetch_sub(ow, std::sync::atomic::Ordering::AcqRel);
-                        }
-                    }
-                }
+                let ack = ctx.filter(|c| c.seq > 0).map(|c| (c.link, c.seq));
+                let (c, t, f, x, k, r) = (conn_id.to_string(), target.to_string(), from.to_string(), text.to_string(), kind.to_string(), irc_recipient.map(str::to_string));
+                let same = move |l: &HeldLine| l.same(&c, &t, ts, &f, &x, &k, r.as_deref());
+                if let Some(id) = replay_in_place(state, username, same, ack).await { return id; }
             }
             // Anything held from a locked period first, so ids follow arrival order.
             flush_held_logs(state, username).await;
@@ -1014,9 +1149,13 @@ async fn log_line_as(state: &AppState, username: &str, conn_id: &str, target: &s
         // r7 (codex P2 / agy P1 irc.rs:483): the vault may have been locked again while this
         // line waited for the flush (or during the write itself) — then it is held like any
         // line arriving while locked, never handed to a logger that writes nothing.
-        if state.crypto.is_unlocked(username).await {
+        // A line of this conversation still held after the flush (its write failed): this one
+        // waits behind it, so the conversation's lines get their ids in arrival order.
+        if state.crypto.is_unlocked(username).await && !conversation_held(username, conn_id, target, kind) {
             let id = state.logger.append_irc_line(username, conn_id, target, ts, from, text, kind, irc_recipient, irc_network.as_deref(), pm_prefix).await;
             if id > 0 { return id; }
+            // A hidden row whose conversation is gone (cleared meanwhile) is not kept at all.
+            if crate::logs::is_hidden_kind(kind) && !hidden_dir_exists(state, conn_id, target).await { return 0; }
             // r8 (codex P2 irc.rs:505): a write that failed with the vault still open (disk
             // full, I/O error) is held like a locked-vault line — retried by the next flush,
             // its daemon copy kept unacknowledged — not acknowledged as processed and lost.
@@ -1169,7 +1308,41 @@ fn requeue_front(username: &str, epoch: u64, current: u64, lines: Vec<HeldLine>)
 /// the line being written and everything after it stay held for the next unlock (the user's
 /// own lines have no daemon copy to fall back on), and their acknowledgements stay unsent.
 pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
-    if !held_logs().contains_key(username) { return; }
+    flush_held_logs_for(state, username, None::<fn(&HeldLine) -> bool>).await;
+}
+
+/// IRC's replayed copy of a line still held (vault locked, or an earlier link): it takes the
+/// daemon's new delivery in the held copy's own place in the queue; with the vault open, the
+/// queue is written now, in order. Some(id): the line's log id (0: still held, or written by a
+/// flush running meanwhile); None: nothing of it is held (codex-rx21).
+async fn replay_in_place<F: Fn(&HeldLine) -> bool + Send + Sync>(state: &AppState, username: &str, same: F, ack: Option<(u64, u64)>) -> Option<u64> {
+    {
+        let mut h = held_logs().get_mut(username)?;
+        if h.epoch != state.auth.account_epoch(username) { return None; }
+        let l = h.lines.iter_mut().find(|l| same(l))?;
+        l.ack = ack;
+        l.extra = take_frag_acks();
+        // (Under the queue's lock, as for any line it holds: see log_line_as.)
+        if let Some((link, seq)) = ack { crate::ipc_client::announce_held(link, seq); }
+    }
+    if !state.crypto.is_unlocked(username).await { return Some(0); }
+    Some(flush_held_logs_for(state, username, Some(same)).await.unwrap_or(0))
+}
+
+/// IRC's replayed copy of an encrypted reaction this web server keeps waiting (held while the
+/// vault was locked): through the hold queue as a message's copy goes (replay_in_place), never
+/// written twice. None: not a replay, or nothing of it is held.
+pub(crate) async fn replay_held_hidden(state: &AppState, username: &str, conn_id: &str, wire: &str) -> Option<u64> {
+    let ctx = ACK_CTX.try_with(|c| c.get()).ok().filter(|c| c.replay)?;
+    let ack = (ctx.seq > 0).then_some((ctx.link, ctx.seq));
+    let (c, w) = (conn_id.to_string(), wire.to_string());
+    replay_in_place(state, username, move |l: &HeldLine| l.conn_id == c && l.text == w && crate::logs::is_hidden_kind(&l.kind), ack).await
+}
+
+/// flush_held_logs; `want`: the log id of the first line it matches that this flush writes.
+async fn flush_held_logs_for<F: Fn(&HeldLine) -> bool + Send + Sync>(state: &AppState, username: &str, want: Option<F>) -> Option<u64> {
+    let mut found = None;
+    if !held_logs().contains_key(username) { return found; }
     let lock = flush_lock(username);
     let _flushing = lock.lock().await;
     let epoch = state.auth.account_epoch(username);
@@ -1177,14 +1350,14 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
     // the account is being deleted: never written.
     let other_gen = held_logs().get(username).map_or(false, |h| h.epoch != epoch);
     if other_gen || state.auth.is_being_deleted(username) {
-        let Some((_, held)) = held_logs().remove(username) else { return };
+        let Some((_, held)) = held_logs().remove(username) else { return found };
         HELD_BYTES.fetch_sub(held.bytes, std::sync::atomic::Ordering::AcqRel);
         if !held.lines.is_empty() {
             info!("discarded {} line(s) held for an earlier account named {}", held.lines.len(), username);
         }
         let released: Vec<(u64, u64)> = held.lines.iter().flat_map(HeldLine::acks).collect();
         crate::ipc_client::release_held(&released);   // discarded on purpose
-        return;
+        return found;
     }
     if let Some(mut h) = held_logs().get_mut(username) {
         if h.dropped > 0 {
@@ -1237,9 +1410,11 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
             aborted = true;
             break;
         }
-        if state.logger.append_irc_line(username, &line.conn_id, &line.target, line.ts, &line.from, &line.text, &line.kind,
-            line.irc_recipient.as_deref(), line.irc_network.as_deref(), line.pm_prefix.as_deref()).await > 0 {
+        let id = state.logger.append_irc_line(username, &line.conn_id, &line.target, line.ts, &line.from, &line.text, &line.kind,
+            line.irc_recipient.as_deref(), line.irc_network.as_deref(), line.pm_prefix.as_deref()).await;
+        if id > 0 {
             written += 1;
+            if found.is_none() && want.as_ref().is_some_and(|w| w(&line)) { found = Some(id); }
             released.extend(line.acks());
         } else if !state.crypto.is_unlocked(username).await {
             back.push(line);
@@ -1250,6 +1425,26 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
             // and the daemon is told so it does not keep the line parked forever.
             warn!("a line held for {} can never be logged ({} / {}) — dropped", username, line.conn_id, line.target);
             released.extend(line.acks());
+        } else if crate::logs::is_hidden_kind(&line.kind) && back.iter().any(|b| b.conn_id == line.conn_id
+            && b.target.eq_ignore_ascii_case(&line.target) && !crate::logs::is_hidden_kind(&b.kind))
+            && !hidden_dir_exists(state, &line.conn_id, &line.target).await {
+            // A hidden row held behind its chat's first message, which waits for its link's
+            // settlement (above): it waits with it, in order — never dropped for a chat that is
+            // not written yet (codex-rx21).
+            back.push(line);
+        } else if crate::logs::is_hidden_kind(&line.kind) && (!hidden_dir_exists(state, &line.conn_id, &line.target).await
+            || !state.logger.hidden_budget_ok(&line.conn_id, &line.target).await) {
+            // A hidden row (encrypted reaction) is only kept beside its conversation's
+            // messages, within its byte budget: that conversation was cleared while it was held,
+            // or is at its budget — dropped (never held up, nor anything after it).
+            released.extend(line.acks());
+        } else if crate::logs::is_hidden_kind(&line.kind) {
+            // A hidden row that could not be written now (its own file): it stays held for the next
+            // flush, and the lines after it are written — ordinary messages never wait for an
+            // encrypted reaction (rule 0).
+            warn!("a reaction held for {} could not be written now ({} / {}) — kept for the next try", username, line.conn_id, line.target);
+            back.push(line);
+            write_failed = true;
         } else {
             // r6 (agy P2 irc.rs:537): a write error (disk full, I/O): the line stays held — in
             // order, its daemon copy still unacknowledged — and the next flush retries it.
@@ -1271,6 +1466,7 @@ pub(crate) async fn flush_held_logs(state: &AppState, username: &str) {
               else if relocked { " — locked again meanwhile; the rest stays held" }
               else if write_failed { " — a write failed; the rest stays held for the next try" } else { "" });
     }
+    found
 }
 
 /// r5: after an Attach cycle (its replay is done): held lines of an earlier IPC link that the
@@ -1296,14 +1492,36 @@ pub(crate) async fn settle_stale_held(state: &AppState) {
 /// flush in progress finishes first and nothing it holds in hand survives the discard; the
 /// callers delete the log files AFTER this returns, so a clear always wins over a flush.
 pub(crate) async fn discard_held_logs(username: &str, conn_id: Option<&str>, target: Option<&str>) {
+    discard_held_where(username, conn_id, target, |_| true).await
+}
+
+/// Clear History of one of the two windows of the "status" log: the log cleared first, and the
+/// held lines that window reads discarded only when that succeeded — both under the hold queue's
+/// lock, so a flush (an unlock elsewhere) never writes them in between. A clear that fails (the
+/// vault locked meanwhile) keeps them (codex-rx31).
+pub(crate) async fn clear_status_with_held(state: &AppState, username: &str, conn_id: &str, view: crate::logs::StatusView)
+                                           -> anyhow::Result<crate::logs::ClearHeld> {
     let lock = flush_lock(username);
     let _flushing = lock.lock().await;
+    let cleared = state.logger.clear_status_view(username, conn_id, view).await?;
+    discard_held_where_locked(username, Some(conn_id), Some("status"), |l| view.keeps_kind(&l.kind, &l.from));
+    Ok(cleared)
+}
+
+async fn discard_held_where(username: &str, conn_id: Option<&str>, target: Option<&str>, only: impl Fn(&HeldLine) -> bool) {
+    let lock = flush_lock(username);
+    let _flushing = lock.lock().await;
+    discard_held_where_locked(username, conn_id, target, only);
+}
+
+/// discard_held_where, under the hold queue's lock the caller holds.
+fn discard_held_where_locked(username: &str, conn_id: Option<&str>, target: Option<&str>, only: impl Fn(&HeldLine) -> bool) {
     let mut released: Vec<(u64, u64)> = Vec::new();
     {
         let Some(mut h) = held_logs().get_mut(username) else { return };
         let before = h.bytes;
         h.lines.retain(|l| {
-            let gone = conn_id.map_or(true, |c| c == l.conn_id) && target.map_or(true, |t| t.eq_ignore_ascii_case(&l.target));
+            let gone = conn_id.map_or(true, |c| c == l.conn_id) && target.map_or(true, |t| t.eq_ignore_ascii_case(&l.target)) && only(l);
             if gone { released.extend(l.acks()); }
             !gone
         });
@@ -2275,7 +2493,9 @@ async fn dispatch_line_inner(
         if p.command == "005" {
             if !replayed { c.keepnick_retry.learn_limit(&p.params); }
             if let Some(n) = CaseMapping::from_isupport(&p.params) {
-                c.note_server_casemapping(n);
+                // (A replayed 005 is history — the network may have changed its rule since, and
+                // the session's current rule came with its snapshot: never saved, codex-rx15.)
+                if replayed { c.note_server_casemapping(n); } else { c.note_announced_casemapping(n); }
                 if recv_ts > 0 { c.set_casemapping(n); }
             }
             if let Some(s) = statusmsg_from_isupport(&p.params) { c.statusmsg = Some(s); }
@@ -2326,6 +2546,46 @@ async fn dispatch_line_inner(
     let announce_fresh = crate::avatar::remote::announce_is_fresh(&p.tags, received, arrival);
     // What browsers are told: backlog is news to them.
     let ui_replayed = replayed && !backlog;
+    // A line of a history batch (chathistory / a bouncer's playback: any batch, the same rule as
+    // for pushes, see LIVE_PUSH_MAX_AGE) or of the daemon's backlog is shown as usual but is not
+    // news for a screen reader to read out (the browser's own flag; it changes nothing else).
+    // Ambiguous catch-up stays quiet too: a server-time stamp present but unreadable or outside
+    // the range believed above (ts fell back to the receive time). And a bouncer's playback it
+    // marks itself (ZNC's "Buffer Playback..." … "Playback Complete." brackets) as well as the
+    // bouncer's own lines (`***`, `*status`, …): known catch-up or bouncer talk, not new chat.
+    // A direct connection's lines stay live.
+    let stamp_unusable = p.tags.get("time").is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).ok()
+        .map_or(true, |dt| !(received - SERVER_TIME_MAX_PAST..=received + SERVER_TIME_MAX_FUTURE).contains(&dt.timestamp())));
+    let from_bouncer = bouncer_sender(&p);
+    let in_playback = {
+        let mut c = conn.lock().await;
+        let mapping = c.casemapping;
+        let playback = &mut c.bouncer_playback;
+        if !playback.open.is_empty() && received.saturating_sub(playback.since) > PLAYBACK_MAX_SECS { playback.open.clear(); }
+        if from_bouncer {
+            let target = mapping.fold(p.params.first().map(String::as_str).unwrap_or_default());
+            // ZNC words the two marks in its user's language; from its own sender they come
+            // in pairs per conversation, so another wording opens the first time, closes the next.
+            let znc_mark = p.prefix.as_deref() == Some("***!znc@znc.in");
+            let open = match p.params.get(1).map(|t| t.trim()) {
+                Some("Buffer Playback...") => Some(true),
+                Some("Playback Complete.") => Some(false),
+                _ if znc_mark => Some(!playback.open.contains(&target)),
+                _ => None,
+            };
+            match open {
+                Some(true) => { playback.open.insert(target); playback.since = received; }
+                Some(false) => { playback.open.remove(&target); }
+                None => {}
+            }
+        }
+        // Only the conversation being played back (ZNC brackets each buffer separately): a live
+        // line in another chat meanwhile is live.
+        let here = mapping.fold(p.params.first().map(String::as_str).unwrap_or_default());
+        playback.open.contains(&here)
+    };
+    let ui_history = p.tags.contains_key("batch") || backlog || received.saturating_sub(ts) > LIVE_ANNOUNCE_MAX_AGE
+        || stamp_unusable || from_bouncer || in_playback;
     let send = |evt: ServerEvent| {
         // Stamp the dispatch-level replay flag onto every forwarded chat message
         // so the browser can deterministically silence notifications/unread for
@@ -2334,7 +2594,7 @@ async fn dispatch_line_inner(
         // replayed=false, ring-replay lines → replayed=true.)
         let evt = match evt {
             ServerEvent::IrcMessage { conn_id, from, target, text, ts, kind, msg_id, prefix, .. } =>
-                ServerEvent::IrcMessage { conn_id, from, target, text, ts, kind, msg_id, prefix, replayed: ui_replayed },
+                ServerEvent::IrcMessage { conn_id, from, target, text, ts, kind, msg_id, prefix, replayed: ui_replayed, history: ui_history },
             other => other,
         };
         state.send_to_user(username, evt)
@@ -2464,6 +2724,7 @@ async fn dispatch_line_inner(
             if !replayed {
                 let mut c = conn.lock().await;
                 c.note_live_registration();
+                c.bouncer_playback = Default::default();   // (a new session: no playback open yet)
                 // FB2-5-7: a bouncer plays back old lines now (key requests among them).
                 crate::e2e_bridge::note_live_registration(&mut c, received);
                 crate::avatar::remote::request_meta2(&mut c).await;
@@ -2494,7 +2755,7 @@ async fn dispatch_line_inner(
                     p.command.clone()
                 };
                 if !text.is_empty() {
-                    send(ServerEvent::IrcMessage { replayed: false,
+                    send(ServerEvent::IrcMessage { history: false, replayed: false,
                         conn_id: conn_id.to_string(),
                         from: nick_from_prefix(&p.prefix),
                         target: "status".to_string(),
@@ -2539,7 +2800,16 @@ async fn dispatch_line_inner(
             // is not shown, logged, counted or pushed; the browser opens it as a reaction chip.
             // Only in a chat this account encrypts that way: anywhere else it is an ordinary line.
             if let Some(wire) = crate::reactions::sealed_wire(&text) {
-                if let Some(event) = crate::reactions::receive_sealed_line(state, username, conn, &p, &from, wire, replayed, backlog, recv_ts).await {
+                // (`playback`: a bouncer's own playback this dispatch recognises — ZNC's brackets
+                // for this chat, or the bouncer's own lines: catch-up, as for messages. Batches and
+                // the IRC time — its one-hour cutoff — are read by the handler itself. Not the
+                // minute that only quiets a message's announcement: a line that came live is
+                // shown live, as a message is, also from a server whose clock is a little behind
+                // (codex-rx24: a 0.5.49 browser's reaction, unnumbered, was dropped as history).)
+                let playback = from_bouncer || in_playback;
+                // (Its own IRC time as sent, also one more than a week old: how old it is, codex-rx26.)
+                let stamped = p.tags.get("time").and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| d.timestamp());
+                if let Some(event) = crate::reactions::receive_sealed_line(state, username, conn, &p, &from, wire, replayed, backlog, playback, recv_ts, ts, stamped).await {
                     if let Some(event) = event { send(event); }
                     return Ok(());
                 }
@@ -2700,7 +2970,7 @@ async fn dispatch_line_inner(
             // msg_id 0 (the frontend routes replayed events through its silent/dedup path).
             let kind_name = kind_str(&kind);
             let msg_id = if first_seen { log_line_as(state, username, conn_id, &display_target, ts, &from, &clean, kind_name, false, Some(&target), pm_prefix).await } else { 0 };
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: from.clone(), target: display_target.clone(), text: clean.clone(), ts, kind, msg_id, prefix: p.prefix.clone() });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: from.clone(), target: display_target.clone(), text: clean.clone(), ts, kind, msg_id, prefix: p.prefix.clone() });
             if (first_seen || replayed) && !in_batch && !is_statusmsg && !from.contains('.') && from != "*" && crate::reactions::anchorable_wire(&clean) {
                 let mut c = conn.lock().await;
                 let said = crate::reactions::Said { from: &from, text: &clean, kind: kind_name, ts, id: msg_id };
@@ -2724,16 +2994,34 @@ async fn dispatch_line_inner(
             // encrypted message pushes once).
             if !same_nick(&from, &user_nick) {
                 let away = state.user_events.get(username).map_or(true, |tx| tx.receiver_count() == 0) || state.user_is_idle(username);
+                // Pushed as the app alerts (app.js): not a history batch, not a bouncer's own
+                // playback or its own lines; a channel line at most LIVE_ANNOUNCE_MAX_AGE old (the
+                // app takes older channel lines for playback), a private one LIVE_PUSH_MAX_AGE.
+                let age = chrono::Utc::now().timestamp().saturating_sub(ts);
+                let channel = display_target.starts_with(['#', '&', '+', '!']);
+                // (A channel line with a server-time stamp that can't be read or believed is
+                // catch-up for the app too.)
+                // (A channel line the IRC process buffered while the web server was away is shown
+                // to browsers as catch-up too.)
+                let live_for_push = !in_batch && !in_playback && !from_bouncer && !(channel && (stamp_unusable || backlog))
+                    && age <= if channel { LIVE_ANNOUNCE_MAX_AGE } else { LIVE_PUSH_MAX_AGE };
                 // Full nick!user@host so host-based /ignore masks also gate push.
                 let chat = crate::notifications::IncomingChat {
                     username, user_nick: &user_nick, conn_id, net_label: &label, conversation: &display_target,
-                    from: &from, prefix: p.prefix.as_deref(), text: &clean, ts, notice: false, push_ok, away,
+                    from: &from, prefix: p.prefix.as_deref(), text: &clean, ts, notice: false, push_ok: push_ok && live_for_push, away, msg_id,
                 };
                 if let Some(push) = state.notifier.incoming(chat) {
                     // #11: the push decision and fan-out run DETACHED so they can never block
                     // the IRC read loop (which must keep answering PINGs). R4FX-S: in the
                     // account's push queue, in arrival order (see PendingPush).
                     push.submit();
+                }
+                // "Private messages off": the sender gets one short automatic reply, also with no
+                // browser open (detached; the settings are read from the account's preferences).
+                // Only a live line addressed to our own nick (not a channel, not playback).
+                if !replayed && first_seen && !in_batch && !is_statusmsg && same_nick(&target, &user_nick)
+                    && !display_target.starts_with(['#','&','+','!']) {
+                    crate::bots::send_pm_off_reply(state, username, conn_id, conn, &from, p.prefix.as_deref(), &user_nick);
                 }
             }
             // Server-side bot triggers (!w, !ud, …). Only for LIVE channel messages
@@ -2827,12 +3115,12 @@ async fn dispatch_line_inner(
             if !same_nick(&from, &own) {
                 let chat = crate::notifications::IncomingChat {
                     username, user_nick: &own, conn_id, net_label: "", conversation: &display_target, from: &from,
-                    prefix: p.prefix.as_deref(), text: &text, ts, notice: true, push_ok: false, away: false,
+                    prefix: p.prefix.as_deref(), text: &text, ts, notice: true, push_ok: false, away: false, msg_id: 0,
                 };
                 let _ = state.notifier.incoming(chat);
             }
             let msg_id = if first_seen { log_line_as(state, username, conn_id, &display_target, ts, &from, &text, "notice", false, Some(&target), None).await } else { 0 };
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from, target: display_target, text, ts, kind: MessageKind::Notice, msg_id, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from, target: display_target, text, ts, kind: MessageKind::Notice, msg_id, prefix: None });
         }
 
         "JOIN" => {
@@ -3150,7 +3438,7 @@ async fn dispatch_line_inner(
                 .collect();
             drop(c);
             for ch in &chans {
-                send(ServerEvent::IrcMessage { replayed: false,
+                send(ServerEvent::IrcMessage { history: false, replayed: false,
                     conn_id: conn_id.to_string(), from: "*".into(), target: ch.clone(),
                     text: format!("*** {} has changed hostname to {}", nick, new_host),
                     ts, kind: MessageKind::Notice, msg_id: 0,
@@ -3158,7 +3446,7 @@ async fn dispatch_line_inner(
                 });
             }
             if chans.is_empty() {
-                send(ServerEvent::IrcMessage { replayed: false,
+                send(ServerEvent::IrcMessage { history: false, replayed: false,
                     conn_id: conn_id.to_string(), from: "*".into(), target: "status".into(),
                     text: format!("*** {} has changed hostname to {}", nick, new_host),
                     ts, kind: MessageKind::Notice, msg_id: 0,
@@ -3274,7 +3562,7 @@ async fn dispatch_line_inner(
             let description = p.params.last().cloned().unwrap_or_default();
             let level = p.command.as_str();
             let msg = format!("[{}] {} {} — {}: {}", level, command, code, context, description);
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "*".into(),
                 target: "status".into(), text: msg, ts,
                 kind: MessageKind::Notice, msg_id: 0,
@@ -3308,7 +3596,7 @@ async fn dispatch_line_inner(
         // 732 RPL_MONLIST, 733 RPL_ENDOFMONLIST — just pass through
         "732" | "733" => {
             let text = params_from(&p.params, 1); // #19: guard against <1 param
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "*".into(),
                 target: "status".into(), text, ts,
                 kind: MessageKind::Notice, msg_id: 0,
@@ -3318,7 +3606,7 @@ async fn dispatch_line_inner(
         // 734 ERR_MONLISTFULL
         "734" => {
             let text = p.params.last().cloned().unwrap_or("Monitor list full".into());
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "*".into(),
                 target: "status".into(), text, ts,
                 kind: MessageKind::Notice, msg_id: 0,
@@ -3566,17 +3854,17 @@ async fn dispatch_line_inner(
             let user = p.params.get(2).cloned().unwrap_or_default();
             let host = p.params.get(3).cloned().unwrap_or_default();
             let real = p.params.get(5).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("{}!{}@{} ({})", p.params.get(1).cloned().unwrap_or_default(), user, host, real), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("{}!{}@{} ({})", p.params.get(1).cloned().unwrap_or_default(), user, host, real), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "312" => { // RPL_WHOISSERVER
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = params_from(&p.params, 2); // #19: guard against <2 params
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Server: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Server: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "313" => { // RPL_WHOISOPERATOR
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "317" => { // RPL_WHOISIDLE
             let nick = p.params.get(1).cloned().unwrap_or_default();
@@ -3584,61 +3872,61 @@ async fn dispatch_line_inner(
             let signon: i64 = p.params.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
             let idle_str = if idle >= 3600 { format!("{}h {}m {}s", idle/3600, (idle%3600)/60, idle%60) } else if idle >= 60 { format!("{}m {}s", idle/60, idle%60) } else { format!("{}s", idle) };
             let signon_str = chrono::DateTime::from_timestamp(signon, 0).map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Idle: {} | Signon: {}", idle_str, signon_str), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Idle: {} | Signon: {}", idle_str, signon_str), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "318" => { // RPL_ENDOFWHOIS
             let nick = p.params.get(1).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: "End of WHOIS".into(), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: "End of WHOIS".into(), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "319" => { // RPL_WHOISCHANNELS
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let chans = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Channels: {}", chans), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Channels: {}", chans), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "330" => { // RPL_WHOISACCOUNT (logged in as)
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let account = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Logged in as: {}", account), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Logged in as: {}", account), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "338" => { // RPL_WHOISACTUALLY (actual host/IP)
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = params_from(&p.params, 2); // #19: guard against <2 params
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Actually: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Actually: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "671" => { // RPL_WHOISSECURE
             let nick = p.params.get(1).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: "Using secure connection (TLS)".into(), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: "Using secure connection (TLS)".into(), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         // Additional WHOIS numerics — route to nick's query buffer
         "301" => { // RPL_AWAY
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let msg = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Away: {}", msg), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Away: {}", msg), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "307" => { // RPL_WHOISREGNICK
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or("is a registered nick".into());
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "378" => { // RPL_WHOISHOST (connecting from)
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "379" => { // RPL_WHOISMODES
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "320" => { // RPL_WHOISSPECIAL (identified, bot, etc)
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text, ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         "275" | "276" => { // RPL_WHOISCERTFP — TLS certificate fingerprint
             let nick = p.params.get(1).cloned().unwrap_or_default();
             let text = p.params.get(2).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Certificate: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "*".into(), target: nick, text: format!("Certificate: {}", text), ts, kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
         // 367 = RPL_BANLIST — one entry in the ban list
         // 367 = RPL_BANLIST, 348 = RPL_EXCEPTLIST, 346 = RPL_INVITELIST (invex).
@@ -3696,7 +3984,7 @@ async fn dispatch_line_inner(
             if let Some(list) = conn.lock().await.list_request.as_mut() {
                 list.incomplete = Some("The IRC server stopped the channel list early. Try a narrower /list pattern.");
             }
-            send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "server".into(),
+            send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "server".into(),
                 target: "status".into(), text: p.params.last().cloned().unwrap_or_default(), ts,
                 kind: MessageKind::Notice, msg_id: 0, prefix: None });
         }
@@ -3705,7 +3993,7 @@ async fn dispatch_line_inner(
                 send(ServerEvent::IrcListError { conn_id: conn_id.to_string(), request_id,
                     message: "The IRC server did not accept the channel list request.".into() });
             } else {
-                send(ServerEvent::IrcMessage { replayed: false, conn_id: conn_id.to_string(), from: "server".into(),
+                send(ServerEvent::IrcMessage { history: false, replayed: false, conn_id: conn_id.to_string(), from: "server".into(),
                     target: "status".into(), text: p.params.last().cloned().unwrap_or_default(), ts,
                     kind: MessageKind::Notice, msg_id: 0, prefix: None });
             }
@@ -3716,7 +4004,7 @@ async fn dispatch_line_inner(
             let server = p.params.get(1).cloned().unwrap_or_default();
             let hub = p.params.get(2).cloned().unwrap_or_default();
             let info = p.params.get(3).cloned().unwrap_or_default();
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "links".into(),
                 target: "status".into(),
                 text: format!("\x02{}\x02 → {} ({})", server, hub, info),
@@ -3726,7 +4014,7 @@ async fn dispatch_line_inner(
         }
         // 365 = RPL_ENDOFLINKS
         "365" => {
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "links".into(),
                 target: "status".into(),
                 text: "End of /LINKS".into(),
@@ -3796,7 +4084,7 @@ async fn dispatch_line_inner(
                 // — but only when there is actually something to show.
                 let text = params_from(&p.params, 1);
                 if !text.is_empty() {
-                    send(ServerEvent::IrcMessage { replayed: false,
+                    send(ServerEvent::IrcMessage { history: false, replayed: false,
                         conn_id: conn_id.to_string(), from: "*".into(),
                         target: "status".into(), text, ts,
                         kind: MessageKind::Notice, msg_id: 0, prefix: None,
@@ -3809,7 +4097,7 @@ async fn dispatch_line_inner(
             let chan = p.params.get(1).cloned().unwrap_or_default();
             let reason = p.params.get(2).cloned().unwrap_or("No such channel".into());
             let display_target = if chan.starts_with(['#','&','+','!']) { chan } else { "status".to_string() };
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "*".into(),
                 target: display_target, text: reason, ts,
                 kind: MessageKind::Notice, msg_id: 0, prefix: None,
@@ -3844,7 +4132,7 @@ async fn dispatch_line_inner(
                 let text = if p.params.len() > 1 { p.params[1..].join(" ") } else { String::new() };
                 if !text.is_empty() {
                     let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
-                    send(ServerEvent::IrcMessage { replayed: false,
+                    send(ServerEvent::IrcMessage { history: false, replayed: false,
                         conn_id: conn_id.to_string(), from: "*".into(),
                         target: "status".into(), text, ts,
                         kind: MessageKind::Notice, msg_id, prefix: None,
@@ -3880,7 +4168,7 @@ async fn dispatch_line_inner(
                 let text = if p.params.len() > 1 { p.params[1..].join(" ") } else { String::new() };
                 if !text.is_empty() {
                     let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
-                    send(ServerEvent::IrcMessage { replayed: false,
+                    send(ServerEvent::IrcMessage { history: false, replayed: false,
                         conn_id: conn_id.to_string(), from: "*".into(),
                         target: "status".into(), text, ts,
                         kind: MessageKind::Notice, msg_id, prefix: None,
@@ -3921,7 +4209,7 @@ async fn dispatch_line_inner(
             let text = params_from(&p.params, 1);
             if !text.is_empty() {
                 let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
-                send(ServerEvent::IrcMessage { replayed: false,
+                send(ServerEvent::IrcMessage { history: false, replayed: false,
                     conn_id: conn_id.to_string(), from: "*".to_string(), target: "status".to_string(),
                     text, ts, kind: MessageKind::Notice, msg_id, prefix: None,
                 });
@@ -3939,7 +4227,7 @@ async fn dispatch_line_inner(
                     the IRC network discarded it. To allow {nick}: /quote ACCEPT {nick}")
             };
             let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
-            send(ServerEvent::IrcMessage { replayed: false,
+            send(ServerEvent::IrcMessage { history: false, replayed: false,
                 conn_id: conn_id.to_string(), from: "*".to_string(), target: "status".to_string(),
                 text, ts, kind: MessageKind::Notice, msg_id, prefix: None,
             });
@@ -3953,7 +4241,7 @@ async fn dispatch_line_inner(
             };
             if !text.is_empty() {
                 let msg_id = if first_seen { log_line(state, username, conn_id, "status", ts, "*", &text, "notice").await } else { 0 };
-                send(ServerEvent::IrcMessage { replayed: false,
+                send(ServerEvent::IrcMessage { history: false, replayed: false,
                     conn_id: conn_id.to_string(),
                     from: "*".to_string(),
                     target: "status".to_string(),
@@ -3975,7 +4263,7 @@ async fn dispatch_line_inner(
                 p.command.clone()
             };
             if !text.is_empty() {
-                send(ServerEvent::IrcMessage { replayed: false,
+                send(ServerEvent::IrcMessage { history: false, replayed: false,
                     conn_id: conn_id.to_string(),
                     from: nick_from_prefix(&p.prefix),
                     target: "status".to_string(),
@@ -4242,7 +4530,7 @@ mod tests {
             resync_busy: false, resync_gen: 0, resync_recent: HashMap::new(),
             casemapping: CaseMapping::default(), server_casemapping: None, dial_endpoint: None,
             statusmsg: None, daemon_channels: Vec::new(), user_joins: HashSet::new(), join_delay: Default::default(), chanmodes: ChanModes::default(),
-            whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
+            whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, bouncer_playback: Default::default(), replay_view: None, avx: Default::default(), cfg: NetworkConfig::default(),
         }
     }
 
@@ -4692,7 +4980,7 @@ mod tests {
         assert!(!crate::e2e_bridge::requester_is_contact(&state, user, "c-other", "alice").await, "only on that network");
         assert!(!crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "carol").await);
         let allow = crate::notifications::NotifPrefsPatch {
-            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["Carol".into()] }), ..Default::default() };
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["Carol".into()], off: false }), ..Default::default() };
         state.notifier.update_prefs(user, allow, || true).await.unwrap();
         assert!(crate::e2e_bridge::requester_is_contact(&state, user, "c-k", "carol").await, "PM protection's allow list (push copy)");
         // The synced preferences (push off): the global list, or a network's own list when it overrides.
@@ -4747,7 +5035,7 @@ mod tests {
     }
     fn r3s_protect(cooldown_hours: u32) -> crate::notifications::NotifPrefsPatch {
         crate::notifications::NotifPrefsPatch {
-            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours, deliver_first: true, allow: vec![] }),
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours, deliver_first: true, allow: vec![], off: false }),
             ..r3s_on()
         }
     }
@@ -4812,6 +5100,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// Highlight words push like mentions ("Mentions only"), matched as the app matches them
+    /// (any case, anywhere, IRC formatting ignored), never inside an encrypted line's wire
+    /// text, and not while the vault is locked: the words are dropped then until an unlock
+    /// reads them again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn highlight_words_push_like_mentions_while_the_vault_is_open() {
+        let user = "hl-words";
+        let (state, conn, tmp) = r3s_setup(user, crate::notifications::NotifPrefsPatch { trigger: Some("mentions_only".into()), ..r3s_on() }).await;
+        {
+            let mut c = conn.lock().await;
+            for ch in ["#dev", "#sec"] {
+                c.channels.insert(ch.into(), ChannelState { name: ch.into(), topic: String::new(), names: vec!["me".into(), "alice".into()], key: None });
+            }
+        }
+        let mut fields = serde_json::Map::new();
+        fields.insert("highlightWords".into(), serde_json::json!(["Deploy", "  ", "sd8", "deploy"]));
+        state.notifier.note_highlight_words(user, state.notifier.highlight_session(user), &fields);
+        r3s_feed(&state, user, &conn, &[
+            ":alice!u@h PRIVMSG #dev :the \x02DEP\x02\x0304,01LOY\x03 is done".to_string(),
+            ":bob!u@h PRIVMSG #dev :nothing to see".to_string(),
+            format!(":carol!u@h PRIVMSG #sec :{}", r3s_psk(1_700_000_000, None)),
+        ]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 1, "{pushes:?}");
+        assert!(pushes[0].contains("<alice>") && pushes[0].contains("is done"), "{pushes:?}");
+
+        // Locked: no highlight push, and the words are gone until the next unlock reads them.
+        crate::notifications::test_vault_locked(user, true);
+        r3s_feed(&state, user, &conn, &[":dave!u@h PRIVMSG #dev :deploy again".to_string()]).await;
+        state.notifier.settled().await;   // decided while locked
+        crate::notifications::test_vault_locked(user, false);
+        r3s_feed(&state, user, &conn, &[":erin!u@h PRIVMSG #dev :deploy once more".to_string()]).await;
+        assert_eq!(r3s_pushes(&state).await.len(), 1);
+        state.notifier.note_highlight_words(user, state.notifier.highlight_session(user), &fields);
+        r3s_feed(&state, user, &conn, &[":frank!u@h PRIVMSG #dev :deploy at last".to_string()]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 2, "{pushes:?}");
+        assert!(pushes[1].contains("<frank>"), "{pushes:?}");
+        // A plain line that merely starts with "[e2e" matches, as it does in the app.
+        r3s_feed(&state, user, &conn, &[":jill!u@h PRIVMSG #dev :[e2e] deploy tonight".to_string(),
+            ":kate!u@h PRIVMSG #dev :[e2edm-notes] deploy too".to_string()]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 4, "{pushes:?}");
+        assert!(pushes[2].contains("<jill>") && pushes[3].contains("<kate>"), "{pushes:?}");
+        // Plain lines, not called encrypted (an ambiguous start shows no text).
+        assert!(!pushes[2].contains("Encrypted message") && pushes[2].contains("New message"), "{pushes:?}");
+        // A readable line in a chat this account encrypts: no highlight push.
+        crate::notifications::test_encrypted_chat(user, "#sec");
+        r3s_feed(&state, user, &conn, &[":ivan!u@h PRIVMSG #sec :plain deploy in an encrypted channel".to_string()]).await;
+        assert_eq!(r3s_pushes(&state).await.len(), 4);
+        // No words: nothing but real mentions.
+        state.notifier.note_highlight_words(user, state.notifier.highlight_session(user), &serde_json::Map::new());
+        r3s_feed(&state, user, &conn, &[":gina!u@h PRIVMSG #dev :deploy?".to_string(), ":hank!u@h PRIVMSG #dev :me: hi".to_string()]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 5, "{pushes:?}");
+        assert!(pushes[4].contains("<hank>"), "{pushes:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Highlight words are taken only from preferences read while the vault is unlocked: an old
+    /// unencrypted preferences file read while it is locked gives none; the same read after
+    /// the unlock does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn highlight_words_never_come_from_a_read_while_locked() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-hl-locked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let user = "hl-locked";
+        let legacy = crate::user_secret_path(&state, user, crate::UserSecretSlot::Preferences).with_extension("json");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"highlightWords":["deploy"]}"#).unwrap();
+        let _ = crate::e2e_bridge::pm_copies(&state, user).await;
+        assert!(!state.notifier.holds_highlight_words(user), "read while locked: not kept");
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let _ = crate::e2e_bridge::pm_copies(&state, user).await;
+        assert!(state.notifier.holds_highlight_words(user), "read while unlocked: kept");
+        state.crypto.lock(user).await;
+        state.notifier.forget_highlight_words(user);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An old unencrypted preferences file moves into the vault at an unlock: the clear file is
+    /// gone, the settings read the same from the vault, and nothing in clear is left to read
+    /// while the vault is locked again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_clear_preferences_move_into_the_vault_at_unlock() {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-prefs-mig-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let user = "prefs-mig";
+        let legacy = crate::user_secret_path(&state, user, crate::UserSecretSlot::Preferences).with_extension("json");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, r#"{"highlightWords":["deploy"],"pmBlock":true}"#).unwrap();
+        crate::migrate_legacy_preferences(&state, user).await;
+        assert!(legacy.exists(), "locked: nothing moves");
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        crate::migrate_legacy_preferences(&state, user).await;
+        assert!(!legacy.exists(), "the clear file is gone");
+        let fields = crate::preferences::load(&state, user).await.unwrap();
+        assert_eq!(fields.get("highlightWords"), Some(&serde_json::json!(["deploy"])));
+        assert_eq!(fields.get("pmBlock"), Some(&serde_json::json!(true)));
+        state.crypto.lock(user).await;
+        assert!(crate::preferences::load(&state, user).await.is_err(), "locked: nothing readable");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Pushed as the app alerts: a channel mention older than a minute (the app takes it for
+    /// playback) or inside a bouncer's own playback brackets pushes nothing; a private message
+    /// a minute and a half old (an app in the background) still does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn playback_and_old_channel_lines_never_push() {
+        let user = "push-playback";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        {
+            let mut c = conn.lock().await;
+            c.channels.insert("#dev".into(), ChannelState { name: "#dev".into(), topic: String::new(), names: vec!["me".into(), "alice".into()], key: None });
+            c.channels.insert("#other".into(), ChannelState { name: "#other".into(), topic: String::new(), names: vec!["me".into(), "erin".into()], key: None });
+        }
+        let at = |secs_ago: i64| (chrono::Utc::now() - chrono::Duration::seconds(secs_ago)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        r3s_feed(&state, user, &conn, &[
+            format!("@time={} :alice!u@h PRIVMSG #dev :me: an old mention", at(90)),
+            ":***!znc@znc.in PRIVMSG #dev :Buffer Playback...".to_string(),
+            ":bob!u@h PRIVMSG #dev :me: replayed by the bouncer".to_string(),
+            ":erin!u@h PRIVMSG #other :me: live in another channel meanwhile".to_string(),
+            ":***!znc@znc.in PRIVMSG #dev :Playback Complete.".to_string(),
+            "@time=not-a-time :frank!u@h PRIVMSG #dev :me: an unreadable stamp".to_string(),
+            format!("@time={} :carol!u@h PRIVMSG me :a private message from a while ago", at(90)),
+            ":dave!u@h PRIVMSG #dev :me: a live mention".to_string(),
+        ]).await;
+        let pushes = r3s_pushes(&state).await;
+        assert_eq!(pushes.len(), 3, "{pushes:?}");
+        assert!(pushes[0].contains("<erin>") && pushes[1].contains("<carol>") && pushes[2].contains("<dave>"), "{pushes:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// R3-S #1: older (v2) pieces and several short encrypted messages carry no piece marker
     /// the server can see: a burst from one sender in one conversation pushes once. So do the
     /// lines of one long ordinary message that a client split (at most 4, ~0.5 s apart).
@@ -4831,6 +5254,482 @@ mod tests {
         let pushes = r3s_pushes(&state).await;
         assert_eq!(pushes.len(), 3, "{pushes:?}");
         assert_eq!(pushes[2], "CryptIRC — DM from erin | <erin> part 1 of a long message");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A browser on an older CryptIRC saves Appearance without the switches it does not know
+    /// (read-out, emoji button, sound and pop-up switches): the stored values are kept, in the
+    /// file and in what every session is sent; a save that has them still changes them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_save_keeps_switches_an_older_browser_does_not_know() {
+        let user = "a11y-appear";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, _socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let stored = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let sent = |rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>| {
+            let mut last = None;
+            while let Ok(event) = rx.try_recv() {
+                if let crate::ServerEvent::Appearance { settings } = event { last = Some(serde_json::from_str::<serde_json::Value>(&settings).unwrap()); }
+            }
+            last.expect("the save is sent to the account's sessions")
+        };
+        // An up-to-date browser turns read-out, the emoji button and the PM sound off.
+        let current = serde_json::json!({"theme":"arctic","chatSize":13,"srAnnounce":false,"barEmojiD":false,"barEmojiM":false,
+            "soundPM":false,"soundMention":true,"desktopNotif":false,"notifSound":"chime","notifSoundUrl":""});
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: current.to_string(), req: None }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        assert_eq!(stored()["srAnnounce"], false);
+        let _ = sent(&mut rx);
+        // A tab still on the older version changes the font size: its save has none of them.
+        let older = serde_json::json!({"theme":"arctic","chatSize":15});
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: older.to_string(), req: None }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        for (saved, what) in [(stored(), "stored"), (sent(&mut rx), "sent")] {
+            assert_eq!(saved["chatSize"], 15, "{what}: the change itself is saved");
+            for key in ["srAnnounce", "barEmojiD", "barEmojiM", "soundPM", "desktopNotif"] {
+                assert_eq!(saved[key], false, "{what}: {key} stays as it was");
+            }
+            assert_eq!(saved["soundMention"], true);
+            assert_eq!(saved["notifSound"], "chime");
+        }
+        // A save that carries the switch changes it.
+        let on = serde_json::json!({"theme":"arctic","chatSize":15,"srAnnounce":true});
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: on.to_string(), req: None }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        assert_eq!(stored()["srAnnounce"], true);
+        assert_eq!(stored()["soundPM"], false, "the others are still kept");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The switches (read-out, sounds, pop-ups, the emoji button) have room of their own: with the
+    /// rest of the appearance settings nearly at its 4 KB, turning read-out off is still stored and
+    /// sent out; the rest over 4 KB is still refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_switches_fit_however_full_the_rest_is() {
+        let user = "a11y-appear-full";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let mut rest = serde_json::json!({"theme":"arctic","bgUrl":""});
+        let pad = 4090 - serde_json::to_string(&rest).unwrap().len();
+        rest["bgUrl"] = serde_json::Value::String(format!("https://e.example/{}", "a".repeat(pad - 18)));
+        assert!(serde_json::to_string(&rest).unwrap().len() <= 4096);
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: rest.to_string(), req: Some(1) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut off = rest.clone();
+        off["srAnnounce"] = serde_json::Value::Bool(false);
+        off["_ks"] = serde_json::json!({"srAnnounce": 1_900_000_000_000u64});
+        assert!(off.to_string().len() > 4096, "the whole is over 4 KB");
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: off.to_string(), req: Some(2) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(stored["srAnnounce"], false, "the switch is stored");
+        let mut sent = false;
+        while let Ok(event) = rx.try_recv() { if let crate::ServerEvent::Appearance { settings } = event { if settings.contains("\"srAnnounce\":false") { sent = true; } } }
+        assert!(sent, "and sent out to the sessions");
+        let mut refused = Vec::new();
+        while let Ok(event) = socket.try_recv() { let j = serde_json::to_string(&event).unwrap(); if j.contains("save_refused") { refused.push(j); } }
+        assert!(refused.is_empty(), "{refused:?}");
+        // The rest itself over 4 KB is still refused.
+        let mut big = rest.clone();
+        big["bgUrl"] = serde_json::Value::String(format!("https://e.example/{}", "a".repeat(4200)));
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: big.to_string(), req: Some(3) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut refused = false;
+        while let Ok(event) = socket.try_recv() { if serde_json::to_string(&event).unwrap().contains("\"req\":3") { refused = true; } }
+        assert!(refused, "the rest over 4 KB is refused");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The custom sound link counts with the other settings (4 KB), not in the switches' own room:
+    /// with a long link stored, turning read-out off still fits; a link that makes the other
+    /// settings go over 4 KB is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_sound_link_counts_with_the_other_settings() {
+        let user = "a11y-appear-link";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let stored = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let switches = serde_json::json!({"srAnnounce":true,"barEmojiD":true,"barEmojiM":false,"soundPM":true,"soundMention":true,"desktopNotif":true,"notifSound":"custom",
+            "_ks":{"srAnnounce":1_700_000_000_000u64,"barEmojiD":1_700_000_000_000u64,"barEmojiM":1_700_000_000_000u64,"soundPM":1_700_000_000_000u64,"soundMention":1_700_000_000_000u64,"desktopNotif":1_700_000_000_000u64,"notifSound":1_700_000_000_000u64,"notifSoundUrl":1_700_000_000_000u64}});
+        let mut base = switches.clone();
+        base["theme"] = serde_json::json!("arctic");
+        base["notifSoundUrl"] = serde_json::json!(format!("https://sounds.example/{}.mp3", "a".repeat(3900)));
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: base.to_string(), req: Some(1) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        assert!(stored()["notifSoundUrl"].as_str().is_some_and(|l| l.len() > 3900), "the long link is stored");
+        let mut off = base.clone();
+        off["srAnnounce"] = serde_json::json!(false);
+        off["_ks"]["srAnnounce"] = serde_json::json!(1_900_000_000_000u64);
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: off.to_string(), req: Some(2) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        assert_eq!(stored()["srAnnounce"], false, "read-out off fits beside the long link");
+        while socket.try_recv().is_ok() {}
+        let mut long = off.clone();
+        long["notifSoundUrl"] = serde_json::json!(format!("https://sounds.example/{}.mp3", "b".repeat(4300)));
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: long.to_string(), req: Some(3) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut refused = false;
+        while let Ok(event) = socket.try_recv() { if serde_json::to_string(&event).unwrap().contains("\"req\":3") { refused = true; } }
+        assert!(refused && stored()["notifSoundUrl"].as_str().is_some_and(|l| l.contains("aaaa")), "a link over the other settings' 4 KB is refused");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Two devices save Appearance at once: one stores a long sound link, the other (not having
+    /// seen it) a large background and read-out off. Each fits alone; merged, the other settings
+    /// would go over 4 KB. The switch part of the second save is still stored (read-out off reaches
+    /// every device); only its other settings are refused, and the browser is told so. The sound
+    /// choice goes only with its link (never "Custom" without it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_switches_are_stored_when_the_merge_is_too_large() {
+        let user = "a11y-appear-race";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(32);
+        let mut rx = state.user_subscribe(user);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let stored = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let link = format!("https://sounds.example/{}.mp3", "a".repeat(2500));
+        // Device one: a long custom sound link (newer).
+        let one = serde_json::json!({"theme":"arctic","srAnnounce":true,"notifSound":"custom","notifSoundUrl":link,
+            "_ks":{"srAnnounce":1000,"notifSound":5000,"notifSoundUrl":5000}});
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: one.to_string(), req: Some(1) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        assert_eq!(stored()["notifSoundUrl"], serde_json::json!(link));
+        while rx.try_recv().is_ok() {}
+        while socket.try_recv().is_ok() {}
+        // Device two: a large background and read-out off, its sound choice older.
+        let two = serde_json::json!({"theme":"arctic","bgUrl":format!("https://bg.example/{}.png","b".repeat(2500)),"srAnnounce":false,"notifSound":"lounge","notifSoundUrl":"",
+            "_ks":{"srAnnounce":9000,"notifSound":2000,"notifSoundUrl":2000}});
+        assert!(serde_json::to_string(&two).unwrap().len() < 4096, "fits alone");
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: two.to_string(), req: Some(2) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let after = stored();
+        assert_eq!(after["srAnnounce"], false, "read-out off is stored");
+        assert_eq!(after["notifSoundUrl"], serde_json::json!(link), "the newer link stays");
+        assert_eq!(after["notifSound"], "custom", "with its sound choice");
+        assert!(after.get("bgUrl").is_none(), "the other settings over 4 KB are not stored");
+        let mut sent = false;
+        while let Ok(event) = rx.try_recv() { if let crate::ServerEvent::Appearance { settings } = event { if settings.contains("\"srAnnounce\":false") { sent = true; } } }
+        assert!(sent, "read-out off is sent out to the account's sessions");
+        let mut told = None;
+        while let Ok(event) = socket.try_recv() { let j = serde_json::to_string(&event).unwrap(); if j.contains("save_refused") && j.contains("\"req\":2") { told = Some(j); } }
+        assert!(told.is_some_and(|j| j.contains("partly saved")), "the browser is told the other settings were not saved");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An appearance save the server cannot store is not sent out as if it were (another browser
+    /// would take read-out "off" as synced while a fresh one later loads the old "on"): the asking
+    /// socket is told, numbered with its request id; nothing goes to the account's sessions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_save_that_cannot_be_stored_is_not_sent_out() {
+        let user = "a11y-appear-fail";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        // The place the copy is stored in cannot be written (a folder of that name is in the way).
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        std::fs::create_dir_all(&file).unwrap();
+        let off = serde_json::json!({"theme":"arctic","srAnnounce":false});
+        crate::handle_command(crate::ClientMessage::SaveAppearance { settings: off.to_string(), req: Some(21) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut others = Vec::new();
+        while let Ok(event) = rx.try_recv() { others.push(serde_json::to_string(&event).unwrap()); }
+        assert!(others.iter().all(|e| !e.contains("\"type\":\"appearance\"")), "sent out as saved: {others:?}");
+        let mut mine = Vec::new();
+        while let Ok(event) = socket.try_recv() { mine.push(serde_json::to_string(&event).unwrap()); }
+        assert!(mine.iter().any(|e| e.contains("\"type\":\"error\"") && e.contains("Appearance not saved")), "{mine:?}");
+        assert!(mine.iter().any(|e| e.contains("\"type\":\"save_refused\"") && e.contains("\"what\":\"appearance\"") && e.contains("\"req\":21")), "{mine:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Each switch has its own change stamp (`_ks`): a save that changes something else from a
+    /// browser that has not seen the newest change of a switch (the font, from a computer, after
+    /// a phone turned read-out off) keeps the switch and its stamp; a newer change of it wins; a
+    /// save without stamps (an older browser) keeps them too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_save_keeps_newer_switch_changes_by_their_stamps() {
+        let user = "a11y-appear-ks";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, _socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let stored = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let save = |v: serde_json::Value| crate::handle_command(crate::ClientMessage::SaveAppearance { settings: v.to_string(), req: None }, user, &state, &tx, crate::CommandSource::Mcp);
+        let last_sent = |rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>| {
+            let mut last = None;
+            while let Ok(event) = rx.try_recv() {
+                if let crate::ServerEvent::Appearance { settings } = event { last = Some(serde_json::from_str::<serde_json::Value>(&settings).unwrap()); }
+            }
+            last.expect("the save is sent to the account's sessions")
+        };
+        save(serde_json::json!({"chatSize":13,"srAnnounce":true,"soundPM":true,"_ts":100,"_ks":{"srAnnounce":100,"soundPM":100}})).await;
+        // The phone turns read-out off (its stamp 200).
+        save(serde_json::json!({"chatSize":13,"srAnnounce":false,"soundPM":true,"_ts":100,"_ks":{"srAnnounce":200,"soundPM":100}})).await;
+        let _ = last_sent(&mut rx);
+        // The computer, not having seen it, changes the font with read-out still on (stamp 100).
+        save(serde_json::json!({"chatSize":16,"srAnnounce":true,"soundPM":false,"_ts":300,"_ks":{"srAnnounce":100,"soundPM":300}})).await;
+        for (saved, what) in [(stored(), "stored"), (last_sent(&mut rx), "sent")] {
+            assert_eq!(saved["chatSize"], 16, "{what}: the font change is saved");
+            assert_eq!(saved["srAnnounce"], false, "{what}: the newer read-out choice stays");
+            assert_eq!(saved["_ks"]["srAnnounce"], 200, "{what}: with its stamp");
+            assert_eq!(saved["soundPM"], false, "{what}: a newer change of another switch is saved");
+            assert_eq!(saved["_ks"]["soundPM"], 300);
+        }
+        // A newer change of the switch itself wins.
+        save(serde_json::json!({"chatSize":16,"srAnnounce":true,"soundPM":false,"_ts":300,"_ks":{"srAnnounce":400,"soundPM":300}})).await;
+        assert_eq!(stored()["srAnnounce"], true);
+        // A save without stamps (an older browser) changes the font but not stamped switches.
+        save(serde_json::json!({"chatSize":18,"srAnnounce":false,"soundPM":true})).await;
+        let saved = stored();
+        assert_eq!(saved["chatSize"], 18);
+        assert_eq!((saved["srAnnounce"].clone(), saved["soundPM"].clone()), (serde_json::json!(true), serde_json::json!(false)), "stamped switches are kept");
+        assert_eq!(saved["_ks"]["srAnnounce"], 400, "the stamps are kept");
+        assert_eq!(saved["_ks"]["soundPM"], 300);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An AI key save is confirmed by its own request id, to the socket that asked only: every
+    /// session gets the list of services with a key; that socket also gets it numbered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ai_key_save_is_confirmed_by_its_own_request_id() {
+        let user = "a11y-aikey";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        crate::handle_command(crate::ClientMessage::SaveAiKey { provider: "deepseek".into(), key: "sk-test-key".into(), req: Some(5) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut plain = None;
+        while let Ok(event) = rx.try_recv() {
+            if let crate::ServerEvent::AiKeysSet { req, providers } = &event { plain = Some((*req, providers.clone())); }
+        }
+        let (req, providers) = plain.expect("every session gets the list");
+        assert_eq!(req, None, "only the asking socket gets the id");
+        assert!(providers.iter().any(|p| p == "deepseek"), "{providers:?}");
+        let mut mine = None;
+        while let Ok(event) = socket.try_recv() {
+            if let crate::ServerEvent::AiKeysSet { req, .. } = &event { mine = Some((*req, serde_json::to_string(&event).unwrap())); }
+        }
+        let (req, json) = mine.expect("the asking socket gets its confirmation");
+        assert_eq!(req, Some(5));
+        assert!(json.contains("\"req\":5"), "{json}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A refused Bots or AI-key save is told to the socket that asked only (numbered with its
+    /// request id), never to the account's other sessions: a tab with a save of its own waiting
+    /// would take another device's refusal for its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_saves_go_to_the_asking_socket_only() {
+        let user = "a11y-refused";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        crate::handle_command(crate::ClientMessage::SaveBotConfig { config: "not a config".into(), req: Some(11) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        crate::handle_command(crate::ClientMessage::SaveAiKey { provider: "deepseek".into(), key: "k".repeat(40000), req: Some(12) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut others = Vec::new();
+        while let Ok(event) = rx.try_recv() { others.push(serde_json::to_string(&event).unwrap()); }
+        assert!(others.iter().all(|e| !e.contains("Bot config") && !e.contains("AI key")), "another session was told: {others:?}");
+        let mut mine = Vec::new();
+        while let Ok(event) = socket.try_recv() { mine.push(serde_json::to_string(&event).unwrap()); }
+        assert!(mine.iter().any(|e| e.contains("\"type\":\"error\"") && e.contains("Bot config rejected")), "{mine:?}");
+        assert!(mine.iter().any(|e| e.contains("\"type\":\"save_refused\"") && e.contains("\"what\":\"bot_config\"") && e.contains("\"req\":11")), "{mine:?}");
+        assert!(mine.iter().any(|e| e.contains("\"type\":\"save_refused\"") && e.contains("\"what\":\"ai_key\"") && e.contains("\"req\":12") && e.contains("too long")), "{mine:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Loading Appearance for an account with none saved gets an explicit answer (an empty copy):
+    /// a fresh browser waits for the saved read-out switch, or this answer, before it reads any
+    /// message out (the switch defaults to on).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_load_with_nothing_saved_says_so() {
+        let user = "a11y-noappear";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        crate::handle_command(crate::ClientMessage::LoadAppearance {}, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut got = Vec::new();
+        while let Ok(event) = socket.try_recv() { got.push(serde_json::to_string(&event).unwrap()); }
+        while let Ok(event) = rx.try_recv() { got.push(serde_json::to_string(&event).unwrap()); }
+        assert!(got.iter().any(|e| e == "{\"type\":\"appearance\",\"settings\":\"\"}"), "no answer: {got:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A bot-config save is confirmed by its own request id: the copy the server sends back after
+    /// the save carries it, a copy sent for a load does not (so a browser never takes a load reply,
+    /// or another save, for the confirmation of its own).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bot_config_save_is_confirmed_by_its_own_request_id() {
+        let user = "a11y-botsave";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        crate::handle_command(crate::ClientMessage::SaveBotConfig { config: "{}".into(), req: Some(9) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        // Every session (another tab too) gets the plain copy, without the id.
+        let mut plain = None;
+        while let Ok(event) = rx.try_recv() {
+            if let crate::ServerEvent::BotConfig { req, .. } = &event { plain = Some((*req, serde_json::to_string(&event).unwrap())); }
+        }
+        let (req, json) = plain.expect("the saved copy is sent out");
+        assert_eq!(req, None, "only the asking socket gets the id");
+        assert!(!json.contains("\"req\""), "{json}");
+        // The asking socket also gets it numbered: its confirmation.
+        let mut mine = None;
+        while let Ok(event) = socket.try_recv() {
+            if let crate::ServerEvent::BotConfig { req, .. } = &event { mine = Some((*req, serde_json::to_string(&event).unwrap())); }
+        }
+        let (req, json) = mine.expect("the asking socket gets its confirmation");
+        assert_eq!(req, Some(9));
+        assert!(json.contains("\"req\":9"), "{json}");
+        // Each copy carries the config's generation; a later save's copies carry a higher one.
+        let rev_of = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap()["rev"].as_u64();
+        let first = rev_of(&json).expect("the copy carries its generation");
+        crate::handle_command(crate::ClientMessage::SaveBotConfig { config: "{}".into(), req: Some(10) }, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut second = None;
+        while let Ok(event) = socket.try_recv() {
+            if let crate::ServerEvent::BotConfig { .. } = &event { second = rev_of(&serde_json::to_string(&event).unwrap()); }
+        }
+        assert!(second.expect("a second confirmation") > first, "a later save's copy has a higher generation");
+        while rx.try_recv().is_ok() {}
+        crate::handle_command(crate::ClientMessage::LoadBotConfig {}, user, &state, &tx, crate::CommandSource::Mcp).await;
+        let mut loaded = None;
+        while let Ok(event) = rx.try_recv() {
+            if let crate::ServerEvent::BotConfig { req, .. } = &event { loaded = Some((*req, serde_json::to_string(&event).unwrap())); }
+        }
+        let (req, json) = loaded.expect("a load answers with the copy");
+        assert_eq!(req, None);
+        assert!(!json.contains("\"req\""), "{json}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Appearance saves of one account take turns (read, merge, write, send out): a save waits
+    /// while another holds the lock, so it never writes a copy read before the other was stored.
+    /// The switches are never dropped to make a save fit: they have room of their own; a save
+    /// whose other settings are over 4 KB is refused as a whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn appearance_saves_take_turns_and_never_drop_switches_to_fit() {
+        let user = "a11y-appear-lock";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let (tx, mut socket) = tokio::sync::mpsc::channel(16);
+        let mut rx = state.user_subscribe(user);
+        let file = std::path::PathBuf::from(&state.data_dir).join("users").join(crate::safe_username(user)).join("appearance.json");
+        let stored = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let save = |v: serde_json::Value| crate::handle_command(crate::ClientMessage::SaveAppearance { settings: v.to_string(), req: None }, user, &state, &tx, crate::CommandSource::Mcp);
+        save(serde_json::json!({"chatSize":13,"srAnnounce":false,"_ks":{"srAnnounce":200}})).await;
+        // A font save from a browser that has not seen the read-out change waits for the lock.
+        let lock = crate::appearance_lock(user);
+        let guard = lock.lock().await;
+        let font = save(serde_json::json!({"chatSize":16,"srAnnounce":true,"_ks":{"srAnnounce":100}}));
+        tokio::pin!(font);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(250), &mut font).await.is_err(), "the save waits while another holds the lock");
+        assert_eq!(stored()["chatSize"], 13, "nothing written meanwhile");
+        drop(guard);
+        font.await;
+        assert_eq!((stored()["chatSize"].clone(), stored()["srAnnounce"].clone()), (serde_json::json!(16), serde_json::json!(false)));
+        while rx.try_recv().is_ok() {}
+        while socket.try_recv().is_ok() {}
+        // Saves at the same moment: read-out stays off whatever order they finish in.
+        for i in 0..8 {
+            let off = save(serde_json::json!({"chatSize":16,"srAnnounce":false,"_ks":{"srAnnounce":300 + i * 10}}));
+            let other = save(serde_json::json!({"chatSize":17 + i,"srAnnounce":true,"_ks":{"srAnnounce":100}}));
+            tokio::join!(off, other);
+            assert_eq!(stored()["srAnnounce"], false, "round {i}");
+        }
+        while rx.try_recv().is_ok() {}
+        // Near the limit: an older browser's save (no switches) with the rest near 4 KB is stored,
+        // and the switches kept from before stay (they have room of their own: never dropped).
+        let pad = "x".repeat(4096 - 40);
+        save(serde_json::json!({"chatSize":30,"pad":pad})).await;
+        assert_eq!((stored()["chatSize"].clone(), stored()["srAnnounce"].clone()), (serde_json::json!(30), serde_json::json!(false)));
+        while rx.try_recv().is_ok() {}
+        while socket.try_recv().is_ok() {}
+        // The rest itself over 4 KB: refused as a whole.
+        let before = stored();
+        save(serde_json::json!({"chatSize":31,"pad":"x".repeat(4200)})).await;
+        assert_eq!(stored(), before, "refused: the stored copy (read-out off) is unchanged");
+        let mut told = None;
+        while let Ok(event) = socket.try_recv() { if let crate::ServerEvent::Error { message } = event { told = Some(message); } }
+        assert!(told.is_some_and(|m| m.starts_with("Appearance not saved")), "the browser is told");
+        assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, crate::ServerEvent::Appearance { .. })), "nothing sent out");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A line of a history batch (chathistory / a bouncer's playback), of the daemon's backlog,
+    /// or whose server time is over a minute before it arrived reaches the browser marked
+    /// `history` (a screen reader never reads it out as new); a live line is not marked and its
+    /// JSON carries no `history` key (unchanged on the wire).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_batch_and_backlog_lines_are_marked_for_the_browser() {
+        let user = "a11y-history";
+        let (state, conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let mut rx = state.user_subscribe(user);
+        r3s_feed(&state, user, &conn, &[
+            ":irc.test BATCH +hist chathistory #chan".into(),
+            "@batch=hist;msgid=h1 :bob!u@h PRIVMSG #chan :an old line".into(),
+            ":irc.test BATCH -hist".into(),
+            ":bob!u@h PRIVMSG #chan :a live line".into(),
+            format!("@time={} :bob!u@h PRIVMSG #chan :an untagged late line",
+                (chrono::Utc::now() - chrono::Duration::seconds(300)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            format!("@time={} :bob!u@h PRIVMSG #chan :a line a moment old",
+                (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        ]).await;
+        let conn_id = conn.lock().await.conn_id.clone();
+        // The daemon's backlog after a web restart (replayed, but news to the browser).
+        dispatch_line(&state, user, &conn_id, &conn, ":bob!u@h PRIVMSG #chan :a backlog line", true, true,
+            chrono::Utc::now().timestamp()).await.unwrap();
+        // A stamp outside the range believed (it falls back to the receive time) is ambiguous.
+        r3s_feed(&state, user, &conn, &[
+            "@time=2001-01-01T00:00:00.000Z :bob!u@h PRIVMSG #chan :a line with an unusable stamp".into(),
+        ]).await;
+        // Right after a live registration the lines are live, on a direct connection and through
+        // a bouncer alike: only playback the bouncer marks is catch-up.
+        { let mut c = conn.lock().await; c.cap_ls_done = true; c.behind_bouncer = false; }
+        r3s_feed(&state, user, &conn, &[
+            ":irc.test 001 me :Welcome".into(),
+            ":bob!u@h PRIVMSG #chan :right after connecting directly".into(),
+        ]).await;
+        { let mut c = conn.lock().await; c.behind_bouncer = true; }
+        r3s_feed(&state, user, &conn, &[
+            ":irc.test 001 me :Welcome".into(),
+            ":bob!u@h PRIVMSG #chan :right after attaching to a bouncer".into(),
+            // ZNC's own brackets round a conversation's buffer (no batch, no stamps).
+            ":***!znc@znc.in PRIVMSG #chan :Buffer Playback...".into(),
+            ":bob!u@h PRIVMSG #chan :played back between the marks".into(),
+            ":***!znc@znc.in PRIVMSG #chan :Playback Complete.".into(),
+            ":bob!u@h PRIVMSG #chan :new after the playback".into(),
+            ":*status!znc@znc.in PRIVMSG me :You are currently disconnected from IRC.".into(),
+            ":***!znc@znc.in PRIVMSG bob :Buffer Playback...".into(),
+        ]).await;
+        // A bracket never closed counts for a limited time only.
+        { let mut c = conn.lock().await; c.bouncer_playback.since -= PLAYBACK_MAX_SECS + 1; }
+        r3s_feed(&state, user, &conn, &[":bob!u@h PRIVMSG #chan :long after an unclosed mark".into()]).await;
+        // ZNC set to another language words the marks differently.
+        { let mut c = conn.lock().await; c.bouncer_playback = Default::default(); }
+        r3s_feed(&state, user, &conn, &[
+            ":***!znc@znc.in PRIVMSG #chan :Pufferwiedergabe...".into(),
+            ":bob!u@h PRIVMSG #chan :played back, marked in another language".into(),
+            ":***!znc@znc.in PRIVMSG #chan :Wiedergabe beendet.".into(),
+            ":bob!u@h PRIVMSG #chan :new after the other-language marks".into(),
+        ]).await;
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let crate::ServerEvent::IrcMessage { ref text, history, replayed, .. } = event {
+                seen.push((text.clone(), history, replayed, serde_json::to_string(&event).unwrap()));
+            }
+        }
+        let find = |t: &str| seen.iter().find(|(x, ..)| x == t).cloned().unwrap_or_else(|| panic!("no event for {t}: {seen:?}"));
+        let (_, history, replayed, json) = find("an old line");
+        assert!(history && !replayed, "a history batch line is shown as usual but marked: {json}");
+        assert!(json.contains("\"history\":true"));
+        let (_, history, _, json) = find("a backlog line");
+        assert!(history, "a backlog line is marked too: {json}");
+        assert!(find("a line with an unusable stamp").1, "an unusable stamp counts as catch-up");
+        assert!(!find("right after connecting directly").1, "a direct connection's lines after 001 are live");
+        assert!(!find("right after attaching to a bouncer").1, "a bouncer's new lines are live too");
+        assert!(find("Buffer Playback...").1 && find("Playback Complete.").1, "the bouncer's marks are not news");
+        assert!(find("played back between the marks").1, "playback the bouncer marks is history");
+        assert!(!find("new after the playback").1, "after the marks, lines are live again");
+        assert!(find("You are currently disconnected from IRC.").1, "the bouncer's own modules are not news");
+        assert!(!find("long after an unclosed mark").1, "an unclosed mark does not silence the chat for good");
+        assert!(find("played back, marked in another language").1, "ZNC's marks in another language bracket playback too");
+        assert!(!find("new after the other-language marks").1, "…and close it");
+        let (_, history, _, json) = find("an untagged late line");
+        assert!(history, "a line from five minutes before it arrived is marked: {json}");
+        let (_, history, _, json) = find("a line a moment old");
+        assert!(!history, "a line seconds old is live: {json}");
+        let (_, history, replayed, json) = find("a live line");
+        assert!(!history && !replayed);
+        assert!(!json.contains("history"), "live traffic is unchanged on the wire: {json}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4996,7 +5895,7 @@ mod tests {
         // Another device allows bob_1: pushed. It removes bob_1 again: bob_1 wrote within the
         // cooldown, so the browser drops the next one — no push.
         let allow = |list: Vec<String>| crate::notifications::NotifPrefsPatch {
-            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: list }), ..Default::default() };
+            pm_protect: Some(crate::notifications::PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: list, off: false }), ..Default::default() };
         state.notifier.update_prefs(user, allow(vec!["BOB_1".into()]), || true).await.unwrap();
         tokio::time::sleep(Duration::from_secs(6)).await;
         r3s_feed(&state, user, &conn, &[":bob_1!u@h PRIVMSG me :five (allowed)".into()]).await;
@@ -5096,6 +5995,1896 @@ mod tests {
         assert!(now_ops[0].remove && now_ops[0].emoji == "❤️", "still taken back: {now_ops:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    // ── Encrypted reactions made while every browser was away ─────────────────────────────
+
+    async fn rx_state(user: &str) -> (crate::AppState, Arc<Mutex<IrcConnection>>, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("cryptirc-rxaway-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let mut c = test_conn();
+        c.conn_id = conn_id.into();
+        c.nick = "me".into();
+        let conn = Arc::new(Mutex::new(c));
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        // A Signal chat with bob and a shared-key channel.
+        state.e2e_store.store_session(user, &format!("@{conn_id}:bob"), "sealed-session").await.unwrap();
+        state.e2e_store.store_channel_key(user, "#secret", "e2e3.channel").await.unwrap();
+        (state, conn, tmp)
+    }
+    fn rx_sealed(events: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<(String, u64, i64)> {
+        let mut out = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                crate::ServerEvent::SealedReaction { target, msg_id, ts, own: false, .. } => out.push((target, msg_id, ts)),
+                crate::ServerEvent::IrcMessage { text, .. } => out.push((format!("message {text}"), 0, 0)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// An encrypted reaction someone makes is kept as a hidden row of its conversation, in
+    /// arrival order with the messages around it (one id sequence), and handed to the open
+    /// browsers with its log id and time. Never a message: history, catch-up and search do not
+    /// read it. A replayed copy is not kept again; one the core hands over after a web restart
+    /// (backlog) is kept once. While the vault is locked it is held and written in order with
+    /// the messages held with it. Without a logged conversation nothing is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sealed_reactions_are_hidden_rows_of_their_conversation_in_arrival_order() {
+        let user = "rx-away-rows";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let mut rx = state.user_subscribe(user);
+        let recv = chrono::Utc::now().timestamp();
+        let feed = |line: String, replayed: bool, backlog: bool| { let (state, conn) = (&state, &conn); async move {
+            dispatch_line(state, user, conn_id, conn, &line, replayed, backlog, recv).await.unwrap();
+        } };
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        let psk = format!("e2r1p:{}.{}.1700000000.0", "C".repeat(16), "D".repeat(40));
+        // No conversation with bob logged yet: shown live, not kept.
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(0)), false, false).await;
+        assert_eq!(rx_sealed(&mut rx), vec![("bob".to_string(), 0, recv)]);
+        feed(":bob!u@h PRIVMSG me :[e2edm2]QUJDREVGR0g=".into(), false, false).await;
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(1)), false, false).await;
+        feed(":bob!u@h PRIVMSG me :[e2edm2]SUpLTE1OT1A=".into(), false, false).await;
+        let events = rx_sealed(&mut rx);
+        assert_eq!(events.len(), 3, "{events:?}");
+        let reaction = events[1].1;
+        assert!(reaction > 0 && events[1].0 == "bob");
+        let history = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        assert_eq!(history.len(), 2, "only the messages are history");
+        assert!(history[0].id < reaction && reaction < history[1].id, "in arrival order: {history:?} {reaction}");
+        assert!(state.logger.search_logs(user, conn_id, "bob", "e2r1", 50).await.unwrap().is_empty());
+        let rows = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        assert_eq!(rows.iter().map(|r| (r.id, r.from.as_str(), r.text.as_str(), r.kind.as_str())).collect::<Vec<_>>(),
+                   vec![(reaction, "bob", signal(1).as_str(), crate::logs::SEALED_REACTION_KIND)]);
+        // A replayed copy (already handled) is not kept again; the core's backlog after a web
+        // restart is new to this web server: kept once.
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(1)), true, false).await;
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(2)), true, true).await;
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap().len(), 2);
+        // Our own (IRC's echo, made on one of our browsers): nothing of it is kept in the
+        // conversation (what it says reaches the account's browsers through the account's
+        // reaction record); its request is confirmed as before.
+        let _ = rx_sealed(&mut rx);
+        let request = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+        state.auth.register(user, "", "TestOnly-Password-91!", None, false).await.unwrap();
+        crate::reactions::expect_echo_for_test(&state, user, conn_id, "bob", &signal(8), request, recv * 1000).await;
+        let before = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap().len();
+        feed(format!(":me!u@h PRIVMSG bob :{}", signal(8)), false, false).await;
+        let (mut own_row, mut receipt) = (u64::MAX, None);
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::ServerEvent::SealedReaction { own: true, msg_id, receipt: r, .. } = ev { own_row = msg_id; receipt = r; }
+        }
+        assert_eq!(own_row, 0, "no row for our own");
+        assert!(receipt.is_some(), "confirmed");
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap().len(), before);
+        assert!(state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap().iter().all(|l| !crate::logs::is_hidden_kind(&l.kind)));
+        // The same ciphertext sent again (a server or bouncer repeating it): not kept twice,
+        // and handed on with the row it was first kept as (a browser knows it then).
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(1)), false, false).await;
+        assert_eq!(rx_sealed(&mut rx), vec![("bob".to_string(), reaction, recv)]);
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap().len(), 2);
+        // In a shared-key channel too.
+        feed(":carol!u@h PRIVMSG #secret :sd8~xyz".into(), false, false).await;
+        feed(format!(":carol!u@h PRIVMSG #secret :{psk}"), false, false).await;
+        let rows = state.logger.hidden_rows(user, conn_id, "#secret", 0, None, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].from.as_str(), rows[0].text.as_str()), ("carol", psk.as_str()));
+        // Vault locked: held, then written at the unlock in arrival order with the messages.
+        let _ = rx_sealed(&mut rx);
+        state.crypto.lock(user).await;
+        feed(":bob!u@h PRIVMSG me :[e2edm2]UVJTVFVWV1g=".into(), false, false).await;
+        feed(format!(":bob!u@h PRIVMSG me :{}", signal(3)), false, false).await;
+        feed(":bob!u@h PRIVMSG me :[e2edm2]WVphYmNkZWY=".into(), false, false).await;
+        let held = rx_sealed(&mut rx);
+        assert_eq!(held[1].1, 0, "held: no log id yet");
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        flush_held_logs(&state, user).await;
+        let lines = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        let rows = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        let late = rows.iter().find(|r| r.text == signal(3)).expect("written at the unlock").id;
+        let q = lines.iter().find(|l| l.text == "[e2edm2]UVJTVFVWV1g=").unwrap().id;
+        let y = lines.iter().find(|l| l.text == "[e2edm2]WVphYmNkZWY=").unwrap().id;
+        assert!(q < late && late < y, "{q} < {late} < {y}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx3: the account's record of a chat's encrypted reactions (an E2E key record named
+    /// `__rx_…`) is replaced only while it is still the revision the browser read; a write that
+    /// lost the race gets the current one back (to merge with and send again); the account's
+    /// open browsers are told of every change.
+    #[tokio::test]
+    async fn the_accounts_reaction_record_is_replaced_by_compare_and_swap() {
+        use sha2::{Digest, Sha256};
+        let user = "rx-record";
+        let (state, _conn, tmp) = rx_state(user).await;
+        let sha = |t: &str| format!("{:x}", Sha256::digest(t.as_bytes()));
+        let store = &state.e2e_store;
+        let name = "__rx_0123456789abcdef0123456789abcdef";
+        let permit = || async {
+            for version in [3, 2, 1] { if let Some(p) = store.write_permit(user, version).await { return Some(p); } }
+            None
+        };
+        assert_eq!(store.store_session_cas(user, name, "e2e3.first", "", 0, permit().await.expect("permit")).await.unwrap(), None);
+        // A second browser that read nothing yet (or an older revision): refused, given the current.
+        assert_eq!(store.store_session_cas(user, name, "e2e3.other", "", 0, permit().await.unwrap()).await.unwrap(), Some(("e2e3.first".to_string(), 0)));
+        assert_eq!(store.store_session_cas(user, name, "e2e3.second", &sha("e2e3.first"), 0, permit().await.unwrap()).await.unwrap(), None);
+        assert_eq!(store.load_session(user, name).await.as_deref(), Some("e2e3.second"));
+        // codex-rx4 #9: the server finds a chat's record by its name (the browser computes the
+        // same, static/reactions.js sealedRecordName; scripts/test-e2e-rx-away.mjs checks this
+        // vector) and removes it with the chat's history, or all of them with all data.
+        let alice = crate::e2e::E2EStore::reaction_record_name("0f7e3c1a-1111-4222-8333-944455556666", "alice");
+        assert_eq!(alice, "__rx_3c5978bbfc53e05919ffdd1f0ec5d6bd");
+        let perm = permit().await.unwrap();
+        store.store_session_cas(user, &alice, "e2e3.a", "", 0, perm).await.unwrap();
+        let other = crate::e2e::E2EStore::reaction_record_name("0f7e3c1a-1111-4222-8333-944455556666", "carol");
+        let perm = permit().await.unwrap();
+        store.store_session_cas(user, &other, "e2e3.c", "", 0, perm).await.unwrap();
+        store.clear_reaction_records(user, Some(&[alice.clone()]), 40).await.unwrap();
+        assert_eq!(store.load_session(user, &alice).await, None);
+        assert_eq!(store.load_session(user, &other).await.as_deref(), Some("e2e3.c"));
+        // codex-rx5 F: what a browser kept from before the clear cannot come back — neither a
+        // first write in flight (create, no mark) nor a write built on the removed revision;
+        // the clear mark (40) is told with the refusal. One based on it is taken.
+        assert_eq!(store.reaction_clear(user, &alice).await.unwrap(), 40);
+        assert_eq!(store.reaction_clear(user, &other).await.unwrap(), 0);
+        let perm = permit().await.unwrap();
+        assert_eq!(store.store_session_cas(user, &alice, "e2e3.stale", "", 0, perm).await.unwrap(), Some((String::new(), 40)));
+        let perm = permit().await.unwrap();
+        assert_eq!(store.store_session_cas(user, &alice, "e2e3.stale", &sha("e2e3.a"), 0, perm).await.unwrap(), Some((String::new(), 40)));
+        assert_eq!(store.load_session(user, &alice).await, None);
+        let perm = permit().await.unwrap();
+        assert_eq!(store.store_session_cas(user, &alice, "e2e3.new", "", 40, perm).await.unwrap(), None);
+        // Clear All Data: every record goes, and every chat's mark is raised.
+        store.clear_reaction_records(user, None, 90).await.unwrap();
+        assert_eq!(store.load_session(user, &other).await, None);
+        assert_eq!(store.load_session(user, &alice).await, None);
+        assert_eq!(store.load_session(user, name).await, None);
+        assert_eq!(store.reaction_clear(user, &other).await.unwrap(), 90);
+        let perm = permit().await.unwrap();
+        assert_eq!(store.store_session_cas(user, &other, "e2e3.stale", "", 0, perm).await.unwrap(), Some((String::new(), 90)));
+        // (A read gives the record and its mark together.)
+        assert_eq!(store.load_reaction_record(user, &other).await.unwrap(), (String::new(), 90));
+        // codex-rx12: a clear-marks file that cannot be understood is an error, never "no
+        // clear": no record write is taken then, and no read hands out a record.
+        let marks = tmp.join("e2e").join(user).join("rx_clears.json");
+        std::fs::write(&marks, b"{not json").unwrap();
+        assert!(store.load_reaction_record(user, &other).await.is_err());
+        let perm = permit().await.unwrap();
+        assert!(store.store_session_cas(user, &other, "e2e3.stale", "", 0, perm).await.is_err());
+        std::fs::remove_file(&marks).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx8 / codex-rx21: an older history page with more hidden rows among its messages
+    /// than one answer carries (a stretch of reactions) still carries its messages — every one,
+    /// as without reactions — with the rows nearest its newer end; no continuation is needed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_page_past_a_stretch_of_reactions_carries_its_messages() {
+        let user = "rx-older-cursor";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        for i in 0..300u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap();
+        }
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]bGFzdA==", false, false, recv).await.unwrap();
+        let messages = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let mut out = Vec::new();
+            while let Ok(ev) = own.try_recv() { out.push(ev); }
+            out
+        } };
+        let page = |events: Vec<crate::ServerEvent>| events.into_iter().find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, older, .. } => Some((lines, older)),
+            _ => None,
+        }).expect("an answer");
+        // The page before the newest message: its message, and the reactions nearest the cursor.
+        let (lines, older) = page(ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(10),
+            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None }).await);
+        assert!(older.is_none());
+        assert_eq!(lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect::<Vec<_>>(), vec![messages[0].id]);
+        let rows: Vec<u64> = lines.iter().filter(|l| crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect();
+        assert_eq!(rows.len(), 256);
+        assert!(rows.iter().all(|&id| id > messages[0].id + 300 - 256), "the rows nearest the cursor");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx9: a browser whose messages are ahead of its position in the reactions (it got
+    /// newer messages live) gets the rows behind, with where they start (`hidden_after`), and
+    /// the catch-up goes on while either stream makes progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_with_rows_behind_the_messages_says_where_they_start_and_goes_on() {
+        let user = "rx-split";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        for i in 0..300u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap();
+        }
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]bGFzdA==", false, false, recv).await.unwrap();
+        let messages = state.logger.read_logs(user, conn_id, "bob", 10).await.unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        // The browser has both messages; its reaction position is the first message.
+        crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: messages[1].id, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: Some(messages[0].id), req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+            outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let mut answer = None;
+        while let Ok(ev) = own.try_recv() {
+            if let crate::ServerEvent::SyncLines { lines, covered, more, after, hidden_after, .. } = ev { answer = Some((lines, covered, more, after, hidden_after)); }
+        }
+        let (lines, covered, more, after, hidden_after) = answer.expect("answered");
+        assert_eq!((after, hidden_after), (Some(messages[1].id), Some(messages[0].id)));
+        assert_eq!(lines.len(), 256, "a page of the rows behind");
+        assert!(lines.iter().all(|l| crate::logs::is_hidden_kind(&l.kind)));
+        assert!(covered.unwrap() < messages[1].id && more, "and more: the rest of the rows comes next");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx9 / codex-rx21: reactions stamped (IRC time) before the messages they come after
+    /// never make an older page skip a message: it carries them all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_page_never_skips_a_message_for_a_rows_irc_time() {
+        let user = "rx-older-id";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let stamp = chrono::DateTime::from_timestamp(recv - 3 * 86_400, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        for i in 0..300u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!("@time={stamp} :bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap();
+        }
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]bGFzdA==", false, false, recv).await.unwrap();
+        let messages = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let mut out = None;
+            while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { lines, older, .. } = ev { out = Some((lines, older)); } }
+            out.expect("an answer")
+        } };
+        let (lines, older) = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(10),
+            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None }).await;
+        assert!(older.is_none());
+        assert!(lines.iter().any(|l| l.id == messages[0].id), "the first message is in the page");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx12: the earlier reactions of a first visit stay with its newest page when the
+    /// page's newer part goes on in a continuation; Clear History with a case rule never
+    /// announced (an ASCII network offline since the restart) clears only the record named
+    /// without punctuation folding, never another chat's; a terminal client's "status" answer
+    /// goes to it alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_visit_continuations_unknown_case_rules_and_terminal_status_answers() {
+        let user = "rx-twelfth";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(9999)), false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]c2Vjb25k", false, false, recv).await.unwrap();
+        for i in 0..300u32 { dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap(); }
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]dGhpcmQ=", false, false, recv).await.unwrap();
+        let early = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap()[0].id;
+        let ask = |cmd: crate::ClientMessage, browser: bool| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).collect::<Vec<_>>()
+        } };
+        let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(2), before: None,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+        let (lines, more) = page.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, more, .. } => Some((lines, more)), _ => None }).unwrap();
+        assert!(more, "the newer part goes on");
+        // (A Signal reaction from before the page's first message: with the older page that holds
+        // its messages, codex-rx36.)
+        assert!(lines.iter().all(|l| l.id != early), "the earlier Signal reaction comes with the older page");
+        // An unknown case rule (a network this server never heard announce one): clearing `#a[b]`
+        // names only its own record, never `#a{b}`'s.
+        let unknown = "77777777-2222-3333-4444-555555555555";
+        let names = crate::cleared_record_names(&state, unknown, "#a[b]").await;
+        assert_eq!(names, vec![crate::e2e::E2EStore::reaction_record_name(unknown, "#a[b]")]);
+        assert!(!names.contains(&crate::e2e::E2EStore::reaction_record_name(unknown, "#a{b}")), "another chat's record is not touched");
+        // A terminal client's "status" answer: to it alone.
+        let mut broadcast = state.user_subscribe(user);
+        let own = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
+            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None }, false).await;
+        assert!(own.iter().any(|e| matches!(e, crate::ServerEvent::LogLines { .. })));
+        assert!(!std::iter::from_fn(|| broadcast.try_recv().ok()).any(|e| matches!(e, crate::ServerEvent::LogLines { .. })), "not to the account's pages");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx13: on a network whose case rule is ASCII (`#a[b]` and `#a{b}` are two channels)
+    /// and that is offline, a chat with no history of its own never opens, or clears, another's;
+    /// with no rule known, only its own name is read; under an announced RFC1459 rule (where
+    /// they are one chat), the spelling it is logged with.
+    #[tokio::test]
+    async fn a_guessed_case_rule_never_reads_or_clears_another_chats_history() {
+        let user = "rx-guessed-rule";
+        let (state, _conn, tmp) = rx_state(user).await;
+        let ascii = "88888888-2222-3333-4444-555555555555";
+        let unknown = "66666666-2222-3333-4444-555555555555";
+        let rfc = "55555555-2222-3333-4444-555555555555";
+        known_casemappings().insert(ascii.into(), CaseMapping::Ascii);
+        known_casemappings().insert(rfc.into(), CaseMapping::Rfc1459);
+        for net in [ascii, unknown, rfc] {
+            state.logger.append(user, net, "#a{b}", chrono::Utc::now().timestamp(), "peggy", "only said in #a{b}", "privmsg").await;
+        }
+        for net in [ascii, unknown] {
+            assert_eq!(crate::history_spelling(&state, net, "#a[b]").await, "#a[b]", "never another chat's history");
+        }
+        assert_eq!(crate::history_spelling(&state, rfc, "#a[b]").await, "#a{b}", "one chat under RFC1459");
+        // Clear History of `#a[b]`, as the handler clears it: `#a{b}` keeps its messages.
+        for net in [ascii, unknown] {
+            let names = crate::history_spellings(&state, net, "#a[b]").await;
+            assert_eq!(names, vec!["#a[b]".to_string()]);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            drop(state.logger.clear_conversation(user, net, &names, crate::irc::known_casemapping(net)).await.unwrap());
+            assert_eq!(state.logger.read_logs(user, net, "#a{b}", 10).await.unwrap().len(), 1, "another chat's history stays");
+        }
+        // Under RFC1459 every spelling the chat is logged under is cleared with it.
+        state.logger.append(user, rfc, "#A[B]", chrono::Utc::now().timestamp(), "peggy", "said as #A[B]", "privmsg").await;
+        let mut names = crate::history_spellings(&state, rfc, "#a[b]").await;
+        names.sort();
+        assert_eq!(names, vec!["#A[B]".to_string(), "#a[b]".to_string(), "#a{b}".to_string()]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx14: the core's backlog (lines it received while this web server was away) replayed
+    /// while the IRC connection is down: an encrypted reaction in it is kept with its
+    /// conversation like the messages around it, not skipped because the network is offline now.
+    #[tokio::test]
+    async fn a_backlog_reaction_is_kept_while_the_network_is_offline() {
+        let user = "rx-backlog-offline";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        { let mut c = conn.lock().await; c.connected = false; c.registered = false; }
+        let wire = format!("e2r1:{}.0.7.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]c2Vjb25k", true, true, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{wire}"), true, true, recv).await.unwrap();
+        let rows = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        assert_eq!(rows.len(), 1, "the reaction is kept");
+        assert_eq!(rows[0].text, wire);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Accepted limit (owner decision after codex-rx20, as in production): someone sets up a Signal
+    /// chat and reacts before any browser of the account has opened it (no session stored yet):
+    /// the reaction is an ordinary — unreadable — line of that chat, as in 0.5.49.
+    #[tokio::test]
+    async fn a_reaction_in_a_new_signal_chat_is_an_ordinary_line_as_in_production() {
+        let user = "rx-new-signal";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":dave!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        let mut events = state.user_subscribe(user);
+        let wire = format!("e2r1:{}.0.3.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, &format!(":dave!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(seen.iter().any(|e| matches!(e, crate::ServerEvent::IrcMessage { text, .. } if text == &wire)), "an ordinary line");
+        assert!(state.logger.hidden_rows(user, conn_id, "dave", 0, None, None).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx21: a busy older page — more reactions than one answer carries — still serves every
+    /// one of its messages: paging back as the browser does ("Load older" by time and id), every
+    /// message is reached, also one logged before a later-logged message with an older time.
+    #[tokio::test]
+    async fn every_message_is_reached_through_load_older_past_a_busy_stretch() {
+        let user = "rx-busy-older";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        let mut all = Vec::new();
+        for i in 0..5 {
+            let text = format!("sd8~early {i}");
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{text}"), false, false, recv - 100).await.unwrap();
+            all.push(text);
+        }
+        for i in 0..300u32 {
+            let wire = format!("e2r1p:{:0>16}.{}.{}.0", i, "C".repeat(40), recv - 100);
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{wire}"), false, false, recv - 100).await.unwrap();
+        }
+        // Logged after them, with an older time (a playback's own time).
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~logged late, older time", false, false, recv - 150).await.unwrap();
+        all.push("sd8~logged late, older time".into());
+        for i in 0..3 {
+            let text = format!("sd8~live {i}");
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{text}"), false, false, recv).await.unwrap();
+            all.push(text);
+        }
+        let mut seen: Vec<crate::LogLine> = Vec::new();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        for page in 0..10 {
+            // The browser's cursor: its oldest line's time, and the lowest id it shows of that second.
+            let oldest = seen.iter().map(|l| l.ts).min();
+            let before_id = oldest.and_then(|ts| seen.iter().filter(|l| l.ts == ts && l.id > 0).map(|l| l.id).min());
+            crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(if page == 0 { 3 } else { 6 }),
+                before: oldest, before_id, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+                crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
+            let messages: Vec<_> = lines.into_iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).collect();
+            if messages.is_empty() { break; }
+            seen.extend(messages);
+        }
+        let missing: Vec<_> = all.iter().filter(|t| !seen.iter().any(|l| &l.text == *t)).collect();
+        assert!(missing.is_empty(), "never reached: {missing:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx21: a reaction held (vault locked) behind its chat's first message, and IRC's replay
+    /// of that message after a reconnect, once the vault is open: the message takes its own place
+    /// in the queue, and the reaction is written after it — never ahead of it and dropped.
+    #[tokio::test]
+    async fn a_held_reaction_is_written_after_the_replayed_first_message_of_its_chat() {
+        for early_link in [false, true] {
+            let user = if early_link { "rx-held-replay-b" } else { "rx-held-replay-a" };
+            let (state, conn, tmp) = rx_state(user).await;
+            let conn_id = "11111111-2222-3333-4444-555555555555";
+            state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+            let recv = chrono::Utc::now().timestamp();
+            let first = ":carol!u@h PRIVMSG me :sd8~the first message";
+            let wire = format!("e2r1p:{}.{}.{}.0", "F".repeat(16), "C".repeat(40), recv);
+            state.crypto.lock(user).await;
+            // (b: the message came on an earlier IPC link, the reaction on the current one.)
+            let ctx = AckCtx { link: 9, seq: 1, replay: false };
+            if early_link {
+                ACK_CTX.scope(std::cell::Cell::new(ctx), async { dispatch_line(&state, user, conn_id, &conn, first, false, false, recv).await.unwrap(); }).await;
+            } else {
+                dispatch_line(&state, user, conn_id, &conn, first, false, false, recv).await.unwrap();
+            }
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+            assert_eq!(held_logs().get(user).map(|h| h.lines.len()), Some(2), "both held");
+            state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+            if early_link {
+                // The unlock's flush: the message waits for its link's settlement — the reaction with it.
+                flush_held_logs(&state, user).await;
+                assert!(held_logs().get(user).is_some_and(|h| h.lines.iter().any(|l| l.text == wire)), "kept, not dropped");
+            }
+            let replay = AckCtx { link: 0, seq: 0, replay: true };
+            ACK_CTX.scope(std::cell::Cell::new(replay), async { dispatch_line(&state, user, conn_id, &conn, first, true, true, recv).await.unwrap(); }).await;
+            let lines = state.logger.read_logs(user, conn_id, "carol", 50).await.unwrap();
+            let rows = state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap();
+            assert_eq!(lines.iter().filter(|l| l.text == "sd8~the first message").count(), 1, "the message once");
+            assert_eq!(rows.len(), 1, "the reaction written");
+            assert!(rows[0].id > lines.iter().find(|l| l.text == "sd8~the first message").unwrap().id, "after its message");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// codex-rx31: Clear History of the private chat with the user named "status" that fails (the
+    /// vault locks on another device during it) keeps the lines still waiting to be saved; one that
+    /// succeeds discards them.
+    #[tokio::test]
+    async fn a_failed_status_clear_keeps_the_held_lines() {
+        let user = "rx-status-clear-held";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let now = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":status!u@h PRIVMSG me :saved", false, false, now).await.unwrap();
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, ":status!u@h PRIVMSG me :held while locked", false, false, now).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let held = || held_logs().get(user).is_some_and(|h| h.lines.iter().any(|l| l.text == "held while locked"));
+        assert!(held());
+        // The clear waits for the conversation's writer (held here); the vault locks meanwhile.
+        let writer = state.logger.hold_writer_for_tests(user, conn_id, "status").await;
+        let (cleared, _) = tokio::join!(clear_status_with_held(&state, user, conn_id, crate::logs::StatusView::Query), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            state.crypto.lock(user).await;
+            drop(writer);
+        });
+        assert!(cleared.is_err(), "the clear fails");
+        assert!(held(), "and keeps the lines waiting to be saved");
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        assert!(clear_status_with_held(&state, user, conn_id, crate::logs::StatusView::Query).await.is_ok());
+        assert!(!held(), "a clear that succeeds discards them");
+        discard_held_logs(user, None, None).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx28: ONE TABLE of every sign that a sealed reaction is not a fresh live line. Live
+    /// (every page gets it, an older 0.5.49 one too) only when it certainly is one; history (only
+    /// pages that catch reactions up from history) on any other sign.
+    #[tokio::test]
+    async fn every_playback_sign_makes_a_reaction_history() {
+        let user = "rx-playback-table";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, now).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG #secret :sd8~in the channel", false, false, now).await.unwrap();
+        let stamp = |t: i64| format!("@time={} ", chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let wire = |n: usize| format!("e2r1p:{:0>16}.{}.{}.0", n, "C".repeat(40), now);
+        let mut n = 0usize;
+        let mut events = state.user_subscribe(user);
+        let mut row = |prefix: String, target: &str, replayed: bool, backlog: bool| { n += 1; (format!("{prefix}:carol!u@h PRIVMSG {target} :{}", wire(n)), replayed, backlog, n) };
+        let mut table: Vec<(&str, (String, bool, bool, usize), bool)> = vec![
+            ("live, no IRC time", row(String::new(), "me", false, false), false),
+            ("live, IRC time two minutes behind", row(stamp(now - 120), "me", false, false), false),
+            ("live, IRC time two minutes ahead", row(stamp(now + 120), "me", false, false), false),
+            ("IRC time two hours old", row(stamp(now - 7200), "me", false, false), true),
+            ("IRC time nine days old", row(stamp(now - 9 * 86_400), "me", false, false), true),
+            ("IRC time unreadable", row("@time=yesterday ".into(), "me", false, false), true),
+            ("IRC time ten minutes ahead", row(stamp(now + 600), "me", false, false), true),
+            ("in an IRC batch", row("@batch=pb1 ".into(), "me", false, false), true),
+            ("the IRC process's backlog", row(String::new(), "me", true, true), true),
+        ];
+        for (label, (line, replayed, backlog, _), _) in table.iter() {
+            let _ = label;
+            dispatch_line(&state, user, conn_id, &conn, line, *replayed, *backlog, now).await.unwrap();
+        }
+        // A bouncer's own playback of a channel (ZNC's brackets).
+        dispatch_line(&state, user, conn_id, &conn, ":***!znc@znc.in PRIVMSG #secret :Buffer Playback...", false, false, now).await.unwrap();
+        let bounced = row(String::new(), "#secret", false, false);
+        dispatch_line(&state, user, conn_id, &conn, &bounced.0, false, false, now).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":***!znc@znc.in PRIVMSG #secret :Playback Complete.", false, false, now).await.unwrap();
+        table.push(("a bouncer's own playback", bounced, true));
+        // The same reaction again (a bouncer repeating it with a recent time), here and after a restart.
+        let again = (format!("{}:carol!u@h PRIVMSG me :{}", stamp(now - 30), wire(1)), false, false, 1);
+        dispatch_line(&state, user, conn_id, &conn, &again.0, false, false, now).await.unwrap();
+        table.push(("the same reaction again", again.clone(), true));
+        crate::reactions::forget_sealed_for_tests(user, conn_id, "carol", &wire(1));
+        dispatch_line(&state, user, conn_id, &conn, &again.0, false, false, now).await.unwrap();
+        table.push(("the same reaction again after a restart", again, true));
+        // Addressed to a nick of ours that is not ours now.
+        conn.lock().await.nick = "renamed".into();
+        let earlier = row(stamp(now - 300), "me", false, false);
+        dispatch_line(&state, user, conn_id, &conn, &earlier.0, false, false, now).await.unwrap();
+        table.push(("addressed to an earlier nick", earlier, true));
+        conn.lock().await.nick = "me".into();
+        let seen: Vec<bool> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            crate::ServerEvent::SealedReaction { history, .. } => Some(history), _ => None }).collect();
+        // Not known whether it was kept before (after a restart, with the vault locked): history
+        // that could not be kept now — never handed on (final review); it comes with history.
+        crate::reactions::forget_sealed_for_tests(user, conn_id, "carol", "");
+        state.crypto.lock(user).await;
+        let locked = row(String::new(), "me", false, false);
+        dispatch_line(&state, user, conn_id, &conn, &locked.0, false, false, now).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::ServerEvent::SealedReaction { .. })), "not handed on");
+        let want: Vec<(&str, bool)> = table.iter().map(|(label, _, history)| (*label, *history)).collect();
+        let got: Vec<(&str, bool)> = table.iter().zip(seen.iter().chain(std::iter::repeat(&false))).map(|((label, _, _), h)| (*label, *h)).collect();
+        assert_eq!(seen.len(), table.len(), "one event each: {seen:?}");
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx27: a replayed reaction addressed to a nick of ours that is not ours now (found by its
+    /// IRC time alone) is history: only a page that catches reactions up from history gets it.
+    #[tokio::test]
+    async fn a_replayed_reaction_to_an_earlier_nick_is_history() {
+        let user = "rx-earlier-nick-history";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, recv).await.unwrap();
+        conn.lock().await.nick = "renamed".into();
+        let mut events = state.user_subscribe(user);
+        let stamp = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let wire = format!("e2r1p:{}.{}.{}.0", "E".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={stamp} :carol!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            crate::ServerEvent::SealedReaction { history, .. } => Some(history), _ => None }).collect();
+        assert_eq!(seen, vec![true]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx26: a browser's catch-up names its request; the answer names it back (only the answer
+    /// to the browser's current catch-up moves where its messages are caught up to).
+    #[tokio::test]
+    async fn a_catch_up_answer_names_its_request() {
+        let user = "rx-sync-req";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :hello", false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: Some("rxc7".into()) }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let req = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e { crate::ServerEvent::SyncLines { req, .. } => Some(req), _ => None });
+        assert_eq!(req, Some(Some("rxc7".to_string())));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx26: a reaction whose only sign of being a playback is its IRC time is history also
+    /// when that time is more than a week old (the time it is kept with is then its receipt), and
+    /// also when the IRC process gave no receipt time (its arrival here counts).
+    #[tokio::test]
+    async fn a_reaction_older_than_a_week_by_its_irc_time_is_history() {
+        let user = "rx-week-old";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, now).await.unwrap();
+        let stamp = |t: i64| chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut events = state.user_subscribe(user);
+        let old = format!("e2r1p:{}.{}.{}.0", "W".repeat(16), "C".repeat(40), now);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :{old}", stamp(now - 9 * 86_400)), false, false, now).await.unwrap();
+        let hour = format!("e2r1p:{}.{}.{}.0", "H".repeat(16), "C".repeat(40), now);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :{hour}", stamp(now - 2 * 3600)), false, false, 0).await.unwrap();
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            crate::ServerEvent::SealedReaction { history, .. } => Some(history), _ => None }).collect();
+        assert_eq!(seen, vec![true, true], "nine days old; two hours old with no receipt time from the IRC process");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx24: a reaction that comes live is live, also when the IRC server's clock is a
+    /// minute or two behind (only an IRC history marker or the one-hour cutoff makes it history);
+    /// one from a server whose clock is ahead is kept and shown with its receipt time, never one
+    /// in the future.
+    #[tokio::test]
+    async fn a_live_reactions_time_follows_its_receipt_not_the_irc_clock() {
+        let user = "rx-clock-skew";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, recv - 300).await.unwrap();
+        let stamp = |t: i64| chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut events = state.user_subscribe(user);
+        let behind = format!("e2r1p:{}.{}.{}.0", "B".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :{behind}", stamp(recv - 90)), false, false, recv).await.unwrap();
+        let ahead = format!("e2r1p:{}.{}.{}.0", "A".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :{ahead}", stamp(recv + 120)), false, false, recv).await.unwrap();
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            crate::ServerEvent::SealedReaction { history, ts, .. } => Some((history, ts)), _ => None }).collect();
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[0].0, "a minute and a half behind, live: not history");
+        assert!(!seen[1].0 && seen[1].1 <= recv, "ahead: shown with its receipt time");
+        let rows = state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap();
+        assert!(rows.iter().all(|r| r.ts <= recv), "kept with no time after its receipt: {:?}", rows.iter().map(|r| r.ts - recv).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx23: a browser that loads a chat (newest page, or a catch-up) while another
+    /// browser's unlock has not written the lines held while locked yet gets them: they are
+    /// written before its range is chosen.
+    #[tokio::test]
+    async fn a_page_or_catch_up_after_unlock_has_the_lines_held_while_locked() {
+        let user = "rx-unlock-page";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :before the lock", false, false, recv - 10).await.unwrap();
+        let before = state.logger.read_logs(user, conn_id, "carol", 10).await.unwrap()[0].id;
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :while locked", false, false, recv).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                crate::ServerEvent::LogLines { lines, .. } | crate::ServerEvent::SyncLines { lines, .. } => Some(lines), _ => None }).unwrap()
+        } };
+        let sync = ask(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: before, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: None }).await;
+        assert!(sync.iter().any(|l| l.text == "while locked"), "the catch-up has it");
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :locked again", false, false, recv + 1).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: None,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }).await;
+        assert!(page.iter().any(|l| l.text == "locked again"), "the newest page has it");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx22: a reaction to a chat's first message that comes while a flush is writing that
+    /// message (out of the queue, not yet on disk) waits for the flush and is kept with it.
+    #[tokio::test]
+    async fn a_reaction_during_the_flush_of_its_chats_first_message_is_kept() {
+        let user = "rx-flush-window";
+        let (state, _conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let ts = chrono::Utc::now().timestamp();
+        let wire = format!("e2r1p:{}.{}.{}.0", "W".repeat(16), "C".repeat(40), ts);
+        let lock = flush_lock(user);
+        let flushing = lock.lock().await;
+        let (kept, _) = tokio::join!(
+            log_hidden_line(&state, user, conn_id, "carol", ts, "carol", &wire, crate::logs::SEALED_REACTION_KIND, Some("me")),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // The flush writes the chat's first message, then ends.
+                assert!(state.logger.append_irc_line(user, conn_id, "carol", ts, "carol", "sd8~first", "privmsg", Some("me"), None, None).await > 0);
+                drop(flushing);
+            });
+        assert!(kept.is_some_and(|id| id > 0), "kept: {kept:?}");
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx21: IRC's replay of a reaction still held takes its held copy's place (the new
+    /// delivery's acknowledgement), as a message's copy does, and is never written twice.
+    #[tokio::test]
+    async fn a_replayed_held_reaction_takes_its_place_once() {
+        let user = "rx-held-replay-c";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        let first = ":carol!u@h PRIVMSG me :sd8~opening line";
+        let wire = format!("e2r1p:{}.{}.{}.0", "R".repeat(16), "C".repeat(40), recv);
+        let reaction = format!(":carol!u@h PRIVMSG me :{wire}");
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, first, false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &reaction, false, false, recv).await.unwrap();
+        // A reconnect while still locked: the replay of both.
+        let replay = AckCtx { link: 0, seq: 5, replay: true };
+        ACK_CTX.scope(std::cell::Cell::new(replay), async {
+            dispatch_line(&state, user, conn_id, &conn, first, true, true, recv).await.unwrap();
+            dispatch_line(&state, user, conn_id, &conn, &reaction, true, true, recv).await.unwrap();
+        }).await;
+        let acks: Vec<_> = held_logs().get(user).map(|h| h.lines.iter().map(|l| (l.text.clone(), l.ack)).collect()).unwrap_or_default();
+        assert_eq!(acks.len(), 2, "nothing added");
+        assert_eq!(acks[1], (wire.clone(), Some((0, 5))), "the reaction's held copy took the replay's delivery");
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        for _ in 0..3 { flush_held_logs(&state, user).await; if !held_logs().contains_key(user) { break; } }
+        // Its replay again once written: not written twice.
+        let again = AckCtx { link: 0, seq: 0, replay: true };
+        ACK_CTX.scope(std::cell::Cell::new(again), async { dispatch_line(&state, user, conn_id, &conn, &reaction, true, true, recv).await.unwrap(); }).await;
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Accepted limit (owner decision after codex-rx20): after a restart (this server's copy of what
+    /// it handled is gone), an IRC replay — a bouncer's playback, or the IRC process's backlog when
+    /// it reconnects — can bring back a shared-key reaction Clear History removed.
+    #[tokio::test]
+    async fn a_replayed_reaction_from_before_a_clear_can_come_back() {
+        let user = "rx-playback-clear";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~after the clear", false, false, recv).await.unwrap();
+        let names = crate::cleared_record_names(&state, conn_id, "carol").await;
+        state.e2e_store.clear_reaction_records(user, Some(&names), 1).await.unwrap();
+        let at = (chrono::Utc::now() - chrono::Duration::seconds(600)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let old = format!("e2r1p:{}.{}.{}.0", "O".repeat(16), "C".repeat(40), recv - 600);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={at} :carol!u@h PRIVMSG me :{old}"), false, false, recv).await.unwrap();
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap().len(), 1, "kept again");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rxfinal2 — DIFFERENTIAL PROPERTY (server). Every history answer a browser gets carries
+    /// exactly the messages production 7b60c0f's handler sent for the same request (its reader's
+    /// lines — newest page, older page by time and id, catch-up after an id — in the same order),
+    /// and they are the same whether encrypted reactions are kept among them or not. Random logs
+    /// (a bouncer's playback logged late with its old IRC time, reactions interleaved or none) and
+    /// random requests, sealed or not, from any reaction position: 3000+ requests in all, each
+    /// asked of a chat with reactions and of its twin without.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn differential_every_answer_carries_exactly_productions_messages() {
+        let user = "rx-differential";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut rnd = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n.max(1) };
+        let now = chrono::Utc::now().timestamp();
+        let stamp = |t: i64| format!("@time={} ", chrono::DateTime::from_timestamp(t, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        let (mut asked, mut hidden_seen) = (0usize, 0usize);
+        for log in 0..120u64 {
+            // Twin chats: `p` with encrypted reactions among its messages, `q` the same messages alone.
+            let (p, q) = (format!("p{log}"), format!("q{log}"));
+            for nick in [&p, &q] { state.e2e_store.store_session(user, &format!("@{conn_id}:{nick}"), "sealed-session").await.unwrap(); }
+            let count = 3 + rnd(22);
+            let (mut p_ids, mut q_ids, mut stamps) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..count {
+                // (Its IRC time: in order, or a bouncer's playback logged now with an old time.)
+                let ts = if rnd(6) == 0 { now - 3600 - rnd(3000) as i64 } else { now - 600 + i as i64 };
+                let text = format!("[e2edm2]bDtsb2c{log}x{i}");
+                for (nick, ids) in [(&p, &mut p_ids), (&q, &mut q_ids)] {
+                    dispatch_line(&state, user, conn_id, &conn, &format!("{}:{nick}!u@h PRIVMSG me :{text}", stamp(ts)), false, false, now).await.unwrap();
+                    ids.push(state.logger.read_logs_view(user, conn_id, nick, 500, None).await.unwrap().iter().map(|l| l.id).max().unwrap_or(0));
+                }
+                stamps.push(ts);
+                if rnd(3) == 0 {
+                    dispatch_line(&state, user, conn_id, &conn, &format!(":{p}!u@h PRIVMSG me :e2r1:{}.0.{i}.{}", "A".repeat(87), "B".repeat(40)), false, false, now).await.unwrap();
+                }
+            }
+            for _ in 0..26 {
+                let k = rnd(count) as usize;
+                let lim = 1 + rnd(30) as usize;
+                let sealed = rnd(4) != 0;
+                let hidden_after = if rnd(2) == 0 { Some(p_ids[rnd(count) as usize]) } else { None };
+                let kind = rnd(3);
+                let mut texts: Vec<Vec<(i64, String)>> = Vec::new();
+                for (nick, ids) in [(&p, &p_ids), (&q, &q_ids)] {
+                    let (cmd, expected) = match kind {
+                        0 => (crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: nick.clone(), limit: Some(lim), before: None, before_id: None,
+                                status_view: None, sealed, hidden_after, req: Some("d1".into()) },
+                              state.logger.read_logs_view(user, conn_id, nick, lim, None).await.unwrap()),
+                        1 => (crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: nick.clone(), limit: Some(lim), before: Some(stamps[k]), before_id: Some(ids[k]),
+                                status_view: None, sealed, hidden_after: None, req: Some("d2".into()) },
+                              state.logger.read_logs_before_view(user, conn_id, nick, stamps[k], Some(ids[k]), lim, None).await.unwrap()),
+                        _ => (crate::ClientMessage::Sync { conn_id: conn_id.into(), target: nick.clone(), after_id: ids[k], status_view: None, reactions_after: None,
+                                sealed, hidden_after, req: Some("d3".into()) },
+                              state.logger.read_logs_since_view(user, conn_id, nick, ids[k], None).await.unwrap()),
+                    };
+                    let (tx, mut own) = tokio::sync::mpsc::channel(256);
+                    let mut all = state.user_subscribe(user);
+                    let mut basis = crate::preferences::SocketBasis::default();
+                    crate::handle_command(cmd, user, &state, &tx, crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true,
+                        preferences_basis: &mut basis, browser: true }).await;
+                    let mut got = None;
+                    // (To the asking socket, or — a catch-up not asked with reactions, as in 0.5.49 — to all of them.)
+                    while let Some(ev) = own.try_recv().ok().or_else(|| all.try_recv().ok()) {
+                        match ev {
+                            crate::ServerEvent::LogLines { lines, interrupted, .. } | crate::ServerEvent::SyncLines { lines, interrupted, .. } => {
+                                assert!(!interrupted);
+                                got = Some(lines);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let got = got.expect("answered");
+                    hidden_seen += got.iter().filter(|l| crate::logs::is_hidden_kind(&l.kind)).count();
+                    let messages: Vec<(u64, i64, String)> = got.into_iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| (l.id, l.ts, l.text)).collect();
+                    let production: Vec<(u64, i64, String)> = expected.into_iter().map(|l| (l.id, l.ts, l.text)).collect();
+                    // (The browser takes an answer's lines in log order, whatever order they come in.)
+                    let mut by_id = messages.clone(); by_id.sort();
+                    let mut want = production.clone(); want.sort();
+                    assert_eq!(by_id, want, "log {log}, request {kind} at {k} (limit {lim}, sealed {sealed}) of {nick}: exactly production's messages");
+                    texts.push(production.into_iter().map(|(_, ts, text)| (ts, text)).collect());
+                    asked += 1;
+                }
+                assert_eq!(texts[0], texts[1], "log {log}, request {kind} at {k}: the same messages with reactions kept among them or not");
+            }
+        }
+        assert!(asked >= 3000 && hidden_seen > 0, "{asked} requests, {hidden_seen} reactions served");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rxfinal2 s MED 1 / rule 0: an encrypted reaction held while the vault was locked whose
+    /// own file cannot be written never holds the chat's messages back — those held after it are
+    /// written by the same flush, and a new message is written at once; the reaction stays held for
+    /// the next try.
+    #[tokio::test]
+    async fn a_reaction_that_cannot_be_written_never_holds_messages_back() {
+        let user = "rx-held-reaction-fails";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        // The chat's reaction file for today cannot be written (a directory stands in its place).
+        let day = std::fs::read_dir(tmp.join("logs")).unwrap().flatten()
+            .flat_map(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten())
+            .flat_map(|t| std::fs::read_dir(t.path()).into_iter().flatten().flatten())
+            .map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "log")).expect("its day file");
+        std::fs::create_dir_all(day.with_extension("rx")).unwrap();
+        // While the vault is locked: a reaction, then a message.
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40)), false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]YWZ0ZXI=", false, false, recv).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        flush_held_logs(&state, user).await;
+        let texts = |lines: Vec<crate::LogLine>| lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let history = texts(state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap());
+        assert_eq!(history, vec!["[e2edm2]Zmlyc3Q=", "[e2edm2]YWZ0ZXI="], "the message held after it is written");
+        // A new message is written at once, never held behind the reaction.
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]bmV3", false, false, recv).await.unwrap();
+        let history = texts(state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap());
+        assert_eq!(history.last().map(String::as_str), Some("[e2edm2]bmV3"), "{history:?}");
+        assert!(held_logs().get(user).is_some_and(|h| h.lines.iter().all(|l| crate::logs::is_hidden_kind(&l.kind)) && !h.lines.is_empty()),
+            "the reaction stays held for the next try");
+        held_logs().remove(user);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rxfinal2 s MED 2 / rule 0: Clear History reports what 0.5.49 reported — the chat's
+    /// history is cleared — also when its encrypted reactions' record could not be cleared beside
+    /// it (best effort).
+    #[tokio::test]
+    async fn clear_history_reports_the_cleared_history_when_only_the_reaction_record_fails() {
+        let user = "rx-clear-best-effort";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        std::fs::create_dir_all(tmp.join("networks").join(user)).unwrap();
+        std::fs::write(tmp.join("networks").join(user).join(format!("{conn_id}.json")), "{}").unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        // The account's reaction clear marks cannot be read: the record's clear fails.
+        std::fs::create_dir_all(tmp.join("e2e").join(user)).unwrap();
+        std::fs::write(tmp.join("e2e").join(user).join("rx_clears.json"), "not json").unwrap();
+        let mut events = state.user_subscribe(user);
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::ClearTargetLogs { conn_id: conn_id.into(), target: "bob".into() }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let mut cleared = false;
+        let mut errors = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                crate::ServerEvent::TargetCleared { target, .. } if target == "bob" => cleared = true,
+                crate::ServerEvent::Error { message } => errors.push(message),
+                _ => {}
+            }
+        }
+        while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::Error { message } = ev { errors.push(message); } }
+        assert!(errors.is_empty(), "no failure reported: {errors:?}");
+        assert!(cleared, "the browsers are told it is cleared");
+        assert!(state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap().is_empty(), "its history is gone");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx33 / rule 0 (codex-rxfinal2): a history request read while the vault was locked — by
+    /// another device, also one unlocked again before the read finished — sends its messages as
+    /// that read gave them (as 0.5.49 did), none of its encrypted reactions, covers nothing of them,
+    /// and says so (`interrupted`).
+    #[tokio::test]
+    async fn a_history_read_across_a_lock_sends_its_messages_and_no_reactions() {
+        let user = "rx-lock-window";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~one", false, false, recv - 2).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~two", false, false, recv - 1).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :e2r1p:{}.{}.{}.0", "A".repeat(16), "B".repeat(40), recv), false, false, recv).await.unwrap();
+        let asks = [
+            crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None, reactions_after: None,
+                sealed: true, hidden_after: None, req: Some("rxq1".into()) },
+            crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(200), before: None,
+                before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()) },
+        ];
+        let answer = |own: &mut tokio::sync::mpsc::Receiver<crate::ServerEvent>| std::iter::from_fn(|| own.try_recv().ok())
+            .find(|e| matches!(e, crate::ServerEvent::SyncLines { .. } | crate::ServerEvent::LogLines { .. })).map(|e| serde_json::to_value(&e).unwrap()).unwrap();
+        for (i, ask) in asks.into_iter().enumerate() {
+            for unlock_again in [true, false] {
+                if !state.crypto.is_unlocked(user).await { state.crypto.unlock(user, "correct horse battery staple").await.unwrap(); }
+                let (tx, mut own) = tokio::sync::mpsc::channel(64);
+                let mut basis = crate::preferences::SocketBasis::default();
+                // (The read waits for a read slot, all held here; the vault locks meanwhile.)
+                let slots = state.logger.hold_read_slots_for_tests(user).await;
+                let ask = match &ask {
+                    crate::ClientMessage::Sync { .. } => crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None,
+                        reactions_after: None, sealed: true, hidden_after: None, req: Some("rxq1".into()) },
+                    _ => crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(200), before: None,
+                        before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()) },
+                };
+                tokio::join!(crate::handle_command(ask, user, &state, &tx,
+                    crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    state.crypto.lock(user).await;
+                    if unlock_again { state.crypto.unlock(user, "correct horse battery staple").await.unwrap(); }
+                    drop(slots);
+                });
+                let a = answer(&mut own);
+                assert_eq!(a["interrupted"], serde_json::Value::Bool(true), "request {i} (unlocked again: {unlock_again}) says so: {a}");
+                // (Its messages as the read gave them: both when the vault was open again for it,
+                // none while it stayed locked — what 0.5.49 sent; never a reaction.)
+                let lines = a["lines"].as_array().cloned().unwrap_or_default();
+                assert!(lines.iter().all(|l| !crate::logs::is_hidden_kind(l["kind"].as_str().unwrap_or(""))), "no reaction: {a}");
+                assert_eq!(lines.len(), if unlock_again { 2 } else { 0 }, "its messages as read: {a}");
+                assert!(a.get("covered").is_none_or(|c| c.is_null()), "nor covers anything");
+            }
+        }
+        // Without a lock: the whole answer, as always.
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: Some("rxq2".into()) }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let a = answer(&mut own);
+        assert!(a.get("interrupted").is_none_or(|v| v == false));
+        assert_eq!(a["lines"].as_array().map(|l| l.iter().filter(|l| crate::logs::is_hidden_kind(l["kind"].as_str().unwrap_or(""))).count()), Some(1), "with its reaction: {a}");
+        assert_eq!(a["lines"].as_array().map(|l| l.len()), Some(3));
+        // (With the server's time: the browser ages the reaction rows it keeps by it, codex-rx39.)
+        assert!((a["server_now"].as_i64().unwrap_or(0) - chrono::Utc::now().timestamp()).abs() <= 5, "{a}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx33: an older page carries the reactions among the messages it returns, by their log
+    /// ids — also among a bouncer's late lines, which sort before the browser's oldest shown line
+    /// by time but were logged after it.
+    #[tokio::test]
+    async fn an_older_page_carries_the_reactions_among_late_lines() {
+        let user = "rx-older-late";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, recv - 300).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~shown", false, false, recv - 10).await.unwrap();
+        // A bouncer's late lines: older by their IRC time, logged after.
+        let at = |secs: i64| (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :sd8~late one", at(90)), false, false, recv).await.unwrap();
+        let wire = format!("e2r1p:{}.{}.{}.0", "L".repeat(16), "C".repeat(40), recv - 85);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :{wire}", at(85)), false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :carol!u@h PRIVMSG me :sd8~late two", at(80)), false, false, recv).await.unwrap();
+        assert_eq!(state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap().len(), 1, "kept");
+        let shown = state.logger.read_logs(user, conn_id, "carol", 50).await.unwrap().into_iter().find(|l| l.text == "sd8~shown").unwrap();
+        // The page before the browser's oldest shown line.
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: Some(shown.ts),
+            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
+        for text in ["sd8~first", "sd8~late one", "sd8~late two"] { assert!(lines.iter().any(|l| l.text == text), "{text} in the page"); }
+        assert!(lines.iter().any(|l| l.kind == crate::logs::SEALED_REACTION_KIND && l.text == wire), "the reaction among them too");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx34: what a history request takes for cut off — a lock at any moment after it began,
+    /// also when it began while the vault was locked (another device unlocked it, then locked it
+    /// again); one that began and ended while it was locked is not (it read nothing, as always).
+    #[tokio::test]
+    async fn a_request_window_sees_every_lock_after_it_began() {
+        let user = "rx-window";
+        let (state, _conn, tmp) = rx_state(user).await;
+        let pass = "correct horse battery staple";
+        // Begun unlocked: a lock, also one unlocked again, cuts it off.
+        let w = crate::ReadWindow::start(&state, user).await;
+        assert!(!w.cut_off(&state, user).await);
+        state.crypto.lock(user).await;
+        assert!(w.cut_off(&state, user).await);
+        state.crypto.unlock(user, pass).await.unwrap();
+        assert!(w.cut_off(&state, user).await, "unlocked again: still cut off");
+        // Begun locked: as before while nothing changes; unlocked, then locked again: cut off.
+        state.crypto.lock(user).await;
+        let w = crate::ReadWindow::start(&state, user).await;
+        assert!(!w.cut_off(&state, user).await, "begun and still locked: read nothing, as always");
+        state.crypto.unlock(user, pass).await.unwrap();
+        assert!(!w.cut_off(&state, user).await, "unlocked meanwhile: what it read after is whole");
+        state.crypto.lock(user).await;
+        assert!(w.cut_off(&state, user).await, "locked again while it was read");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Final review's rule: a catch-up and a newest page carry exactly the messages they carried
+    /// before reactions were kept — never deferred, split or reordered because of them; reactions
+    /// use the room left (here more of them than a page holds: the rest come later, `more`).
+    #[tokio::test]
+    async fn reactions_never_defer_the_messages_of_a_catch_up_or_a_newest_page() {
+        let user = "rx-rule-messages";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        for i in 0..300u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap();
+        }
+        for i in 0..3u32 { dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :[e2edm2]bGF0ZXI{i}="), false, false, recv).await.unwrap(); }
+        let messages = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        assert_eq!(messages.len(), 4);
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                crate::ServerEvent::LogLines { lines, covered, more, .. } | crate::ServerEvent::SyncLines { lines, covered, more, .. } => Some((lines, covered, more)),
+                _ => None }).unwrap()
+        } };
+        for (what, cmd) in [
+            ("a catch-up", crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: 0, status_view: None,
+                reactions_after: None, sealed: true, hidden_after: None, req: None }),
+            ("the newest page", crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(200), before: None,
+                before_id: None, status_view: None, sealed: true, hidden_after: Some(0), req: None }),
+        ] {
+            let (lines, covered, more) = ask(cmd).await;
+            let ids: Vec<u64> = lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect();
+            assert_eq!(ids, messages.iter().map(|m| m.id).collect::<Vec<_>>(), "{what}: every message, as before");
+            let rows = lines.iter().filter(|l| crate::logs::is_hidden_kind(&l.kind)).count();
+            assert!(rows > 0 && rows < 300 && more, "{what}: the reactions that fit, and more to come ({rows})");
+            assert!(covered.is_some_and(|c| c < messages[1].id), "{what}: its reactions cover only as far as they go");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Final review (MEDIUM): a catch-up whose reactions cannot be placed (no committed end: the
+    /// message counter is missing after a restore) still carries its messages, as before.
+    #[tokio::test]
+    async fn a_catch_up_without_a_committed_end_still_carries_its_messages() {
+        let user = "rx-rule-noseq";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]c2Vjb25k", false, false, recv).await.unwrap();
+        drop(state);
+        // A restart with the counter gone.
+        for e in std::fs::read_dir(tmp.join("logs")).unwrap().flatten() {
+            if e.file_name().to_string_lossy().starts_with(".seq_") { std::fs::remove_file(e.path()).unwrap(); }
+        }
+        let state = ds52_state(tmp.to_str().unwrap()).await;
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        state.connections.insert(conn_id.into(), conn.clone());
+        state.conn_owners.insert(conn_id.into(), user.into());
+        state.e2e_store.store_session(user, &format!("@{conn_id}:bob"), "sealed-session").await.unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: 0, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+            outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let (lines, covered) = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::SyncLines { lines, covered, .. } => Some((lines, covered)), _ => None }).unwrap();
+        assert_eq!(lines.len(), 2, "its messages");
+        assert_eq!(covered, None, "covering nothing");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx40: a reaction is kept with the time it was received here, never the IRC time: an IRC
+    /// server whose clock is slow does not make one just received look too old to a browser judging
+    /// its age (in a chat not explicitly encrypted). Live or playback still goes by its IRC time.
+    #[tokio::test]
+    async fn a_kept_reaction_has_its_receipt_time_not_a_slow_irc_clock() {
+        let user = "rx-receipt-time";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let wire = format!("e2r1:{}.0.4.{}", "A".repeat(87), "B".repeat(40));
+        // The IRC server's clock is thirty minutes slow.
+        let at = (chrono::Utc::now() - chrono::Duration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        let mut events = state.user_subscribe(user);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={at} :bob!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        let rows = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.ts).collect::<Vec<_>>(), vec![recv], "kept with its receipt time");
+        let live = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::SealedReaction { ts, history, .. } => Some((ts, history)), _ => None });
+        assert_eq!(live, Some((recv, false)), "handed on with it, and live by its IRC time (within the hour)");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx36: the newest page carries no Signal reaction from before its first message (the
+    /// older messages around it are not in the page: it comes with the older page that holds
+    /// them); a shared-key one, which keeps no order, comes.
+    #[tokio::test]
+    async fn the_newest_page_carries_no_signal_reaction_from_before_its_first_message() {
+        let user = "rx-newest-early";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        let signal = format!("e2r1:{}.0.7.{}", "A".repeat(87), "B".repeat(40));
+        let psk = format!("e2r1p:{}.{}.{}.0", "E".repeat(16), "C".repeat(40), recv);
+        for (chat, first, wire, later) in [("bob", "[e2edm2]Zmlyc3Q=", &signal, "[e2edm2]bGF0ZXI"), ("carol", "sd8~first", &psk, "sd8~later")] {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":{chat}!u@h PRIVMSG me :{first}"), false, false, recv).await.unwrap();
+            dispatch_line(&state, user, conn_id, &conn, &format!(":{chat}!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+            for i in 0..3u32 { dispatch_line(&state, user, conn_id, &conn, &format!(":{chat}!u@h PRIVMSG me :{later}{i}="), false, false, recv).await.unwrap(); }
+        }
+        for (chat, wire, carried) in [("bob", &signal, false), ("carol", &psk, true)] {
+            for hidden_after in [None, Some(0)] {
+                let (tx, mut own) = tokio::sync::mpsc::channel(64);
+                let mut basis = crate::preferences::SocketBasis::default();
+                crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: chat.into(), limit: Some(2), before: None,
+                    before_id: None, status_view: None, sealed: true, hidden_after, req: None }, user, &state, &tx,
+                    crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+                let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                    crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
+                assert_eq!(lines.iter().any(|l| l.kind == crate::logs::SEALED_REACTION_KIND && &l.text == wire), carried,
+                    "{chat} ({hidden_after:?}): the reaction before the page's first message comes: {carried}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx35: the newest page holds the newest messages by IRC time; one logged among them but
+    /// older by its IRC time (a bouncer's playback) is left out — so what the page covers, and the
+    /// reactions it carries, stop before it (by log id): no reaction logged after it opens ahead of
+    /// it. The rest comes with the continuation (`more`).
+    #[tokio::test]
+    async fn the_newest_page_stops_before_a_message_it_left_out() {
+        let user = "rx-newest-gap";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~one", false, false, recv - 30).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~two", false, false, recv - 20).await.unwrap();
+        // A bouncer's playback of an older message, logged now; then a reaction, then a new message.
+        let at = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={at} :carol!u@h PRIVMSG me :sd8~played back"), false, false, recv).await.unwrap();
+        let wire = format!("e2r1p:{}.{}.{}.0", "G".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~three", false, false, recv - 10).await.unwrap();
+        let all = state.logger.read_logs(user, conn_id, "carol", 50).await.unwrap();
+        let played = all.iter().find(|l| l.text == "sd8~played back").unwrap().id;
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(3), before: None,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let (lines, covered, more) = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, covered, more, .. } => Some((lines, covered, more)), _ => None }).unwrap();
+        assert!(lines.iter().all(|l| l.text != "sd8~played back"), "the page left it out (by IRC time)");
+        // (The final review's rule: the page's messages are all sent, as before; its reactions
+        // stop before the message it left out, and the rest — reactions only — come later.)
+        let texts: Vec<&str> = lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["sd8~one", "sd8~two", "sd8~three"], "every message of the page, as before");
+        assert_eq!(covered, Some(played - 1), "its reactions cover up to the message it left out");
+        assert!(more, "the rest comes later");
+        assert!(lines.iter().all(|l| l.kind != crate::logs::SEALED_REACTION_KIND), "no reaction past it");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx34: an older page's reactions between its own messages come first: rows after its
+    /// last message (before the browser's oldest shown line) never crowd them out of the answer.
+    #[tokio::test]
+    async fn an_older_page_keeps_the_reactions_between_its_messages_first() {
+        let user = "rx-older-between";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        let psk = |tag: &str, i: u32| format!("e2r1p:{tag}{:0>15}.{}.{}.0", i, "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~one", false, false, recv - 100).await.unwrap();
+        let between = psk("B", 0);
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{between}"), false, false, recv - 90).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~two", false, false, recv - 80).await.unwrap();
+        for i in 0..300u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{}", psk("A", i)), false, false, recv - 70).await.unwrap();
+        }
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~shown", false, false, recv).await.unwrap();
+        let shown = state.logger.read_logs(user, conn_id, "carol", 50).await.unwrap().into_iter().find(|l| l.text == "sd8~shown").unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: Some(shown.ts),
+            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
+        assert!(lines.iter().any(|l| l.text == "sd8~one") && lines.iter().any(|l| l.text == "sd8~two"));
+        assert!(lines.iter().any(|l| l.kind == crate::logs::SEALED_REACTION_KIND && l.text == between), "the reaction between its messages");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Accepted limit (codex-rx34): the "status" log is read as in 0.5.49 — the network console's
+    /// history is the whole log (the browser shows the private chat's lines in its window, and
+    /// our own lines to the nick "status" in the console while that chat is not open there), and
+    /// the private chat with the user named "status" has no reaction catch-up: its encrypted
+    /// reactions come live only, never kept as rows, and its history carries no rows or position.
+    #[tokio::test]
+    async fn the_status_log_reads_as_in_production() {
+        let user = "rx-status-prod";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:status"), "e2e3.channel").await.unwrap();
+        let t = chrono::Utc::now().timestamp();
+        assert!(state.logger.append(user, conn_id, "status", t - 5, "*", "a server line", "notice").await > 0);
+        assert!(state.logger.append(user, conn_id, "status", t - 4, "me", "hello status", "privmsg").await > 0);
+        dispatch_line(&state, user, conn_id, &conn, ":status!u@h PRIVMSG me :hi there", false, false, t - 3).await.unwrap();
+        // Their encrypted reaction: live, kept nowhere.
+        let wire = format!("e2r1p:{}.{}.{}.0", "S".repeat(16), "C".repeat(40), t);
+        dispatch_line(&state, user, conn_id, &conn, &format!(":status!u@h PRIVMSG me :{wire}"), false, false, t).await.unwrap();
+        assert!(state.logger.hidden_rows(user, conn_id, "status", 0, None, Some(crate::logs::StatusView::Query)).await.unwrap().is_empty(), "no row kept");
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                crate::ServerEvent::LogLines { lines, covered, .. } | crate::ServerEvent::SyncLines { lines, covered, .. } => Some((lines, covered)), _ => None }).unwrap()
+        } };
+        for view in [None, Some("query")] {
+            let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(200), before: None,
+                before_id: None, status_view: view.map(Into::into), sealed: true, hidden_after: None, req: None }).await;
+            let sync = ask(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "status".into(), after_id: 0, status_view: view.map(Into::into),
+                reactions_after: None, sealed: true, hidden_after: None, req: None }).await;
+            for (lines, covered) in [page, sync] {
+                let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
+                assert!(texts.contains(&"hello status".to_string()) && texts.contains(&"hi there".to_string()), "{view:?}: {texts:?}");
+                assert_eq!(texts.contains(&"a server line".to_string()), view.is_none(), "{view:?}: the console's answer is the whole log");
+                assert!(covered.is_none() && lines.iter().all(|l| !crate::logs::is_hidden_kind(&l.kind)), "no rows, no position");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Accepted limit (owner decision after codex-rx20, as in production): a page asked by time
+    /// alone (a jump from search or a notice) carries its messages only — every one of them, the one
+    /// asked for too; reactions no device opened yet show once that part of the chat is scrolled
+    /// through (pages asked by a message id carry them).
+    #[tokio::test]
+    async fn a_jump_by_time_carries_its_messages_only() {
+        let user = "rx-jump-busy";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~older", false, false, recv - 10).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~the one asked for", false, false, recv).await.unwrap();
+        for i in 0..300u32 {
+            let wire = format!("e2r1p:{:0>16}.{}.{}.0", i, "C".repeat(40), recv);
+            dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        }
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~the next second", false, false, recv + 1).await.unwrap();
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(300), before: Some(recv + 1),
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let (lines, older) = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, older, .. } => Some((lines, older)), _ => None }).unwrap();
+        assert!(lines.iter().any(|l| l.text == "sd8~the one asked for") && lines.iter().any(|l| l.text == "sd8~older"), "every message, the one asked for too");
+        assert!(lines.iter().all(|l| l.kind != crate::logs::SEALED_REACTION_KIND), "no reaction rows");
+        assert!(older.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx17: a bouncer's playback of a private shared-key reaction addressed to the nick we
+    /// had then (ours changed since) is kept in its sender's chat with that nick, never shown as a
+    /// chat line.
+    #[tokio::test]
+    async fn a_played_back_reaction_to_our_earlier_nick_is_kept_with_that_nick() {
+        let user = "rx-playback-nick";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, recv).await.unwrap();
+        conn.lock().await.nick = "renamed".into();
+        let mut events = state.user_subscribe(user);
+        let stamp = (chrono::Utc::now() - chrono::Duration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let wire = format!("e2r1p:{}.{}.{}.0", "P".repeat(16), "C".repeat(40), recv - 1800);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={stamp} :carol!u@h PRIVMSG me :{wire}"), false, false, recv).await.unwrap();
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(!seen.iter().any(|e| matches!(e, crate::ServerEvent::IrcMessage { text, .. } if text == &wire)), "never a chat line");
+        let carol = state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap();
+        assert_eq!(carol.iter().map(|r| (r.text.as_str(), r.irc_recipient.as_deref())).collect::<Vec<_>>(), vec![(wire.as_str(), Some("me"))]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx15: a replayed 005 is history (the network may have changed its rule since): only
+    /// the session's own, current announcement is saved as the network's rule.
+    #[tokio::test]
+    async fn a_replayed_case_announcement_is_never_saved() {
+        let user = "rx-replayed-005";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        conn.lock().await.note_announced_casemapping(CaseMapping::Ascii);
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":irc.example.net 005 me CASEMAPPING=rfc1459 :are supported by this server", true, false, recv).await.unwrap();
+        assert_eq!(known_casemapping(conn_id), Some(CaseMapping::Ascii), "a replayed announcement is not saved");
+        dispatch_line(&state, user, conn_id, &conn, ":irc.example.net 005 me CASEMAPPING=rfc1459 :are supported by this server", false, false, recv).await.unwrap();
+        assert_eq!(known_casemapping(conn_id), Some(CaseMapping::Rfc1459), "a live one is");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx15: a reaction in the core's backlog addressed to the nick we had when it came (it
+    /// changed while this web server was away) is kept in its sender's chat, as messages are; a
+    /// shared-key one keeps the nick it was addressed to (it is opened with that nick).
+    #[tokio::test]
+    async fn a_backlog_reaction_to_our_earlier_nick_is_kept_with_that_nick() {
+        let user = "rx-old-nick";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_channel_key(user, &format!("@{conn_id}:carol"), "e2e3.channel").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :sd8~first", false, false, recv).await.unwrap();
+        // Our nick is "renamed" now; the backlog's lines were addressed to "me".
+        conn.lock().await.nick = "renamed".into();
+        let signal = format!("e2r1:{}.0.7.{}", "A".repeat(87), "B".repeat(40));
+        let shared = format!("e2r1p:{}.{}.{}.0", "N".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{signal}"), true, true, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{shared}"), true, true, recv).await.unwrap();
+        let bob = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        assert_eq!(bob.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), vec![signal.as_str()], "kept in bob's chat");
+        let carol = state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap();
+        assert_eq!(carol.len(), 1, "kept in carol's chat");
+        assert_eq!(carol[0].irc_recipient.as_deref(), Some("me"), "with the nick it was addressed to");
+        // codex-rx16: the event the browsers get says so too (it can come before the history).
+        let mut events = state.user_subscribe(user);
+        let again = format!("e2r1p:{}.{}.{}.0", "M".repeat(16), "C".repeat(40), recv);
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :{again}"), true, true, recv).await.unwrap();
+        let told = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
+            crate::ServerEvent::SealedReaction { irc_recipient, .. } => Some(irc_recipient), _ => None });
+        assert_eq!(told, Some(Some("me".to_string())));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx13: a history answer goes to the asking socket only — an inbox preview too
+    /// (another browser's preview, broadcast, took a page's own pending answer) — with the
+    /// request's own id.
+    #[tokio::test]
+    async fn a_history_answer_goes_to_its_asker_with_its_request_id() {
+        let user = "rx-preview-asker";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :hello there", false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        let mut broadcast = state.user_subscribe(user);
+        let ask = |req: &str| { let (state, req) = (&state, req.to_string()); async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(1), before: None,
+                before_id: None, status_view: None, sealed: false, hidden_after: None, req: Some(req) }, user, state, &tx,
+                crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
+                crate::ServerEvent::LogLines { req, lines, .. } => Some((req, lines.len())), _ => None })
+        } };
+        assert_eq!(ask("p17").await, Some((Some("p17".to_string()), 1)), "to the asker, with its id");
+        assert!(!std::iter::from_fn(|| broadcast.try_recv().ok()).any(|e| matches!(e, crate::ServerEvent::LogLines { .. })),
+            "never to the account's other pages");
+        assert_eq!(ask("not an id!").await, Some((None, 1)), "(only a short token is echoed)");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx12: a network's case rule, once announced, is kept across restarts.
+    #[test]
+    fn a_networks_case_rule_is_kept_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("cryptirc-cm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("known-casemappings.json"), br#"{"99999999-2222-3333-4444-555555555555":"ascii"}"#).unwrap();
+        load_known_casemappings(dir.to_str().unwrap());
+        assert_eq!(known_casemapping("99999999-2222-3333-4444-555555555555"), Some(CaseMapping::Ascii));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx11/13: one naming rule for a chat's reaction record on both sides — the network's
+    /// own case rule (ASCII letters, and RFC1459's punctuation where the rule pairs it), as the
+    /// browsers fold (static/reactions.js sealedRecordFold); scripts/test-e2e-rx-away.mjs checks
+    /// the same vectors. On an ASCII network `#a[b]` and `#a{b}` are two chats with two records,
+    /// and so are `#Ä` and `#ä`.
+    #[test]
+    fn a_reaction_record_is_named_alike_by_server_and_browser() {
+        use cryptirc::ircproto::CaseMapping;
+        let conn = "0f7e3c1a-1111-4222-8333-944455556666";
+        let name = |m: CaseMapping, chat: &str| crate::e2e::E2EStore::reaction_record_name(conn, &crate::e2e::record_fold(m, chat));
+        assert_eq!(crate::e2e::record_fold(CaseMapping::Rfc1459, "#CAFÉ[X]~"), "#cafÉ{x}^");
+        assert_eq!(crate::e2e::record_fold(CaseMapping::StrictRfc1459, "#CAFÉ[X]~"), "#cafÉ{x}~");
+        assert_eq!(crate::e2e::record_fold(CaseMapping::Ascii, "ΣΊΣΥΦΟΣ"), "ΣΊΣΥΦΟΣ");
+        assert_ne!(name(CaseMapping::Ascii, "#Ä"), name(CaseMapping::Ascii, "#ä"));
+        assert_eq!(name(CaseMapping::Ascii, "#AB"), name(CaseMapping::Ascii, "#ab"));
+        assert_eq!(name(CaseMapping::Rfc1459, "#CAFÉ"), "__rx_9d5185b484ae97f774133a6cf679aa4e");
+        assert_eq!(name(CaseMapping::Ascii, "#A[B]"), "__rx_6c0c8777ae15a985d338f8afc8ccb81d");
+        assert_eq!(name(CaseMapping::Rfc1459, "#A[B]"), "__rx_140053a926b8d15d38139a045c07e83e");
+        assert_ne!(name(CaseMapping::Ascii, "#a[b]"), name(CaseMapping::Ascii, "#a{b}"));
+    }
+
+    /// codex-rx11: a first visit (no saved position) gets the newest page of rows before the
+    /// page's first line with it; a catch-up past the read budget brings its stretch's rows
+    /// first; a CryptIRC page's "status" request without a view is the console's only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_visits_backlogs_and_the_console_keep_reactions_in_order() {
+        let user = "rx-first-visit";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(0)), false, false, recv).await.unwrap();
+        for i in 0..5u32 { dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :[e2edm2]bGF0ZXI{i}="), false, false, recv).await.unwrap(); }
+        let hidden = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        let ask = |cmd: crate::ClientMessage| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            std::iter::from_fn(|| own.try_recv().ok()).collect::<Vec<_>>()
+        } };
+        let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(3), before: None,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }).await;
+        let (lines, from) = page.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, hidden_after, .. } => Some((lines, hidden_after)), _ => None }).unwrap();
+        assert!(lines.iter().all(|l| l.id != hidden[0].id), "an earlier Signal reaction comes with the older page (codex-rx36)");
+        assert_eq!(from, Some(0));
+        // The console: a page's request without a view gets the whole "status" log, as in 0.5.49
+        // (the browser puts the private chat's lines in its window; codex-rx34).
+        dispatch_line(&state, user, conn_id, &conn, ":irc.example.net NOTICE me :Welcome", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":status!u@h PRIVMSG me :a private line", false, false, recv).await.unwrap();
+        let answer = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
+            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None }).await;
+        let (lines, view) = answer.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, view, .. } => Some((lines, view)), _ => None }).unwrap();
+        assert_eq!(view.as_deref(), Some("server"));
+        assert!(lines.iter().any(|l| l.text == "a private line") && lines.iter().any(|l| l.text == "Welcome"), "the whole log");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx10: a newest page asked for with this browser's saved position brings the
+    /// reactions since then that lie before its first line (when they fit), says where they
+    /// start, and still covers up to its end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_newest_page_brings_the_reactions_since_the_saved_position() {
+        let user = "rx-reopen";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(0)), false, false, recv).await.unwrap();
+        for i in 0..5u32 { dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :[e2edm2]bGF0ZXI{i}="), false, false, recv).await.unwrap(); }
+        let messages = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        let hidden = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        let ask = |hidden_after: Option<u64>| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(3), before: None,
+                before_id: None, status_view: None, sealed: true, hidden_after, req: None }, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let mut out = None;
+            while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { lines, covered, hidden_after, .. } = ev { out = Some((lines, covered, hidden_after)); } }
+            out.expect("answered")
+        } };
+        // Without a saved position (codex-rx11): the newest page of earlier rows comes too — but
+        // never a Signal one from before its first message (codex-rx36: with the older page).
+        let (lines, _, from) = ask(None).await;
+        assert!(from == Some(0) && lines.iter().all(|l| l.id != hidden[0].id));
+        // With one (the first message): where the rows start; the Signal reaction before the
+        // page's first message comes with the older page (codex-rx36).
+        let (lines, covered, from) = ask(Some(messages[0].id)).await;
+        assert_eq!(from, Some(messages[0].id));
+        assert!(lines.iter().all(|l| l.id != hidden[0].id));
+        assert_eq!(lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).count(), 3, "the page's messages as before");
+        assert!(covered.is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx10: the "status" log's answers to a CryptIRC page go to the asking socket only
+    /// and name the window that asked, so another page's console answer never takes the private
+    /// chat's place. Clear All Data says where it cleared up to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_answers_name_their_window_and_clear_all_data_its_mark() {
+        let user = "rx-status-view";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        dispatch_line(&state, user, conn_id, &conn, ":irc.example.net NOTICE me :Welcome", false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        let mut broadcast = state.user_subscribe(user);
+        for (view, sealed) in [("server", false), ("query", true)] {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
+                before_id: None, status_view: Some(view.into()), sealed, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let mut seen = None;
+            while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { view: v, .. } = ev { seen = Some(v); } }
+            assert_eq!(seen, Some(Some(view.to_string())), "{view}: to the asking socket, naming its window");
+        }
+        assert!(!std::iter::from_fn(|| broadcast.try_recv().ok()).any(|ev| matches!(ev, crate::ServerEvent::LogLines { .. })), "not to the others");
+        let (tx, _own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::ClearAllData {}, user, &state, &tx, crate::CommandSource::WebSocket {
+            outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let cleared = std::iter::from_fn(|| broadcast.try_recv().ok()).find_map(|ev| match ev { crate::ServerEvent::DataCleared { mark } => Some(mark), _ => None });
+        assert!(matches!(cleared, Some(Some(m)) if m > 0), "{cleared:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx9: the network's console has no encrypted reactions: its history answers carry
+    /// no position (only the private chat with the user "status" has one).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_console_gets_no_reaction_position() {
+        let user = "rx-console";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        dispatch_line(&state, user, conn_id, &conn, ":irc.example.net NOTICE me :Welcome", false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        let mut broadcast = state.user_subscribe(user);
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
+            before_id: None, status_view: Some("server".into()), sealed: true, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+            outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let mut covered = Some(Some(0));
+        while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { covered: c, .. } = ev { covered = Some(c); } }
+        while let Ok(ev) = broadcast.try_recv() { if let crate::ServerEvent::LogLines { covered: c, .. } = ev { covered = Some(c); } }
+        assert_eq!(covered, Some(None), "an answer, with no position");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx8: a catch-up after a backlog longer than the server reads at once still gives
+    /// the newest messages (as every catch-up did before hidden rows), covering nothing, instead
+    /// of an empty answer the browser could never go on from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_catch_up_past_the_read_budget_still_brings_the_messages() {
+        let user = "rx-sync-budget";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        // Past the read budget: the day file holds more than the reader takes at once (here,
+        // unreadable filler).
+        let day = std::fs::read_dir(tmp.join("logs")).unwrap().flatten()
+            .flat_map(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten())
+            .flat_map(|t| std::fs::read_dir(t.path()).into_iter().flatten().flatten())
+            .map(|f| f.path()).find(|p| p.extension().is_some_and(|x| x == "log")).expect("its day file");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&day).unwrap();
+            let filler = format!("{}\n", "x".repeat(1 << 20));
+            for _ in 0..17 { f.write_all(filler.as_bytes()).unwrap(); }
+        }
+        // (codex-rx11: a reaction in that stretch comes with them, first.)
+        dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40)), false, false, recv).await.unwrap();
+        for i in 0..3u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :[e2edm2]bmV3ZXI{i}="), false, false, recv).await.unwrap();
+        }
+        let (tx, mut own) = tokio::sync::mpsc::channel(64);
+        let mut basis = crate::preferences::SocketBasis::default();
+        crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: 0, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+            outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+        let mut answer = None;
+        while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::SyncLines { lines, covered, .. } = ev { answer = Some((lines, covered)); } }
+        let (lines, covered) = answer.expect("answered");
+        // (The final review's rule: its messages are exactly production's newest-window answer.)
+        assert_eq!(lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).count(), 3, "the newest messages");
+        assert!(crate::logs::is_hidden_kind(&lines[0].kind), "after the reaction of that stretch, first");
+        assert!(covered.is_some(), "the reactions' page says how far it covers");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx8: the sweep of encrypted-reaction records unused for 31 days removes only the
+    /// records of chats with no history left; a quiet chat whose messages are kept keeps its.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quiet_chat_keeps_its_reaction_record() {
+        let user = "rx-sweep";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, chrono::Utc::now().timestamp()).await.unwrap();
+        let store = &state.e2e_store;
+        let kept = crate::e2e::E2EStore::reaction_record_name(conn_id, "bob");
+        let gone = crate::e2e::E2EStore::reaction_record_name(conn_id, "nobody");
+        for name in [&kept, &gone] {
+            let mut permit = None;
+            for version in [3, 2, 1] { if let Some(p) = store.write_permit(user, version).await { permit = Some(p); break; } }
+            store.store_session_cas(user, name, "e2e3.r", "", 0, permit.unwrap()).await.unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        for f in std::fs::read_dir(tmp.join("e2e")).unwrap().flatten().flat_map(|u| std::fs::read_dir(u.path().join("sessions")).into_iter().flatten().flatten()) {
+            if f.file_name().to_string_lossy().starts_with("__rx_") { std::fs::File::options().write(true).open(f.path()).unwrap().set_modified(old).unwrap(); }
+        }
+        let live = crate::live_reaction_records(&state.logger).await.expect("every chat named");
+        assert_eq!(store.sweep_reaction_records(crate::logs::RX_RETENTION_DAYS + 1, &live).await, 1);
+        assert!(store.load_session(user, &kept).await.is_some(), "bob's chat has history: its record stays");
+        assert!(store.load_session(user, &gone).await.is_none());
+        // codex-rx9: a chat whose directory holds a hash of its long name cannot be named — then
+        // nothing is swept at all.
+        let long = format!("#{}", "c".repeat(300));
+        assert!(state.logger.append(user, conn_id, &long, chrono::Utc::now().timestamp(), "carol", "hi", "privmsg").await > 0);
+        assert!(crate::live_reaction_records(&state.logger).await.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx8: a reaction whose IRC time is past the live hour (a bouncer's playback that
+    /// marks itself no other way) goes to the browsers as history, like a batch's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_reaction_line_is_history_however_it_comes() {
+        let user = "rx-old-stamp";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":bob!u@h PRIVMSG me :[e2edm2]Zmlyc3Q=", false, false, recv).await.unwrap();
+        let mut events = state.user_subscribe(user);
+        let stamp = |secs: i64| chrono::DateTime::from_timestamp(recv - secs, 0).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        for (age, n) in [(7200, 1), (60, 2)] {
+            dispatch_line(&state, user, conn_id, &conn, &format!("@time={} :bob!u@h PRIVMSG me :e2r1:{}.0.{n}.{}", stamp(age), "A".repeat(87), "B".repeat(40)),
+                false, false, recv).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.try_recv() { if let crate::ServerEvent::SealedReaction { history, .. } = ev { seen.push(history); } }
+        assert_eq!(seen, vec![true, false], "two hours old: history; a minute old: live");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// codex-rx8: the first reaction of a chat whose first message is still held (the vault is
+    /// locked, so the chat has no directory yet) waits behind that message and is written
+    /// after it at unlock, not lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reaction_waits_behind_its_chats_first_held_message() {
+        let user = "rx-held-first";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        state.e2e_store.store_session(user, &format!("@{conn_id}:carol"), "sealed-session").await.unwrap();
+        let recv = chrono::Utc::now().timestamp();
+        state.crypto.lock(user).await;
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :[e2edm2]aGVsbG8=", false, false, recv).await.unwrap();
+        dispatch_line(&state, user, conn_id, &conn, &format!(":carol!u@h PRIVMSG me :e2r1:{}.0.1.{}", "A".repeat(87), "B".repeat(40)), false, false, recv).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        flush_held_logs(&state, user).await;
+        assert_eq!(state.logger.read_logs(user, conn_id, "carol", 10).await.unwrap().len(), 1);
+        let hidden = state.logger.hidden_rows(user, conn_id, "carol", 0, None, None).await.unwrap();
+        assert_eq!(hidden.len(), 1, "the reaction is kept, after its message");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The history a browser asks for with `sealed` carries the hidden rows among its lines in
+    /// log order (the newest page: from its oldest line on; an older page: up to its cursor; a
+    /// catch-up: after the browser's position) and goes only to the asking socket. Without it
+    /// (the terminal client, older pages), the answer is the messages only, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_answers_carry_hidden_rows_only_to_the_asking_browser() {
+        let user = "rx-away-history";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let signal = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        for i in 0..6u32 {
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :[e2edm2]bWVzc2FnZS{i}="), false, false, recv).await.unwrap();
+            dispatch_line(&state, user, conn_id, &conn, &format!(":bob!u@h PRIVMSG me :{}", signal(i)), false, false, recv).await.unwrap();
+        }
+        let messages = state.logger.read_logs(user, conn_id, "bob", 50).await.unwrap();
+        let hidden = state.logger.hidden_rows(user, conn_id, "bob", 0, None, None).await.unwrap();
+        assert_eq!((messages.len(), hidden.len()), (6, 6));
+        let mut broadcast = state.user_subscribe(user);
+        let ask = |cmd: crate::ClientMessage, browser: bool| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser }).await;
+            let mut out = Vec::new();
+            while let Ok(ev) = own.try_recv() { out.push(ev); }
+            out
+        } };
+        let lines_of = |events: &[crate::ServerEvent]| events.iter().find_map(|e| match e {
+            crate::ServerEvent::LogLines { lines, .. } | crate::ServerEvent::SyncLines { lines, .. } =>
+                Some(lines.iter().map(|l| (l.id, l.kind.clone())).collect::<Vec<_>>()),
+            _ => None,
+        });
+        let kinds = |rows: &[(u64, String)]| rows.iter().filter(|(_, k)| k == crate::logs::SEALED_REACTION_KIND).count();
+        // The newest page of 4 messages: the hidden rows from its oldest line on, in order (a
+        // first visit's two earlier Signal ones come with the older page, codex-rx36).
+        let newest = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(4), before: None,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+        let page = lines_of(&newest).expect("answered to the asking socket");
+        assert!(page.windows(2).all(|w| w[0].0 < w[1].0), "log order: {page:?}");
+        assert_eq!((page.len() - kinds(&page), kinds(&page)), (4, 4), "{page:?}");
+        assert!(broadcast.try_recv().is_err(), "not to the account's other sockets");
+        // An older page up to its cursor (the page's oldest message): the rest.
+        let cursor = page.iter().find(|(_, k)| k != crate::logs::SEALED_REACTION_KIND).unwrap().0;
+        let older = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(4), before: Some(recv),
+            before_id: Some(cursor), status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+        let older = lines_of(&older).unwrap();
+        assert!(older.iter().all(|(id, _)| *id < cursor));
+        assert_eq!((older.len() - kinds(&older), kinds(&older)), (2, 2), "{older:?}");
+        // A catch-up after a position: what is newer, both kinds.
+        let after = hidden[3].id;
+        let sync = ask(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: after, status_view: None,
+            reactions_after: None, sealed: true, hidden_after: None, req: None }, true).await;
+        let sync = lines_of(&sync).unwrap();
+        assert!(sync.iter().all(|(id, _)| *id > after) && kinds(&sync) == 2 && sync.len() == 4, "{sync:?}");
+        // Without `sealed`, or from a client that is not a CryptIRC page: messages only, to
+        // every socket of the account, as before.
+        for (sealed, browser) in [(false, true), (true, false)] {
+            let own = ask(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: 0, status_view: None,
+                reactions_after: None, sealed, hidden_after: None, req: None }, browser).await;
+            assert!(lines_of(&own).is_none());
+            let mut seen = None;
+            while let Ok(ev) = broadcast.try_recv() {
+                if let crate::ServerEvent::SyncLines { lines, .. } = ev { seen = Some(lines); }
+            }
+            let seen = seen.expect("broadcast");
+            assert_eq!(seen.len(), 6);
+            assert!(seen.iter().all(|l| !crate::logs::is_hidden_kind(&l.kind)));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A catch-up covers one committed range for messages and hidden rows alike and goes on
+    /// page by page: with more hidden rows than a page, the answer ends at its last row (its
+    /// messages too) and says so; going on from there gives the rest. The browser's position
+    /// in the hidden rows is its own: a newer message never moves it past a reaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catch_ups_page_through_one_committed_range() {
+        let user = "rx-away-pages";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        let mut feed = Vec::new();
+        for i in 0..300u32 {
+            if i % 50 == 0 { feed.push(format!(":carol!u@h PRIVMSG #secret :sd8~message{i}")); }
+            feed.push(format!(":carol!u@h PRIVMSG #secret :e2r1p:{}.{}.1700000000.0", format!("{:016}", i).replace('0', "A"), "B".repeat(40)));
+        }
+        for line in &feed { dispatch_line(&state, user, conn_id, &conn, line, false, false, recv).await.unwrap(); }
+        let ask = |after_id: u64, hidden_after: Option<u64>| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(64);
+            let mut basis = crate::preferences::SocketBasis::default();
+            crate::handle_command(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "#secret".into(), after_id, status_view: None,
+                reactions_after: None, sealed: true, hidden_after, req: None }, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
+            let mut out = None;
+            while let Ok(ev) = own.try_recv() {
+                if let crate::ServerEvent::SyncLines { lines, covered, more, .. } = ev { out = Some((lines, covered, more)); }
+            }
+            out.expect("answered")
+        } };
+        let (lines, covered, more) = ask(0, None).await;
+        let covered = covered.unwrap();
+        assert!(more, "more than a page");
+        assert!(lines.iter().all(|l| l.id <= covered) && lines.iter().any(|l| l.kind == "privmsg"));
+        assert_eq!(lines.iter().filter(|l| crate::logs::is_hidden_kind(&l.kind)).count(), 256);
+        let (rest, end, more2) = ask(covered, Some(covered)).await;
+        assert!(!more2);
+        let mut seen: Vec<u64> = lines.iter().chain(rest.iter()).map(|l| l.id).collect();
+        let n = seen.len();
+        seen.sort(); seen.dedup();
+        assert_eq!((n, seen.len()), (306, 306), "every message and reaction once");
+        assert!(rest.iter().all(|l| l.id > covered && l.id <= end.unwrap()));
+        // A newer message does not move the hidden position: asked with its own position, the
+        // reactions after it come although messages after them were already seen.
+        let reaction = rest.iter().find(|l| crate::logs::is_hidden_kind(&l.kind)).unwrap().id;
+        let (again, _, _) = ask(end.unwrap(), Some(reaction - 1)).await;
+        assert!(again.iter().any(|l| l.id == reaction));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A line whose write failed stays held; a later line of the same conversation waits behind
+    /// it (not written ahead with a smaller id), so the conversation keeps its arrival order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_line_keeps_later_lines_of_its_conversation_behind_it() {
+        let user = "rx-away-held";
+        let (state, conn, tmp) = rx_state(user).await;
+        let conn_id = "11111111-2222-3333-4444-555555555555";
+        let recv = chrono::Utc::now().timestamp();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG #secret :sd8~first", false, false, recv).await.unwrap();
+        state.crypto.lock(user).await;
+        // (Played back with yesterday's time: it goes to yesterday's day file.)
+        let yesterday = chrono::Utc::now() - chrono::Duration::hours(30);
+        let tag = yesterday.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        dispatch_line(&state, user, conn_id, &conn, &format!("@time={tag} :carol!u@h PRIVMSG #secret :sd8~held"), false, false, recv).await.unwrap();
+        state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
+        // That day file cannot be written now (a disk error): the flush keeps the held line,
+        // while today's file takes the later line as usual.
+        let file = tmp.join("logs").join(conn_id).join("_23secret").join(format!("{}.log", yesterday.date_naive()));
+        std::fs::write(&file, "").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms.clone()).unwrap();
+        dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG #secret :sd8~later", false, false, recv).await.unwrap();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&file, perms).unwrap();
+        flush_held_logs(&state, user).await;
+        let lines = state.logger.read_logs(user, conn_id, "#secret", 50).await.unwrap();
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["sd8~first", "sd8~held", "sd8~later"], "in arrival order, by id");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // ── R4: f1 fragments of long encrypted messages ─────────────────────────────────────
 
     fn r4_events(rx: &mut tokio::sync::broadcast::Receiver<crate::ServerEvent>) -> Vec<crate::ServerEvent> {
@@ -5293,7 +8082,7 @@ mod tests {
         for i in 1..=4 {
             let text = format!("part {i} of a long message");
             let chat = crate::notifications::IncomingChat { username: user, user_nick: "me", conn_id: "c-r3s-1", net_label: "",
-                conversation: "erin", from: "erin", prefix: Some("erin!u@h"), text: &text, ts: 0, notice: false, push_ok: true, away: true };
+                conversation: "erin", from: "erin", prefix: Some("erin!u@h"), text: &text, ts: 0, notice: false, push_ok: true, away: true, msg_id: 0 };
             pending.push(state.notifier.incoming(chat).expect("may push"));
         }
         for p in pending.into_iter().rev() { p.submit(); }
@@ -5302,13 +8091,29 @@ mod tests {
         assert_eq!(pushes, vec!["CryptIRC — DM from erin | <erin> part 1 of a long message"]);
     }
 
+    /// A push carries the line's log id, so a tap on it finds exactly that line (two lines from
+    /// one sender in the same second have the same time).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_carries_the_lines_log_id() {
+        let user = "rv-msgid";
+        let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
+        let chat = crate::notifications::IncomingChat { username: user, user_nick: "me", conn_id: "c-r3s-1", net_label: "",
+            conversation: "erin", from: "erin", prefix: Some("erin!u@h"), text: "hello", ts: 0, notice: false, push_ok: true, away: true, msg_id: 42 };
+        state.notifier.incoming(chat).expect("may push").submit();
+        state.notifier.settled().await;
+        let pushes = state.notifier.captured_pushes();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0]["msg_id"], 42);
+    }
+
     /// R4FX-S: a decision that is never submitted (dropped) does not hold up later ones.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_push_decision_does_not_block_the_queue() {
         let user = "rv-drop";
         let (state, _conn, tmp) = r3s_setup(user, r3s_on()).await;
         let chat = |from: &'static str, text: &'static str| crate::notifications::IncomingChat { username: user, user_nick: "me", conn_id: "c-r3s-1", net_label: "",
-            conversation: from, from, prefix: None, text, ts: 0, notice: false, push_ok: true, away: true };
+            conversation: from, from, prefix: None, text, ts: 0, notice: false, push_ok: true, away: true, msg_id: 0 };
         let first = state.notifier.incoming(chat("ann", "dropped")).expect("may push");
         let second = state.notifier.incoming(chat("ben", "kept")).expect("may push");
         second.submit();
@@ -5728,4 +8533,6 @@ mod tests {
     mod fb2_t2;
     // A reaction to a message said once refused as "The same words were sent again later".
     mod same_words;
+    // codex-rx13: a reaction sent without echo-message and a clear waited for each other.
+    mod reaction_clear_locks;
 }

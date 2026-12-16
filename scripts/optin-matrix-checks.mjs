@@ -138,8 +138,8 @@ export async function checkOptInMatrix(h) {
   // 1. The one-time question: shown once, closing it means off, never again on another device.
   const dave = await account('md', base, hub, null);
   await waitFor(() => dave.page.evaluate("!!document.getElementById('e2e-dm-question')"), 'the one-time question');
-  check('the first login asks once: "Encrypt your private messages?" with Keep it off focused',
-    await dave.page.evaluate("document.querySelector('#e2e-dm-question .modal-title').textContent==='🔐 Encrypt your private messages?'&&document.activeElement?.dataset.choice==='off'"));
+  check('the first login asks once: "Turn on auto-encrypt?" with Keep it off focused',
+    await dave.page.evaluate("document.querySelector('#e2e-dm-question .modal-title').textContent==='🔐 Turn on auto-encrypt?'&&document.activeElement?.dataset.choice==='off'"));
   await dave.page.evaluate("document.querySelector('#e2e-dm-question').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))");
   await waitFor(() => dave.page.evaluate("!document.getElementById('e2e-dm-question')&&E2E.dmPolicy.enabled===false&&E2E.dmPolicy.asked&&!E2E._dmPolicyPending"), 'closing the question means off');
   const dave2 = await chromium('optin-' + dave.nick + '-second', base);

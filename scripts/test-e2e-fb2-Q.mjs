@@ -58,7 +58,8 @@ function engine(me = 'alice', { locked = false, policy = {}, storage = new Map()
     _e2eRefreshAccountState = async () => true;
     _e2eWatchMissingOffer = () => {};
     _e2eWs = async msg => { __out(msg); return true; };
-    e2eSaveState = async () => true;
+    // (A save that reports success, as the real one does once stored: /encrypt peer-off waits for it.)
+    e2eSaveState = () => { const p = Promise.resolve(true); E2E._stateSaving = p; p.then(() => { if (E2E._stateSaving === p) E2E._stateSaving = null; }); return p; };
     _e2eReadyToSendInner = async () => true;
     _e2ePlainContextCurrent = () => true;
     updateE2EIndicator = () => {};

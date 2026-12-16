@@ -91,7 +91,7 @@ main('offer-setup', async () => {
       rows.map(r => `${r.kind}@${r.from}${r.to ? '–' + r.to : ''}[${r.now}${r.nowTo !== undefined ? '→' + r.nowTo : ''}]`).join(' '));
     const slow = t2 - t1 > 1500;
     if (slow) {
-      check('setup progress: "Setting up encryption… ~N s" was shown while the offer went out', shown.some(p => /^🔐 Setting up encryption… ~\d+ s$/.test(p.text)));
+      check('setup progress: "Setting up encryption… ~N s" was shown while the offer went out', shown.some(p => /^🔐 (Starting|Finishing) encryption: [a-z ]+… ~\d+ s$/.test(p.text)));
       // Per step (the key answer after /encrypt on, then the offer with the first message): the
       // bar fills and never goes back within a step (a step ends with "Encrypted ✓").
       const steps = [[]];

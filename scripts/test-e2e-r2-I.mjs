@@ -271,13 +271,25 @@ test('a nick-only session the server lists still holds messages until this accou
 test('/encrypt peer-off (the pop-up\'s confirmed action) sends the user-confirmed mark', async () => {
   const e = engine();
   e.context.e2eSysMsg = () => {};
-  e.context.e2eSaveState = async () => {};
+  // (The sealed choice is saved first: the server is told only after a confirmed save.)
+  e.run(`e2eSaveState = () => (E2E._stateSaving = Promise.resolve(true))`);
   e.run(`E2E.dmPolicy = { user: 'alice', enabled: true, asked: true, explicit: [], plain: [], plainExpires: {}, skew: 0 }`);
   await e.run(`_e2eRunEncryptCommand(['peer-off', 'bob'], ${JSON.stringify(NET)}, 'bob', 'bob')`);
   const frame = e.sends.find(f => f.type === 'e2e_set_dm_policy');
   assert.ok(frame, 'policy change sent');
   assert.deepEqual([...frame.plain_add], [key('bob')]);
   assert.equal(frame.plain_confirmed, true);
+});
+
+test('/encrypt peer-off tells the server nothing when its sealed choice could not be saved', async () => {
+  const e = engine();
+  const said = [];
+  e.context.e2eSysMsg = (t, text) => said.push(text);
+  e.run(`e2eSaveState = () => (E2E._stateSaving = Promise.resolve(false))`);
+  e.run(`E2E.dmPolicy = { user: 'alice', enabled: true, asked: true, explicit: [], plain: [], plainExpires: {}, skew: 0 }`);
+  await e.run(`_e2eRunEncryptCommand(['peer-off', 'bob'], ${JSON.stringify(NET)}, 'bob', 'bob')`);
+  assert.equal(e.sends.filter(f => f.type === 'e2e_set_dm_policy').length, 0);
+  assert.ok(said.some(t => /Could not save "send normally"/.test(t)), said.join('\n'));
 });
 
 test('every plain_add the browser sends is a user confirmation', () => {
@@ -299,10 +311,13 @@ function lockedPage(hints) {
   return { e, policy, gated };
 }
 
-test('locked: the owner\'s "off" still releases chats, but not after the server showed "on" again', () => {
+// (Auto-encrypt: the owner's "off" no longer releases encrypted chats at all; the stale record
+// is still dropped. scripts/test-e2e-auto-encrypt.mjs.)
+test('locked: the owner\'s "off" keeps encrypted chats encrypted; a stale "off" record is dropped after the server showed "on" again', () => {
   const { e, policy, gated } = lockedPage({ dm: [key('bob')], ch: [], pd: [key('bob')], px: [], ao: true });
   policy({ enabled: false });
-  assert.equal(gated('bob'), true, 'the owner turned encryption off: unchanged, no unlock needed');
+  assert.equal(gated('bob'), false, 'the owner turned auto-encrypt off: an encrypted chat stays encrypted (held until unlock)');
+  assert.equal(gated('newbie'), true, 'a new chat goes out normally');
   // The owner turned it back on elsewhere; this device is still locked and sees it.
   policy({ enabled: true });
   assert.equal(JSON.parse(e.localStorage.getItem('cryptirc_e2e_hint_alice')).ao, false);
@@ -324,5 +339,6 @@ test('locked: a locked-time "off" is dropped the same way; this page\'s own unsa
   e.run('e2eSetDmEncryption(false)');
   policy({ enabled: true });
   assert.equal(JSON.parse(e.localStorage.getItem('cryptirc_e2e_acct_off_alice')).off, 1);
-  assert.equal(gated('bob'), true);
+  assert.equal(gated('bob'), false, 'bob stays encrypted (auto-encrypt off changes only how chats start)');
+  assert.equal(gated('newbie'), true, 'this page\'s own "off" applies to new chats');
 });

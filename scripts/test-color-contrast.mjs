@@ -215,6 +215,22 @@ function auditThemeSurfaces() {
   results.lowest[label]=Math.min(results.lowest[label]??Infinity,ratio);
   if(ratio<4.5) failure(label,theme,Math.round(ratio*100)/100);
  }
+ // The keyboard focus outline (--focus-ring) must stand out from the surface it is drawn
+ // on: WCAG non-text contrast, at least 3:1.
+ // The outline colour is read where the control is (regions have their own, see --ring).
+ const ringProbe=document.createElement('span');
+ ringProbe.style.cssText='position:fixed;left:-9px;top:-9px;width:1px;height:1px;outline:2px solid var(--ring)';
+ function ring(theme,label,selector){
+  const el=document.querySelector(selector);
+  if(!el) throw new Error('Missing focus outline surface '+selector);
+  el.append(ringProbe);
+  const bg=background(el);
+  const ratio=__ratio(css(blend(rgba(getComputedStyle(ringProbe).outlineColor),bg)),css(bg));
+  ringProbe.remove();
+  results.count++;
+  results.lowest[label]=Math.min(results.lowest[label]??Infinity,ratio);
+  if(ratio<3) failure(label,theme,Math.round(ratio*100)/100);
+ }
  function fits(theme,label,selector){
   const b=document.querySelector(selector).getBoundingClientRect();
   results.count++;
@@ -265,8 +281,14 @@ function auditThemeSurfaces() {
    ['channel directory users','.chanlist-users'],['channel directory topic','.chanlist-topic'],
    ['channel directory count','#chanlist-count'],['channel directory search hint','#chanlist-search','::placeholder']
   ]) contrast(name,label,selector,pseudo);
+  for(const [label,selector] of [
+   ['focus outline on the chat','#chat-area .msg-row'],['focus outline on the chat list','#network-list .chan-item:not(.active)'],
+   ['focus outline on the open chat','#network-list .chan-item.active'],['focus outline on the header','#topbar'],
+   ['focus outline on the message box','#input-wrap'],['focus outline on the user list','#nick-list']
+  ]) ring(name,label,selector);
   if(isMobileView()) openSidebar();
   toggleSettingsMenu();
+  ring(name,'focus outline in the settings menu','#settings-menu .settings-menu-item');
   fits(name,'settings menu layout','#settings-menu');
   contrast(name,'settings entry','#settings-menu .settings-menu-item');
   contrast(name,'settings search hint','#settings-search','::placeholder');
@@ -289,11 +311,16 @@ function auditThemeSurfaces() {
   contrast(name,'encryption status detail','.encrypt-status.off div span');
   contrast(name,'encryption action','.encrypt-btn');
   contrast(name,'encryption action detail','.encrypt-btn-sub');
+  contrast(name,'encryption action command','.encrypt-btn-cmd');
+  contrast(name,'encryption section heading','.encrypt-section-title');
   closeEncryptPanel();
   E2E.channelKeys['#dev']={};
   showEncryptPanel();
   contrast(name,'encrypted status','.encrypt-status.on strong');
   contrast(name,'encrypted status detail','.encrypt-status.on div span');
+  contrast(name,'encryption fold-out','.encrypt-more > summary');
+  ring(name,'focus outline in a window','.encrypt-box');
+  ring(name,'focus outline on a window button','.encrypt-btn');
   closeEncryptPanel();
   delete E2E.channelKeys['#dev'];
   E2E.keyReady=false;
@@ -301,6 +328,7 @@ function auditThemeSurfaces() {
  closeChanList();
  historyBanner.remove();
  noMotion.remove();
+ ringProbe.remove();
  return results;
 }
 for(const [w,h,mobile] of [[1440,900,false],[390,844,true]]){

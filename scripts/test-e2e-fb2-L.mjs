@@ -630,36 +630,38 @@ function panelOf(d) {
   const cut = name => { const m = new RegExp('^function ' + name + '\\(', 'm').exec(app); assert.ok(m, name); return app.slice(m.index, app.indexOf('\n}\n', m.index) + 2); };
   const el = () => ({ innerHTML:'', textContent:'', classList:{ add() {}, remove() {}, contains: () => false }, dataset:{},
     appendChild() {}, prepend() {}, isConnected:false,
+    insertAdjacentHTML(where, html) { this.innerHTML = where === 'afterbegin' ? html + this.innerHTML : this.innerHTML + html; },
     querySelector(sel) { if (!this._q) this._q = {}; return this._q[sel] ||= { textContent:'', prepend() {} }; } });
   const els = { 'encrypt-panel-body':el(), 'encrypt-panel-title':el(), 'encrypt-overlay':el() };
   d.context.document.getElementById = id => els[id] || null;
   d.context.document.createElement = () => el();
   d.run(`var _STATUS_NICK_Q = '\\u0000status'; function _bindEncryptDelegation() {} function isMessagesActive() { return false; }
     function isUploadsActive() { return false; } function isChanListActive() { return false; } function _overlayOpen() {} function closeEncryptPanel() {}
-    e2eAppendTroubleshooting = () => {}; ${cut('_e2eRealTarget')} ${cut('_e2eUiName')} ${cut('_showEncryptPanel')}`);
+    e2eAppendTroubleshooting = () => {}; function _addEncryptCmdHints() {}
+    ${cut('_e2eRealTarget')} ${cut('_e2eUiName')} ${cut('_showEncryptPanel')}`);
   return () => {
     d.run('_showEncryptPanel()');
     const body = els['encrypt-panel-body'];
     return { html: body.innerHTML, detail: body._q?.['.encrypt-status-detail']?.textContent || '' };
   };
 }
-test('FB2-4-6: the Encryption panel of a channel whose messages are held says so, offers the key and plain text by choice, and not "Generate Key"', async () => {
+test('FB2-4-6: the Encryption panel of a channel whose messages are held says so, offers the key and plain text by choice, and not "Make a Key"', async () => {
   // (1) The settings say #ops is encrypted on this connection, but its key is not here.
   const server = fakeServer(), master = await masterKey();
   const d = await browser(server, master, { state:{ v:1, seq:2, idfp:'', trust:{}, dm:{}, ch:{ [SLOT]:{ on:1, g:1, n:1 } } } });
   const show = panelOf(d);
   assert.equal(sendState(d).mode, 'blocked');
   let p = show();
-  assert.doesNotMatch(p.html, /Not Encrypted|sent in plaintext/, 'not "Messages are sent in plaintext" for a channel that holds them');
+  assert.doesNotMatch(p.html, /Not encrypted|sent in plaintext|like normal IRC/i, 'not "Not encrypted" for a channel that holds them');
   assert.match(p.html, /Messages Are Held/);
   assert.match(p.detail, /^Encryption is on for #ops but its key is missing on this connection/);
   assert.match(p.html, /data-encrypt-fn="importKey"/);
-  assert.match(p.html, /data-encrypt-cmd="off"[\s\S]*Allow Plain Text Here/);
+  assert.match(p.html, /data-encrypt-cmd="off"[\s\S]*Allow Unencrypted Messages Here/);
   assert.doesNotMatch(p.html, /data-encrypt-cmd="keygen"/, 'no second, different key offered');
   // (2) Others write here with a shared key this browser does not have.
   const e = await browser(fakeServer(), master);
   const showE = panelOf(e);
-  assert.match(showE().html, /Not Encrypted/, 'an ordinary channel: as before');
+  assert.match(showE().html, /Not encrypted/, 'an ordinary channel: as before');
   const member = await browser(fakeServer(), await masterKey(), { nick:'bob' });
   await rotate(member);
   await receive(e, 'bob', await seal(member, 'hello', 'bob'));

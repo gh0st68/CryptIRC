@@ -67,7 +67,7 @@ fn group(key: &str) -> &str {
         "closedQueries" => "_closedQueriesTs",
         "ignoreList" => "_ignoreListTs",
         "pmAllow" => "_pmAllowTs",
-        "pmBlock" | "pmCooldown" | "pmNotify" | "pmDeliverFirst" => "_pmSettingsTs",
+        "pmBlock" | "pmCooldown" | "pmNotify" | "pmDeliverFirst" | "pmOff" => "_pmSettingsTs",
         "pmNet" => "_pmNetTs",
         "highlightWords" => "_highlightWordsTs",
         "favsOnly" => "_favsOnlyTs",

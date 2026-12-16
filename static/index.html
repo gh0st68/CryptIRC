@@ -233,6 +233,11 @@ body > style, body > script { visibility:hidden; }
 }
 #vault-overlay.show { display:flex; }
 #vault-overlay.on-demand { z-index:10002; }
+/* The lock screen is always on top of every window and question while it is up (what stays open
+   under it is inert until unlock, app.js _lockInertSync). */
+#vault-overlay.show, #vault-overlay.show.on-demand { z-index:2147483000; }
+/* The session ended: the sign-in form is on top of everything the session left open (app.js _showSignIn). */
+body.cryptirc-signed-out #auth-screen { z-index:2147483001; }
 .vault-later { background:none; border:0; color:var(--text2); cursor:pointer; padding:10px; width:100%; margin-top:4px; }
 .unlock-strip { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; width:100%; flex:none; padding:6px 12px; background:var(--bg2); border-bottom:1px solid var(--border); color:var(--panel-secondary,var(--text2)); font-size:12px; }
 .unlock-strip[hidden] { display:none; }
@@ -730,7 +735,9 @@ body.pwa-banner-open #chat-area { padding-bottom:calc(6px + var(--pwa-banner-h, 
 .chanlist-options { flex-wrap:wrap; padding:8px 20px; font-size:12px; color:var(--text2); }
 .chanlist-options label { display:flex; align-items:center; gap:4px; }
 .chanlist-options select, .chanlist-footer button { border:1px solid var(--border); border-radius:6px; background:var(--bg1); color:var(--text); font:inherit; padding:4px 6px; min-height:32px; }
-.chanlist-footer { justify-content:space-between; padding:6px 20px; border-top:1px solid var(--border); color:var(--text2); font-size:12px; flex-shrink:0; }
+.chanlist-footer { justify-content:space-between; padding:6px 20px calc(6px + var(--sab,0px)); border-top:1px solid var(--border); color:var(--text2); font-size:12px; flex-shrink:0; }
+#chanlist-prev, #chanlist-next { min-width:44px; font-size:20px; line-height:1; }
+@media (pointer:coarse) { .chanlist-footer button, .chanlist-options select { min-height:44px; } }
 .chanlist-footer button { cursor:pointer; }
 .chanlist-footer button:disabled { cursor:default; opacity:.45; }
 .chanlist-row { width:100%; text-align:left; font:inherit; color:inherit; background:none; border:0; border-bottom:1px solid var(--bg3); }
@@ -739,12 +746,12 @@ body.pwa-banner-open #chat-area { padding-bottom:calc(6px + var(--pwa-banner-h, 
 /* appearance modal */
 #appearance-overlay {
   position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center;
-  z-index:160; padding:20px;
+  z-index:160; padding:max(20px, calc(8px + var(--sat))) 20px max(20px, calc(8px + var(--sab)));
 }
 #appearance-overlay.show { display:flex; }
 .appear-box {
   background:var(--bg2); border:1px solid var(--border2); border-radius:12px;
-  width:100%; max-width:520px; max-height:min(85vh, 85dvh); display:flex; flex-direction:column;
+  width:100%; max-width:520px; max-height:min(85vh, 85dvh, 100%); display:flex; flex-direction:column;
   box-shadow:0 20px 60px rgba(0,0,0,.6); overflow:hidden;
 }
 .appear-header {
@@ -793,7 +800,10 @@ body.pwa-banner-open #chat-area { padding-bottom:calc(6px + var(--pwa-banner-h, 
 }
 .theme-search-input:focus { border-color:var(--accent); }
 .theme-search-input::placeholder { color:var(--text3); }
-.theme-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+.theme-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
+.theme-grid .theme-card { min-width:0; }
+.theme-grid .theme-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+@media (max-width:340px) { .theme-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 .theme-card.theme-card-hidden { display:none; }
 .theme-grid-empty { grid-column:1/-1; text-align:center; padding:16px 8px; font-size:12px; color:var(--text3); }
 .theme-card {
@@ -824,7 +834,7 @@ body.pwa-banner-open #chat-area { padding-bottom:calc(6px + var(--pwa-banner-h, 
 /* ── Custom theme editor ─────────────────────────────────────────────────── */
 #theme-editor-overlay {
   position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center;
-  z-index:170; padding:20px;
+  z-index:170; padding:max(20px, calc(8px + var(--sat))) 20px max(20px, calc(8px + var(--sab)));
 }
 #theme-editor-overlay.show { display:flex; }
 .te-input {
@@ -877,7 +887,7 @@ body.pwa-banner-open #chat-area { padding-bottom:calc(6px + var(--pwa-banner-h, 
 .te-pv-nick3 { color:var(--text2); }
 .te-pv-text { color:var(--text); min-width:0; overflow:hidden; }
 .te-pv-text.te-pv-muted { color:var(--text3); }
-.te-pv-link { color:var(--link,var(--accent2)); text-decoration:none; }
+.te-pv-link { color:var(--link,var(--accent2)); text-decoration:none; overflow-wrap:anywhere; }
 .te-pv-status { font-size:9px; }
 .te-pv-join { color:var(--join); }
 .te-pv-part { color:var(--part); }
@@ -997,6 +1007,9 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
 .encrypt-btn-icon { font-size:16px; width:24px; text-align:center; flex-shrink:0; }
 .encrypt-btn-text { flex:1; }
 .encrypt-btn-sub { font-size:11px; color:var(--control-muted,var(--text3)); margin-top:2px; }
+/* The /encrypt command that does the same as a panel button (app.js _addEncryptCmdHints). */
+.encrypt-btn-cmd { display:block; font-family:var(--mono); font-size:11px; color:var(--control-muted,var(--text3)); margin-top:3px; overflow-wrap:anywhere; }
+.encrypt-cmd-below { margin:-4px 0 0 4px; color:var(--panel-text,var(--text)); }
 .encrypt-btn.danger { border-color:rgba(255,68,102,.3); }
 .encrypt-btn.danger:hover { background:rgba(255,68,102,.1); color:var(--encrypt-off-text,var(--error)); }
 .encrypt-btn.danger:hover .encrypt-btn-sub { color:inherit; }
@@ -1014,6 +1027,18 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
 .encrypt-input:focus { border-color:var(--accent); }
 .encrypt-input::placeholder { color:var(--text3); }
 .encrypt-note { font-size:11px; color:var(--text3); line-height:1.6; margin-top:12px; }
+/* The panel's sections: This chat / This channel, All private chats, This browser. Each starts
+   with what matters (status, one main button); the rest folds under More / Other ways. */
+.encrypt-section-title { margin:20px 0 8px; font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--panel-text,var(--text)); }
+.encrypt-body > .encrypt-section-title:first-child, .encrypt-body > .encrypt-actions:first-child + .encrypt-section-title { margin-top:0; }
+.encrypt-more { margin-top:8px; }
+.encrypt-more > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:8px; min-height:44px; padding:0 4px; font-size:13px; color:var(--panel-text,var(--text)); }
+.encrypt-more > summary::-webkit-details-marker { display:none; }
+.encrypt-more > summary::before { content:'▸'; width:12px; }
+.encrypt-more[open] > summary::before { content:'▾'; }
+.encrypt-more > .encrypt-actions { margin-bottom:4px; }
+.encrypt-stop { margin-top:12px; }
+.encrypt-account .encrypt-dm-default { margin:0; }
 /* Opt-in encryption for private messages: the account switch and the one-time question */
 .encrypt-dm-default { margin:0 0 14px; padding:10px 12px; background:var(--bg2); border:1px solid var(--border); border-radius:10px; }
 .encrypt-dm-switch { display:flex; align-items:flex-start; gap:10px; cursor:pointer; color:var(--text); font-size:13px; line-height:1.45; }
@@ -1066,6 +1091,9 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
   padding:4px 0; min-width:160px; box-shadow:0 6px 20px rgba(0,0,0,.5);
 }
 #topic-menu.open { display:flex; flex-direction:column; }
+/* A long menu scrolls (it could run off a short phone screen); its name and ✕ stay on top. */
+#topic-menu { max-height:calc(100dvh - var(--sab,0px) - 110px); overflow-y:auto; overscroll-behavior:contain; }
+#topic-menu .topic-menu-head { position:sticky; top:-4px; background:var(--bg2); z-index:1; }
 .topic-menu-item {
   background:none; border:none; color:var(--text2); font-family:var(--mono); font-size:12px;
   padding:10px 14px; cursor:pointer; text-align:left; transition:background .1s;
@@ -1081,7 +1109,9 @@ body.rz-nick-visible .msg-nick { --nick-rule:var(--border); }
 #custom-prompt-input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px; font-family:var(--mono); outline:none; box-sizing:border-box; }
 #custom-prompt-input:focus { border-color:var(--accent); }
 #custom-prompt-btns { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; }
-#custom-prompt-btns button { padding:8px 20px; border-radius:8px; border:none; cursor:pointer; font-size:12px; font-weight:500; font-family:var(--mono); }
+#custom-prompt-btns button { padding:8px 20px; border-radius:8px; border:none; cursor:pointer; font-size:12px; font-weight:500; font-family:var(--mono); min-height:var(--btn-min,36px); }
+@media (pointer:coarse) { :root { --btn-min:44px; --close-size:44px; } }
+@media (pointer:coarse) { #reaction-picker .rp-close { min-width:44px; min-height:44px; } }
 #custom-prompt-cancel { background:var(--bg4); color:var(--text2); }
 #custom-prompt-cancel:hover { background:var(--border); }
 #custom-prompt-ok { background:var(--accent); color:var(--accent-text,#fff); }
@@ -1191,7 +1221,7 @@ body.ts-custom .msg-ts { width:auto; min-width:72px; white-space:nowrap; }
 .msg-link-preview-desc { font-size:10px; color:var(--text3); margin-top:3px; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 .msg-link-preview-img { display:block; width:100%; max-height:160px; object-fit:cover; border-radius:var(--media-radius-sm, 6px); margin-top:6px; }
 
-.translation-panel { width:min(470px,calc(100% - 24px)); max-height:min(760px,calc(100dvh - 24px)); padding:0; border:1px solid var(--border2); border-radius:14px; background:var(--bg2); color:var(--text); font:13px var(--sans); box-shadow:0 20px 60px #0008; }
+.translation-panel { margin:auto; width:min(470px,calc(100% - 24px)); max-height:min(760px,calc(100dvh - 24px - var(--sat,0px) - var(--sab,0px))); inset:var(--sat,0px) 0 var(--sab,0px) 0; padding:0; border:1px solid var(--border2); border-radius:14px; background:var(--bg2); color:var(--text); font:13px var(--sans); box-shadow:0 20px 60px #0008; }
 .translation-panel::backdrop { background:#0009; }
 .translation-panel form { display:flex; flex-direction:column; max-height:inherit; }
 .translation-panel header,.translation-panel footer { flex:none; display:flex; align-items:center; justify-content:space-between; padding:14px 18px; border-bottom:1px solid var(--border); }
@@ -1207,7 +1237,7 @@ body.ts-custom .msg-ts { width:auto; min-width:72px; white-space:nowrap; }
 .translation-check { display:flex; gap:8px; align-items:center; min-height:30px; }
 .translation-panel button,.translation-button { color:var(--text); background:var(--bg3); border:1px solid var(--border2); border-radius:6px; padding:6px 10px; cursor:pointer; font:inherit; }
 .translation-panel button:disabled,.translation-button:disabled { opacity:.65; cursor:default; }
-.translation-panel .translation-close { font-size:19px; padding:1px 9px; }
+.translation-panel .ui-close { padding:0; border:0; background:transparent; font-size:0; }
 .translation-panel .translation-save { border-color:var(--accent); font-weight:700; }
 .translation-panel .translation-configure { justify-self:start; }
 .translation-buttons { display:flex; gap:6px; flex-wrap:wrap; }
@@ -1524,11 +1554,16 @@ html[data-theme='irssi'] ::-webkit-scrollbar-thumb{background:#333333}
   html[data-theme='mirc'] #mirc-statusbar .mt-grow{flex:1;border:none;background:none}
 }
 .load-more-btn {
+  display:block; width:calc(100% - 24px); box-sizing:border-box; border:0; background:none;
+  font-family:inherit; font-weight:inherit; line-height:inherit; letter-spacing:inherit; -webkit-appearance:none; appearance:none;
   text-align:center; padding:10px; color:var(--accent2); font-size:12px;
   cursor:pointer; transition:background .15s; border-radius:6px; margin:4px 12px;
 }
 .load-more-btn:hover { background:var(--bg3); }
+.load-more-btn:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 .history-view-banner {
+  display:block; width:100%; box-sizing:border-box; border:0; font-family:inherit; line-height:inherit;
+  letter-spacing:inherit; -webkit-appearance:none; appearance:none;
   position:sticky; top:0; z-index:6; text-align:center; padding:8px 12px;
   margin:0 0 6px; background:var(--accent); color:var(--accent-text,#04140f); font-size:12px;
   font-weight:600; cursor:pointer; border-radius:0 0 8px 8px; user-select:none;
@@ -1604,7 +1639,7 @@ html[data-theme='irssi'] ::-webkit-scrollbar-thumb{background:#333333}
   outline:none; min-width:0;
   -webkit-appearance:none; appearance:none;
 }
-#msg-input::placeholder { color:var(--panel-muted,var(--text3)); opacity:1; }
+#msg-input::placeholder { color:var(--panel-muted,var(--text3)); opacity:1; font-size:var(--ph-fs,inherit); }
 :is(html[data-theme='mirc'],html[data-theme='hexchat'],html[data-theme='xchat']) #msg-input::placeholder { color:#595959; }
 html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 #send-btn {
@@ -1675,6 +1710,11 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 .upload-btn:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:6px; }
 .upload-btn:hover, .upload-btn:active { color:var(--text); }
 #file-input { display:none; }
+/* A provider's model list and the model box (one of the two shows; see _syncModelChoice). */
+#translation-panel [data-translation="modelChoice"][hidden], #translation-panel #translation-model[hidden], .adm-sel[data-ai-modelchoice][hidden], .adm-in[data-ai="model"][hidden] { display:none !important; }
+/* The message box's emoji button (left of the text). Off while the box can't take a message. */
+#emoji-btn:disabled { opacity:.4; cursor:default; }
+#emoji-btn:disabled:hover { color:var(--text2); }
 .upload-progress {
   position:fixed; bottom:calc(80px + var(--sab)); right:16px;
   background:var(--bg2); border:1px solid var(--border2); border-radius:8px;
@@ -1770,6 +1810,8 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
 .form-row { display:flex; gap:10px; margin-bottom:11px; flex-wrap:wrap; }
 .form-field { display:flex; flex-direction:column; gap:4px; flex:1; min-width:min(120px, 100%); }
 .form-label { font-size:11px; color:var(--text2); letter-spacing:.06em; text-transform:uppercase; }
+/* The IRC/technical name beside a plain label: small and grey, for the people who know it. */
+.tech-term { font-size:10px; color:var(--text3); font-weight:400; letter-spacing:0; text-transform:none; font-family:var(--mono); }
 .form-input, .form-select {
   background:var(--bg3); border:1px solid var(--border); border-radius:6px;
   color:var(--text); font-family:var(--mono);
@@ -1855,7 +1897,7 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
   flex-direction:column; gap:12px;
 }
 #lightbox.show { display:flex; }
-.lightbox-gallery-controls { position:absolute; bottom:12px; left:0; right:0; display:flex; align-items:center; justify-content:center; gap:12px; color:#fff; }
+.lightbox-gallery-controls { position:absolute; bottom:calc(12px + var(--sab,0px)); left:0; right:0; z-index:2; display:flex; align-items:center; justify-content:center; gap:12px; color:#fff; }
 .lightbox-gallery-controls button { min-width:44px; min-height:44px; padding:8px 12px; border:1px solid #888; border-radius:6px; background:#222; color:#fff; cursor:pointer; }
 .lightbox-gallery-controls button:focus-visible, #lightbox-close:focus-visible { outline:2px solid #fff; outline-offset:3px; }
 .lightbox-gallery-controls [hidden] { display:none; }
@@ -1900,7 +1942,7 @@ html[data-theme='irssi'] #msg-input::placeholder { color:#999; }
   border:1px solid var(--border);
 }
 .toggle input:checked ~ .toggle-track { background:var(--accent); border-color:var(--accent); }
-.toggle input:focus-visible ~ .toggle-track { outline:2px solid var(--accent); outline-offset:2px; }
+.toggle input:focus-visible ~ .toggle-track { outline:2px solid var(--ring, var(--accent)); outline-offset:2px; }
 .toggle-thumb {
   position:absolute; top:3px; left:3px;
   width:20px; height:20px; border-radius:50%;
@@ -1977,7 +2019,7 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
 #reactions-view .rp-sheet.rp-sheet { height:auto; max-height:min(70dvh,520px); }
 #reactions-view .rv-head { display:flex; align-items:center; justify-content:space-between; padding:6px 10px 4px 0; }
 #reactions-view .rv-head .rp-title { padding-top:6px; font-size:15px; }
-#reactions-view .rp-close { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:10px; min-width:38px; min-height:38px; font-size:18px; cursor:pointer; }
+#reactions-view .rp-close { background:var(--bg3); color:var(--control-text,var(--text)); border:1px solid var(--border2); border-radius:10px; min-width:var(--close-size,38px); min-height:var(--close-size,38px); font-size:18px; cursor:pointer; }
 #reactions-view .rv-tabs { display:flex; gap:6px; padding:6px 12px 10px; overflow-x:auto; scrollbar-width:none; border-bottom:1px solid var(--border2); }
 #reactions-view .rv-tabs button { flex:0 0 auto; min-height:36px; padding:0 12px; border-radius:18px; border:1px solid var(--border2); background:var(--bg3); color:var(--text); font:inherit; font-size:15px; cursor:pointer; }
 #reactions-view .rv-tabs button[aria-selected="true"] { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 22%, var(--bg3)); }
@@ -2388,15 +2430,15 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
   .chanlist-header { padding:12px 14px 10px; gap:8px; }
   .chanlist-body { padding:4px 8px; }
   .chanlist-row { padding:8px 4px; font-size:12px; }
-  #appearance-overlay, #theme-editor-overlay { padding:8px; }
-  .appear-box { max-width:100%; max-height:min(92vh, 92dvh); }
+  #appearance-overlay, #theme-editor-overlay { padding:calc(8px + var(--sat)) 8px calc(8px + var(--sab)); }
+  .appear-box { max-width:100%; max-height:min(92vh, 92dvh, calc(100dvh - 16px - var(--sat) - var(--sab))); }
   .appear-body { padding:14px 14px max(18px,var(--sab)); }
   .appear-header { padding:14px 14px 10px; }
   #te-preview { height:130px; }
   #help-overlay > div, #news-overlay > div { width:100% !important; max-width:100% !important; max-height:100dvh !important; border-radius:0 !important; padding-top:var(--sat); padding-bottom:var(--sab); padding-left:var(--sal); padding-right:var(--sar); }
   #help-body { padding:12px 12px 20px !important; font-size:12px !important; word-wrap:break-word; }
   #help-body pre, #help-body code { white-space:pre-wrap !important; word-wrap:break-word !important; overflow-wrap:anywhere !important; }
-  #monitor-overlay > div { width:100% !important; max-width:100% !important; max-height:100dvh !important; border-radius:0 !important; padding-top:var(--sat); padding-bottom:var(--sab); padding-left:var(--sal); padding-right:var(--sar); }
+  #monitor-overlay > div { width:100% !important; max-width:100% !important; height:100dvh !important; max-height:100dvh !important; box-sizing:border-box; border-radius:0 !important; padding-top:var(--sat); padding-bottom:var(--sab); padding-left:var(--sal); padding-right:var(--sar); }
 }
 /* Detached pop-out mode — hide channel list + welcome + hamburger; focus on one chat */
 .detached-mode #sidebar,
@@ -2428,12 +2470,14 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
      on touch, so keep it faintly visible with a real 44px hit area. */
   /* Bump sub-44px touch targets */
   .nick-ctx-item { min-height:44px; }
-  .appear-toggle { min-height:44px; }
+  .appear-toggle::before { content:''; position:absolute; inset:-10px -2px; }   /* 44 px tap area, the switch keeps its shape */
   .fav-star { padding:8px; }
   .hl-tag-x { padding:6px 8px; }
   /* The custom-theme edit pencil only shows on hover — unreachable on touch, so
      keep it visible on custom theme cards and give it a real hit area. */
-  .theme-card .tc-edit { display:flex !important; min-width:30px; min-height:30px; }
+  /* Small in the corner so the preview shows; an invisible margin makes it easy to tap. */
+  .theme-card .tc-edit { display:flex !important; top:2px; right:2px; width:18px; height:18px; font-size:10px; line-height:18px; background:rgba(0,0,0,.35); }
+  .theme-card .tc-edit::before { content:''; position:absolute; inset:-10px; }
   /* Color swatches stay 28px visually, but widen the invisible <input> overlay to a
      44px tap target so the new link/theme-editor pickers are reliably tappable. */
   .color-swatch input[type=color] { inset:-8px; width:calc(100% + 16px); height:calc(100% + 16px); }
@@ -2481,9 +2525,9 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
 }
 
 /* ══ Channel Modes dialog (mIRC-style) ════════════════════════════════════ */
-#chanmodes-overlay { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center; z-index:165; padding:20px; }
+#chanmodes-overlay { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center; z-index:165; padding:max(20px, calc(8px + var(--sat))) 20px max(20px, calc(8px + var(--sab))); }
 #chanmodes-overlay.show { display:flex; }
-.cm-box { background:var(--bg2); border:1px solid var(--border2); border-radius:12px; width:100%; max-width:540px; box-shadow:0 20px 60px rgba(0,0,0,.6); max-height:min(88vh,88dvh); display:flex; flex-direction:column; overflow:hidden; }
+.cm-box { background:var(--bg2); border:1px solid var(--border2); border-radius:12px; width:100%; max-width:540px; box-shadow:0 20px 60px rgba(0,0,0,.6); max-height:min(88vh,88dvh,100%); display:flex; flex-direction:column; overflow:hidden; }
 .cm-header { padding:16px 18px 12px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-shrink:0; }
 .cm-title { font-family:var(--sans); font-weight:700; font-size:16px; color:var(--text); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .cm-close { background:none; border:none; color:var(--text3); font-size:18px; cursor:pointer; padding:8px; border-radius:6px; line-height:1; min-width:44px; min-height:44px; display:flex; align-items:center; justify-content:center; }
@@ -2524,10 +2568,10 @@ body.message-holding #chat-area .msg-row[tabindex], body.message-holding #split-
 .cm-del:hover { color:var(--error,#e55); background:var(--bg3); }
 .cm-add { display:flex; gap:8px; margin-top:10px; }
 @media (max-width:600px) {
-  #chanmodes-overlay { padding:8px; }
-  .cm-box { max-width:100%; max-height:min(94vh,94dvh); border-radius:14px; }
+  #chanmodes-overlay { padding:calc(8px + var(--sat)) 8px calc(8px + var(--sab)); }
+  .cm-box { max-width:100%; max-height:min(94vh,94dvh,100%); border-radius:14px; }
   .cm-list { max-height:min(40vh,300px); }
-  .cm-toggle-sub { display:none; }
+  .cm-title { white-space:normal; overflow-wrap:anywhere; }
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
@@ -2788,9 +2832,74 @@ body.no-nicklist #nick-panel{display:none!important}
 .ui-close[hidden] { display:none; }
 .ui-close:hover { color:var(--text); background-color:var(--bg3); background-color:color-mix(in srgb, var(--text) 12%, transparent); }
 .ui-close:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+/* Text only a screen reader reads (the live region that reads out new messages). */
+.sr-only { position:absolute !important; width:1px !important; height:1px !important; padding:0 !important; margin:-1px !important; overflow:hidden !important; clip:rect(0 0 0 0) !important; clip-path:inset(50%) !important; white-space:nowrap !important; border:0 !important; }
+/* Keyboard focus: a clear outline on every control, only while moving with the keyboard
+   (html[data-kbd]: set by Tab or arrow keys, removed by a click or tap, so mouse and touch
+   never see it). --focus-ring is the accent, adjusted per theme (applyThemeCSS) to stand out
+   from every surface it is drawn on; --focus-ring-side the same for the sidebar side of the
+   screen, the user list and the message box, which some themes draw dark beside a light chat. */
+:root { --ring:var(--focus-ring, var(--accent)); }
+#sidebar, #nick-panel, #input-wrap { --ring:var(--focus-ring-side, var(--focus-ring, var(--accent))); }
+#settings-menu { --ring:var(--focus-ring, var(--accent)); }
+.chan-item.active { --ring:currentColor; }
+html[data-kbd] :is(a[href],area[href],button,input,select,textarea,summary,[tabindex],[role=button],[role=switch],[role=menuitem],[role=option],[role=tab],[role=checkbox],[role=radio],[contenteditable=true],[contenteditable=""]):not([role=dialog]):not([role=alertdialog]):not(dialog):not([role=menu]):focus-visible {
+  outline:2px solid var(--ring) !important;
+}
+:where(html[data-kbd]) :where(a[href],button,input,select,summary,[role=button],[role=switch],[role=tab],[role=checkbox],[role=radio]):focus-visible { outline-offset:2px; }
+/* Rows of scrolling lists and text fields: the outline goes inside, where nothing clips it. */
+html[data-kbd] :is(.chan-item,.net-label,.nick-entry,.msg-row,.msgs-row,.newmsg-row,.chanlist-row,.settings-menu-item,.settings-search-hit,.topic-menu-item,.float-dropdown-item,.nick-ctx-item,.mention-item,.theme-card,.pet-chip,.help-row,.cm-tab,#chat-area,#chanlist-tab-open,textarea,select,input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color])):focus-visible { outline-offset:-2px !important; }
+/* The message box: the outline goes round the whole box, not the text inside it. */
+html[data-kbd] #msg-input:focus-visible { outline:none !important; }
+html[data-kbd] #input-inner:has(#msg-input:focus-visible) { outline:2px solid var(--ring); outline-offset:2px; }
+/* A window or menu that holds focus itself (opened with the mouse) shows no outline. */
+:is([role=dialog],[role=alertdialog],dialog,[role=menu]):focus { outline:none; }
 /* In a bottom sheet / centered .modal-box: pinned top-right, stays visible while the sheet scrolls. */
 .modal-box > .ui-close { float:right; position:sticky; top:0; z-index:3; margin:-8px -8px -8px 8px; background-color:var(--bg3); }
 .modal-box > .ui-close:hover { background-color:var(--bg4); background-color:color-mix(in srgb, var(--text) 14%, var(--bg3)); }
+/* iPhone zooms the page in when a field under 16 px is tapped and stays zoomed (windows then
+   run off the screen): on touch screens every text box, dropdown and text area is 16 px. */
+@media (pointer:coarse) {
+  input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]):not([type=button]):not([type=submit]):not([type=file]):not([type=hidden]),
+  select, textarea { font-size:16px !important; }
+}
+/* Phones: the search panel and the composer's emoji list span the screen with an even margin. */
+@media (max-width:600px) {
+  #search-panel { left:8px; right:8px; width:auto; }
+  #emoji-picker { left:8px; right:8px; width:auto; }
+}
+@media (min-width:601px) { #search-panel { right:8px; } }
+/* Text colour picker (mIRC colours). */
+#mirc-color-picker { max-width:420px; box-sizing:border-box; }
+#mirc-color-picker .mirc-head { font-size:12px; color:var(--text2); margin-bottom:4px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+#mirc-color-picker .mirc-label { font-size:12px; color:var(--text3); margin:4px 0; }
+#mirc-color-picker .mirc-grid { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; margin-bottom:6px; }
+#mirc-color-picker .mirc-grid > div { aspect-ratio:1; min-height:28px; max-height:44px; border-radius:5px; border:1px solid var(--border); cursor:pointer; }
+#mirc-color-picker .mirc-fmt { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+#mirc-color-picker .mirc-fmt button { min-width:44px; min-height:var(--btn-min,32px); padding:4px 10px; background:var(--bg3); border:1px solid var(--border); color:var(--text); border-radius:6px; cursor:pointer; font-size:13px; font-family:inherit; }
+#mirc-color-picker .mirc-fmt .mirc-reset { color:var(--text2); }
+@media (hover:none) { #mirc-color-picker .mirc-kbd { display:none; } }
+/* Side menu, user list: a ✕ on phones, where they cover the chat. */
+.sidebar-close, .nick-panel-close { display:none; }
+@media (max-width:768px) {
+  #sidebar.open .sidebar-close { display:inline-flex; margin-left:4px; }
+  #nick-panel.open #nick-panel-hdr { display:flex; align-items:center; gap:6px; padding-top:4px; padding-bottom:4px; }
+  #nick-panel.open .nick-panel-close { display:inline-flex; margin-left:auto; }
+}
+.settings-search-wrap { display:flex; align-items:center; gap:4px; }
+.settings-search-wrap #settings-search { flex:1; min-width:0; }
+#smart-paste-dialog .sp-info { padding-right:34px; }
+#emoji-picker .emoji-head { display:flex; align-items:center; background:var(--bg2); border-bottom:1px solid var(--border); }
+#emoji-picker .emoji-head #emoji-search { flex:1; min-width:0; border-bottom:none; }
+.topic-menu-head { display:flex; align-items:center; gap:8px; padding:0 4px 0 14px; border-bottom:1px solid var(--border); color:var(--text3); font-family:var(--mono); font-size:11px; }
+.topic-menu-head span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.message-actions .ma-grip { position:relative; }
+.message-actions .ma-close { position:absolute; top:0; right:-6px; }
+.message-actions[data-layout="sheet"] .ma-grip { min-height:44px; padding:0 0 6px; display:flex; align-items:center; justify-content:center; }
+button.ui-close.encrypt-close, button.ui-close.appear-close, button.ui-close.chanlist-close, button.ui-close.newmsg-close, #mentions-panel-hdr button.ui-close {
+  padding:0; border:0; font-size:0; line-height:0; }
+button.ui-close.encrypt-close:not(:hover), button.ui-close.appear-close:not(:hover), button.ui-close.chanlist-close:not(:hover), button.ui-close.newmsg-close:not(:hover), #mentions-panel-hdr button.ui-close:not(:hover) {
+  background-color:transparent; }
 /* In an absolutely placed corner (small dialogs built in app.js). */
 .ui-close.ui-close-corner { position:absolute; top:6px; right:6px; z-index:2; }
 @media (max-width:768px), (pointer:coarse) {
@@ -2856,7 +2965,7 @@ function readableTextColor(color, background, minimum=4.8, underlay){
 // Apply theme colors immediately — :root no longer sets theme defaults,
 // so this MUST run to provide bg/border/text/accent values.
 (function(){try{var c=JSON.parse(localStorage.getItem('cryptirc_appear')||'{}');
-var T={midnight:{bg0:'#0b0d0f',bg1:'#111418',bg2:'#181d24',bg3:'#1e242e',bg4:'#252c38',border:'#2a3444',border2:'#3a4a60',text:'#c8d8e8',text2:'#7a9ab8',text3:'#82a0b8'/* lightened from #4a6278 for WCAG AA contrast (audit #92) */},dracula:{bg0:'#282a36',bg1:'#2d303e',bg2:'#343746',bg3:'#3b3f51',bg4:'#44495e',border:'#44475a',border2:'#6272a4',text:'#f8f8f2',text2:'#bd93f9',text3:'#6272a4'},monokai:{bg0:'#272822',bg1:'#2d2e27',bg2:'#383830',bg3:'#3e3d32',bg4:'#49483e',border:'#49483e',border2:'#75715e',text:'#f8f8f2',text2:'#a6e22e',text3:'#75715e'},nord:{bg0:'#2e3440',bg1:'#3b4252',bg2:'#434c5e',bg3:'#4c566a',bg4:'#576279',border:'#4c566a',border2:'#5e6779',text:'#eceff4',text2:'#88c0d0',text3:'#616e88'},solarize:{bg0:'#002b36',bg1:'#073642',bg2:'#0a3f4e',bg3:'#0d4a5a',bg4:'#1a5c6e',border:'#2aa198',border2:'#586e75',text:'#93a1a1',text2:'#839496',text3:'#586e75'},gruvbox:{bg0:'#282828',bg1:'#3c3836',bg2:'#504945',bg3:'#665c54',bg4:'#7c6f64',border:'#504945',border2:'#665c54',text:'#ebdbb2',text2:'#b8bb26',text3:'#928374'},abyss:{bg0:'#000',bg1:'#080808',bg2:'#101010',bg3:'#181818',bg4:'#222',border:'#1a1a1a',border2:'#333',text:'#ccc',text2:'#888',text3:'#555'},light:{bg0:'#f5f5f5',bg1:'#ebebeb',bg2:'#e0e0e0',bg3:'#d5d5d5',bg4:'#cacaca',border:'#c0c0c0',border2:'#aaa',text:'#1a1a1a',text2:'#444',text3:'#888'},cobalt:{bg0:'#002240',bg1:'#002b50',bg2:'#003460',bg3:'#003d70',bg4:'#004880',border:'#0050a0',border2:'#1a6ab5',text:'#fff',text2:'#80d4ff',text3:'#4488aa'},arctic:{bg0:'#0c1218',bg1:'#101820',bg2:'#141e28',bg3:'#1a2632',bg4:'#202e3c',border:'#283a4c',border2:'#384e64',text:'#e4eef4',text2:'#66bbdd',text3:'#4a7a90'},discord:{bg0:'#36393f',bg1:'#2f3136',bg2:'#32353b',bg3:'#40444b',bg4:'#42464d',border:'#202225',border2:'#26282c',text:'#dcddde',text2:'#5865f2',text3:'#96989d'},mirc:{label:'mIRC',bg0:'#ffffff',bg1:'#ffffff',bg2:'#f0f0f0',bg3:'#e4e4e4',bg4:'#000080',border:'#c0c0c0',border2:'#808080',text:'#000000',text2:'#00007f',text3:'#555555',accent:'#000080',accent2:'#00007f',link:'#0000ff',warn:'#7f0000',error:'#ff0000',join:'#009300',part:'#7f0000',notice:'#7f0000',action:'#9c009c'}};
+var T={midnight:{bg0:'#0b0d0f',bg1:'#111418',bg2:'#181d24',bg3:'#1e242e',bg4:'#252c38',border:'#2a3444',border2:'#3a4a60',text:'#c8d8e8',text2:'#7a9ab8',text3:'#82a0b8'/* lightened from #4a6278 for WCAG AA contrast (audit #92) */},dracula:{bg0:'#282a36',bg1:'#2d303e',bg2:'#343746',bg3:'#3b3f51',bg4:'#44495e',border:'#44475a',border2:'#6272a4',text:'#f8f8f2',text2:'#bd93f9',text3:'#6272a4'},monokai:{bg0:'#272822',bg1:'#2d2e27',bg2:'#383830',bg3:'#3e3d32',bg4:'#49483e',border:'#49483e',border2:'#75715e',text:'#f8f8f2',text2:'#a6e22e',text3:'#75715e'},nord:{bg0:'#2e3440',bg1:'#3b4252',bg2:'#434c5e',bg3:'#4c566a',bg4:'#576279',border:'#4c566a',border2:'#5e6779',text:'#eceff4',text2:'#88c0d0',text3:'#616e88'},solarize:{bg0:'#002b36',bg1:'#073642',bg2:'#0a3f4e',bg3:'#0d4a5a',bg4:'#1a5c6e',border:'#2aa198',border2:'#586e75',text:'#93a1a1',text2:'#839496',text3:'#586e75'},gruvbox:{bg0:'#282828',bg1:'#3c3836',bg2:'#504945',bg3:'#665c54',bg4:'#7c6f64',border:'#504945',border2:'#665c54',text:'#ebdbb2',text2:'#b8bb26',text3:'#928374'},abyss:{bg0:'#000',bg1:'#080808',bg2:'#101010',bg3:'#181818',bg4:'#222',border:'#1a1a1a',border2:'#333',text:'#ccc',text2:'#888',text3:'#555'},light:{bg0:'#f5f5f5',bg1:'#ebebeb',bg2:'#e0e0e0',bg3:'#d5d5d5',bg4:'#cacaca',border:'#c0c0c0',border2:'#aaa',text:'#1a1a1a',text2:'#444',text3:'#888'},cobalt:{bg0:'#002240',bg1:'#002b50',bg2:'#003460',bg3:'#003d70',bg4:'#004880',border:'#0050a0',border2:'#1a6ab5',text:'#fff',text2:'#80d4ff',text3:'#4488aa'},arctic:{bg0:'#0c1218',bg1:'#101820',bg2:'#141e28',bg3:'#1a2632',bg4:'#202e3c',border:'#283a4c',border2:'#384e64',text:'#e4eef4',text2:'#66bbdd',text3:'#6f9db3'},discord:{bg0:'#36393f',bg1:'#2f3136',bg2:'#32353b',bg3:'#40444b',bg4:'#42464d',border:'#202225',border2:'#26282c',text:'#dcddde',text2:'#5865f2',text3:'#96989d'},mirc:{label:'mIRC',bg0:'#ffffff',bg1:'#ffffff',bg2:'#f0f0f0',bg3:'#e4e4e4',bg4:'#000080',border:'#c0c0c0',border2:'#808080',text:'#000000',text2:'#00007f',text3:'#555555',accent:'#000080',accent2:'#00007f',link:'#0000ff',warn:'#7f0000',error:'#ff0000',join:'#009300',part:'#7f0000',notice:'#7f0000',action:'#9c009c'}};
 var r=document.documentElement.style;
 function sc(v,fallback){
   if(typeof v==='string'){
@@ -2964,7 +3073,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div class="auth-box">
     <div class="auth-logo">CryptIRC</div>
     <div id="guest-account-view">
-    <div class="auth-sub">End-to-end encrypted IRC client</div>
+    <div class="auth-sub">IRC client with optional end-to-end encryption</div>
     <div class="auth-tabs">
       <button class="auth-tab active" id="tab-login" data-cryptirc-click="switchAuthTabLogin">Sign In</button>
       <button class="auth-tab"        id="tab-register" data-cryptirc-click="switchAuthTabRegister">Register</button>
@@ -3023,9 +3132,9 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       ✓ Account created!<br>Check your inbox to verify your email.
     </div>
     <div class="auth-badge-row">
-      <span class="auth-badge">AES-256-GCM</span>
-      <span class="auth-badge">Argon2id</span>
-      <span class="auth-badge">E2E DMs</span>
+      <span class="auth-badge" title="AES-256-GCM">Encrypted logs</span>
+      <span class="auth-badge" title="Argon2id">Safe password storage</span>
+      <span class="auth-badge" title="End-to-end encryption (E2E), turned on per chat">Optional encrypted private chats</span>
     </div>
     <button type="button" class="auth-btn guest-secondary" id="guest-open" hidden>Continue as guest</button>
     </div>
@@ -3058,7 +3167,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="vault-overlay">
   <div class="vault-box">
     <div class="vault-title" id="vault-title">🔐 Unlock Vault</div>
-    <div class="vault-sub" id="vault-sub">Enter your vault passphrase to unlock your encrypted logs and settings.<br>The passphrase is sent to the server, which derives the vault key from it and holds that key in memory only while the vault is unlocked. Your end-to-end encryption keys are unwrapped in this browser: the server stores them only in encrypted form, but because the passphrase passes through it, a compromised server could capture it.</div>
+    <div class="vault-sub" id="vault-sub">Enter your vault passphrase to open your saved chats and settings.<br>The passphrase goes to the server, which uses it to open your vault and holds the vault key only while the vault is unlocked. Your encryption keys are opened in this browser and the server only stores them locked, but because the passphrase passes through the server, a hacked server could capture it.</div>
     <div class="auth-field"><label class="auth-label" id="vault-pass-label" for="vault-pass">Passphrase</label>
       <input class="auth-input" type="password" id="vault-pass" placeholder="Enter passphrase…" autocomplete="current-password"></div>
     <div class="auth-field" id="vault-pass2-field" hidden><label class="auth-label" for="vault-pass2">Type it again</label>
@@ -3067,7 +3176,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <button class="auth-btn" id="vault-submit" data-cryptirc-click="doUnlock">Unlock</button>
     <button type="button" class="vault-later" id="vault-unlock-later" data-cryptirc-click="deferVaultUnlock" hidden>Later</button>
     <div style="font-size:10px;color:var(--text3);text-align:center;margin-top:10px;line-height:1.6;">
-      AES-256-GCM · Argon2id KDF · Logs encrypted at rest · Non-E2E messages pass through the server in plaintext
+      Your logs are stored encrypted. Chats that are not end-to-end encrypted pass through the server unencrypted.<br><span class="tech-term">AES-256-GCM · Argon2id</span>
     </div>
   </div>
 </div>
@@ -3116,16 +3225,17 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div id="notif-status-badge" class="notif-status-badge">⬤ Checking…</div>
 
     <div class="notif-section">
-      <div class="notif-section-title">Trigger</div>
+      <div class="notif-section-title">When to Notify</div>
       <div class="notif-row">
         <div class="notif-label" style="flex:1">Notify me for</div>
         <select class="form-select" id="notif-trigger" style="flex:none;width:auto;min-width:180px" data-cryptirc-change="saveNotifPrefs">
-          <option value="mentions_and_dms">Mentions &amp; DMs</option>
+          <option value="mentions_and_dms">Mentions &amp; private messages</option>
           <option value="mentions_only">Mentions only</option>
-          <option value="dms_only">Direct messages only</option>
+          <option value="dms_only">Private messages only</option>
           <option value="all_messages">All messages</option>
         </select>
       </div>
+      <div class="notif-sublabel" style="padding:0 2px 6px">For alerts inside CryptIRC and for push notifications. Your Words That Alert Me count as mentions. In encrypted chats, mentions and those words are only noticed while CryptIRC is open: the server cannot read those messages.</div>
     </div>
 
     <div class="notif-section">
@@ -3133,7 +3243,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="notif-row">
         <div>
           <div class="notif-label">📱 Push alerts</div>
-          <div class="notif-sublabel">Receive push notifications on your phone/device when the app is closed</div>
+          <div class="notif-sublabel">Get alerts on your phone or computer even when CryptIRC is closed</div>
         </div>
         <label class="toggle toggle-wrap">
           <input type="checkbox" id="notif-enabled" data-cryptirc-change="onNotifToggle">
@@ -3143,18 +3253,18 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     </div>
 
     <div class="notif-section">
-      <div class="notif-section-title">Browser Notifications</div>
+      <div class="notif-section-title">Pop-up Notifications</div>
       <div class="notif-row">
-        <div>
-          <div class="notif-label">🖥 Desktop popups</div>
-          <div class="notif-sublabel">Show popup bubbles when the tab isn't focused</div>
+        <div style="flex:1;min-width:0">
+          <div class="notif-label">🖥 Notification pop-ups</div>
+          <div class="notif-sublabel">Show a pop-up when CryptIRC is open but you are looking at something else</div>
         </div>
         <button class="appear-toggle" id="a-desktop-notif" data-cryptirc-click="toggleDesktopNotif"></button>
       </div>
     </div>
 
     <div class="notif-section">
-      <div class="notif-section-title">In-chat alerts on this device</div>
+      <div class="notif-section-title">Alerts in the Chat on This Device</div>
       <div class="notif-row">
         <label class="notif-label" for="notif-chat-effects">Message effects</label>
         <label class="toggle toggle-wrap">
@@ -3163,21 +3273,21 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         </label>
       </div>
       <div class="notif-row">
-        <label class="notif-label" id="notif-ctcp-version-label" for="notif-ctcp-version">Incoming CTCP VERSION</label>
+        <label class="notif-label" id="notif-ctcp-version-label" for="notif-ctcp-version">Someone asks which app you use <span class="tech-term">CTCP VERSION</span></label>
         <label class="toggle toggle-wrap">
           <input type="checkbox" id="notif-ctcp-version" aria-labelledby="notif-ctcp-version-label" data-cryptirc-change="saveIrcAlertPrefs" checked>
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
         </label>
       </div>
       <div class="notif-row">
-        <label class="notif-label" id="notif-ctcp-finger-label" for="notif-ctcp-finger">Incoming CTCP FINGER</label>
+        <label class="notif-label" id="notif-ctcp-finger-label" for="notif-ctcp-finger">Someone asks for your user details <span class="tech-term">CTCP FINGER</span></label>
         <label class="toggle toggle-wrap">
           <input type="checkbox" id="notif-ctcp-finger" aria-labelledby="notif-ctcp-finger-label" data-cryptirc-change="saveIrcAlertPrefs" checked>
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
         </label>
       </div>
       <div class="notif-row">
-        <label class="notif-label" id="notif-latency-label" for="notif-latency">High latency</label>
+        <label class="notif-label" id="notif-latency-label" for="notif-latency">Slow connection to the server <span class="tech-term">high lag</span></label>
         <label class="toggle toggle-wrap">
           <input type="checkbox" id="notif-latency" aria-labelledby="notif-latency-label" data-cryptirc-change="saveIrcAlertPrefs" checked>
           <span class="toggle-track"><span class="toggle-thumb"></span></span>
@@ -3185,10 +3295,22 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       </div>
       <div class="notif-row">
         <div>
-          <label class="notif-label" for="notif-latency-threshold">Latency threshold (ms)</label>
-          <div class="notif-sublabel" id="notif-latency-range">100–5000 ms</div>
+          <label class="notif-label" for="notif-latency-threshold">Warn when the server takes longer than</label>
+          <div class="notif-sublabel" id="notif-latency-range">In milliseconds (1000 = 1 second), 100 to 5000</div>
         </div>
         <input class="form-input" type="number" id="notif-latency-threshold" aria-describedby="notif-latency-range" min="100" max="5000" step="1" inputmode="numeric" value="300" style="width:100px;flex:none" data-cryptirc-change="saveIrcAlertPrefs">
+      </div>
+    </div>
+
+    <div class="notif-section">
+      <div class="notif-section-title">Screen Reader</div>
+      <div class="notif-row">
+        <div style="flex:1;min-width:0">
+          <div class="notif-label" id="a-sr-announce-label">Read out new messages</div>
+          <div class="notif-sublabel" id="a-sr-announce-desc">Your screen reader says who wrote what, for new messages in the chat you have open (not your own). A busy chat is summed up.</div>
+          <div class="notif-sublabel" id="a-switch-sync" role="status" hidden></div>
+        </div>
+        <button type="button" class="appear-toggle on" id="a-sr-announce" aria-labelledby="a-sr-announce-label" aria-describedby="a-sr-announce-desc a-switch-sync" data-cryptirc-click="toggleScreenReaderAnnouncements"></button>
       </div>
     </div>
 
@@ -3196,8 +3318,8 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="notif-section-title">Sounds</div>
       <div class="notif-row">
         <div>
-          <div class="notif-label">🔊 PM sound</div>
-          <div class="notif-sublabel">Chirp when a DM arrives</div>
+          <div class="notif-label">🔊 Private message sound</div>
+          <div class="notif-sublabel">Chirp when a private message arrives</div>
         </div>
         <button class="appear-toggle" id="a-sound-pm" data-cryptirc-click="saveNotifSoundPrefs"></button>
       </div>
@@ -3211,7 +3333,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="notif-row">
         <div>
           <div class="notif-label">🎵 Sound style</div>
-          <div class="notif-sublabel">Pick the alert tone — ▶ to preview</div>
+          <div class="notif-sublabel">Pick the alert tone. Press ▶ to hear it.</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
           <select id="a-sound-style" data-cryptirc-change="saveNotifSoundPrefs" style="min-width:160px;padding:4px 6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)"></select>
@@ -3219,9 +3341,9 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         </div>
       </div>
       <div id="a-sound-custom-row" style="display:none;margin-top:8px">
-        <div class="notif-sublabel" style="margin-bottom:6px">Custom sound — upload a short audio file, or paste an audio URL (mp3/ogg/wav).</div>
+        <div class="notif-sublabel" style="margin-bottom:6px">Your own sound: upload a short audio file, or paste a link to one (mp3, ogg or wav).</div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-          <input id="a-sound-url" type="text" placeholder="https://example.com/ping.mp3" data-cryptirc-change="saveNotifSoundPrefs" style="flex:1 1 200px;min-width:160px;padding:4px 8px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)">
+          <input id="a-sound-url" type="text" aria-label="Link to your own sound" placeholder="https://example.com/ping.mp3" data-cryptirc-change="saveNotifSoundPrefs" style="flex:1 1 200px;min-width:160px;padding:4px 8px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)">
           <button data-cryptirc-click="chooseNotificationSound" style="padding:4px 10px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:4px;cursor:pointer;font-size:12px">Upload…</button>
           <input id="a-sound-file" type="file" accept="audio/*" data-cryptirc-change="pickNotifSoundFile" style="display:none">
         </div>
@@ -3229,10 +3351,10 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     </div>
 
     <div class="notif-section">
-      <div class="notif-section-title">Custom Highlight Words</div>
-      <div class="notif-sublabel" style="margin-bottom:8px">Get notified when these words appear in any message. Press Enter to add.</div>
+      <div class="notif-section-title">Words That Alert Me</div>
+      <div class="notif-sublabel" style="margin-bottom:8px">Get an alert when any message contains one of these words, also as a push while CryptIRC is closed (not in encrypted chats, and only while your vault is unlocked). Press Enter to add a word.</div>
       <div style="display:flex;gap:6px;margin-bottom:8px">
-        <input class="form-input" id="notif-highlight-input" placeholder="Type a word and press Enter" style="flex:1" data-cryptirc-keydown="addHighlightOnEnter">
+        <input class="form-input" id="notif-highlight-input" aria-label="Add a highlight word" placeholder="Type a word and press Enter" style="flex:1" data-cryptirc-keydown="addHighlightOnEnter">
         <button data-cryptirc-click="addHighlightWord" style="background:var(--accent);color:var(--accent-text,#000);border:none;border-radius:6px;padding:6px 12px;cursor:pointer;font-family:var(--mono);font-weight:700;font-size:12px;flex-shrink:0">+ Add</button>
       </div>
       <div id="highlight-tags" style="display:flex;flex-wrap:wrap;gap:6px;min-height:24px"></div>
@@ -3242,20 +3364,20 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div class="notif-section">
       <div class="notif-section-title">Per Network</div>
       <div id="notif-network-list">
-        <div style="color:var(--text3);font-size:12px;">Connect to networks to configure per-network settings.</div>
+        <div style="color:var(--text3);font-size:12px;">Connect to a network to choose settings for it.</div>
       </div>
     </div>
 
     <div class="notif-section">
-      <div class="notif-section-title">Diagnostic</div>
+      <div class="notif-section-title">Test Notifications</div>
       <div id="notif-diag-status" style="font-size:12px;color:var(--text3);margin-bottom:8px"></div>
       <div style="display:flex;flex-wrap:wrap;gap:6px">
-        <button data-cryptirc-click="notifDiagTestBasic" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Basic Popup</button>
-        <button data-cryptirc-click="notifDiagTestTagged" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">With Tag</button>
-        <button data-cryptirc-click="notifDiagTestSticky" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Sticky</button>
-        <button data-cryptirc-click="notifDiagTestSilent" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Silent</button>
-        <button data-cryptirc-click="notifDiagTestSw" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">SW Notif</button>
-        <button data-cryptirc-click="notifDiagTestSoundPm" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">PM Sound</button>
+        <button data-cryptirc-click="notifDiagTestBasic" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Simple pop-up</button>
+        <button data-cryptirc-click="notifDiagTestTagged" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Replacing pop-up</button>
+        <button data-cryptirc-click="notifDiagTestSticky" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Stays until closed</button>
+        <button data-cryptirc-click="notifDiagTestSilent" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">No sound</button>
+        <button data-cryptirc-click="notifDiagTestSw" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px" title="Service worker notification">Background pop-up</button>
+        <button data-cryptirc-click="notifDiagTestSoundPm" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Private message sound</button>
         <button data-cryptirc-click="notifDiagTestSoundMention" style="background:var(--bg4);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;cursor:pointer;font-size:11px">Mention Sound</button>
       </div>
       <div id="notif-diag-log" style="margin-top:8px;font-family:var(--mono);font-size:11px;max-height:150px;overflow-y:auto;background:var(--bg1);border-radius:6px;padding:8px;display:none;white-space:pre-wrap"></div>
@@ -3263,7 +3385,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 
     <div class="modal-actions" style="margin-top:0">
       <button class="btn-cancel" style="flex:none;min-width:80px" data-cryptirc-click="closeNotifModal">Done</button>
-      <button class="btn-save" id="notif-test-btn" data-cryptirc-click="sendTestNotification" style="flex:none">📨 Push Test</button>
+      <button class="btn-save" id="notif-test-btn" data-cryptirc-click="sendTestNotification" style="flex:none">📨 Send a test push</button>
     </div>
   </div>
 </div>
@@ -3273,7 +3395,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div class="encrypt-box">
     <div class="encrypt-header">
       <span class="encrypt-title" id="encrypt-panel-title">Encryption</span>
-      <button type="button" class="encrypt-close" aria-label="Close" data-cryptirc-click="closeEncryptPanel">&times;</button>
+      <button type="button" class="ui-close encrypt-close" aria-label="Close" data-cryptirc-click="closeEncryptPanel"></button>
     </div>
     <div class="encrypt-body" id="encrypt-panel-body"></div>
   </div>
@@ -3287,14 +3409,14 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
   <div class="appear-box">
     <div class="appear-header">
       <span class="appear-title">Appearance</span>
-      <button type="button" class="appear-close" aria-label="Close" data-cryptirc-click="closeAppearanceModal">&times;</button>
+      <button type="button" class="ui-close appear-close" aria-label="Close" data-cryptirc-click="closeAppearanceModal"></button>
     </div>
     <div class="appear-body">
       <div class="appear-section">
         <div class="appear-section-title">Theme</div>
-        <input type="text" id="theme-search" class="theme-search-input" placeholder="🔍 Search themes…" autocomplete="off" spellcheck="false" data-cryptirc-input="filterThemeGrid">
+        <input type="text" id="theme-search" class="theme-search-input" aria-label="Search themes" placeholder="🔍 Search themes…" autocomplete="off" spellcheck="false" data-cryptirc-input="filterThemeGrid">
         <div class="theme-grid" id="theme-grid"></div>
-        <div style="font-size:10px;color:var(--text3);margin-top:8px;line-height:1.5">Hover any theme and hit <b>✎</b> to customize it — colors, animation and background. Your version is saved alongside the original, which is never changed.</div>
+        <div style="font-size:10px;color:var(--text3);margin-top:8px;line-height:1.5">Point at any theme and press <b>✎</b> to change its colors, animation and background. Your version is saved next to the original, which never changes.</div>
       </div>
 
       <div class="appear-section">
@@ -3307,7 +3429,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
             <option value="none">Nothing (flat color)</option>
           </select>
         </div>
-        <div id="a-bg-theme-hint" style="font-size:10px;color:var(--text3);margin-bottom:8px;line-height:1.5">Many themes ship an illustrated backdrop. The sliders below tune it — or pick <b>My own image</b> to use a picture of your own on any theme.</div>
+        <div id="a-bg-theme-hint" style="font-size:10px;color:var(--text3);margin-bottom:8px;line-height:1.5">Many themes come with a background picture. The sliders below adjust it, or pick <b>My own image</b> to use a picture of your own with any theme.</div>
         <div class="appear-row" id="a-bg-image-row" style="display:none">
           <span class="appear-label">Image</span>
           <div style="display:flex;gap:6px">
@@ -3317,8 +3439,8 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         </div>
         <input type="file" id="a-bg-file" accept="image/png,image/jpeg,image/gif,image/webp" style="display:none" data-cryptirc-change="bgUploadImage">
         <div class="appear-row" id="a-bg-url-row" style="display:none">
-          <span class="appear-label">Image URL</span>
-          <input id="a-bg-url" type="text" placeholder="https://… (or upload above)" data-cryptirc-input="bgSetUrl" class="te-input" style="flex:1;max-width:220px">
+          <span class="appear-label">Image link</span>
+          <input id="a-bg-url" type="text" placeholder="e.g. https://example.org/picture.jpg" data-cryptirc-input="bgSetUrl" class="te-input" style="flex:1;max-width:220px">
         </div>
         <div class="appear-row" id="a-bg-opacity-row">
           <span class="appear-label">Opacity</span>
@@ -3336,7 +3458,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-bg-dim-val">0%</span>
         </div>
         <div class="appear-row" id="a-bg-repeat-row">
-          <span class="appear-label">Tile / repeat</span>
+          <span class="appear-label">Repeat the picture</span>
           <button class="appear-toggle" id="a-bg-repeat" type="button" data-cryptirc-click="applyAppearance"></button>
         </div>
         <div id="a-bg-status-row" style="display:none">
@@ -3506,7 +3628,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-sidebar-font-val"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Nick list</span>
+          <span class="appear-label">User list</span>
           <input type="range" class="appear-slider" id="a-nick-font" min="10" max="18" step="1" data-cryptirc-input="applyAppearance">
           <span class="appear-value" id="a-nick-font-val"></span>
         </div>
@@ -3520,12 +3642,12 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-sidebar-w-val"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Nick column</span>
+          <span class="appear-label">Name column</span>
           <input type="range" class="appear-slider" id="a-nick-w" min="60" max="180" step="1" data-cryptirc-input="resizeNickList" data-cryptirc-change="applyAppearance">
           <span class="appear-value" id="a-nick-w-val"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Nick panel width</span>
+          <span class="appear-label">User list width</span>
           <input type="range" class="appear-slider" id="a-nickpanel-w" min="120" max="320" step="1" data-cryptirc-input="resizeNickPanel" data-cryptirc-change="applyAppearance">
           <span class="appear-value" id="a-nickpanel-w-val"></span>
         </div>
@@ -3535,12 +3657,12 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-line-height-val"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Message gap</span>
+          <span class="appear-label">Space between messages</span>
           <input type="range" class="appear-slider" id="a-msg-gap" min="0" max="12" step="1" data-cryptirc-input="applyAppearance">
           <span class="appear-value" id="a-msg-gap-val"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Input bar height</span>
+          <span class="appear-label">Message box height</span>
           <input type="range" class="appear-slider" id="a-input-h" min="32" max="96" step="2" data-cryptirc-input="applyAppearance">
           <span class="appear-value" id="a-input-h-val"></span>
         </div>
@@ -3548,29 +3670,29 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 
       <div class="appear-section">
         <div class="appear-section-title">Media &amp; Previews</div>
-        <div style="font-size:10px;color:var(--text3);margin-bottom:8px">Controls how images, videos, YouTube thumbs, and link previews render in chat.</div>
+        <div style="font-size:10px;color:var(--text3);margin-bottom:8px">How pictures, videos, YouTube videos and link previews show in the chat.</div>
         <div class="appear-row">
-          <span class="appear-label">External media</span>
+          <span class="appear-label">Pictures from other sites</span>
           <select id="a-ext-media" data-cryptirc-change="updateExternalMediaHosts" style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;padding:4px 8px;flex:1">
-            <option value="all">Show all — auto-load (default)</option>
-            <option value="allowlist">Allowed hosts only</option>
-            <option value="off">Click to view</option>
+            <option value="all">Show them all (default)</option>
+            <option value="allowlist">Only from sites I allow</option>
+            <option value="off">Tap to show</option>
           </select>
         </div>
         <div class="appear-row" id="a-ext-media-hosts-row" style="display:none;flex-direction:column;align-items:stretch">
-          <span class="appear-label" style="margin-bottom:4px">Allowed hosts (one per line)</span>
+          <span class="appear-label" style="margin-bottom:4px">Sites I allow (one per line)</span>
           <textarea id="a-ext-media-hosts" data-cryptirc-change="applyAppearance" rows="4" spellcheck="false" style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;font-family:var(--mono);padding:6px 8px;resize:vertical" placeholder="giphy.com&#10;tenor.com&#10;imgur.com"></textarea>
-          <span style="font-size:10px;color:var(--text3);margin-top:4px">A host like <code>giphy.com</code> also covers <code>media.giphy.com</code>. Your own uploads always load.</span>
+          <span style="font-size:10px;color:var(--text3);margin-top:4px">A site like <code>giphy.com</code> also covers <code>media.giphy.com</code>. Your own uploads always show.</span>
         </div>
         <div class="appear-row">
           <span class="appear-label">YouTube previews</span>
           <select id="a-yt-preview" data-cryptirc-change="applyAppearance" style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;padding:4px 8px;flex:1">
             <option value="auto">Show automatically (default)</option>
-            <option value="click">Click to load</option>
+            <option value="click">Tap to show</option>
           </select>
         </div>
         <div class="appear-row">
-          <label class="appear-label" for="a-x-preview-mode">X preview layout</label>
+          <label class="appear-label" for="a-x-preview-mode">Previews of X (Twitter) posts</label>
           <select id="a-x-preview-mode" data-cryptirc-change="setTweetPreviewMode" class="x-preview-setting">
             <option value="expanded">Expanded (default)</option><option value="compact">Compact</option>
           </select>
@@ -3586,7 +3708,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           </select>
         </div>
         <div class="appear-row" id="a-media-radius-row" style="display:none">
-          <span class="appear-label">Radius</span>
+          <span class="appear-label">Corner roundness</span>
           <input type="range" class="appear-slider" id="a-media-radius" min="0" max="40" step="1" data-cryptirc-input="applyAppearance">
           <span class="appear-value" id="a-media-radius-val">10px</span>
         </div>
@@ -3604,15 +3726,15 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <select id="a-media-border" data-cryptirc-change="applyAppearance" style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;padding:4px 8px;flex:1">
             <option value="none">None</option>
             <option value="subtle">Subtle</option>
-            <option value="accent">Accent (bold)</option>
-            <option value="glow">Accent glow</option>
+            <option value="accent">Theme color (bold)</option>
+            <option value="glow">Theme color glow</option>
           </select>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Aspect</span>
+          <span class="appear-label">Shape of the frame</span>
           <select id="a-media-aspect" data-cryptirc-change="applyAppearance" style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;padding:4px 8px;flex:1">
-            <option value="natural">Natural</option>
-            <option value="sixteen_nine">16:9 (crop)</option>
+            <option value="natural">As it is</option>
+            <option value="sixteen_nine">Wide 16:9 (crop)</option>
             <option value="square">Square (crop)</option>
           </select>
         </div>
@@ -3622,7 +3744,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-media-max-h-val">280px</span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">YouTube ▶ overlay</span>
+          <span class="appear-label">▶ button on YouTube previews</span>
           <button class="appear-toggle" id="a-yt-play" data-cryptirc-click="applyAppearance"></button>
         </div>
       </div>
@@ -3634,7 +3756,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <button class="appear-toggle" id="a-timestamps" data-cryptirc-click="applyAppearance"></button>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Custom timestamp format</span>
+          <span class="appear-label">My own time format</span>
           <button class="appear-toggle" id="a-ts-custom" data-cryptirc-click="toggleTsCustom"></button>
         </div>
         <div class="appear-row" id="a-ts-format-row" style="display:none">
@@ -3653,27 +3775,27 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span id="a-ts-preview" style="font-family:var(--mono);font-size:12px;color:var(--accent)"></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Status messages</span>
+          <span class="appear-label">Join and leave messages</span>
           <select id="a-statusmsg" style="width:auto;min-width:120px;padding:4px 6px;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)" data-cryptirc-change="applyAppearance">
             <option value="show">Show all</option>
-            <option value="condense">Condense</option>
+            <option value="condense">Shorten</option>
             <option value="hide">Hide</option>
           </select>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Compact mode</span>
+          <span class="appear-label">Compact view</span>
           <button class="appear-toggle" id="a-compact" data-cryptirc-click="applyAppearance"></button>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Colored nicks</span>
+          <span class="appear-label">Colored names</span>
           <button class="appear-toggle" id="a-colorednicks" data-cryptirc-click="applyAppearance"></button>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Show nick list</span>
+          <span class="appear-label">Show user list</span>
           <button class="appear-toggle" id="a-nicklist" data-cryptirc-click="applyAppearance"></button>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Messages tab<span style="display:block;color:var(--text3);font-size:10px;margin-top:2px">Unified inbox of all DMs from every network</span></span>
+          <span class="appear-label">Messages tab<span style="display:block;color:var(--text3);font-size:10px;margin-top:2px">One inbox for private messages from every network</span></span>
           <button class="appear-toggle" id="a-msgs-tab" data-cryptirc-click="toggleMessagesTab"></button>
         </div>
       </div>
@@ -3685,16 +3807,20 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span style="display:flex;gap:14px;color:var(--text3);font-size:10px;letter-spacing:.06em;text-transform:uppercase"><span style="width:44px;text-align:center">Desktop</span><span style="width:44px;text-align:center">Mobile</span></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Upload</span>
-          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-upload-d" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-upload-m" data-cryptirc-click="applyAppearance"></button></span>
+          <span class="appear-label">Emoji (🙂)</span>
+          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-emoji-d" data-cryptirc-click="applyAppearance" aria-label="Emoji button on desktop"></button><button class="appear-toggle" id="a-bar-emoji-m" data-cryptirc-click="applyAppearance" aria-label="Emoji button on mobile"></button></span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Paste snippet</span>
-          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-paste-d" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-paste-m" data-cryptirc-click="applyAppearance"></button></span>
+          <span class="appear-label">Upload</span>
+          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-upload-d" aria-label="Upload button on computers" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-upload-m" aria-label="Upload button on phones" data-cryptirc-click="applyAppearance"></button></span>
+        </div>
+        <div class="appear-row">
+          <span class="appear-label">Share text as a link</span>
+          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-paste-d" aria-label="Share text as a link button on computers" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-paste-m" aria-label="Share text as a link button on phones" data-cryptirc-click="applyAppearance"></button></span>
         </div>
         <div class="appear-row">
           <span class="appear-label">Text color (🎨)</span>
-          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-color-d" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-color-m" data-cryptirc-click="applyAppearance"></button></span>
+          <span style="display:flex;gap:14px"><button class="appear-toggle" id="a-bar-color-d" aria-label="Text color button on computers" data-cryptirc-click="applyAppearance"></button><button class="appear-toggle" id="a-bar-color-m" aria-label="Text color button on phones" data-cryptirc-click="applyAppearance"></button></span>
         </div>
       </div>
 
@@ -3765,7 +3891,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 
       <div class="appear-section">
         <div class="appear-section-title">📱 Mobile Overrides</div>
-        <div style="font-size:10px;color:var(--text3);margin-bottom:8px">These only apply on phones/tablets. Leave theme blank to use desktop theme.</div>
+        <div style="font-size:10px;color:var(--text3);margin-bottom:8px">These only apply on phones and tablets. Choose “Same as desktop” to keep the desktop theme.</div>
         <div class="appear-row">
           <span class="appear-label">Theme</span>
           <select id="a-mobile-theme" data-cryptirc-change="applyAppearance" style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;color:var(--text);font-size:12px;padding:4px 8px;flex:1">
@@ -3773,13 +3899,13 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           </select>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Accent</span>
+          <span class="appear-label">Main color</span>
           <div class="color-input-wrap">
             <div class="color-swatch" id="a-mobile-accent-swatch"><input type="color" id="a-mobile-accent-color" data-cryptirc-input="applyAppearance"></div>
           </div>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Accent 2</span>
+          <span class="appear-label">Second color</span>
           <div class="color-input-wrap">
             <div class="color-swatch" id="a-mobile-accent2-swatch"><input type="color" id="a-mobile-accent2-color" data-cryptirc-input="applyAppearance"></div>
           </div>
@@ -3787,7 +3913,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         <div class="appear-row">
           <span class="appear-label">Links</span>
           <div class="color-input-wrap">
-            <span style="font-size:10px;color:var(--text3)">Inherit</span>
+            <span style="font-size:10px;color:var(--text3)">Same as desktop</span>
             <button class="appear-toggle" id="a-mobile-link-inherit" data-cryptirc-click="applyAppearance" title="Use the desktop link color on mobile"></button>
             <div class="color-swatch" id="a-mobile-link-swatch"><input type="color" id="a-mobile-link-color" data-cryptirc-input="updateAMobileLinkInherit"></div>
           </div>
@@ -3798,7 +3924,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-value" id="a-mobile-chat-size-val">15px</span>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Nick width</span>
+          <span class="appear-label">Name column</span>
           <input type="range" class="appear-slider" id="a-mobile-nick-w" min="30" max="120" data-cryptirc-input="applyAppearance">
           <span class="appear-value" id="a-mobile-nick-w-val">60px</span>
         </div>
@@ -3810,15 +3936,15 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 
       <div class="appear-section">
         <div class="appear-section-title">Colors</div>
-        <div id="a-colors-customhint" style="display:none;font-size:10px;color:var(--text3);margin-bottom:8px;line-height:1.5">A custom theme is active — accent colors come from the theme. Edit them with the ✎ on the theme card. Link and nickname colors below still apply.</div>
+        <div id="a-colors-customhint" style="display:none;font-size:10px;color:var(--text3);margin-bottom:8px;line-height:1.5">A theme of your own is active, so its main colors come from the theme. Change them with the ✎ on the theme card. The link and nickname colors below still apply.</div>
         <div class="appear-row">
-          <span class="appear-label">Accent</span>
+          <span class="appear-label">Main color</span>
           <div class="color-input-wrap">
             <div class="color-swatch" id="a-accent-swatch"><input type="color" id="a-accent-color" data-cryptirc-input="applyAppearance"></div>
           </div>
         </div>
         <div class="appear-row">
-          <span class="appear-label">Accent 2</span>
+          <span class="appear-label">Second color</span>
           <div class="color-input-wrap">
             <div class="color-swatch" id="a-accent2-swatch"><input type="color" id="a-accent2-color" data-cryptirc-input="applyAppearance"></div>
           </div>
@@ -3827,7 +3953,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <span class="appear-label">Links <span id="a-link-match-hint" style="font-size:10px;color:var(--text3)"></span></span>
           <div class="color-input-wrap">
             <span style="font-size:10px;color:var(--text3)">Theme default</span>
-            <button class="appear-toggle" id="a-link-match" data-cryptirc-click="applyAppearance" title="Use the theme link color, or Accent 2"></button>
+            <button class="appear-toggle" id="a-link-match" data-cryptirc-click="applyAppearance" title="Use the theme’s link color, or the second color"></button>
             <div class="color-swatch" id="a-link-swatch"><input type="color" id="a-link-color" data-cryptirc-input="updateALinkMatch"></div>
           </div>
         </div>
@@ -3867,7 +3993,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div class="appear-header">
       <button type="button" class="appear-close" aria-label="Back to Appearance" data-cryptirc-click="closeThemeEditor" title="Back to Appearance" style="font-size:20px">&larr;</button>
       <span class="appear-title" id="te-title">Custom Theme</span>
-      <button type="button" class="appear-close" aria-label="Close" data-cryptirc-click="closeThemeEditor" title="Close">&times;</button>
+      <button type="button" class="ui-close appear-close" aria-label="Close" data-cryptirc-click="closeThemeEditor" title="Close"></button>
     </div>
     <div class="appear-body">
       <div class="appear-section">
@@ -3962,7 +4088,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div class="newmsg-header">
       <span class="newmsg-title">✎ New Message</span>
       <span class="newmsg-count" id="newmsg-count"></span>
-      <button class="newmsg-close" data-cryptirc-click="closeNewMessageModal" aria-label="Close">&times;</button>
+      <button type="button" class="ui-close newmsg-close" data-cryptirc-click="closeNewMessageModal" aria-label="Close"></button>
     </div>
     <input class="newmsg-search" id="newmsg-search" placeholder="Search people…" data-cryptirc-input="filterNewMessageList" autocomplete="off">
     <div class="newmsg-body" id="newmsg-body"></div>
@@ -3975,7 +4101,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeModal"></button>
     <div class="modal-title" id="modal-title">Add Network</div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Preset (optional)</label>
+      <div class="form-field"><label class="form-label">Pick a network (optional)</label>
         <select class="form-select" id="f-preset" data-cryptirc-change="applyNetPreset">
           <option value="">— Choose a network —</option>
           <option value="twistednet">TwistedNET</option>
@@ -4002,99 +4128,99 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       </div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Label</label><input class="form-input" id="f-label" placeholder="TwistedNet" autocapitalize="none"></div>
+      <div class="form-field"><label class="form-label">Name for this network</label><input class="form-input" id="f-label" placeholder="e.g. My Network" autocapitalize="none"></div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Connection Type</label>
+      <div class="form-field"><label class="form-label">How to connect</label>
         <select class="form-select" id="f-mode" data-cryptirc-change="onServerModeChange">
-          <option value="direct" selected>Direct IRC server</option>
-          <option value="znc">ZNC bouncer</option>
+          <option value="direct" selected>Straight to the IRC server</option>
+          <option value="znc">Through a ZNC bouncer</option>
         </select>
       </div>
     </div>
     <div class="form-row">
-      <div class="form-field" style="flex:3"><label class="form-label" id="f-server-label">Server</label><input class="form-input" id="f-server" placeholder="irc.twistednet.org" autocapitalize="none" autocorrect="off"></div>
+      <div class="form-field" style="flex:3"><label class="form-label" id="f-server-label">Server address</label><input class="form-input" id="f-server" placeholder="e.g. irc.example.org" autocapitalize="none" autocorrect="off"></div>
       <div class="form-field" style="flex:1;min-width:80px"><label class="form-label">Port</label><input class="form-input" id="f-port" type="number" value="6697" inputmode="numeric"></div>
     </div>
     <!-- ZNC-specific fields. Shown only when Connection Type = znc. -->
     <div id="znc-fields" style="display:none">
       <div style="background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:11px;color:var(--text2);line-height:1.7;margin-bottom:11px;">
-        ZNC bouncer mode: authenticates via PASS as <code style="color:var(--accent2)">user/network:password</code>. TLS and self-signed certs are enabled by default since most ZNC setups use them.
+        A ZNC bouncer is a server that stays on IRC for you. CryptIRC signs in to it with your ZNC username, network name and password <span class="tech-term">PASS user/network:password</span>. With "Secure connection" on (the default), the connection to ZNC is encrypted and self-signed certificates are accepted, because most ZNC servers use them; with it off, your ZNC password travels unencrypted.
       </div>
       <div class="form-row">
-        <div class="form-field"><label class="form-label">ZNC Username</label><input class="form-input" id="f-znc-user" placeholder="your_znc_username" autocapitalize="none" autocorrect="off"></div>
-        <div class="form-field"><label class="form-label">ZNC Network Name</label><input class="form-input" id="f-znc-network" placeholder="twistednet" autocapitalize="none" autocorrect="off"></div>
+        <div class="form-field"><label class="form-label">ZNC username</label><input class="form-input" id="f-znc-user" placeholder="e.g. sam" autocapitalize="none" autocorrect="off"></div>
+        <div class="form-field"><label class="form-label">Network name in ZNC</label><input class="form-input" id="f-znc-network" placeholder="e.g. libera" autocapitalize="none" autocorrect="off"></div>
       </div>
       <div class="form-row">
-        <div class="form-field"><label class="form-label">ZNC Password</label><input class="form-input" type="password" id="f-znc-pass" autocomplete="new-password"></div>
+        <div class="form-field"><label class="form-label">ZNC password</label><input class="form-input" type="password" id="f-znc-pass" autocomplete="new-password"></div>
       </div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">TLS</label><select class="form-select" id="f-tls"><option value="true" selected>Yes</option><option value="false">No</option></select></div>
-      <div class="form-field"><label class="form-label">Nick</label><input class="form-input" id="f-nick" placeholder="gh0st" autocapitalize="none" autocorrect="off"></div>
+      <div class="form-field"><label class="form-label">Secure connection <span class="tech-term">TLS</span></label><select class="form-select" id="f-tls"><option value="true" selected>Yes</option><option value="false">No</option></select><div class="form-hint" style="font-size:11px;color:var(--text3);margin-top:3px">Recommended: keeps what you send private on the way to the server.</div></div>
+      <div class="form-field"><label class="form-label">Nickname <span class="tech-term">nick</span></label><input class="form-input" id="f-nick" placeholder="e.g. sunny42" autocapitalize="none" autocorrect="off"></div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Username</label><input class="form-input" id="f-user" placeholder="ghost" autocapitalize="none" autocorrect="off"></div>
-      <div class="form-field"><label class="form-label">Realname</label><input class="form-input" id="f-real" placeholder="CryptIRC User"></div>
+      <div class="form-field"><label class="form-label">Username <span class="tech-term">ident</span></label><input class="form-input" id="f-user" placeholder="e.g. sunny" autocapitalize="none" autocorrect="off"></div>
+      <div class="form-field"><label class="form-label">Real name <span class="tech-term">realname</span></label><input class="form-input" id="f-real" placeholder="Optional, e.g. Sam"></div>
     </div>
     <div class="form-row" id="f-pass-row">
-      <div class="form-field"><label class="form-label">Server Pass (optional)</label><input class="form-input" id="f-pass" type="password" autocomplete="new-password"></div>
+      <div class="form-field"><label class="form-label">Server password <span class="tech-term">PASS</span></label><input class="form-input" id="f-pass" type="password" placeholder="Optional. Most servers don’t need one" autocomplete="new-password"></div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Auto-Join (space-separated)</label><input class="form-input" id="f-autojoin" placeholder="#twisted #dev" autocapitalize="none" autocorrect="off"></div>
+      <div class="form-field"><label class="form-label">Channels to join when connected <span class="tech-term">auto-join</span></label><input class="form-input" id="f-autojoin" placeholder="e.g. #help #music" autocapitalize="none" autocorrect="off"></div>
     </div>
     <div class="form-row">
-      <div class="form-field" style="flex:1"><label class="form-label">Quit Message (optional)</label><input class="form-input" id="f-quit" placeholder="Leave blank to advertise CryptIRC" maxlength="200"></div>
+      <div class="form-field" style="flex:1"><label class="form-label">Goodbye message <span class="tech-term">quit message</span></label><input class="form-input" id="f-quit" placeholder="Optional. Leave blank to use the default" maxlength="200"></div>
     </div>
     <div id="f-sasl-section" style="border-top:1px solid var(--border);margin:14px 0 12px;padding-top:12px;">
-      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px;">SASL Authentication</div>
+      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px;">Sign in to your network account <span class="tech-term">SASL</span></div>
       <div class="form-row">
-        <div class="form-field"><label class="form-label">Method</label>
+        <div class="form-field"><label class="form-label">How to sign in</label>
           <select class="form-select" id="f-sasl-method" data-cryptirc-change="onSaslMethodChange">
-            <option value="none">None</option>
-            <option value="plain">PLAIN (username/password)</option>
-            <option value="external">EXTERNAL (client certificate)</option>
+            <option value="none">Don’t sign in</option>
+            <option value="plain">Account name and password (PLAIN)</option>
+            <option value="external">Certificate (EXTERNAL)</option>
           </select>
         </div>
       </div>
       <div id="sasl-plain-fields" style="display:none">
         <div class="form-row">
-          <div class="form-field"><label class="form-label">SASL Account</label><input class="form-input" id="f-sasl-account" placeholder="your_nickserv_account" autocapitalize="none"></div>
-          <div class="form-field"><label class="form-label">SASL Password</label><input class="form-input" type="password" id="f-sasl-password" autocomplete="new-password"></div>
+          <div class="form-field"><label class="form-label">Account name <span class="tech-term">SASL account</span></label><input class="form-input" id="f-sasl-account" placeholder="e.g. your registered nickname" autocapitalize="none"></div>
+          <div class="form-field"><label class="form-label">Account password <span class="tech-term">SASL password</span></label><input class="form-input" type="password" id="f-sasl-password" autocomplete="new-password"></div>
         </div>
       </div>
       <div id="sasl-external-info" style="display:none;background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:10px 12px;font-size:11px;color:var(--text2);line-height:1.7;">
-        A client certificate will be auto-generated when you save.<br>
-        Then: <code style="color:var(--accent2)">/msg NickServ CERT ADD &lt;fingerprint&gt;</code><br>
-        You can manage or regenerate it via <strong style="color:var(--accent)">🔑 Cert</strong> after connecting.
+        CryptIRC makes a certificate for you when you save.<br>
+        Then link it to your account: <code style="color:var(--accent2)">/msg NickServ CERT ADD &lt;fingerprint&gt;</code><br>
+        You can see or replace it later in <strong style="color:var(--accent)">🔑 Certificates</strong>.
       </div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Auto-Reconnect</label>
-        <select class="form-select" id="f-reconnect"><option value="true" selected>Yes (exponential backoff)</option><option value="false">No</option></select></div>
-      <div class="form-field"><label class="form-label">Accept Invalid TLS</label>
-        <select class="form-select" id="f-tls-invalid"><option value="false" selected>No</option><option value="true">Yes (self-signed)</option></select></div>
+      <div class="form-field"><label class="form-label">Reconnect automatically</label>
+        <select class="form-select" id="f-reconnect"><option value="true" selected>Yes</option><option value="false">No</option></select><div class="form-hint" style="font-size:11px;color:var(--text3);margin-top:3px">It waits a little longer after each try.</div></div>
+      <div class="form-field"><label class="form-label">Allow unchecked certificates <span class="tech-term">accept invalid TLS</span></label>
+        <select class="form-select" id="f-tls-invalid"><option value="false" selected>No (safer)</option><option value="true">Yes (self-signed)</option></select></div>
     </div>
     <div style="border-top:1px solid var(--border);margin:14px 0 12px;padding-top:12px;">
-      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px;">NickServ Auto-Identify</div>
+      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px;">Identify to NickServ automatically</div>
       <div class="form-row">
-        <div class="form-field"><label class="form-label">Auto-Identify</label>
-          <select class="form-select" id="f-auto-identify"><option value="false" selected>No</option><option value="true">Yes (send IDENTIFY on connect)</option></select></div>
-        <div class="form-field"><label class="form-label">NickServ Password</label><input class="form-input" type="password" id="f-nickserv-pass" placeholder="(optional)" autocomplete="new-password"></div>
+        <div class="form-field"><label class="form-label">Identify when connected <span class="tech-term">IDENTIFY</span></label>
+          <select class="form-select" id="f-auto-identify"><option value="false" selected>No</option><option value="true">Yes</option></select></div>
+        <div class="form-field"><label class="form-label">NickServ password</label><input class="form-input" type="password" id="f-nickserv-pass" placeholder="Optional" autocomplete="new-password"></div>
       </div>
     </div>
     <div class="form-row">
-      <div class="form-field"><label class="form-label">Oper Login</label><input class="form-input" id="f-oper-login" placeholder="(optional)" autocapitalize="none"></div>
-      <div class="form-field"><label class="form-label">Oper Password</label><input class="form-input" type="password" id="f-oper-pass" placeholder="(optional)" autocomplete="new-password"></div>
+      <div class="form-field"><label class="form-label">IRC staff login <span class="tech-term">oper</span></label><input class="form-input" id="f-oper-login" placeholder="Optional" autocapitalize="none"></div>
+      <div class="form-field"><label class="form-label">IRC staff password <span class="tech-term">oper</span></label><input class="form-input" type="password" id="f-oper-pass" placeholder="Optional" autocomplete="new-password"></div>
     </div>
     <div style="border-top:1px solid var(--border);margin:14px 0 12px;padding-top:12px;">
-      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px">Perform / On-Connect Commands</div>
-      <div style="font-size:10px;color:var(--text3);margin-bottom:8px">One per line. Runs after NickServ, before auto-join. Raw IRC or <code>/msg</code>, <code>/notice</code>, <code>/mode</code>, etc.</div>
-      <textarea class="form-input" id="f-perform" rows="4" placeholder="MODE $me +ix&#10;/msg NickServ GHOST oldnick password&#10;/msg Q@CServe.quakenet.org AUTH user pass" autocapitalize="none" spellcheck="false" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre;resize:vertical;min-height:72px"></textarea>
+      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px">Commands to run when connected <span class="tech-term">perform</span></div>
+      <div style="font-size:10px;color:var(--text3);margin-bottom:8px">One per line. They run after NickServ and before channels are joined. Use commands like <code>/msg</code>, <code>/notice</code> and <code>/mode</code>, or raw IRC lines.</div>
+      <textarea class="form-input" id="f-perform" rows="4" placeholder="Examples:&#10;/msg NickServ GHOST oldnick password&#10;MODE $me +ix" autocapitalize="none" spellcheck="false" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;white-space:pre;resize:vertical;min-height:72px"></textarea>
     </div>
     <div style="border-top:1px solid var(--border);margin:14px 0 12px;padding-top:12px;">
-      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px">IRCv3 Capabilities</div>
-      <div style="font-size:10px;color:var(--text3);margin-bottom:8px">All enabled by default. Disable if a server has issues with specific caps.</div>
+      <div style="font-size:11px;color:var(--text2);letter-spacing:.06em;text-transform:uppercase;margin-bottom:10px">Advanced: server features <span class="tech-term">IRCv3 capabilities</span></div>
+      <div style="font-size:10px;color:var(--text3);margin-bottom:8px">All on by default. Most people never change these. Turn one off only if a server has trouble with it.</div>
       <div id="f-caps-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;font-size:11px"></div>
     </div>
     <div class="modal-actions">
@@ -4108,32 +4234,32 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div class="modal-overlay" id="cert-modal-overlay">
   <div class="modal-box">
     <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeCertModal"></button>
-    <div class="modal-title">🔑 Client Certificate</div>
+    <div class="modal-title">🔑 Sign-in Certificate</div>
     <div id="cert-conn-label" style="font-size:12px;color:var(--text2);margin-bottom:14px;"></div>
     <div id="cert-none-state">
       <div style="color:var(--text3);font-size:12px;line-height:1.7;margin-bottom:16px;">
-        No client certificate for this network.<br>
-        Generate one to use SASL EXTERNAL — NickServ identifies you by fingerprint instead of password.
+        No certificate for this network yet.<br>
+        Make one and NickServ can recognize you by it, so you sign in without typing a password. <span class="tech-term">SASL EXTERNAL</span>
       </div>
-      <button class="btn-save" style="width:100%;margin-bottom:0" data-cryptirc-click="generateCert">⚡ Generate Certificate</button>
+      <button class="btn-save" style="width:100%;margin-bottom:0" data-cryptirc-click="generateCert">⚡ Make a certificate</button>
     </div>
     <div id="cert-has-state" style="display:none;">
       <div style="margin-bottom:14px;">
-        <div style="font-size:10px;color:var(--text2);letter-spacing:.07em;text-transform:uppercase;margin-bottom:8px;">SHA-256 FINGERPRINT (tap to copy)</div>
+        <div style="font-size:10px;color:var(--text2);letter-spacing:.07em;text-transform:uppercase;margin-bottom:8px;">Fingerprint, the certificate’s ID (tap to copy) <span class="tech-term">SHA-256</span></div>
         <div id="cert-fingerprint" data-cryptirc-click="copyCertFp"></div>
-        <div style="font-size:10px;color:var(--text3);margin-top:6px;">Add to NickServ: <code style="color:var(--accent2)">/msg NickServ CERT ADD &lt;fp&gt;</code></div>
+        <div style="font-size:10px;color:var(--text3);margin-top:6px;">Link it to your NickServ account: <code style="color:var(--accent2)">/msg NickServ CERT ADD &lt;fingerprint&gt;</code></div>
       </div>
       <div style="margin-bottom:16px;">
-        <div style="font-size:10px;color:var(--text2);letter-spacing:.07em;text-transform:uppercase;margin-bottom:6px;">PUBLIC CERT (PEM)</div>
+        <div style="font-size:10px;color:var(--text2);letter-spacing:.07em;text-transform:uppercase;margin-bottom:6px;">Public part of the certificate <span class="tech-term">PEM</span></div>
         <textarea id="cert-pem" readonly style="width:100%;height:100px;background:var(--bg3);border:1px solid var(--border);border-radius:6px;color:var(--text3);font-family:var(--mono);font-size:11px;padding:10px;resize:vertical;outline:none;-webkit-appearance:none;"></textarea>
       </div>
       <div class="modal-actions">
-        <button class="btn-save" data-cryptirc-click="autoCertAdd" style="flex:1">🔐 Add to NickServ</button>
-        <button class="btn-cancel" data-cryptirc-click="copyCertFp" style="flex:1">📋 Copy FP</button>
+        <button class="btn-save" data-cryptirc-click="autoCertAdd" style="flex:1">🔐 Link to NickServ</button>
+        <button class="btn-cancel" data-cryptirc-click="copyCertFp" style="flex:1">📋 Copy fingerprint</button>
         <button class="btn-cancel" style="flex:1;color:var(--error);border-color:var(--error)" data-cryptirc-click="deleteCert">🗑 Delete</button>
       </div>
     </div>
-    <div id="cert-loading" style="display:none;color:var(--text3);font-size:12px;text-align:center;padding:20px;">⏳ Generating…</div>
+    <div id="cert-loading" style="display:none;color:var(--text3);font-size:12px;text-align:center;padding:20px;">⏳ Making the certificate…</div>
     <div class="modal-actions" style="margin-top:16px;">
       <button class="btn-cancel" data-cryptirc-click="closeCertModal">Close</button>
     </div>
@@ -4143,7 +4269,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="links-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:600;align-items:center;justify-content:center">
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(550px,94vw);max-height:min(80vh,80dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-      <span style="font-weight:600;color:var(--text)">Server Links</span>
+      <span style="font-weight:600;color:var(--text)">Servers on This Network <span class="tech-term">LINKS</span></span>
       <span id="links-count" style="font-size:11px;color:var(--text3)"></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeLinksOverlay"></button>
     </div>
@@ -4160,13 +4286,14 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div id="sidebar-header">
       <canvas id="starfield" width="300" height="50"></canvas>
       <span class="logo">CryptIRC</span>
-      <button class="lock-btn" id="vault-lock-btn" title="Lock vault" data-cryptirc-click="lockVault">🔒</button>
+      <button type="button" class="lock-btn" id="vault-lock-btn" title="Lock vault" aria-label="Lock vault" data-cryptirc-click="lockVault"><span aria-hidden="true">🔒</span></button>
+      <button type="button" class="ui-close sidebar-close" aria-label="Close menu" data-cryptirc-click="closeSidebarButton"></button>
     </div>
-    <div id="favs-bar" data-cryptirc-click="toggleFavsOnly" title="Toggle favorites filter">
+    <div id="favs-bar" data-cryptirc-click="toggleFavsOnly" title="Toggle favorites filter" role="button" aria-pressed="false" data-kbd-tab>
       <svg id="favs-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
       <span id="favs-label">Favorites</span>
     </div>
-    <div id="sidebar-scroll">
+    <div id="sidebar-scroll" role="navigation" aria-label="Chats" aria-description="Arrow keys move between chats, Enter opens one, Shift+F10 shows its options.">
       <!-- Unified "Messages" inbox tab — pinned above favorites so it stays
            visible even in favorites-only mode (which hides #network-list). -->
       <div id="messages-pin"></div>
@@ -4184,26 +4311,27 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div id="sidebar-footer">
       <button type="button" class="sidebar-btn" data-cryptirc-click="showAddNetwork" aria-label="Add server" title="Add a server"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg><span class="sidebar-btn-label">Server</span></button>
       <div class="sidebar-btn-wrap">
-        <button type="button" class="sidebar-btn" data-cryptirc-click="toggleSettingsMenu" id="settings-gear-btn" title="Settings"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="sidebar-btn-label">Settings</span></button>
+        <button type="button" class="sidebar-btn" data-cryptirc-click="toggleSettingsMenu" id="settings-gear-btn" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-menu"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="sidebar-btn-label">Settings</span></button>
         <div id="settings-menu" class="settings-menu">
           <div class="settings-search-wrap">
             <input id="settings-search" type="search" role="combobox" aria-label="Search settings" aria-autocomplete="list"
               aria-expanded="false" aria-controls="settings-search-results" placeholder="Search settings…" autocomplete="off"
               spellcheck="false" enterkeyhint="search" maxlength="100" data-cryptirc-input="settingsSearch" data-cryptirc-keydown="settingsSearchKey" data-cryptirc-focus="focusSettingsSearch">
+            <button type="button" class="ui-close settings-close" aria-label="Close settings" data-cryptirc-click="closeSettingsMenuButton"></button>
           </div>
           <div id="settings-search-status" role="status"></div>
           <div id="settings-search-results" role="listbox" aria-label="Matching settings"></div>
           <button class="settings-menu-item" data-cryptirc-click="showProfilePanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>Profile</button>
           <div class="settings-menu-sect">Account</div>
-          <button class="settings-menu-item" data-cryptirc-click="showSessionManager"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>Sessions</button>
+          <button class="settings-menu-item" data-cryptirc-click="showSessionManager"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>Signed-in Devices</button>
           <button class="settings-menu-item" data-cryptirc-click="showPasswordPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/><circle cx="12" cy="16" r="1"/></svg>Password Safe</button>
-          <button class="settings-menu-item" id="cert-menu-btn" data-cryptirc-click="showCertModal"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 7V5a4 4 0 0 0-8 0v2"/><circle cx="12" cy="14" r="1.5"/></svg> Certs</button>
+          <button class="settings-menu-item" id="cert-menu-btn" data-cryptirc-click="showCertModal"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 7V5a4 4 0 0 0-8 0v2"/><circle cx="12" cy="14" r="1.5"/></svg>Certificates</button>
           <div class="settings-menu-sect">Look &amp; Feel</div>
           <button class="settings-menu-item" data-cryptirc-click="showAppearanceModal"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="2.5"/><circle cx="19" cy="13.5" r="2.5"/><circle cx="6.5" cy="10" r="2.5"/><circle cx="10.5" cy="17.5" r="2.5"/></svg>Theme</button>
           <button class="settings-menu-item" data-cryptirc-click="settingsMessageColors"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="13.5" cy="6.5" r="1.1"/><circle cx="17.3" cy="10.3" r="1.1"/><circle cx="6.7" cy="12.3" r="1.1"/><circle cx="8.7" cy="7.7" r="1.1"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3C7 3 3 7 3 12s4 9 9 9c1.1 0 2-.9 2-2 0-.5-.2-.95-.5-1.3-.32-.36-.5-.82-.5-1.2 0-1.1.9-2 2-2H17c2.2 0 4-1.8 4-4 0-4.4-4-7.5-9-7.5z"/></svg>Text Color</button>
           <div class="settings-menu-sect">Alerts</div>
           <button class="settings-menu-item" data-cryptirc-click="showNotifModal"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>Notifications</button>
-          <button class="settings-menu-item" data-cryptirc-click="settingsMonitor"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>Monitor</button>
+          <button class="settings-menu-item" data-cryptirc-click="settingsMonitor"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg>Watched People</button>
           <div class="settings-menu-sect">Privacy</div>
           <button class="settings-menu-item" data-cryptirc-click="showSecurityPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>Security</button>
           <button class="settings-menu-item" data-cryptirc-click="openEncryptionSettings">End-to-end encryption</button>
@@ -4215,51 +4343,51 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <button class="settings-menu-item" data-cryptirc-click="showStatsPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>Channel Stats</button>
           <button class="settings-menu-item" data-cryptirc-click="showUploadsPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3"/></svg>My Uploads</button>
           <button class="settings-menu-item" data-cryptirc-click="openUploadsView"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Upload Status</button>
-          <button class="settings-menu-item" data-cryptirc-click="showCapsPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>IRCv3 Caps</button>
+          <button class="settings-menu-item" data-cryptirc-click="showCapsPanel" title="Server features (IRCv3 capabilities)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Advanced Features</button>
           <div class="settings-menu-sect">App</div>
           <button class="settings-menu-item" id="pwa-install-menu-btn" style="display:none" data-cryptirc-click="settingsInstall"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="8 12 12 16 16 12"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Install CryptIRC to your device</button>
           <button class="settings-menu-item" id="news-menu-btn" data-cryptirc-click="showNewsPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/><path d="M18 14h-8M15 18h-5M10 6h8v4h-8z"/></svg>News</button>
           <button class="settings-menu-item" data-cryptirc-click="showHelpPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>Help</button>
           <div class="settings-menu-rule"></div>
           <div class="settings-menu-sect dz">Power &amp; Danger</div>
-          <button class="settings-menu-item" data-cryptirc-click="showOperPanel" style="color:#f0c040"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>IRC Oper</button>
+          <button class="settings-menu-item" data-cryptirc-click="showOperPanel" style="color:#f0c040"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>IRC Staff Tools <span class="tech-term">oper</span></button>
           <button class="settings-menu-item" id="admin-menu-btn" style="display:none;color:#f0c040" data-cryptirc-click="showAdminPanel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>Admin</button>
           <button class="settings-menu-item" data-cryptirc-click="clearAllLogs" style="color:#e05555"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>Clear All Data</button>
         </div>
       </div>
-      <button type="button" class="sidebar-btn sidebar-btn-logout" data-cryptirc-click="doLogout" title="Log out"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span class="sidebar-btn-label">Logout</span></button>
+      <button type="button" class="sidebar-btn sidebar-btn-logout" data-cryptirc-click="doLogout" title="Log out" aria-label="Log out"><svg class="sidebar-btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span class="sidebar-btn-label">Logout</span></button>
     </div>
   </div>
 
   <div id="main">
     <div id="topbar">
-      <button id="sidebar-toggle-btn" data-cryptirc-click="toggleSidebarCollapse" title="Toggle channel list"><svg id="sidebar-toggle-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
-      <button id="hamburger" data-cryptirc-click="toggleSidebar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+      <button type="button" id="sidebar-toggle-btn" data-cryptirc-click="toggleSidebarCollapse" title="Toggle channel list" aria-label="Chat list" aria-expanded="true" aria-controls="sidebar"><svg id="sidebar-toggle-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
+      <button type="button" id="hamburger" data-cryptirc-click="toggleSidebar" aria-label="Chat list" aria-expanded="false" aria-controls="sidebar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
       <span id="chan-title" style="color:var(--text3)">—</span>
-      <span id="lag-mobile" data-empty="1" title="Server lag (ping time)">
+      <span id="lag-mobile" data-empty="1" title="How long the server takes to answer (lag)">
         <span class="lag-dot" id="lag-mobile-dot"></span>
         <span id="lag-mobile-val"></span>
       </span>
-      <span id="e2e-lock" title="Not encrypted — click to set up" style="flex-shrink:0;cursor:pointer;padding:2px;color:var(--text2)" data-cryptirc-click="showEncryptPanel"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9 0" fill="none"/></svg></span>
+      <span id="e2e-lock" role="button" data-kbd-tab title="Not encrypted — click to set up" style="flex-shrink:0;cursor:pointer;padding:2px;color:var(--text2)" data-cryptirc-click="showEncryptPanel"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9 0" fill="none"/></svg></span>
       <button type="button" id="mentions-btn" data-cryptirc-click="toggleMentionsPanel" title="Notices" aria-label="Notices" aria-expanded="false" aria-controls="mentions-panel" aria-haspopup="dialog"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/><path d="M8 11h8m-8 4h5"/></svg><span class="mentions-count" id="mentions-count"></span></button>
-      <span id="search-btn" data-cryptirc-click="toggleSearchPanel" title="Search" style="cursor:pointer;padding:4px;color:var(--text2);flex-shrink:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+      <span id="search-btn" role="button" data-kbd-tab aria-label="Search messages" aria-expanded="false" aria-controls="search-panel" data-cryptirc-click="toggleSearchPanel" title="Search" style="cursor:pointer;padding:4px;color:var(--text2);flex-shrink:0"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
       <span id="topic-sep" style="display:none;color:var(--border);font-size:14px;flex-shrink:0">│</span>
-      <span id="topic-inline" style="display:none;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text3);font-size:11px;cursor:pointer" data-cryptirc-click="showTopicMenu"></span>
+      <span id="topic-inline" role="button" data-kbd-tab aria-haspopup="menu" aria-expanded="false" aria-controls="topic-menu" style="display:none;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text3);font-size:11px;cursor:pointer" data-cryptirc-click="showTopicMenu"></span>
       <span style="flex:1" id="topbar-spacer"></span>
       <span id="led-tx" style="display:none"></span>
       <span id="led-rx" style="display:none"></span>
       <span id="usercount" style="display:none"></span>
-      <button id="topic-menu-btn" style="display:none;background:none;border:none;color:var(--text2);cursor:pointer;padding:4px;flex-shrink:0;outline:none" data-cryptirc-click="showTopicMenu" title="Options" aria-label="Conversation options"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
-      <button id="reattach-btn" data-cryptirc-click="detachedReattachSelf" title="Close this popped-out window and return to main">⧉ Reattach</button>
-      <button id="nick-toggle" data-cryptirc-click="toggleNickPanel" title="Toggle user list" aria-label="Toggle user list"><span class="toggle-icon"><svg id="nick-toggle-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="9 18 15 12 9 6"/></svg></span><span class="toggle-mobile"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></span></button>
-      <div id="topic-menu"></div>
+      <button id="topic-menu-btn" style="display:none;background:none;border:none;color:var(--text2);cursor:pointer;padding:4px;flex-shrink:0;outline:none" data-cryptirc-click="showTopicMenu" title="Options" aria-label="Conversation options" aria-haspopup="menu" aria-expanded="false" aria-controls="topic-menu"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg></button>
+      <button id="reattach-btn" data-cryptirc-click="detachedReattachSelf" title="Close this separate window and go back to the main one">⧉ Reattach</button>
+      <button type="button" id="nick-toggle" data-cryptirc-click="toggleNickPanel" title="Toggle user list" aria-label="User list" aria-expanded="true" aria-controls="nick-panel"><span class="toggle-icon"><svg id="nick-toggle-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="9 18 15 12 9 6"/></svg></span><span class="toggle-mobile"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg></span></button>
+      <div id="topic-menu" role="menu" aria-label="Conversation options"></div>
       <div id="mentions-panel" role="dialog" aria-label="Notices">
-        <div id="mentions-panel-hdr"><span>Notices</span><div class="notices-actions"><button type="button" id="mentions-clear" data-cryptirc-click="clearMentions">Clear</button><button type="button" id="mentions-close" data-cryptirc-click="closeMentionsPanelTrue" aria-label="Close notices">✕</button></div></div>
-        <div id="mentions-list"><div class="mention-empty">No mentions yet</div></div>
+        <div id="mentions-panel-hdr"><span>Notices</span><div class="notices-actions"><button type="button" id="mentions-clear" data-cryptirc-click="clearMentions">Clear</button><button type="button" id="mentions-close" class="ui-close" data-cryptirc-click="closeMentionsPanelTrue" aria-label="Close notices"></button></div></div>
+        <div id="mentions-list"><div class="mention-empty">No notices yet.</div></div>
       </div>
-      <div id="search-panel">
+      <div id="search-panel" role="dialog" aria-label="Search messages">
         <div id="search-panel-hdr">
-          <input id="search-input" placeholder="Search messages…" autocomplete="off" spellcheck="false">
+          <input id="search-input" aria-label="Search messages" placeholder="Search messages…" autocomplete="off" spellcheck="false">
           <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSearchPanel"></button>
         </div>
         <div id="search-results"><div class="search-empty">Type to search current conversation</div></div>
@@ -4268,22 +4396,22 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div class="unlock-strip" id="vault-unlock-banner" hidden><span>Unlock the vault to use saved connections and history.</span><button type="button" data-cryptirc-click="reopenVault">Unlock vault</button></div>
     <div class="unlock-strip" id="e2e-unlock-banner" hidden><span>This encrypted chat is locked on this device.</span><button type="button" data-cryptirc-click="unlockEncryptedChats">Unlock encrypted chat</button></div>
     <div class="unlock-strip" id="e2e-setup-offer" hidden><span>Set up a recovery code for your encrypted chats.</span><button type="button" data-cryptirc-click="unlockEncryptedChats">Set up</button><button type="button" data-cryptirc-click="ignoreEncryptionSetup">Ignore</button></div>
-    <!-- a11y: log role + polite live region so screen readers announce incoming messages (audit #48) -->
-    <div id="chat-area" style="display:none" role="log" aria-live="polite" aria-label="Conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div>
+    <!-- a11y: a log; its own live announcing is off: new messages are read through #a11y-live (_a11yAnnounceMessage), never your own lines or history -->
+    <div id="chat-area" style="display:none" role="log" aria-live="off" aria-label="Conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div>
     <section class="chanlist-box" id="chanlist-box" aria-label="Channel list" tabindex="-1" hidden>
       <div class="chanlist-header">
         <div class="chanlist-heading">
           <span class="chanlist-network" id="chanlist-network"></span>
           <span class="chanlist-count" id="chanlist-count" role="status"></span>
         </div>
-        <button type="button" class="chanlist-close" data-cryptirc-click="closeChanList" aria-label="Close channel list">&times;</button>
+        <button type="button" class="ui-close chanlist-close" data-cryptirc-click="closeChanList" aria-label="Close channel list"></button>
       </div>
       <input type="search" class="chanlist-search" id="chanlist-search" placeholder="Search channels…" aria-label="Search channels and topics" autocomplete="off" spellcheck="false" data-cryptirc-input="filterChanList">
       <div class="chanlist-options">
         <label>Per page <select id="chanlist-limit" data-cryptirc-change="filterChanList">
           <option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="250">250</option><option value="500">500</option><option value="1000">1,000</option>
         </select></label>
-        <label>Cache <select id="chanlist-cache" data-cryptirc-change="setChanListCacheTime" title="Keep results in this tab">
+        <label>Remember for <select id="chanlist-cache" data-cryptirc-change="setChanListCacheTime" title="Keep the list in this tab so it opens faster">
           <option value="0">Off</option><option value="5">5 min</option><option value="15" selected>15 min</option><option value="60">1 hr</option><option value="360">6 hr</option><option value="1440">24 hr</option>
         </select></label>
       </div>
@@ -4298,23 +4426,26 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
         </div>
       </div>
     </section>
-    <div id="split-panel"><div class="split-header"><span>Split:</span><select id="split-chan-select" data-cryptirc-change="setSplitTarget"></select><button type="button" data-cryptirc-click="toggleSplitView" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px" title="Close split" aria-label="Close split">✕</button></div><div class="split-chat" id="split-chat-area" role="log" aria-label="Split conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div></div>
+    <div id="split-panel"><div class="split-header"><span>Side by side:</span><select id="split-chan-select" aria-label="Chat shown side by side" data-cryptirc-change="setSplitTarget"></select><button type="button" data-cryptirc-click="toggleSplitView" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:14px" title="Close split" aria-label="Close split">✕</button></div><div class="split-chat" id="split-chat-area" role="log" aria-live="off" aria-label="Split conversation" tabindex="0" aria-description="Use Up and Down to select a message and Enter for its actions."></div></div>
     <button id="scroll-bottom-btn" data-cryptirc-click="scrollForce" title="Jump to latest" aria-label="Jump to latest message">↓</button>
     <div id="welcome">
       <div class="welcome-logo">CryptIRC</div>
       <div class="welcome-sub">Select a channel to start chatting, or add a new network.</div>
       <div class="feature-badges">
-        <span class="badge">AES-256-GCM logs</span>
-        <span class="badge">SASL PLAIN/EXTERNAL</span>
+        <span class="badge" title="AES-256-GCM">Encrypted logs</span>
+        <span class="badge" title="SASL PLAIN/EXTERNAL">Network account sign-in</span>
         <span class="badge">Push notifications</span>
-        <span class="badge">Auto-reconnect</span>
-        <span class="badge">PWA</span>
+        <span class="badge">Reconnects by itself</span>
+        <span class="badge" title="Progressive web app (PWA)">Installs like an app</span>
       </div>
     </div>
-    <div id="reply-bar"><span id="reply-bar-nick"></span><span id="reply-bar-text"></span><span id="reply-bar-close" data-cryptirc-click="cancelReply">✕</span></div>
+    <div id="reply-bar"><span id="reply-bar-nick"></span><span id="reply-bar-text"></span><span id="reply-bar-close" role="button" data-kbd-tab aria-label="Cancel reply" data-cryptirc-click="cancelReply">✕</span></div>
     <div id="typing-indicator"></div>
     <div id="input-wrap" class="esheep-perch">
       <div id="input-inner">
+        <button class="upload-btn" id="emoji-btn" type="button" title="Emoji" data-cryptirc-click="toggleEmojiPicker" aria-label="Add an emoji" aria-haspopup="dialog">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9.5"/><path d="M8 14.2c.9 1.3 2.3 2.1 4 2.1s3.1-.8 4-2.1"/><circle cx="9" cy="9.6" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="9.6" r=".9" fill="currentColor" stroke="none"/></svg>
+        </button>
         <textarea id="msg-input" aria-label="IRC message" aria-multiline="false" placeholder="Select a channel…" disabled
           rows="1" wrap="off" autocomplete="off" aria-autocomplete="none"
           data-1p-ignore data-lpignore="true" data-protonpass-ignore="true" data-bwignore data-form-type="other"
@@ -4344,13 +4475,13 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       </div>
     </div>
     <div id="emoji-picker" style="display:none">
-      <input id="emoji-search" placeholder="Search emoji…" autocomplete="off">
+      <div class="emoji-head"><input id="emoji-search" aria-label="Search emoji" placeholder="Search emoji…" autocomplete="off"><button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeEmojiPicker"></button></div>
       <div id="emoji-grid"></div>
     </div>
   </div>
 
   <div id="nick-panel">
-    <div id="nick-panel-hdr">Users <span id="nick-panel-count"></span></div>
+    <div id="nick-panel-hdr">Users <span id="nick-panel-count"></span><button type="button" class="ui-close nick-panel-close" aria-label="Close user list" data-cryptirc-click="closeNickPanelButton"></button></div>
     <div id="nick-list"></div>
   </div>
 </div>
@@ -4362,16 +4493,16 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="monitor-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center">
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(440px,92vw);max-height:min(80vh,80dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
-      <span style="font-weight:600;color:var(--text)">Nick Monitor</span>
+      <span style="font-weight:600;color:var(--text)">Watched People <span class="tech-term">MONITOR</span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeMonitorPanel"></button>
     </div>
     <div style="padding:8px 16px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px">
       <div style="display:flex;align-items:center;justify-content:space-between">
-        <span style="font-size:12px;color:var(--text2)">🔔 In-app alerts</span>
+        <span style="font-size:12px;color:var(--text2)">🔔 Alerts inside CryptIRC</span>
         <button class="appear-toggle" id="monitor-notif-toggle" data-cryptirc-click="toggleMonitorNotifs" style="flex-shrink:0"></button>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between">
-        <span style="font-size:12px;color:var(--text2)">📲 Push notifications</span>
+        <span style="font-size:12px;color:var(--text2)" title="CryptIRC notices people coming and going while it is open: with every CryptIRC window closed, there are no alerts">📲 Push notifications (needs CryptIRC open on a device)</span>
         <button class="appear-toggle" id="monitor-push-toggle" data-cryptirc-click="toggleMonitorPush" style="flex-shrink:0"></button>
       </div>
     </div>
@@ -4396,7 +4527,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="news-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center" data-cryptirc-click="closeNewsPanelOnBackdrop">
   <div style="background:var(--bg1);border:1px solid var(--border);border-radius:12px;width:min(560px,94vw);max-height:min(85vh,85dvh);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:10px">
-      <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:var(--text);display:flex;align-items:center;gap:8px">📰 News <span class="ver-pill" id="news-ver-pill"></span></span>
+      <span style="font-family:var(--sans);font-weight:700;font-size:16px;color:var(--text);display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;flex:1;min-width:0">📰 News <span class="ver-pill" id="news-ver-pill" style="max-width:100%;white-space:normal"></span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeNewsPanel"></button>
     </div>
     <div id="news-body" style="overflow-y:auto;flex:1;padding:16px 20px;-webkit-overflow-scrolling:touch"></div>
@@ -4433,7 +4564,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 .help-header { padding:12px 12px 10px 20px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:10px; }
 .help-title { font-family:var(--sans); font-weight:700; font-size:16px; color:var(--text); display:flex; align-items:center; gap:8px; flex:1; min-width:0; white-space:nowrap; }
 .help-title .ver-pill { overflow:hidden; text-overflow:ellipsis; min-width:0; }
-.help-close { background:none; border:1px solid transparent; color:var(--text3); font-size:18px; line-height:1; width:36px; height:36px; border-radius:8px; cursor:pointer; flex-shrink:0; }
+.help-close { background:none; border:1px solid transparent; color:var(--text3); font-size:18px; line-height:1; width:var(--close-size,36px); height:var(--close-size,36px); border-radius:8px; cursor:pointer; flex-shrink:0; }
 .help-close:hover { background:var(--bg3); color:var(--text); }
 .help-close:focus-visible, .help-row:focus-visible, .help-back:focus-visible, .help-use:focus-visible, .help-chip:focus-visible, .help-cat-sum:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .help-search-wrap { position:relative; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--bg1); }
@@ -4683,12 +4814,12 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="caps-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center" data-cryptirc-click="closeCapsPanelOnBackdrop">
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:480px;width:92%;max-height:min(80vh,80dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
-      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">🔧 IRCv3 Capabilities</span>
+      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">🔧 Advanced Server Features <span class="tech-term">IRCv3 capabilities</span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeCapsPanel"></button>
     </div>
-    <div style="padding:8px 20px 4px;font-size:11px;color:var(--text3)">Toggle capabilities per network. Changes take effect on next connect.</div>
+    <div style="padding:8px 20px 4px;font-size:11px;color:var(--text3)">Advanced. Most people never change these. Turn a feature off only if a network has trouble with it. Changes apply the next time the network connects.</div>
     <div style="padding:4px 20px 8px">
-      <select id="caps-net-select" data-cryptirc-change="renderCapsToggles" style="width:100%;padding:6px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)"></select>
+      <select id="caps-net-select" aria-label="Network" data-cryptirc-change="renderCapsToggles" style="width:100%;padding:6px 8px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)"></select>
     </div>
     <div id="caps-list" style="overflow-y:auto;flex:1;padding:4px 20px 16px;-webkit-overflow-scrolling:touch"></div>
   </div>
@@ -4697,34 +4828,35 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 
 <dialog id="translation-panel" class="translation-panel" aria-labelledby="translation-heading" data-cryptirc-close="closeTranslationPanel">
   <form data-cryptirc-submit="saveTranslationPanel" autocomplete="off">
-    <header><h2 id="translation-heading">Translation</h2><button type="button" class="translation-close" aria-label="Close" data-cryptirc-click="closeDialog">×</button></header>
+    <header><h2 id="translation-heading">Translation</h2><button type="button" class="ui-close translation-close" aria-label="Close" data-cryptirc-click="closeDialog"></button></header>
     <div class="translation-fields">
       <section data-translation="general">
         <label class="translation-check"><input data-translation="enabled" type="checkbox"> Enable translation</label>
-        <label for="translation-language">Reading language</label>
-        <input id="translation-language" data-translation="language" list="translation-languages" maxlength="35" placeholder="en">
+        <label for="translation-language">Translate into</label>
+        <input id="translation-language" data-translation="language" list="translation-languages" maxlength="35" placeholder="e.g. en (English)">
         <label class="translation-check"><input data-translation="auto" type="checkbox"> Automatically translate new incoming messages and previews</label>
-        <label for="translation-provider">Provider</label>
+        <label for="translation-provider">Translation service</label>
         <select id="translation-provider" data-translation="provider" data-cryptirc-change="populateTranslationProvider"></select>
         <p class="translation-hint" data-translation="google">Use a Google Cloud project with Cloud Translation Basic enabled.</p>
         <p class="translation-hint" data-translation="perplexity" hidden>Use a Perplexity Agent API model ID. Translation requests use no search tools.</p>
         <p class="translation-hint" data-translation="codex" hidden>Imports the same Codex sign-in bundle as Bots. Availability depends on your ChatGPT account.</p>
         <div data-translation="modelRow" class="translation-fields" hidden>
           <label for="translation-model">Model ID</label>
+          <select id="translation-model-choice" data-translation="modelChoice" data-cryptirc-change="pickTranslationModel" aria-label="Model" hidden></select>
           <input id="translation-model" data-translation="model" maxlength="200" spellcheck="false">
         </div>
         <div data-translation="baseRow" class="translation-fields" hidden>
-          <label for="translation-base">Custom base URL</label>
-          <input id="translation-base" data-translation="base" maxlength="2048" type="url" placeholder="https://example.com/v1">
+          <label for="translation-base">Service address</label>
+          <input id="translation-base" data-translation="base" maxlength="2048" type="url" placeholder="e.g. https://example.com/v1">
         </div>
-        <label for="translation-credential">Provider credential <span data-translation="keyState" class="translation-key-state"></span></label>
+        <label for="translation-credential">Key for the service <span data-translation="keyState" class="translation-key-state"></span></label>
         <input id="translation-credential" data-translation="credential" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" maxlength="32768">
         <div class="translation-buttons">
-          <button type="button" data-cryptirc-click="saveTranslationCredentialFalse">Save credential</button>
+          <button type="button" data-cryptirc-click="saveTranslationCredentialFalse">Save key</button>
           <button type="button" data-translation="removeKey" data-cryptirc-click="saveTranslationCredentialTrue">Remove</button>
-          <button type="button" data-translation="test" data-cryptirc-click="testTranslationProvider">Test provider</button>
+          <button type="button" data-translation="test" data-cryptirc-click="testTranslationProvider">Test the service</button>
         </div>
-        <p class="translation-hint">Credentials are encrypted in your vault and shared with Bots where applicable. Translation sends text to your chosen provider. Automatic translation skips encrypted conversations.</p>
+        <p class="translation-hint">Keys are stored encrypted in your vault, and Bots use the same key for the same service. Translating sends the text to the service you chose. Automatic translation skips encrypted chats.</p>
       </section>
       <section data-translation="chat" hidden>
         <p class="translation-hint" data-translation="enableNotice" hidden>Enable translation in Settings to apply these choices.</p>
@@ -4738,8 +4870,8 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <option value="off">Send as typed</option><option value="language">Translate to a language</option><option value="peer" data-translation="peer">Match the other person’s last message</option>
         </select>
         <div class="translation-fields" data-translation="outLanguageRow" hidden>
-          <label for="translation-out-language">Outgoing language</label>
-          <input id="translation-out-language" data-translation="outLanguage" list="translation-languages" maxlength="35" placeholder="de">
+          <label for="translation-out-language">Translate my messages into</label>
+          <input id="translation-out-language" data-translation="outLanguage" list="translation-languages" maxlength="35" placeholder="e.g. de (German)">
         </div>
         <p class="translation-hint">Translated drafts are sent when you press Send. If translation fails, the draft stays in the composer.</p>
         <button type="button" class="translation-configure" data-cryptirc-click="openTranslationPanel">Translation settings</button>
@@ -4763,7 +4895,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="appear-section">
         <div class="appear-section-title">Vault</div>
         <div class="appear-row">
-          <div><span class="appear-label">Auto-lock timer</span><div style="font-size:10px;color:var(--text3)">Lock this device after inactivity (IRC stays connected)</div></div>
+          <div><span class="appear-label">Lock automatically</span><div style="font-size:10px;color:var(--text3)">Lock this device when you haven’t used it for a while (you stay connected to IRC)</div></div>
           <select id="sec-vault-autolock" style="width:auto;min-width:100px;padding:4px 6px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)" data-cryptirc-change="setVaultAutoLock">
             <option value="0">Off</option><option value="5">5 min</option><option value="15">15 min</option><option value="30">30 min</option><option value="60">1 hour</option><option value="120">2 hours</option>
           </select>
@@ -4779,9 +4911,9 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           </select>
         </div>
         <div class="appear-row">
-          <div><span class="appear-label">Rate limit</span><div style="font-size:10px;color:var(--text3)">Delay between sent messages (flood protection)</div></div>
+          <div><span class="appear-label">Pause between messages</span><div style="font-size:10px;color:var(--text3)">Waits between the messages you send, so the server doesn’t think you are flooding</div></div>
           <select id="sec-ratelimit" style="width:auto;min-width:100px;padding:4px 6px;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:4px;font-size:12px;font-family:var(--mono)" data-cryptirc-change="setRateLimit">
-            <option value="200">200ms (fast)</option><option value="500">500ms (default)</option><option value="1000">1 sec</option><option value="2000">2 sec</option><option value="3000">3 sec (safe)</option>
+            <option value="200">0.2 sec (fast)</option><option value="500">0.5 sec (default)</option><option value="1000">1 sec</option><option value="2000">2 sec</option><option value="3000">3 sec (safe)</option>
           </select>
         </div>
       </div>
@@ -4789,7 +4921,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="appear-section">
         <div class="appear-section-title">Privacy</div>
         <div class="appear-row">
-          <div><span class="appear-label">Block private messages</span><div style="font-size:10px;color:var(--text3)">Protect yourself from unwanted DMs with an allow list, cooldown, and optional notice</div></div>
+          <div><span class="appear-label">Block private messages</span><div style="font-size:10px;color:var(--text3)">Stop unwanted private messages from strangers. Choose who is always allowed, how long to block, and whether to tell them</div></div>
           <div style="display:flex;gap:8px;align-items:center">
             <button data-cryptirc-click="showPmProtectionPanel" style="background:var(--bg4);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:6px;cursor:pointer;font-family:var(--mono);font-size:11px">⚙ Manage</button>
             <button class="appear-toggle" id="sec-block-pms" data-cryptirc-click="toggleBlockPms"></button>
@@ -4800,7 +4932,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       <div class="appear-section">
         <div class="appear-section-title">Behavior</div>
         <div class="appear-row">
-          <span class="appear-label">Auto-rejoin on kick</span>
+          <span class="appear-label">Rejoin automatically after a kick</span>
           <button class="appear-toggle" id="sec-autorejoin" data-cryptirc-click="toggleAutoRejoin"></button>
         </div>
         <div class="appear-row">
@@ -4808,18 +4940,18 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
           <button class="appear-toggle" id="sec-linkpreviews" data-cryptirc-click="secSaveToggleLinkpreviews"></button>
         </div>
         <div class="x-disclosure-settings">
-          <label for="sec-x-mode">X preview loading on this device</label>
+          <label for="sec-x-mode">Previews of X (Twitter) posts on this device</label>
           <select id="sec-x-mode" class="x-preview-setting" data-cryptirc-change="setXDisclosure">
-            <option value="auto_public">Auto in public, unencrypted messages (default)</option><option value="manual">Click to load</option><option value="hidden">Hide X previews</option>
+            <option value="auto_public">Show by themselves in public, unencrypted chats (default)</option><option value="manual">Tap to load</option><option value="hidden">Don’t show them</option>
           </select>
           <label id="sec-x-conversation-label" for="sec-x-conversation">This conversation</label>
           <select id="sec-x-conversation" class="x-preview-setting" data-cryptirc-change="setXConversationDisclosure">
-            <option value="inherit">Use global rule</option><option value="manual">Click to load</option><option value="auto">Auto, including encrypted and private messages</option><option value="hidden">Hide previews here</option>
+            <option value="inherit">Same as above</option><option value="manual">Tap to load</option><option value="auto">Show by themselves, even in encrypted and private chats</option><option value="hidden">Don’t show them here</option>
           </select>
-          <p>Loading reveals the post ID to your CryptIRC server and may contact X. A conversation auto setting includes future encrypted messages and DMs. External media and published threads require their own permissions.</p>
-          <p>These disclosure settings stay on this device for this account.</p>
-          <p id="sec-x-unavailable" hidden>X previews are not configured on this server, so X links stay plain links.</p>
-          <button type="button" class="msg-tweet-button" data-cryptirc-click="resetXDisclosure">Reset X disclosure settings</button>
+          <p>Loading a preview tells your CryptIRC server which post it is, and the server may contact X. “Show by themselves” for one chat also covers its future encrypted and private messages. Pictures from other sites and whole threads ask separately.</p>
+          <p>These preview settings are kept on this device, for this account only.</p>
+          <p id="sec-x-unavailable" hidden>This server doesn’t offer X previews, so X links stay plain links.</p>
+          <button type="button" class="msg-tweet-button" data-cryptirc-click="resetXDisclosure">Reset X preview settings</button>
         </div>
         <div class="appear-row">
           <span class="appear-label">Spellcheck</span>
@@ -4869,7 +5001,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="sessions-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center" data-cryptirc-click="closeSessionsPanelOnBackdrop">
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:440px;width:92%;max-height:min(70vh,70dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
-      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">📱 Active Sessions</span>
+      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">📱 Signed-in Devices <span class="tech-term">sessions</span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSessionsPanel"></button>
     </div>
     <div id="sessions-list" style="overflow-y:auto;flex:1;padding:12px 16px;-webkit-overflow-scrolling:touch"></div>
@@ -4882,7 +5014,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between">
       <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:var(--accent)">📁 My Uploads</span>
       <div style="display:flex;gap:8px;align-items:center">
-        <button data-cryptirc-click="clearAllUploads" style="background:var(--bg4);border:1px solid var(--border);color:var(--error);padding:4px 10px;border-radius:4px;cursor:pointer;font-family:var(--mono);font-size:11px">Delete All</button>
+        <button type="button" id="uploads-delete-all" hidden data-cryptirc-click="clearAllUploads" style="background:var(--bg4);border:1px solid var(--border);color:var(--error);padding:4px 10px;border-radius:6px;cursor:pointer;font-family:var(--mono);font-size:12px;min-height:var(--btn-min,32px);margin-right:6px">Delete all</button>
         <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeUploadsPanel"></button>
       </div>
     </div>
@@ -4895,7 +5027,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 <div id="oper-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;align-items:center;justify-content:center" data-cryptirc-click="closeOperPanelOnBackdrop">
   <div style="background:var(--bg2);border:1px solid var(--border2);border-radius:12px;max-width:560px;width:94%;max-height:min(85vh,85dvh);display:flex;flex-direction:column;box-shadow:0 20px 60px rgba(0,0,0,.6)">
     <div style="padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-shrink:0">
-      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:#f0c040;display:flex;align-items:center;gap:8px">⚡ IRC Oper Panel</span>
+      <span style="font-family:var(--sans);font-weight:700;font-size:15px;color:#f0c040;display:flex;align-items:center;gap:8px">⚡ IRC Staff Tools <span class="tech-term">oper</span></span>
       <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeOperPanel"></button>
     </div>
     <div id="oper-body" style="overflow-y:auto;flex:1;padding:12px 20px;-webkit-overflow-scrolling:touch"></div>
@@ -4924,7 +5056,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 </style>
 <div id="stats-overlay" data-cryptirc-click="closeStatsDetailOnBackdrop"><div class="stats-box"></div></div>
 <!-- Smart paste dialog -->
-<div id="smart-paste-dialog"><div class="sp-info"></div><div class="sp-row"><label for="sp-expire">Expires</label><select id="sp-expire"><option value="0">Never</option><option value="600">10 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option><option value="2592000">30 days</option></select></div><div class="sp-btns"><button class="sp-btn sp-yes" id="smart-paste-yes" data-cryptirc-click="smartPasteYes">Create Pastebin</button><button class="sp-btn sp-no" data-cryptirc-click="smartPasteNo">Paste as Text</button></div></div>
+<div id="smart-paste-dialog" role="dialog" aria-labelledby="sp-info"><button type="button" class="ui-close ui-close-corner" aria-label="Close" data-cryptirc-click="smartPasteCancel"></button><div class="sp-info" id="sp-info"></div><div class="sp-row"><label for="sp-expire">Link expires</label><select id="sp-expire"><option value="0">Never</option><option value="600">10 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option><option value="2592000">30 days</option></select></div><div class="sp-btns"><button type="button" class="sp-btn sp-yes" id="smart-paste-yes" data-cryptirc-click="smartPasteYes">Share as link</button><button type="button" class="sp-btn sp-no" data-cryptirc-click="smartPasteNo">Paste as text</button></div></div>
 <!-- Animation overlay for animated themes -->
 <div id="theme-bg-layer"></div>
 <div id="theme-bg-dim"></div>
@@ -4932,7 +5064,7 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
      measured rects by _layoutResizeHandles(); empty until app.js builds them. -->
 <div id="resize-handles" aria-hidden="true"></div>
 <!-- Custom prompt modal (Electron doesn't support window.prompt) -->
-<div id="custom-prompt-overlay"><div id="custom-prompt-box" role="dialog" aria-labelledby="custom-prompt-msg" tabindex="-1"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div><button type="button" class="ui-close ui-close-corner" id="custom-prompt-close" aria-label="Close" hidden></button></div></div>
+<div id="custom-prompt-overlay"><div id="custom-prompt-box" role="dialog" aria-modal="true" aria-labelledby="custom-prompt-msg" tabindex="-1"><div id="custom-prompt-msg"></div><input id="custom-prompt-input" type="text" aria-labelledby="custom-prompt-msg" autocomplete="off" spellcheck="false"><div id="custom-prompt-btns"><button id="custom-prompt-cancel">Cancel</button><button id="custom-prompt-ok">OK</button></div><button type="button" class="ui-close ui-close-corner" id="custom-prompt-close" aria-label="Close" hidden></button></div></div>
 <!-- Cover div prevents iOS keyboard from exposing raw source below the app -->
 <div style="position:fixed;inset:-100px;background:var(--bg0,#000004);z-index:-1;pointer-events:none"></div>
 </body>

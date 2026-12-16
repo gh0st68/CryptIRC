@@ -100,7 +100,8 @@ async function observer(base, token) {
   socket.onmessage = e => events.push(JSON.parse(e.data));
   await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
   const send = m => socket.send(JSON.stringify(m));
-  send({type: 'auth', token, e2e: 2});
+  // (Announced as a current CryptIRC page: encrypted reaction events reach pages only.)
+  send({type: 'auth', token, e2e: 4});
   const wait = (pred, name, timeout) => waitFor(() => events.find(pred), name, timeout);
   await wait(e => e.type === 'auth_ok', 'websocket auth');
   return {events, send, wait, socket};

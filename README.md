@@ -7,7 +7,7 @@
 <p align="center"><strong>IRC that stays connected.</strong><br>Self-hosted. Encrypted history. All your devices.</p>
 
 <p align="center">
-  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.50-00b894?style=flat-square" alt="Version 0.5.50"></a>
+  <a href="https://cryptirc.com/news/"><img src="https://img.shields.io/badge/version-0.5.51-00b894?style=flat-square" alt="Version 0.5.51"></a>
   <a href="#post-quantum-encrypted-private-messages"><img src="https://img.shields.io/badge/E2E-post--quantum%20PQXDH-6c5ce7?style=flat-square" alt="Post-quantum end-to-end encryption (PQXDH)"></a>
   <img src="https://img.shields.io/badge/server-Linux-5a7085?style=flat-square" alt="Linux server">
   <img src="https://img.shields.io/badge/client-desktop%20%C2%B7%20mobile%20%C2%B7%20terminal-5a7085?style=flat-square" alt="Desktop, mobile, and terminal clients">
@@ -23,6 +23,31 @@
 
 CryptIRC keeps your IRC networks connected on your server while you move between devices. Catch up on encrypted history, join the conversation from a browser or app, and make the interface your own.
 
+<a id="quick-start"></a>
+<a id="deployment"></a>
+
+## Get started
+
+### Use the free hosted client
+
+Open [client.twistednet.org/cryptirc](https://client.twistednet.org/cryptirc/) and create an account. You can add TwistedNET or other IRC networks from the same browser client.
+
+### Install on your own Linux server
+
+On Debian 12 or Ubuntu 22.04 or later, run the interactive installer.
+
+```bash
+git clone https://github.com/gh0st68/CryptIRC.git
+cd CryptIRC
+sudo bash deploy/deploy.sh
+```
+
+On Arch Linux, run `sudo bash deploy/deploy-arch.sh` from the same checkout.
+
+The installer sets up both Rust services, Caddy, and systemd. It walks you through HTTPS, registration, and creating your first account. Email setup is optional. The web service and IRC daemon run separately, so routine web updates can keep IRC connections open.
+
+See the [installation guide](INSTALL.md) for requirements and manual setup, or follow the [web install and update guide](https://cryptirc.com/install/). The [deployment guide](deploy/README.md) covers prebuilt binaries and service updates.
+
 <a id="post-quantum-encrypted-private-messages"></a>
 <h3 align="center">🛡️ Post-quantum encrypted private messages</h3>
 
@@ -32,10 +57,7 @@ CryptIRC keeps your IRC networks connected on your server while you move between
   <img src="https://img.shields.io/badge/messages-Double%20Ratchet-00b894?style=for-the-badge" alt="Messages: Double Ratchet">
 </p>
 
-> [!TIP]
-> **New in v0.5.50:** a security release. An independent audit of the end-to-end encryption found 64 issues, most of them about a CryptIRC server that lies to the browser, and a second audit of the release candidate confirmed 59 more. All were worked on, and what can only be partly fixed is listed under **Known limits** in the [changelog](docs/CHANGES.md). A new or signed-out browser now asks before it believes the server, an encrypted message is never sent again unencrypted by itself, the safety phrase has **26 words**, the keys that start new chats are replaced every week, and `/encrypt new-recovery-code` gives your account a new recovery code and storage key.
->
-> **Since v0.5.47–0.5.49:** encrypted private chats and reactions work on **any IRC network, with no server module**, long encrypted messages are compact and can't be cut or swapped, and messages are paced to the IRC server's flood limits. Chats still start with **PQXDH**, the post-quantum handshake Signal uses: every new chat mixes an **ML-KEM-768** (FIPS 203) secret into the classic X3DH key agreement, so conversations recorded today stay sealed even if someone builds a quantum computer later. No more *harvest now, decrypt later*.
+Chats start with **PQXDH**, the post-quantum handshake Signal uses: every new chat mixes an **ML-KEM-768** (FIPS 203) secret into the classic X3DH key agreement, so conversations recorded today stay sealed even if someone builds a quantum computer later. No more *harvest now, decrypt later*.
 
 <table>
 <tr>
@@ -106,31 +128,6 @@ Reactions work on any IRC network with no server module: they go out as a normal
 
 **[Get started](#get-started)** · **[Clients](#clients)** · **[Features](#features)** · **[Privacy](#privacy-and-encryption)** · **[CryptIRC MCP](#cryptirc-mcp)** · **[Translation](#translation)** · **[Passkeys](#passkey-sign-in)** · **[Commands](#commands-and-shortcuts)** · **[Configuration](#configuration)**
 
-<a id="quick-start"></a>
-<a id="deployment"></a>
-
-## Get started
-
-### Use the free hosted client
-
-Open [client.twistednet.org/cryptirc](https://client.twistednet.org/cryptirc/) and create an account. You can add TwistedNET or other IRC networks from the same browser client.
-
-### Install on your own Linux server
-
-On Debian 12 or Ubuntu 22.04 or later, run the interactive installer.
-
-```bash
-git clone https://github.com/gh0st68/CryptIRC.git
-cd CryptIRC
-sudo bash deploy/deploy.sh
-```
-
-On Arch Linux, run `sudo bash deploy/deploy-arch.sh` from the same checkout.
-
-The installer sets up both Rust services, Caddy, and systemd. It walks you through HTTPS, registration, and creating your first account. Email setup is optional. The web service and IRC daemon run separately, so routine web updates can keep IRC connections open.
-
-See the [installation guide](INSTALL.md) for requirements and manual setup, or follow the [web install and update guide](https://cryptirc.com/install/). The [deployment guide](deploy/README.md) covers prebuilt binaries and service updates.
-
 ## CryptIRC MCP
 
 **Give your AI client real IRC tools.** CryptIRC ships a built-in Model Context Protocol (MCP) server that connects your AI client to the IRC account you already use. Ask it to find an old message, join a channel, or run a moderation command without leaving your AI session. Its actions appear in your regular CryptIRC client, and your existing IRC permissions apply.
@@ -178,22 +175,11 @@ Read IRC in your preferred language. Translate a message, website preview title 
 
 Your provider receives the text selected for translation. Automatic translation is disabled in end-to-end encrypted conversations. To translate encrypted text manually, confirm before sharing it with the provider. Reading and chat preferences are saved on the device. Translated text is kept in the open tab.
 
-[Translation changelog](docs/CHANGES.md#v0513-november-2026)
-
 ## Passkey sign-in
 
 Use your device or a compatible security key to sign in. In **Settings → Profile → Passkeys**, name the passkey, confirm your login password, and follow your authenticator's prompt. Next time, choose **Sign In with a Passkey**. You can add or remove passkeys in Profile, and your login password remains available. Your IRC vault keeps its separate passphrase. Account recovery via password reset removes enrolled passkeys.
 
 For self-hosters, MCP token setup and passkeys use the canonical HTTPS URL configured in `CRYPTIRC_BASE_URL`. Local development can use `http://localhost` with the configured port.
-
-## New in 0.5.12
-
-- **Find the setting you want.** Search for MCP, Passkeys, themes, notifications, network options, and more. Results handle common typos, support arrow keys and mobile taps, and open the matching control.
-- **Pick up where you were reading.** Switch between channels and DMs and come back to the same message. Scrolling to the bottom resumes following the live conversation.
-- **Keep the composer steady.** The chat field keeps its size when focused and is marked separately from sign-in fields to reduce password-manager popups.
-- **Keep your avatar visible.** CryptIRC handles long, colored vhosts and refreshes avatars for other eligible viewers when a verified hostmask changes.
-
-[Full v0.5.12 changelog](docs/CHANGES.md#v0512-november-2026)
 
 <a id="available-everywhere"></a>
 <a id="terminal-client"></a>
@@ -251,7 +237,7 @@ cargo build --release
 
 ### Your IRC, your look
 
-Choose from **257 themes**, with 193 static and 64 animated designs. The 30 new static designs include Witness Mark, Sluice Gate, and Gauge Needle, each with an original pattern and palette. There are also classic IRC skins, illustrated backgrounds, and quieter minimal palettes.
+Choose from **257 themes**, with 193 static and 64 animated designs. Static designs include Witness Mark, Sluice Gate, and Gauge Needle, each with an original pattern and palette. There are also classic IRC skins, illustrated backgrounds, and quieter minimal palettes.
 
 Customize a theme into your own saved copy, adjust fonts and column widths, or add a background image with opacity, blur, dim, and tiling controls. Mobile theme and layout overrides let your phone have its own setup. Optional desktop pets add a little company, with motion controls for quieter sessions.
 
@@ -367,11 +353,11 @@ CryptIRC provides encryption for stored data and optional end-to-end protection 
 | **IRC connection security** | TLS and SASL PLAIN/EXTERNAL support, with client certificate management and a guard against sending SASL PLAIN over an unencrypted connection. |
 | **Account controls** | Vault locking, configurable auto-lock, session revocation, revocable remembered browsers, PM blocking and PM protection, and administrative account controls. |
 
-**Long encrypted messages (v0.5.49).** An encrypted message that does not fit one IRC line is encrypted once and its ciphertext is split over as few lines as fit (wire format "f1": `<prefix>~f1.<id>.<index>.<count>.<base64url>`; the message id and the number of lines are sealed into the encryption, so a missing, swapped or foreign line makes the message fail or show as incomplete, never in part). The CryptIRC server joins the lines back into one message and sizes them for the `user@host` the IRC server shows for you once it has learned it. The chat lines you send (long or short, encrypted or not, reactions, key exchange) go at the pace the IRC server allows (byte-based fake lag on UnrealIRCd, Bahamut and any server CryptIRC does not recognise; line-based on ircd-ratbox, Solanum, InspIRCd and Ergo), so quick or long messages no longer cause flood disconnects. On byte-paced networks a long message takes about a minute per 3000 characters; it shows "sending… k of n parts" meanwhile, and only later lines on the same network wait for it. One encrypted message is at most 64 IRC lines (about 12–20 KB of text, depending on nick, channel name and address length). CryptIRC 0.5.48 and older cannot read this compact format. CryptIRC learns from each contact's own encrypted messages whether they run an older version and then sends them long messages in the older format they can read (only messages that open with that contact's keys count, so nobody can force two up-to-date users onto it). Until it knows, an older version shows each line as an encrypted message it could not open, never as text. One-line messages work with every version, and long messages from older versions are still read.
+**Long encrypted messages.** An encrypted message that does not fit one IRC line is encrypted once and its ciphertext is split over as few lines as fit (wire format "f1": `<prefix>~f1.<id>.<index>.<count>.<base64url>`; the message id and the number of lines are sealed into the encryption, so a missing, swapped or foreign line makes the message fail or show as incomplete, never in part). The CryptIRC server joins the lines back into one message and sizes them for the `user@host` the IRC server shows for you once it has learned it. The chat lines you send (long or short, encrypted or not, reactions, key exchange) go at the pace the IRC server allows (byte-based fake lag on UnrealIRCd, Bahamut and any server CryptIRC does not recognise; line-based on ircd-ratbox, Solanum, InspIRCd and Ergo), so quick or long messages no longer cause flood disconnects. On byte-paced networks a long message takes about a minute per 3000 characters; it shows "sending… k of n parts" meanwhile, and only later lines on the same network wait for it. One encrypted message is at most 64 IRC lines (about 12–20 KB of text, depending on nick, channel name and address length). CryptIRC 0.5.48 and older cannot read this compact format. CryptIRC learns from each contact's own encrypted messages whether they run an older version and then sends them long messages in the older format they can read (only messages that open with that contact's keys count, so nobody can force two up-to-date users onto it). Until it knows, an older version shows each line as an encrypted message it could not open, never as text. One-line messages work with every version, and long messages from older versions are still read.
 
 The server handles ordinary IRC traffic and unlocks the storage vault, so run CryptIRC on a server you trust. Encrypted storage does **not** make ordinary IRC traffic end-to-end encrypted or make the server unable to read unlocked data. AI providers, GIF services, and link previews are optional external integrations.
 
-Encryption for private messages is off until you turn it on. To encrypt a chat, run `/encrypt on <nick>` or use the lock in the chat: your CryptIRC asks theirs for its keys over hidden CTCP messages, on any IRC network. Nobody is ever probed by itself, so people without CryptIRC never see anything. If they use CryptIRC with encryption off, they get one **wants to encrypt this chat — Turn on / Not now** prompt; if they don't use CryptIRC, you are told, and nothing is sent unencrypted behind your back. Accounts on the same CryptIRC server, and contacts already known to use CryptIRC, encrypt automatically when both have encryption on (with PM protection on, only people you know: anyone else is answered as on IRC, that is not at all). The **Encrypt private messages** switch in the encryption panel (or `/encrypt enable`) means: accept encryption requests automatically. New contacts are trusted on first use, like Signal: the safety phrase is shown when a chat becomes encrypted, and you are warned if an identity changes (`/encrypt confirm-new on` asks you first on that device). Turning encryption off keeps saved sessions, and turning it on again resumes them.
+Auto-encrypt for private messages is off until you turn it on, so private messages go out like normal IRC. To encrypt a chat, run `/encrypt on <nick>` or use the lock in the chat: your CryptIRC asks theirs for its keys over hidden CTCP messages, on any IRC network. Nobody is ever probed by itself, so people without CryptIRC never see anything. If they use CryptIRC with encryption off, they get one **wants to encrypt this chat — Turn on / Not now** prompt; if they don't use CryptIRC, you are told, and nothing is sent unencrypted behind your back. Accounts on the same CryptIRC server, and contacts already known to use CryptIRC, encrypt by themselves when both have auto-encrypt on (with PM protection on, only people you know: anyone else is answered as on IRC, that is not at all). The **Auto-encrypt private messages** switch in the encryption panel (or `/encrypt auto on`) means: accept encryption requests automatically. Turning auto-encrypt off (`/encrypt auto off`) changes only how new chats start: a chat that is encrypted stays encrypted until you run `/encrypt off <nick>` for that person. New contacts are trusted on first use, like Signal: the safety phrase is shown when a chat becomes encrypted, and you are warned if an identity changes (`/encrypt confirm-new on` asks you first on that device). Turning encryption off keeps saved sessions, and turning it on again resumes them.
 
 **Compare the safety phrase.** `/encrypt verify <nick>` shows 26 words: 13 from your keys and 13 from theirs, the same on both sides. Read them to each other by voice or in person, then mark the contact with `/encrypt trust <nick>`. If your contact sees only 12 words, their CryptIRC is 0.5.49 or older; `/encrypt verify` shows that phrase too, marked as the weaker check. A first contact that nobody compares is trusted on first use.
 
@@ -387,7 +373,7 @@ While a new encrypted chat is being set up, the composer shows **🔐 Setting up
 
 **PM protection** (`/pmprotection`) keeps your keys from strangers: someone not on your allow list gets no answer to an encryption request (no keys, no "busy", nothing), and it never counts as their one allowed first message. When you start encryption yourself with protection on, that person is added to your allow list (`/pmremove <nick>` undoes it). While your vault is locked and the server has no record of this setting yet, it counts as on: strangers get no answer, people you know are answered as before. PM protection does not hide that you use CryptIRC: CTCP VERSION is answered as on any IRC client, and the automatic reply PM protection sends to a stranger names CryptIRC.
 
-Your encryption identity is one per account, the same on every network. With **Encrypt private messages** on and PM protection off, anyone on IRC can ask for it with one request (CryptIRC tells you in the status window when a stranger did). That lets them tell that your nicks on different networks, or before and after a nick change, belong to one account. To answer only people you know, turn on PM protection, or keep the account setting off and encrypt chats on purpose.
+Your encryption identity is one per account, the same on every network. With **Auto-encrypt private messages** on and PM protection off, anyone on IRC can ask for it with one request (CryptIRC tells you in the status window when a stranger did). That lets them tell that your nicks on different networks, or before and after a nick change, belong to one account. To answer only people you know, turn on PM protection, or keep the account setting off and encrypt chats on purpose.
 
 **Nothing leaks from encrypted chats by the side door.** Lookups (`/gif`, `/w`, `/wiki` and similar) ask before your search goes to an outside service; in encrypted channels a topic with text and `/setname` ask first, and kick, part and quit reasons are not sent; `/away` with a message asks first when people in your encrypted chats would see it. A command typed in an encrypted chat whose text would leave unencrypted asks first and keeps your text: a mistyped command such as `/mee …` (IRC would get it as a raw line), `/quote`, `/note`, `/tell`, `/q`, `/seen`, `/8ball`, `/roll`, `/shorten`, `/mode` with words that are not modes, and a line that starts with "/ ". A raw line or a CTCP with text aimed at an encrypted chat is refused in the browser. Commands to services and operator commands (`/ns`, `/cs`, `/identify`, `/oper`, `/kill` and the like) name their own addressee and do not ask; what you type after them is not end-to-end encrypted, as on any IRC client. These questions open with Cancel selected and ignore a quick or held Enter. A line that arrives unencrypted in an encrypted chat is marked **NOT ENCRYPTED**, live and when it is read from history. Typed history and other message text kept in the browser is sealed, the draft of an encrypted chat is kept sealed across a reload (or not at all while encryption is locked), push notifications for encrypted messages carry no ciphertext, and the AI bot never receives encrypted messages.
 
@@ -531,7 +517,7 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 | `/encrypt restart [nick]` | Set up a fresh session while keeping encryption on |
 | `/encrypt classic <nick>` | When asked: set this chat up without post-quantum protection (counts for that one setup only) |
 | `/encrypt peer-off <nick>` | Confirm that a contact really turned encryption off (not for a nick that only seems to be them) |
-| `/encrypt enable` / `/encrypt disable` | Accept encrypted private chats from other CryptIRC users automatically (or not) |
+| `/encrypt auto on` / `/encrypt auto off` | Auto-encrypt private chats with other CryptIRC users (or not); off keeps chats that are encrypted now. `/encrypt enable` / `/encrypt disable` do the same |
 | `/encrypt confirm-new on\|off` | Confirm each new encrypted contact yourself on this device |
 | `/encrypt status [target]` | Show the encryption status |
 | `/encrypt verify <nick>` / `/encrypt trust <nick>` | Show the 26-word safety phrase / mark the contact as verified |
@@ -637,7 +623,14 @@ All 100+ commands show in the `/` autocomplete dropdown. Type `/` to browse.
 | `/` | Slash command autocomplete (100+ commands) |
 | `Escape` | Close autocomplete / overlays |
 | `↑` / `↓` | Input history navigation |
+| `Alt+↑` / `Alt+↓` | Previous / next chat in the chat list (also while typing) |
+| `Alt+Shift+↑` / `Alt+Shift+↓` | Previous / next chat with unread messages |
+| `↑` / `↓` in the chat list | Move between chats (`Enter` opens, `Shift+F10` shows its options) |
+| `Tab` / `Shift+Tab` | Move between controls; inside a window, focus stays in the window |
 | `Enter` | Send message |
+
+Screen readers: every control has a spoken name, windows are announced as dialogs, and new
+messages in the open chat are read out (Notifications ▸ Screen Reader turns this off).
 
 </details>
 

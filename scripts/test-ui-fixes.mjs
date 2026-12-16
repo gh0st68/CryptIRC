@@ -170,7 +170,7 @@ await load();
   const pane=document.getElementById('split-chat-area')||document.getElementById('split-panel');
   frames_.length=0;
   open(pane,'victim');item('Ban').click();
-  open(pane,'victim');item('Whois').click();
+  open(pane,'victim');item('Info').click();
   open(pane,'victim');item('Kick + Ban').click();
   setActive('preview','#lounge');                  // the main view changes before the delayed KICK
   await new Promise(r=>setTimeout(r,450));
@@ -181,7 +181,7 @@ await load();
   open(document.getElementById('chat-area'),'victim');item('Ban').click();
   const main=sent();
   // Query from the split pane opens the private chat on that pane's network.
-  open(pane,'victim');item('Query').click();
+  open(pane,'victim');item('Private message').click();
   const query=active.conn_id+'/'+active.target;
   // Edit topic: the prompt is answered after the view changed.
   setActive('preview','#dev');frames_.length=0;
@@ -769,7 +769,7 @@ await load();
   }finally{ swRegistration=saved; }
  })()`);
  ok('Device lock: the service worker hears that this device locked',r.afterLock.some(m=>m.type==='device_lock'&&m.locked===true),r);
- ok('Device lock: the service worker hears the unlock',r.all.at(-1)?.type==='device_lock'&&r.all.at(-1)?.locked===false&&r.flagCleared,r);
+ ok('Device lock: the service worker hears the unlock',r.all.filter(m=>m.type==='device_lock').at(-1)?.locked===false&&r.flagCleared,r);
 }
 
 // ── 0.5.49: encryption setup progress ("🔐 Setting up encryption… ~N s", a bar, then
@@ -850,12 +850,12 @@ await load();
   return out;
  })()`);
  ok('Setup progress: hidden at first, and a setup that ends within 1.5 s never shows',!r.a0.shown&&!r.a1.shown&&!r.a1.everShown,r);
- ok('Setup progress: not shown before 1.5 s, shown after',!r.b0.shown&&r.b1.shown&&r.b1.text==='🔐 Setting up encryption…',r);
- ok('Setup progress: the live region announces the start, in words',r.b1.live==='Setting up encryption with bob.',r);
- ok('Setup progress: pieces of the key answer fill the bar and give a time',/^🔐 Setting up encryption… ~\d+ s$/.test(r.b2.text)&&r.b2.now>=10&&r.b2.now<50&&/2 of 6 parts/.test(r.b2.valuetext),r.b2);
+ ok('Setup progress: not shown before 1.5 s, shown after',!r.b0.shown&&r.b1.shown&&r.b1.text==='🔐 Starting encryption: getting keys…',r);
+ ok('Setup progress: the live region announces the start, in words',r.b1.live==='Starting encryption with bob.',r);
+ ok('Setup progress: pieces of the key answer fill the bar and give a time',/^🔐 Starting encryption: getting keys… ~\d+ s$/.test(r.b2.text)&&r.b2.now>=10&&r.b2.now<50&&/2 of 6 parts/.test(r.b2.valuetext),r.b2);
  ok('Setup progress: a failed key request hides it at once',!r.b3.shown&&r.b3.text==='',r.b3);
  ok('Setup progress: all pieces in = half the bar (the offer is the other half)',r.c1.shown&&r.c1.now>=45&&r.c1.now<=50,r.c1);
- ok('Setup progress: the offer on the lane gives the time left from the server (eta_ms)',/~(\d+) s$/.test(r.c3.text)&&+r.c3.text.match(/~(\d+) s$/)[1]>=8&&r.c3.now>=50&&r.c3.now<100&&/sending the key exchange/.test(r.c3.valuetext),r.c3);
+ ok('Setup progress: the offer on the lane gives the time left from the server (eta_ms)',/^🔐 Finishing encryption: sending your key… ~\d+ s$/.test(r.c3.text)&&+r.c3.text.match(/~(\d+) s$/)[1]>=8&&r.c3.now>=50&&r.c3.now<100&&/sending the key exchange/.test(r.c3.valuetext),r.c3);
  ok('Setup progress: fits a phone-width composer (no overflow, bar full width)',r.d.right<=1440&&r.d.barW>0,r.d);
  ok('Setup progress: replaces the composer\'s "Checking…" line while shown',r.e.composerClipped,r.e);
  ok('Setup progress: only in its own chat',!r.f0.shown&&r.f1.shown,{f0:r.f0,f1:r.f1});
@@ -929,7 +929,7 @@ await load();
  })()`);
  ok('Setup progress: /encrypt on shows the key step, then "Encrypted ✓"',r.s0.shown&&!r.s0.done&&r.s1.shown&&r.s1.done,r);
  ok('Setup progress: the first message\'s offer right after carries on without a gap, announced again',
-  !r.gap&&r.s2.shown&&/^🔐 Setting up encryption… ~\d+ s$/.test(r.s2.text)&&r.s2.live==='Setting up encryption with dave.'&&r.s3.done,r);
+  !r.gap&&r.s2.shown&&/^🔐 Finishing encryption: sending your key… ~\d+ s$/.test(r.s2.text)&&r.s2.live==='Finishing encryption with dave: sending your key.'&&r.s3.done,r);
 }
 
 // /encrypt on, and the first message sent the moment the keys are in: one step, the bar goes on.

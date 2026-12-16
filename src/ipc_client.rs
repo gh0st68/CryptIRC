@@ -641,15 +641,18 @@ pub(crate) fn apply_session_registration(c: &mut irc::IrcConnection, facts: Opti
     }
     // Choose once: temporarily applying a stale, wider facts mapping can merge
     // distinct channels before the authoritative mapping has a chance to correct it.
+    let announced = facts.filter(|f| !f.truncated).and_then(|f| cryptirc::ircproto::CaseMapping::from_isupport(&f.isupport));
     let mapping = if !casemapping.is_empty() {
         Some(cryptirc::ircproto::CaseMapping::from_token(casemapping))
-    } else {
-        facts.filter(|f| !f.truncated).and_then(|f| cryptirc::ircproto::CaseMapping::from_isupport(&f.isupport))
-    };
+    } else { announced };
     if let Some(m) = mapping {
         c.note_server_casemapping(m);
         c.set_casemapping(m);
     }
+    // Saved as the network's rule only when this session's ISUPPORT carried a CASEMAPPING (its
+    // value: irc_core's, which follows a later 005). Before that, irc_core's top-level mapping is
+    // its working default — a fresh dial's rfc1459 on an ASCII network (codex-rx14).
+    if announced.is_some() { if let Some(m) = mapping { c.note_announced_casemapping(m); } }
     replaced
 }
 
@@ -1277,7 +1280,7 @@ async fn handle_message(
 fn notify_send_dropped(state: &AppState, conn_id: String, reason: &str) {
     let Some(username) = state.conn_owners.get(&conn_id).map(|r| r.clone()) else { return };
     let reason: String = crate::strip_crlf(reason).chars().filter(|c| !c.is_control()).take(200).collect();
-    state.send_to_user(&username, ServerEvent::IrcMessage {
+    state.send_to_user(&username, ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id, from: "*".into(), target: "status".into(),
         text: format!("⚠ irc-core did not send an outgoing line on this network ({}) — a message you just sent may not have reached IRC.", reason),
         ts: chrono::Utc::now().timestamp(), kind: crate::MessageKind::Notice, msg_id: 0, prefix: None,
@@ -1513,7 +1516,7 @@ async fn ensure_connection_entry(state: &AppState, conn_id: &str) -> Option<(Str
         daemon_channels: Vec::new(),
         user_joins: std::collections::HashSet::new(), join_delay: Default::default(),
         chanmodes: cryptirc::ircproto::ChanModes::default(),
-        whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, replay_view: None, avx: Default::default(),
+        whois_seen: Default::default(), seen_userhosts: Default::default(), synced_link: 0, cap_ls_done: false, behind_bouncer: false, daemon_registration: false, registration_epoch: 0, live_registration_link: None, bouncer_playback: Default::default(), replay_view: None, avx: Default::default(),
         cfg,
     }));
     state.connections.insert(conn_id.to_string(), conn.clone());
@@ -1756,6 +1759,28 @@ async fn build_dial_params(state: &AppState, username: &str, cfg: &NetworkConfig
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// codex-rx14: a fresh dial's SessionSync names irc_core's default rule (rfc1459) before the
+    /// network's 005; the rule the network announced before (ascii) stays the saved one — only
+    /// an ISUPPORT CASEMAPPING changes it.
+    #[test]
+    fn only_an_announced_case_rule_is_saved() {
+        use cryptirc::ipc::RegistrationFacts;
+        use cryptirc::ircproto::CaseMapping;
+        let conn = "13131313-2222-3333-4444-555555555555";
+        let mut c = crate::irc::IrcConnection::for_test(conn, "me", "irc.example.net", 6697);
+        c.note_announced_casemapping(CaseMapping::Ascii);
+        let fresh = RegistrationFacts { session_epoch: 9, ..Default::default() };
+        apply_session_registration(&mut c, Some(&fresh), "rfc1459");
+        assert_eq!(c.casemapping, CaseMapping::Rfc1459, "irc_core's working rule is used for its names");
+        assert_eq!(crate::irc::known_casemapping(conn), Some(CaseMapping::Ascii), "but never saved as the network's");
+        let announced = RegistrationFacts { session_epoch: 9, isupport: vec!["CASEMAPPING=ascii".into()], ..Default::default() };
+        apply_session_registration(&mut c, Some(&announced), "ascii");
+        assert_eq!(crate::irc::known_casemapping(conn), Some(CaseMapping::Ascii));
+        let changed = RegistrationFacts { session_epoch: 10, isupport: vec!["CASEMAPPING=rfc1459".into()], ..Default::default() };
+        apply_session_registration(&mut c, Some(&changed), "rfc1459");
+        assert_eq!(crate::irc::known_casemapping(conn), Some(CaseMapping::Rfc1459), "an announced change is saved");
+    }
 
     #[test]
     fn reattached_reaction_labels_follow_enabled_capabilities() {

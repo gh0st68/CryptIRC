@@ -342,7 +342,7 @@ async function run() {
     !bob.obs.events.some(e => e.type === 'irc_message' && e.text === held) &&
     !alice.page.frames.slice(before).some(f => f.includes(q(held).slice(1, -1)) && /"type":"send"/.test(f)));
   check('the draft is cleared', await alice.page.evaluate(`document.getElementById('msg-input').value===''`));
-  check('no "Message not sent" line', !(await buf(alice, bob.nick)).some(m => /Message not sent — Checking the saved Signal session/.test(m.text)));
+  check('no "Message not sent" line', !(await buf(alice, bob.nick)).some(m => /Not sent\. Checking the saved Signal session/.test(m.text)));
   check('the check ran (slowed)', await alice.page.evaluate('window.__r3cSlow>0'));
   // The same with /me.
   const me = 'waves during the check ' + stamp;

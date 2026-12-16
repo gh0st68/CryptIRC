@@ -928,7 +928,7 @@ test('FBL-1-3: the same message inline with a classic key exchange is held too, 
 test('FBL-1-3: the chat\'s marker is in the lock, the Encryption panel and /encrypt verify', () => {
   assert.match(ENGINE, /const noPq = st\.mode === 'dm' && e2eDmSessionLacksPq\(t, active\.conn_id\) === true;/);
   assert.match(ENGINE, /noPq \? ' — without post-quantum protection \(restart the Signal session to add it\)' : ''/);
-  assert.match(APP, /data-e2e-nopq>⚠️ Without post-quantum protection\. Restart the Signal session to add it\./);
+  assert.match(APP, /data-e2e-nopq>⚠️ Missing the newest protection \(post-quantum\)\. Restart the Signal session to add it\./);
 });
 
 // ═══ Wire compatibility with CryptIRC 0.5.47 – 0.5.49 ═══════════════════════════════════

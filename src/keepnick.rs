@@ -247,7 +247,7 @@ pub(crate) async fn poll(state: AppState) {
             {
                 conn.keepnick_retry.pause();
                 if let Some(owner) = state.conn_owners.get(&conn.conn_id) {
-                    state.send_to_user(owner.as_str(), ServerEvent::IrcMessage {
+                    state.send_to_user(owner.as_str(), ServerEvent::IrcMessage { history: false,
                         conn_id: conn.conn_id.clone(), from: "*".into(), target: "status".into(),
                         text: format!("KeepNick paused: this network allows nicknames up to {limit} bytes."),
                         ts: chrono::Utc::now().timestamp(), kind: crate::MessageKind::Notice, msg_id: 0, prefix: None, replayed: false,

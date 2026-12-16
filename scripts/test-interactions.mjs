@@ -914,10 +914,13 @@ const chips=await ev(`(()=>{const key=reactionKey('preview','#lounge','TapRef000
  const many=new Map();for(const e of ['😀','😃','😄','😁','😆','😅','🤣','😂','🙂','🙃','😉','😊','😇','🥰','😍','🤩','😘','😗','☺️','😚','😙','🥲']) updateReactionActors(many,e,'x','x',false);
  refreshReactionRows('preview');
  const shown=r.querySelectorAll('.reaction-count').length;
+ // (Drawn: the first 20; the message's state keeps the rest, which show when one of those goes — codex-rx34.)
+ chatReactions.set(key,{connId:'preview',encrypted:false,entries:many,ownOrder:{}});refreshReactionRows('preview');
+ const drawn=r.querySelectorAll('.reaction-count').length;
  chatReactions.delete(key);refreshReactionRows('preview');
- return {labels,kinds:many.size,shown};})()`);
+ return {labels,kinds:drawn,kept:many.size,shown};})()`);
 ok('any emoji shows as a chip with its name',chips.labels.join('|')==='unicorn, 1: Bob|pizza, 1: Bob|rocket, 1: Bob');
-ok('at most 20 different emoji on one message',chips.kinds===20);
+ok('at most 20 different emoji shown on one message (the rest kept: codex-rx34)',chips.kinds===20&&chips.kept===22);
 ok('any emoji stays shown on plain messages (no server capability hides it)',chips.shown===3);
 // "Double-tap 👍 · Edit" (touch screens): choose the double-tap reaction; double-tap then gives it.
 await ev(`window._realTouchCanDoubleTap=touchCanDoubleTap;touchCanDoubleTap=()=>true;1`);
@@ -938,7 +941,7 @@ const dtLikes=await ev(`window._likes.map(l=>l.join(':')).join(',')`);
 await openOn(3);
 const dtLine2=await ev(`document.querySelector('.message-actions .double-tap-setting')?.textContent+'|'+document.querySelector('.message-actions .double-tap-setting')?.getAttribute('aria-label')`);
 ok('the menu says what double-tap gives; Edit opens the picker on React once, switchable to Set double-tap',
- dtLine==='Double-tap a message to 👍Edit|Double-tap gives 👍. Change it'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Double-tap reaction');
+ dtLine==='Double-tap a message to 👍Edit|Double-tap gives 👍. Change it'&&dtOpen.title==='Add a reaction'&&dtOpen.on==='react'&&dtTitle==='Choose your double-tap emoji');
 ok('choosing a double-tap reaction saves it (synced to the account) without reacting',dtSaved.e==='🍕'&&dtSaved.ts&&dtSaved.likes===1);
 ok('double-tap then gives the chosen reaction',dtLikes==='1:🦄,3:🍕'&&dtLine2==='Double-tap a message to 🍕Edit|Double-tap gives 🍕. Change it');
 await dtGive(3);await sleep(100);
@@ -968,7 +971,7 @@ const sw2=await ev(`(()=>{const p=document.getElementById('reaction-picker');con
  const before=b.map(x=>x.getAttribute('aria-checked')).join(',');b.find(x=>x.dataset.mode==='doubletap').click();
  const title=p.querySelector('.rp-title').textContent;p.querySelector('.rp-emoji[data-e="🔥"]').click();
  return {before,title,likes:window._likes.length,dt:doubleTapEmoji(),open:!!document.getElementById('reaction-picker')};})()`);
-ok('➕ More emoji opens on React once and can set the double-tap instead, without reacting',sw2.before==='true,false'&&sw2.title==='Double-tap reaction'&&sw2.likes===4&&sw2.dt==='🔥'&&!sw2.open);
+ok('➕ More emoji opens on React once and can set the double-tap instead, without reacting',sw2.before==='true,false'&&sw2.title==='Choose your double-tap emoji'&&sw2.likes===4&&sw2.dt==='🔥'&&!sw2.open);
 await ev(`(()=>{closeChatMessageActions();reactToMessage=window._realReact2;localStorage.removeItem('cryptirc_double_tap_emoji');localStorage.removeItem('cryptirc_double_tap_emoji_ts');
  localStorage.removeItem('cryptirc_reaction_recent');localStorage.removeItem('cryptirc_reaction_tone');getSelection().removeAllRanges();return 1;})()`);
 await ev(`touchCanDoubleTap=window._realTouchCanDoubleTap;1`);
@@ -1160,11 +1163,12 @@ const siblingOffDraft=await ev(`(async()=>{
  input.value='Draft held while checking the account opt-out';
  const noSession=await handleInput(input.value)==='keep'&&!!_signalHeldDraftFor(cid,emptyPeer)&&E2E._sessionSyncRepair.has(emptyKey);
  historyIdx=-1;
- input.focus();
+ input.focus();input.select();
  return {held:!!held,afterLock,afterUnlock,noSession};
 })()`);
-await send('Input.dispatchKeyEvent',{type:'keyDown',key:'ArrowDown',code:'ArrowDown',windowsVirtualKeyCode:40});
-await send('Input.dispatchKeyEvent',{type:'keyUp',key:'ArrowDown',code:'ArrowDown',windowsVirtualKeyCode:40});
+// The user clears the draft (Down Arrow no longer does: it leaves a draft alone).
+await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
+await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Backspace',code:'Backspace',windowsVirtualKeyCode:8});
 const clearedOffDraft=await ev(`(async()=>{
  const {cid,emptyPeer,emptyKey,input,sent,translated}=fixtureOffDraft;
  const discarded=!input.value&&!_signalHeldDraftFor(cid,emptyPeer)&&!E2E._sessionSyncRepair.has(emptyKey);
@@ -1205,7 +1209,7 @@ const keptRepair=await ev(`(async()=>{
 })()`);
 ok('another device turning Signal off holds a draft while its previous ratchet is still installed',
  siblingOffDraft.held&&siblingOffDraft.afterLock&&siblingOffDraft.afterUnlock);
-ok('trusted ArrowDown clears the opt-out hold so a deliberately fresh draft can send',
+ok('clearing the draft clears the opt-out hold so a deliberately fresh draft can send',
  siblingOffDraft.noSession&&clearedOffDraft.discarded&&clearedOffDraft.sentFresh);
 ok('clearing a draft preserves a genuine empty-revision repair and keeps new blocked drafts private',
  clearedOffDraft.blocked&&keptRepair);
@@ -1251,9 +1255,10 @@ const firstActionHeld=await ev(`(()=>{
  const {cid,input,sent,a,action}=fixtureSlashDraft;
  const held=input.value===action&&!!_signalHeldDraftFor(cid,'FixtureSlashAction')&&!sent.length;
  E2E.keyReady=false;delete E2E.dmSessions[a];E2E.keyReady=true;
+ input.focus();input.select();
  return held;
 })()`);
-await pressDraftKey('ArrowDown',40);
+await pressDraftKey('Backspace',8);   // (the user clears it; Down Arrow leaves a draft alone)
 const clearedAction=await ev(`!fixtureSlashDraft.input.value&&!_signalHeldDraftFor('preview','FixtureSlashAction')`);
 await pressDraftKey('ArrowUp',38);
 const recalledAction=await ev(`fixtureSlashDraft.input.value===fixtureSlashDraft.action&&!!_signalHeldDraftFor('preview','FixtureSlashAction')`);
@@ -1297,17 +1302,22 @@ const encryptedAndReleased=await ev(`(()=>{
 await pressDraftKey('Enter',13);
 await sleep(120);
 const freshAfterSlash=await ev(`fixtureSlashDraft.sent.filter(e=>e.t==='#dev'&&!e.encrypted).length===1&&!fixtureSlashDraft.input.value`);
-// Put the already-held action above the ordinary channel line just sent. Only
-// navigating to the held entry should reattach its original conversation.
+// Put the already-held action above the ordinary channel line just sent. Words from an encrypted
+// chat are recalled only in that chat: in #dev, Up never shows the held action (the ordinary line
+// comes first); in its own chat it comes back with its hold, and a send there keeps it private.
 await ev(`inputHistory.push(fixtureSlashDraft.action);historyIdx=-1;fixtureSlashDraft.input.focus()`);
+const devSeen=[];let ordinaryUnheld=false;
+for(let n=0;n<3;n++){ await pressDraftKey('ArrowUp',38); devSeen.push(await ev(`fixtureSlashDraft.input.value`)); if(!n) ordinaryUnheld=await ev(`!_heldSignalDraft`); }
+const ordinaryRecalled=devSeen[0]==='ordinary fresh draft after encrypted slash command'&&ordinaryUnheld&&!devSeen.includes(await ev(`fixtureSlashDraft.action`));
+await ev(`historyIdx=-1;_histShown=null;_histDraft=null;fixtureSlashDraft.input.value='';setActive('preview','FixtureSlashAction');fixtureSlashDraft.input.focus()`);
 await pressDraftKey('ArrowUp',38);
-await pressDraftKey('ArrowUp',38);
-const ordinaryRecalled=await ev(`fixtureSlashDraft.input.value==='ordinary fresh draft after encrypted slash command'&&!_heldSignalDraft`);
-await pressDraftKey('ArrowDown',40);
 await submitDraftButton();
 const recalledHoldStillPrivate=await ev(`fixtureSlashDraft.input.value===fixtureSlashDraft.action&&
   !!_signalHeldDraftFor('preview','FixtureSlashAction')&&fixtureSlashDraft.sent.filter(e=>e.t==='#dev').length===1`);
-await pressDraftKey('ArrowUp',38);
+await ev(`historyIdx=-1;_histShown=null;_histDraft=null;fixtureSlashDraft.input.value='';_heldSignalDraft=null;setActive('preview','#dev');fixtureSlashDraft.input.focus()`);
+// Every send (also a held one, from the button) leaves the sent lines, as Enter does: Up starts
+// again from the newest line, so go up to the ordinary channel line.
+for(let n=0;n<4&&!await ev(`fixtureSlashDraft.input.value==='ordinary fresh draft after encrypted slash command'`);n++) await pressDraftKey('ArrowUp',38);
 await pressDraftKey('Enter',13);
 await waitDraft("!fixtureSlashDraft.input.value");
 const unrelatedHistorySent=await ev(`(()=>{
@@ -1368,14 +1378,16 @@ await ev(`(async()=>{
  const was={key:E2E.e2eEncKey,ready:E2E.keyReady};
  try{ ${fixtureSealKey} await _sealRestoreAll(); }finally{ E2E.e2eEncKey=was.key; E2E.keyReady=was.ready; }
 })()`);
-const recallStoredFor=async user=>{
- await ev(`currentUser=${JSON.stringify(user)};historyIdx=-1;_heldSignalDraft=null;document.getElementById('msg-input').focus()`);
+// (A held line is recalled in the chat it is held for — words from an encrypted chat are recalled
+// only there.)
+const recallStoredFor=async(user,chat)=>{
+ await ev(`currentUser=${JSON.stringify(user)};historyIdx=-1;_histShown=null;_histDraft=null;_heldSignalDraft=null;setActive('preview',${JSON.stringify(chat)});{const i=document.getElementById('msg-input');i.value='';i.focus();}`);
  await pressDraftKey('ArrowUp',38);
  return ev(`_heldSignalDraft?.target||null`);
 };
-const firstScope=await recallStoredFor('demo');
-const secondScope=await recallStoredFor('other-history-fixture');
-const invalidScope=await recallStoredFor('untrusted-history-fixture');
+const firstScope=await recallStoredFor('demo','StoredFixtureOne');
+const secondScope=await recallStoredFor('other-history-fixture','StoredFixtureTwo');
+const invalidScope=await recallStoredFor('untrusted-history-fixture','OutOfBounds');
 await ev(`(()=>{
  currentUser='demo';_releaseHeldSignalDraft('preview','StoredFixtureOne');
  currentUser='other-history-fixture';_releaseHeldSignalDraft('preview','StoredFixtureTwo');
@@ -2245,6 +2257,10 @@ try{
   e2eTargetState=(target,options)=>options?.conn_id==='preview'&&target==='OrderSealed' ?
    {mode:'psk'} : options?.conn_id==='preview'&&target==='OrderPlain' ? {mode:'none'} : originalMode(target,options);
   e2eEncryptReaction=async()=>'e2r1p:'+crypto.randomUUID();
+  // (No server here: the chats' shared records of encrypted reactions are not read or written;
+  // the claim of an operation number is answered at once, numbered as this page knows.)
+  if(typeof sealedRecordLoad==='function'){ sealedRecordLoad=async()=>null; sealedRecordPut=async()=>true;
+   sealedReserveSeq=async(c,t,m,r,e,remove)=>sealedNextSeq(c,t,m,r,e,remove); }
   window.reactionRequests=[];
   wsend=request=>{if(request.type==='react')window.reactionRequests.push(request);return true;};
   reactionSupport('preview',true);
@@ -2296,7 +2312,8 @@ try{
    await Promise.all(reactionHistoryQueues.values());
    const slot=reactionHistorySlot(${encrypted}), records=await readReactionHistory(slot,${encrypted?'E2E.e2eEncKey':'null'});
    const saved=records.get(reactionHistoryKey('preview',${JSON.stringify(target)},${msgId}));
-   return saved?.ownOrder?.['❤️']===200&&!saved.entries.some(([emoji])=>emoji==='❤️');
+   // (An encrypted one is ordered by its operation number, kept with the record: removal 2 > add 1.)
+   return (${encrypted} ? (saved?.rowOrder?.['❤️']?.['']||0)>2**40+1 : saved?.ownOrder?.['❤️']===200)&&!saved.entries.some(([emoji])=>emoji==='❤️');
   })()`);
   ok('late '+kind+' Heart add stays removed in both open tabs and IndexedDB',
     added.reaction.kind===kind&&removed.reaction.kind===kind&&durable&&!await ev(hasHeart)&&!await otherReactionTab(hasHeart));
@@ -2460,10 +2477,12 @@ const optIn=await ev(`(async()=>{
   e2eOnDmPolicy({enabled:null,asked:true,explicit:[]});
   // C-NEW-1: the server's word alone does not make a chat with encrypted history plain…
   const forged=e2eTargetState(peer,{conn_id:cid}).mode;
-  // …the owner's own "off", in the authenticated settings, does.
+  // …and neither does the owner's own "off" (auto-encrypt only decides how chats start)…
   E2E.state.dm['*acct']={off:1,t:Date.now(),n:1};
   const off=e2eTargetState(peer,{conn_id:cid});
-  const conv=_isE2eConversation(peer,cid), auto=e2eMayAutoEncrypt(peer,cid);
+  // …while a chat with no encrypted history is ordinary IRC: no unlock, no auto-encryption.
+  const fresh='optinfresh', fresh0=e2eTargetState(fresh,{conn_id:cid});
+  const conv=_isE2eConversation(fresh,cid), auto=e2eMayAutoEncrypt(fresh,cid);
   e2eOnDmPolicy({enabled:null,asked:true,explicit:[k]});
   const explicit=e2eTargetState(peer,{conn_id:cid}).mode;
   e2eOnDmPolicy({enabled:true,asked:true,explicit:[]});
@@ -2480,7 +2499,7 @@ const optIn=await ev(`(async()=>{
   e2eOnDmPolicy({enabled:false,asked:true,explicit:[]});
   await new Promise(r=>setTimeout(r,1200));
   const notAgain=!document.getElementById('e2e-dm-question');
-  // "Turn on encryption" saves it and starts setup/unlock on this device.
+  // "Turn on auto-encrypt" saves it and starts setup/unlock on this device.
   sent.length=0;
   e2eOnDmPolicy({enabled:null,asked:false,explicit:[]});
   for(let i=0;i<40&&!document.getElementById('e2e-dm-question');i++) await new Promise(r=>setTimeout(r,100));
@@ -2493,7 +2512,7 @@ const optIn=await ev(`(async()=>{
   E2E.keyReady=true;   // marked once encryption is unlocked (a cancelled setup leaves the chat as it was)
   await handleEncryptCommand(['on',peer],cid,peer);
   const marked=sent.some(f=>f.type==='e2e_set_dm_policy'&&f.explicit_add?.[0]===k);
-  return {before,forged,off:off.mode,gated:off.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
+  return {before,forged,off:off.mode,gated:off.gated,fresh:fresh0.mode,freshGated:fresh0.gated,conv,auto,explicit,on,shown,closedOff,notAgain,turnedOn,marked};
  }finally{
   wsend=saved.wsend;e2ePromptDeviceUnlock=saved.unlock;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E._krReceived=saved.kr;E2E.keyReady=saved.ready;
   if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
@@ -2503,16 +2522,610 @@ const optIn=await ev(`(async()=>{
 })()`);
 ok('without a server policy (older server) private-message encryption is unchanged',optIn.before==='blocked');
 ok('a server-only "encryption off" does not make a previously encrypted private chat plain (C-NEW-1)',optIn.forged!=='none');
-ok('with encryption off, a previously encrypted private chat is ordinary IRC: no unlock, no auto-encryption',
- optIn.off==='none'&&optIn.gated===true&&optIn.conv===false&&optIn.auto===false);
+ok('with auto-encrypt turned off by the owner, a previously encrypted private chat stays encrypted',
+ optIn.off==='blocked'&&optIn.gated!==true);
+ok('with auto-encrypt off, a new private chat is ordinary IRC: no unlock, no auto-encryption',
+ optIn.fresh==='none'&&optIn.freshGated===true&&optIn.conv===false&&optIn.auto===false);
 ok('a chat encrypted on purpose, or an account with encryption on, keeps encryption',optIn.explicit==='blocked'&&optIn.on==='blocked');
 ok('the one-time question shows, with "Keep it off" focused, and is recorded as answered "off" when shown',
- optIn.shown.open&&optIn.shown.title==='🔐 Encrypt your private messages?'&&optIn.shown.focus==='off'&&
+ optIn.shown.open&&optIn.shown.title==='🔐 Turn on auto-encrypt?'&&optIn.shown.focus==='off'&&
  optIn.shown.recorded==='{"type":"e2e_set_dm_policy","asked":true,"enabled":false}');
 ok('"Keep it off" closes it without any unlock, and it does not come back',optIn.closedOff&&optIn.notAgain);
-ok('"Turn on encryption" saves it and starts setup or unlock on this device',optIn.turnedOn);
+ok('"Turn on auto-encrypt" saves it and starts setup or unlock on this device',optIn.turnedOn);
 ok('/encrypt on <nick> marks that chat as encrypted on purpose',optIn.marked);
 if(checks.slice(-7).some(c=>!c.pass))console.error('OPTIN',JSON.stringify(optIn));
+// The Encryption panel of a private chat: this chat first (status, one main button, the rest
+// folded under "Other ways to encrypt" / "More", Stop last), then "All private chats" (the
+// Auto-encrypt switch), then "This browser". And the "not sent" line: short, with buttons,
+// once.
+const panel=await ev(`(async()=>{
+ const saved={state:E2E.state,policy:E2E.dmPolicy,ready:E2E.keyReady,id:E2E.identityReady,boot:E2E._bootPhase,kr:E2E._krReceived,
+  wsend,cmd:handleEncryptCommand};
+ const cid=active.conn_id, peer='panelpeer', k=_e2eDmKey(peer,cid), sent=[], cmds=[];
+ wsend=f=>{sent.push(f);return true;};
+ const read=()=>{
+  const body=document.getElementById('encrypt-panel-body');
+  const shown=b=>!b.closest('details:not([open])');
+  const visible=[...body.querySelectorAll('button.encrypt-btn')].filter(shown);
+  const name=b=>b.dataset.encryptCmd||b.dataset.encryptFn||'';
+  return {titles:[...body.querySelectorAll('.encrypt-section-title')].map(t=>t.textContent),
+   status:body.querySelector('.encrypt-status strong')?.textContent||'',
+   first:visible.map(name)[0]||'', firstLabel:visible[0]?.querySelector('.encrypt-btn-text')?.childNodes[0]?.textContent.trim()||'',
+   folded:[...body.querySelectorAll('details.encrypt-more:not([open]) .encrypt-btn')].map(name),
+   more:[...body.querySelectorAll('details.encrypt-more > summary')].map(x=>x.textContent),
+   stop:body.querySelectorAll('.encrypt-stop [data-encrypt-cmd=off]').length,
+   lastIsStop:!!visible.at(-1)?.closest('.encrypt-stop')||visible.at(-1)?.closest('.encrypt-device-title')!==null,
+   switchUnder:body.querySelector('.encrypt-dm-default')?.closest('.encrypt-account')?.querySelector('.encrypt-section-title')?.textContent||'',
+   switchCmd:body.querySelector('.encrypt-account .encrypt-btn-cmd')?.textContent||'',
+   hints:Object.fromEntries([...body.querySelectorAll('button.encrypt-btn')].map(b=>[name(b),b.querySelector('.encrypt-btn-cmd')?.textContent||''])),
+   jargon:/Signal E2E|Shared Key \\(PSK\\)|End E2E Session|Ask to use Signal/.test(body.textContent)};
+ };
+ try{
+  E2E.keyReady=true;E2E.identityReady=true;E2E._bootPhase='ready';E2E._krReceived=true;
+  const st=E2E.state||{v:1,seq:1,idfp:'',trust:{},ch:{},dm:{}};
+  E2E.state={...st,dm:{...(st.dm||{})},ch:st.ch||{},trust:st.trust||{}};
+  delete E2E.state.dm[k];
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});
+  setActive(cid,peer);
+  showEncryptPanel();
+  await new Promise(r=>setTimeout(r,50));
+  const plain=read();
+  // Encrypted on purpose, not set up yet (what a chat looked like when its messages were refused).
+  E2E.state.dm[k]={x:1,n:1};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[k],plain:[]});
+  showEncryptPanel();
+  await new Promise(r=>setTimeout(r,50));
+  const pending=read();
+  // Every button runs exactly the command shown under it.
+  const ran=[];
+  handleEncryptCommand=async(args)=>{ran.push('/encrypt '+args.join(' '));};
+  const savedConfirm=customConfirm; customConfirm=async()=>true;   // "Stop encrypting" asks first
+  const clicked=[...document.querySelectorAll('#encrypt-panel-body button.encrypt-btn[data-encrypt-cmd]')]
+   .filter(b=>b.querySelector('.encrypt-btn-cmd')).map(b=>{ b.click(); return b.querySelector('.encrypt-btn-cmd').textContent; });
+  await new Promise(r=>setTimeout(r,50));
+  handleEncryptCommand=saved.cmd; customConfirm=savedConfirm;
+  closeEncryptPanel();
+  // The "not sent" line.
+  handleEncryptCommand=async(...a)=>{cmds.push(a[0].join(' '));};
+  const reason="Encryption is on for this chat but isn't set up. Your draft is still here. Use /encrypt on "+peer+" to set it up, or /encrypt off "+peer+" to chat without encryption.";
+  _notSentNotice(cid,peer,reason);
+  _notSentNotice(cid,peer,reason);
+  await new Promise(r=>setTimeout(r,50));
+  const lines=getBuf(cid,peer).filter(m=>m._notSent).map(m=>m.text);
+  const row=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes('🔒 Not sent.')).at(-1);
+  const buttons=row?[...row.querySelectorAll('button')].map(b=>b.textContent):[];
+  const details=row?.querySelector('.not-sent-details');
+  const hiddenFirst=!!details?.hidden;
+  row?.querySelector('button:last-of-type')?.click();
+  const shownAfter=details&&!details.hidden&&details.textContent.includes('/encrypt off '+peer);
+  [...(row?.querySelectorAll('button')||[])].find(b=>b.textContent==='Set up encryption')?.click();
+  await new Promise(r=>setTimeout(r,20));
+  // Another person's nick in the reason (a nick only linked to a contact): no buttons for it.
+  _notSentNotice(cid,peer,'Nothing was sent. Use /encrypt off someoneelse to send to someoneelse.');
+  await new Promise(r=>setTimeout(r,50));
+  const other=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes('🔒 Not sent.'));
+  const otherButtons=other.length===1?[...other[0].querySelectorAll('button')].map(b=>b.textContent):null;
+  return {plain,pending,lines,buttons,hiddenFirst,shownAfter,cmds,otherButtons,clicked,ran};
+ }finally{
+  wsend=saved.wsend;handleEncryptCommand=saved.cmd;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E.identityReady=saved.id;
+  E2E._bootPhase=saved.boot;E2E._krReceived=saved.kr;
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
+  closeEncryptPanel();setActive('preview','#dev');
+ }
+})()`);
+ok('Encryption panel (private chat): "This chat" first, then "All private chats" with the Auto-encrypt switch, then "This browser"',
+ panel.plain.titles.join('|')==='This chat|All private chats|This browser'&&panel.plain.switchUnder==='All private chats');
+ok('Encryption panel, not encrypted: one main button "Encrypt this chat"; shared keys and "ask them" folded under "Other ways to encrypt"; no jargon',
+ panel.plain.status==='Not encrypted'&&panel.plain.first==='on'&&panel.plain.firstLabel==='Encrypt this chat'&&
+ panel.plain.more.join('|')==='Other ways to encrypt'&&['keygen','importKey'].every(x=>panel.plain.folded.includes(x))&&
+ panel.plain.stop===0&&!panel.plain.jargon);
+ok('Encryption panel, encrypted on purpose but not set up: says so, "Set up encryption" first, "Stop encrypting this chat" last',
+ panel.pending.status==='Encryption on, not set up yet'&&panel.pending.first==='on'&&panel.pending.stop===1&&!panel.pending.jargon);
+ok('Encryption panel buttons show their /encrypt command (and the switch its own)',
+ panel.plain.hints.on==='/encrypt on panelpeer'&&panel.plain.hints.keygen==='/encrypt keygen'&&panel.plain.hints.importKey==='/encrypt add <32 words> [scope:code]'&&
+ panel.plain.hints['suggest-signal']==='/encrypt suggest-signal'&&panel.pending.hints.off==='/encrypt off panelpeer'&&
+ panel.plain.switchCmd==='/encrypt auto on | off');
+ok('every Encryption panel button runs exactly the command shown under it',
+ panel.clicked.length>=4&&JSON.stringify(panel.ran)===JSON.stringify(panel.clicked));
+ok('"Not sent" line: short, said once (trying again replaces it), with Set up encryption / Details (on/off is in the lock menu and /encrypt)',
+ panel.lines.length===1&&panel.lines[0]==="🔒 Not sent. Encryption is on for this chat but isn't set up."&&
+ panel.buttons.join('|')==='Set up encryption|Details');
+ok('"Not sent" line: Details shows the full reason; Set up encryption runs /encrypt on for this chat',
+ panel.hiddenFirst&&panel.shownAfter&&panel.cmds.join('|')==='on panelpeer');
+ok('"Not sent" line: no buttons for a command about another nick (only Details)',
+ JSON.stringify(panel.otherButtons)==='["Details"]');
+if(checks.slice(-8).some(c=>!c.pass))console.error('PANEL',JSON.stringify(panel));
+// Audit fixes. The "Not sent" line's "Turn off encryption for <nick>": asks first, never while
+// the nick may be someone else (also if that changes while asked), turns encryption off for
+// the line's own chat and sends nothing (the message stays for the ordinary Send). The panel:
+// its label follows what happens to the next message and the open chat (also after a chat
+// switch); a panel left open never acts on another chat; Stop asks first and acts on the chat
+// it named even if another chat opens meanwhile; a new chat says auto-encrypt will try first;
+// the switch says Saving….
+const audit=await ev(`(async()=>{
+ const saved={state:E2E.state,policy:E2E.dmPolicy,ready:E2E.keyReady,id:E2E.identityReady,boot:E2E._bootPhase,kr:E2E._krReceived,
+  wsend,cmd:handleEncryptCommand,confirm:customConfirm,send:doSend,toast:showToast,hold:_e2eHoldFor,may:e2eMayAutoEncrypt,
+  pending:E2E._dmPolicyPending,sessions:{...E2E.dmSessions}};
+ const cid=active.conn_id, input=document.getElementById('msg-input');
+ const ran=[], toasts=[]; let sends=0, answer=true, duringConfirm=null;
+ wsend=()=>true; showToast=t=>toasts.push(t); doSend=async()=>{sends++;};
+ customConfirm=async()=>{ if(duringConfirm) duringConfirm(); return answer; };
+ handleEncryptCommand=async(args,c,t)=>{ran.push(args.join(' ')+' @'+t);};
+ const reason=n=>"Encryption is on for this chat but isn't set up. Your draft is still here. Use /encrypt on "+n+" to set it up, or /encrypt off "+n+" to chat without encryption.";
+ const rowOf=()=>[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes('🔒 Not sent.')).at(-1);
+ const labels=()=>{const r=rowOf();return r?[...r.querySelectorAll('button')].map(b=>b.textContent):[];};
+ const click=async l=>{[...(rowOf()?.querySelectorAll('button')||[])].find(b=>b.textContent===l)?.click();await new Promise(r=>setTimeout(r,30));};
+ try{
+  E2E.keyReady=true;E2E.identityReady=true;E2E._bootPhase='ready';E2E._krReceived=true;
+  const st=E2E.state||{v:1,seq:1,idfp:'',trust:{},ch:{},dm:{}};
+  E2E.state={...st,dm:{...(st.dm||{})},ch:st.ch||{},trust:st.trust||{}};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});
+  // The line, the first time, in a fresh chat: no way to turn encryption off from it.
+  setActive(cid,'linepeer'); input.value='my message';
+  _notSentNotice(cid,'linepeer',reason('linepeer'));
+  await new Promise(r=>setTimeout(r,30));
+  const first=labels();
+  // The panel: a saved session whose messages go out unencrypted is "Not encrypted".
+  const pk=_e2eDmKey('panelpeer2',cid);
+  E2E.state.dm[pk]={on:1,po:1,n:3}; E2E.dmSessions[pk]={CKs:1,DHr:1,connId:cid,startEph:'e1'};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[pk]});
+  setActive(cid,'panelpeer2'); showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  const body=document.getElementById('encrypt-panel-body');
+  const plainSession={status:body.querySelector('.encrypt-status strong')?.textContent||'',
+   encryptedWord:/Encrypted with Signal|Only you and/.test(body.textContent),first:body.querySelector('.encrypt-actions button.encrypt-btn')?.dataset.encryptCmd||''};
+  // A click on a panel left open while another chat opened: nothing happens to the new chat.
+  ran.length=0;
+  setActive(cid,'#dev');
+  body.querySelector('button.encrypt-btn[data-encrypt-cmd]')?.click();
+  await new Promise(r=>setTimeout(r,40));
+  const stale={ran:[...ran],toast:toasts.at(-1)||'',title:document.getElementById('encrypt-panel-title').textContent};
+  // A chat switch on its own redraws the open panel for the chat now open.
+  setActive(cid,'panelpeer2'); await new Promise(r=>setTimeout(r,40));
+  const switched=document.getElementById('encrypt-panel-title').textContent;
+  // The open panel follows a change made elsewhere.
+  delete E2E.state.dm[pk].po; e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});
+  updateE2EIndicator('panelpeer2'); await new Promise(r=>setTimeout(r,40));
+  const followed=body.querySelector('.encrypt-status strong')?.textContent||'';
+  closeEncryptPanel();
+  // Stop asks first, and acts on the chat it named even if a notification opens another chat meanwhile.
+  const sk=_e2eDmKey('stoppeer',cid);
+  E2E.state.dm[sk]={x:1,n:1};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[sk],plain:[]});
+  setActive(cid,'stoppeer'); showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  ran.length=0; answer=false;
+  document.querySelector('#encrypt-panel-body .encrypt-stop [data-encrypt-cmd=off]')?.click(); await new Promise(r=>setTimeout(r,30));
+  const stopCancelled=ran.length;
+  // The nick comes into doubt (its key changed) while the question is open: nothing changes.
+  answer=true; duringConfirm=()=>{ E2E.trustStore[sk]={fingerprint:'old',keyChanged:true,pendingFingerprint:'new'}; };
+  document.querySelector('#encrypt-panel-body .encrypt-stop [data-encrypt-cmd=off]')?.click(); await new Promise(r=>setTimeout(r,40));
+  duringConfirm=null; delete E2E.trustStore[sk];
+  const stopDoubt={ran:ran.length,toast:toasts.at(-1)||''};
+  showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  // (A message waiting to be sent in that chat: its wait ends, it does not go out by itself.)
+  _composerSendAttempt={connId:cid,target:'stoppeer',user:currentUser,token:sessionToken,draft:'waiting text'};
+  answer=true; duringConfirm=()=>{ setActive(cid,'#dev'); };
+  document.querySelector('#encrypt-panel-body .encrypt-stop [data-encrypt-cmd=off]')?.click(); await new Promise(r=>setTimeout(r,60));
+  duringConfirm=null;
+  const stopRace=[...ran], waitingEnded=_composerSendAttempt===null;
+  // The real nick "status": its identity doubt counts too.
+  const statusKey=_e2eDmKey('status',cid);
+  E2E.trustStore[statusKey]={fingerprint:'old',keyChanged:true};
+  const statusDoubt=_encryptIdentityDoubt({conn_id:cid,target:_STATUS_NICK_Q})&&!_encryptIdentityDoubt({conn_id:cid,target:'status'});
+  delete E2E.trustStore[statusKey];
+  closeEncryptPanel();
+  // A new chat while auto-encrypt would try first.
+  e2eMayAutoEncrypt=(t)=>String(t).toLowerCase()==='newpeer';
+  setActive(cid,'newpeer'); showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  const fresh=document.querySelector('#encrypt-panel-body .encrypt-status strong')?.textContent||'';
+  e2eMayAutoEncrypt=saved.may;
+  // The switch while its change is not saved yet.
+  E2E._dmPolicyPending={user:_e2eUser(),change:{enabled:true,asked:true},sent:true,timer:0};
+  _e2eRefreshDmPolicyControl();
+  const saving=document.querySelector('#encrypt-panel-body .encrypt-dm-sub')?.textContent||'';
+  E2E._dmPolicyPending=saved.pending;
+  closeEncryptPanel();
+  return {first,plainSession,stale,switched,followed,stopCancelled,stopDoubt,stopRace,waitingEnded,statusDoubt,fresh,saving};
+ }finally{
+  wsend=saved.wsend;handleEncryptCommand=saved.cmd;customConfirm=saved.confirm;doSend=saved.send;showToast=saved.toast;
+  _e2eHoldFor=saved.hold;e2eMayAutoEncrypt=saved.may;E2E._dmPolicyPending=saved.pending;
+  E2E.dmSessions=saved.sessions;E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E.identityReady=saved.id;
+  E2E._bootPhase=saved.boot;E2E._krReceived=saved.kr;input.value='';
+  closeEncryptPanel();setActive('preview','#dev');
+ }
+})()`);
+ok('"Not sent" line has no way to turn encryption off (that is the lock menu and /encrypt)',audit.first.join('|')==='Set up encryption|Details');
+ok('Encryption panel never says "Encrypted" for a chat whose messages go out unencrypted',
+ audit.plainSession.status==='Not encrypted'&&!audit.plainSession.encryptedWord&&audit.plainSession.first==='on');
+ok('Encryption panel left open on one chat does nothing to the chat opened meanwhile',
+ audit.stale.ran.length===0&&audit.stale.title==='Encryption — #dev');
+ok('an open Encryption panel is redrawn for the chat a switch opens',audit.switched==='Encryption — panelpeer2');
+ok('an open Encryption panel follows a change made elsewhere',audit.followed!=='Not encrypted'&&audit.followed!=='');
+ok('"Stop encrypting this chat" asks first; confirmed, it acts on the chat it named even if another chat opened meanwhile',
+ audit.stopCancelled===0&&audit.stopRace.join('|')==='off stoppeer @stoppeer');
+ok('"Stop encrypting this chat": a nick that comes into doubt while asked changes nothing',audit.stopDoubt.ran===0&&/can't confirm who|identity changed while you were asked/.test(audit.stopDoubt.toast));
+ok('"Stop encrypting this chat": a message waiting to be sent in that chat does not go out by itself',audit.waitingEnded);
+ok('the real nick "status" gets the identity check (the server window does not)',audit.statusDoubt);
+ok('a new chat while auto-encrypt will try first says "Not encrypted yet"',audit.fresh==='Not encrypted yet');
+ok('the Auto-encrypt switch says "Saving…" until the server has the change',audit.saving==='Saving…');
+if(checks.slice(-11).some(c=>!c.pass))console.error('AUDIT',JSON.stringify(audit));
+// Fifth review: a line to several nicks never goes in clear to a pinned contact without a
+// session; the lock starts a first encrypted chat on a browser that never set up encryption;
+// a refused /msg to someone else gets help and buttons about that person, not the open chat.
+const round6=await ev(`(async()=>{
+ const saved={state:E2E.state,policy:E2E.dmPolicy,ready:E2E.keyReady,id:E2E.identityReady,boot:E2E._bootPhase,kr:E2E._krReceived,
+  wsend,cmd:handleEncryptCommand,trust:{...E2E.trustStore}};
+ const cid=active.conn_id, sent=[], cmds=[];
+ wsend=f=>{sent.push(f);return true;};
+ try{
+  E2E.keyReady=true;E2E.identityReady=true;E2E._bootPhase='ready';E2E._krReceived=true;
+  const st=E2E.state||{v:1,seq:1,idfp:'',trust:{},ch:{},dm:{}};
+  E2E.state={...st,dm:{...(st.dm||{})},ch:st.ch||{},trust:st.trust||{}};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[],plain:[]});
+  E2E.trustStore[_e2eDmKey('pinpeer',cid)]={fingerprint:'fp-pin'};
+  setActive(cid,'#dev');
+  const ok=await _e2eSendToTargets(cid,'PRIVMSG','pinpeer,otherpeer','hello both',{approval:{view:{conn_id:cid,target:'#dev'}}});
+  const multi={ok,plainSent:sent.some(f=>f.type==='send'&&/PRIVMSG (pinpeer|otherpeer) /.test(f.raw||''))};
+  // The lock on a browser that never set up encryption, auto-encrypt off.
+  E2E.keyReady=false;
+  setActive(cid,'newcontact'); showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  const lockBtn=document.querySelector('#encrypt-panel-body [data-encrypt-cmd=on]');
+  const lock={cmd:lockBtn?.dataset.encryptCmd||'',hint:lockBtn?.querySelector('.encrypt-btn-cmd')?.textContent||''};
+  closeEncryptPanel(); E2E.keyReady=true;
+  // A /msg to bobpeer refused while the chat with alicepeer is open.
+  setActive(cid,'alicepeer');
+  handleEncryptCommand=async(args)=>{cmds.push(args.join(' '));};
+  _e2eBlockedWarn({e2eBlocked:true,reason:"Encryption is on for this chat but isn't set up. Your draft is still here. Use /encrypt on bobpeer to set it up, or /encrypt off bobpeer to chat without encryption."},
+   {conn_id:cid,target:'alicepeer'},currentUser,{connId:cid,target:'alicepeer',user:currentUser,recipient:'bobpeer'});
+  await new Promise(r=>setTimeout(r,30));
+  const row=[...document.querySelectorAll('#chat-area .msg-row')].filter(r=>r.textContent.includes('🔒 Not sent.')).at(-1);
+  [...(row?.querySelectorAll('button')||[])].find(b=>b.textContent==='Set up encryption')?.click();
+  await new Promise(r=>setTimeout(r,30));
+  const line=getBuf(cid,'alicepeer').filter(m=>m._notSent).at(-1);
+  const msgTo={buttons:row?[...row.querySelectorAll('button')].map(b=>b.textContent):[],cmds:[...cmds],fixTarget:line?.e2eFixTarget||null};
+  return {multi,lock,msgTo};
+ }finally{
+  wsend=saved.wsend;handleEncryptCommand=saved.cmd;E2E.trustStore=saved.trust;
+  E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E.identityReady=saved.id;E2E._bootPhase=saved.boot;E2E._krReceived=saved.kr;
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
+  closeEncryptPanel();setActive('preview','#dev');
+ }
+})()`);
+ok('a line to several nicks is not sent when one is a pinned contact without a session (nothing goes out in clear)',
+ round6.multi.ok===false&&!round6.multi.plainSent);
+ok('the lock offers "Encrypt this chat" on a browser that never set up encryption (auto-encrypt off)',
+ round6.lock.cmd==='on'&&round6.lock.hint==='/encrypt on newcontact');
+ok('a refused /msg to someone else: its line\'s Set up encryption acts on that person',
+ round6.msgTo.buttons.includes('Set up encryption')&&round6.msgTo.cmds.join('|')==='on bobpeer'&&(round6.msgTo.fixTarget===null||round6.msgTo.fixTarget==='bobpeer'));
+if(checks.slice(-3).some(c=>!c.pass))console.error('ROUND6',JSON.stringify(round6));
+// Sixth review: a queued line to several nicks never leaves in clear to a pinned contact
+// without a session (also the real nick "status").
+const round7=await ev(`(()=>{
+ const saved={trust:{...E2E.trustStore},ready:E2E.keyReady};
+ const cid=active.conn_id;
+ try{
+  E2E.keyReady=true;
+  E2E.trustStore[_e2eDmKey('status',cid)]={fingerprint:'fp-status'};
+  const v=_queuedPlainVerdict({type:'send',conn_id:cid,raw:'PRIVMSG otherpeer,status :hello both'});
+  const one=_queuedPlainVerdict({type:'send',conn_id:cid,raw:'PRIVMSG otherpeer :hello'});
+  // The same group send after it was split into one line per nick.
+  const split={type:'send',conn_id:cid,raw:'PRIVMSG status :hello both'}; _groupPlainFrames.add(split);
+  const splitV=_queuedPlainVerdict(split);
+  const alone=_queuedPlainVerdict({type:'send',conn_id:cid,raw:'PRIVMSG status :hello'});
+  return {refused:!!v?.refuse,target:v?.target||'',restore:!!v?.restoreDraft,one,split:!!splitV?.refuse,alone:alone?.refuse?'refused':alone};
+ }finally{ E2E.trustStore=saved.trust; E2E.keyReady=saved.ready; }
+})()`);
+ok('a queued line to several nicks is refused when one is a pinned contact (the real nick "status" too); the draft comes back',
+ round7.refused&&round7.target==='status'&&round7.restore&&round7.one==='send');
+ok('…also once that group send was split into one line per nick (a line to that contact alone takes the usual checks)',
+ round7.split&&round7.alone!=='refused');
+if(checks.slice(-2).some(c=>!c.pass))console.error('ROUND7',JSON.stringify(round7));
+// A tapped notification on an iPhone: the app comes to the front before the service worker has
+// recorded the click, and its postMessage is lost. The app keeps looking for a few seconds and
+// opens the conversation the notification was about (a new private message here).
+const notifTap=await ev(`(async()=>{
+  setActive('preview','#dev');
+  const before=active.target;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await new Promise(r=>setTimeout(r,500));
+  const cache=await caches.open('cryptirc-notif-intent');
+  await cache.put('/__notif_click__',new Response(JSON.stringify({type:'notification_click',conn_id:'preview',target:'tapnewperson',ts:Math.floor(Date.now()/1000),from:'tapnewperson',t:Date.now()}),{headers:{'Content-Type':'application/json'}}));
+  await new Promise(r=>setTimeout(r,2500));
+  const after=active&&active.target, left=!!(await cache.match('/__notif_click__'));
+  setActive('preview','#dev');
+  return {before,after,left};
+})()`);
+ok('a tapped notification opens its conversation even when the iPhone wakes the app before the click is recorded',
+ notifTap.before==='#dev'&&notifTap.after==='tapnewperson'&&!notifTap.left);
+if(!checks.at(-1).pass)console.error('NOTIFTAP',JSON.stringify(notifTap));
+// The app already open on screen: a notification is shown, the banner is tapped, and the
+// service worker's message to the open page is lost (no visibility change either). The page
+// watches for taps for a minute after a notification and opens the chat; the BroadcastChannel
+// copy of a tap opens it too, once.
+const notifOpen=await ev(`(async()=>{
+  setActive('preview','#dev');
+  // (This window is the one you are looking at: the tap is for it.)
+  const hf=document.hasFocus; document.hasFocus=()=>true;
+  _watchNotifTaps(5000);
+  const cache=await caches.open('cryptirc-notif-intent'), t=Date.now();
+  await cache.put('/__notif_click__/'+t,new Response(JSON.stringify({type:'notification_click',conn_id:'preview',target:'openapptap',ts:Math.floor(t/1000),from:'openapptap',t}),{headers:{'Content-Type':'application/json'}}));
+  await new Promise(r=>setTimeout(r,2600));
+  const viaWatch=active&&active.target;
+  setActive('preview','#dev');
+  // (The copy is followed by the window the tap brought up: this one, focused.)
+  const bc=new BroadcastChannel('cryptirc-notif');
+  bc.postMessage({type:'notification_click',conn_id:'preview',target:'bctap',ts:Math.floor(Date.now()/1000),from:'bctap',t:t+5});
+  await new Promise(r=>setTimeout(r,800));
+  const viaBc=active&&active.target;
+  setActive('preview','#dev');
+  bc.postMessage({type:'notification_click',conn_id:'preview',target:'bctap',ts:Math.floor(Date.now()/1000),from:'bctap',t:t+5});
+  await new Promise(r=>setTimeout(r,800));
+  const again=active&&active.target; bc.close(); document.hasFocus=hf;
+  return {viaWatch,viaBc,again};
+})()`);
+ok('a tapped notification opens its chat with the app already open (message lost: the record is watched for); a second channel copy opens it once',
+ notifOpen.viaWatch==='openapptap'&&notifOpen.viaBc==='bctap'&&notifOpen.again==='#dev');
+if(!checks.at(-1).pass)console.error('NOTIFOPEN',JSON.stringify(notifOpen));
+// The audit's two high findings. (1) A tap for a message newer than what the chat has loaded
+// (it is still being caught up) waits in the live chat: no frozen "older history" view, and the
+// message and later replies show when they arrive. (2) A tap while the device is locked is kept
+// and followed after unlocking.
+const tapLive=await ev(`(async()=>{
+  const cid='preview', nick='taplate', now=Math.floor(Date.now()/1000);
+  addMessage(cid,nick,{ts:now-3600,from:nick,text:'an older line',kind:'privmsg',id:7001});
+  setActive(cid,'#dev');
+  jumpToMessage(cid,nick,now,nick,undefined,{live:true});   // a notification tap
+  await new Promise(r=>setTimeout(r,400));
+  const opened=active&&active.target, frozen=!!_historyView;
+  addMessage(cid,nick,{ts:now,from:nick,text:'the new message',kind:'privmsg',id:7002});
+  addMessage(cid,nick,{ts:now+5,from:nick,text:'a reply after it',kind:'privmsg',id:7003});
+  await new Promise(r=>setTimeout(r,600));
+  const shown=getBuf(cid,nick).map(m=>m.text);
+  setActive(cid,'#dev');
+  // locked
+  const saved=encryptionDeviceLocked; encryptionDeviceLocked=()=>true;
+  try{ jumpToMessage(cid,'taplocked',now,'taplocked',undefined,{live:true}); }finally{}
+  const whileLocked=active&&active.target, kept=!!_pendingNotifNav;
+  encryptionDeviceLocked=saved;
+  _drainPendingNotifNav();
+  await new Promise(r=>setTimeout(r,200));
+  const afterUnlock=active&&active.target;
+  setActive(cid,'#dev');
+  return {opened,frozen,shown,whileLocked,kept,afterUnlock};
+})()`);
+ok('a tap for a message not loaded yet opens the live chat (no frozen history view); it and later replies show',
+ tapLive.opened==='taplate'&&!tapLive.frozen&&tapLive.shown.includes('the new message')&&tapLive.shown.includes('a reply after it'));
+ok('a tap while locked is kept and followed after unlocking',tapLive.whileLocked==='#dev'&&tapLive.kept&&tapLive.afterUnlock==='taplocked');
+if(checks.slice(-2).some(c=>!c.pass))console.error('TAPLIVE',JSON.stringify(tapLive));
+// Codex notification audit (highs): a tap newer than an older-history window of that chat goes
+// to the live chat; a window you are not looking at (or a pop-out) never takes a tap's record;
+// locking takes message notifications off the screen.
+const tapAudit=await ev(`(async()=>{
+  const cid='preview', nick='taphist', now=Math.floor(Date.now()/1000);
+  addMessage(cid,nick,{ts:now-7200,from:nick,text:'two hours ago',kind:'privmsg',id:7101});
+  setActive(cid,nick);
+  _enterHistoryView(cid,nick);   // as an earlier tap or search leaves it
+  jumpToMessage(cid,nick,now,nick,undefined,{live:true});
+  await new Promise(r=>setTimeout(r,300));
+  const live=!_historyView;
+  setActive(cid,'#dev');
+  // a page you are not looking at leaves the record for the window the tap brought up
+  const cache=await caches.open('cryptirc-notif-intent'), t=Date.now();
+  await cache.put('/__notif_click__/'+t,new Response(JSON.stringify({type:'notification_click',conn_id:cid,target:'tapother',ts:now,from:'tapother',t}),{headers:{'Content-Type':'application/json'}}));
+  const hf=document.hasFocus, tc=_touchOnly; document.hasFocus=()=>false;
+  await _readNotifClickCacheOnce();
+  const notTaken=active.target==='#dev'&&!!(await cache.match('/__notif_click__/'+t));
+  document.hasFocus=hf; await cache.delete('/__notif_click__/'+t);
+  // locking closes the message notifications already shown
+  const closed=[]; const sr=swRegistration;
+  swRegistration={getNotifications:async()=>[{tag:'cryptirc:'+cid+':bob',close(){closed.push(this.tag);}},{tag:'other',close(){closed.push('other');}}]};
+  await _closeMessageNotifications(); swRegistration=sr;
+  // a Search / Notices jump (not a tap) to a line inside the loaded range that is missing still
+  // loads it from history
+  const saved=_replaceHistoryWindow, sws=ws; let asked=false; _replaceHistoryWindow=(c,t,f)=>{asked=true;return true;}; ws={readyState:1,send(){}};
+  addMessage(cid,'tapsearch',{ts:now-600,from:'tapsearch',text:'a',kind:'privmsg',id:7201});
+  addMessage(cid,'tapsearch',{ts:now-60,from:'tapsearch',text:'b',kind:'privmsg',id:7202});
+  jumpToMessage(cid,'tapsearch',now-300,'tapsearch');
+  await new Promise(r=>setTimeout(r,800)); _replaceHistoryWindow=saved; ws=sws; setActive(cid,'#dev');
+  // turning auto-lock on takes readable previews off and leaves "Unlock CryptIRC" alerts (unread)
+  const closed2=[];
+  swRegistration={getNotifications:async()=>[{tag:'cryptirc:'+cid+':bob',body:'hi there',close(){closed2.push('preview');}},
+    {tag:'cryptirc:'+cid+':amy',body:'\u{1F512} Unlock CryptIRC to read this message',close(){closed2.push('locked');}},
+    {tag:'cryptirc:'+cid+':cy',body:'Encrypted message',close(){closed2.push('encrypted');}},
+    {tag:'cryptirc:'+cid+':dee',body:'x',data:{hasText:false},close(){closed2.push('marked');}}]};
+  await _closeMessageNotifications(true);
+  // a chat's alerts stay while it shows an older-history window; they go once it shows live
+  const closed3=[];
+  swRegistration={getNotifications:async()=>[{tag:'cryptirc:'+cid+':taphist2',data:{conn_id:cid,target:'taphist2'},close(){closed3.push('h');}}]};
+  addMessage(cid,'taphist2',{ts:now-900,from:'taphist2',text:'x',kind:'privmsg',id:7301});
+  const hf3=document.hasFocus; document.hasFocus=()=>true;
+  setActive(cid,'taphist2'); _enterHistoryView(cid,'taphist2');
+  await new Promise(r=>setTimeout(r,50)); closed3.length=0;   // (opening the chat live took it off: fine)
+  await _clearChatNotifications(cid,'taphist2'); const whileHistory=closed3.length;
+  _exitHistoryView(); await _clearChatNotifications(cid,'taphist2');
+  // a computer left alone (idle): the chat's alerts stay for when you are back
+  const closed4=[]; swRegistration={getNotifications:async()=>[{tag:'cryptirc:'+cid+':taphist2',data:{conn_id:cid,target:'taphist2'},close(){closed4.push('h');}}]};
+  const wasIdle=_isIdle; _isIdle=true;   // (this headless browser is a computer: _touchOnly is false)
+  await _clearChatNotifications(cid,'taphist2'); const idleKept=!_touchOnly&&closed4.length===0;
+  _isIdle=wasIdle;
+  document.hasFocus=hf3; swRegistration=sr; setActive(cid,'#dev');
+  // the page's own notifications: marked by message type; a lock that came in by posting time counts
+  const posted=[], origN=window.Notification, al=localStorage.getItem('cryptirc_vault_autolock');
+  try{
+    Object.defineProperty(window,'Notification',{value:{permission:'granted'},configurable:true,writable:true});
+    swRegistration={showNotification:async(t,o)=>{posted.push(o);},getNotifications:async()=>[]};
+    localStorage.setItem('cryptirc_vault_autolock','0');
+    await _showChatNotification('DM from x','hello',{conn_id:cid,target:'x',ts:now,from:'x'});
+    await _showChatNotification('DM from y','Encrypted message',{conn_id:cid,target:'y',ts:now,from:'y',enc:true});
+    localStorage.setItem('cryptirc_vault_autolock','5');
+    await _showChatNotification('DM from z','late text',{conn_id:cid,target:'z',ts:now,from:'z'});
+  }finally{
+    Object.defineProperty(window,'Notification',{value:origN,configurable:true,writable:true});
+    if(al==null) localStorage.removeItem('cryptirc_vault_autolock'); else localStorage.setItem('cryptirc_vault_autolock',al);
+    swRegistration=sr;
+  }
+  const marks=posted.map(o=>[o.body,o.data.hasText,'enc' in o.data]);
+  // A tap waits while a window with unsaved work is open, then opens its chat once it closes;
+  // a window with nothing to lose is closed by the tap.
+  setActive(cid,'#dev');
+  let safeClosed=false; _overlayOpen('notifModal',()=>{safeClosed=true;_overlayClose('notifModal');});
+  _overlayOpen('notepad',()=>{});
+  let ran=false; _closeCoveringPanels(); _afterCoverGone(()=>{ran=true;});
+  const waited=!ran&&safeClosed;
+  _overlayClose('notepad'); await new Promise(r=>setTimeout(r,450));   // (the tap runs a moment after: _runWaitingTap)
+  const tapWait={waited,ranAfter:ran};
+  // Alerts: the open chat shown as an older-history window, or behind the lock screen, still
+  // alerts; "Notify me for" applies inside the app too.
+  const seen=[]; const scn=_showChatNotification, np=_notifPrefs, hf4=document.hasFocus, cfgAp=localStorage.getItem('cryptirc_appearance');
+  _showChatNotification=(t,b,m)=>{seen.push(m.target+':'+(b.startsWith('\u{1F512}')?'locked':'text'));};
+  document.hasFocus=()=>true;
+  const one=(tgt,dm,extra)=>_notifyChatMessage(cid,tgt,{ts:Math.floor(Date.now()/1000),from:'alertp',kind:'privmsg',text:'hi',id:1,...(extra||{})},dm);
+  try{
+    _notifPrefs={...(np||{}),trigger:'mentions_and_dms'};
+    addMessage(cid,'alertp',{ts:now-900,from:'alertp',text:'old',kind:'privmsg',id:7401});
+    setActive(cid,'alertp'); one('alertp',true);            // open and live: no alert
+    _enterHistoryView(cid,'alertp'); one('alertp',true);    // open, older history: alert
+    _exitHistoryView();
+    _notifPrefs={...(np||{}),trigger:'mentions_only'}; setActive(cid,'#dev'); one('alertq',true);   // DM, not a mention: none
+    _notifPrefs={...(np||{}),trigger:'all_messages'}; one('#other',false);                           // any channel line
+  }finally{ _showChatNotification=scn; _notifPrefs=np; document.hasFocus=hf4; setActive(cid,'#dev'); }
+  return {live,notTaken,closed,asked,closed2,whileHistory,closed3,marks,idleKept,tapWait,seen};
+})()`);
+ok('a tap newer than an older-history window opens the live chat',tapAudit.live);
+ok('a window you are not looking at leaves a tap for the one the tap brought up',tapAudit.notTaken);
+ok('locking takes message notifications off the screen (only CryptIRC chat ones)',JSON.stringify(tapAudit.closed)==='["cryptirc:preview:bob"]');
+ok('a Search / Notices jump to a missing line inside the loaded range still loads it from history',tapAudit.asked);
+ok('turning auto-lock on takes readable previews off and keeps the unread "Unlock" / "Encrypted message" alerts',JSON.stringify(tapAudit.closed2)==='["preview"]');
+ok('a chat showing an older-history window keeps its alerts; showing live takes them off',tapAudit.whileHistory===0&&tapAudit.closed3.length===1);
+ok('page notifications: text marked by message type; a lock by posting time leaves no text',JSON.stringify(tapAudit.marks)===JSON.stringify([['hello',true,false],['Encrypted message',false,false],['\u{1F512} Unlock CryptIRC to read this message',false,false]]));
+ok('a computer left idle keeps the open chat\'s alerts for when you are back',tapAudit.idleKept);
+ok('a tap closes a window with nothing to lose, waits behind one with unsaved work, then opens its chat',tapAudit.tapWait.waited&&tapAudit.tapWait.ranAfter);
+ok('alerts: none for the open live chat; one when it shows older history; "Notify me for" applies in the app',JSON.stringify(tapAudit.seen)==='["alertp:text","#other:text"]');
+if(checks.slice(-10).some(c=>!c.pass))console.error('TAPAUDIT',JSON.stringify(tapAudit));
+// Ninth review: How to fix opens the lock menu instead of running /encrypt off; Stop does
+// nothing if another identity was accepted while its question was open; a send to several
+// targets blocked by the real nick "status" or a channel gets help about that one.
+const round10=await ev(`(async()=>{
+ const saved={state:E2E.state,policy:E2E.dmPolicy,ready:E2E.keyReady,id:E2E.identityReady,boot:E2E._bootPhase,kr:E2E._krReceived,
+  wsend,cmd:handleEncryptCommand,confirm:customConfirm,trust:{...E2E.trustStore}};
+ const cid=active.conn_id, ran=[];
+ wsend=()=>true; handleEncryptCommand=async(a,c,t)=>{ran.push(a.join(' ')+' @'+t);};
+ try{
+  E2E.keyReady=true;E2E.identityReady=true;E2E._bootPhase='ready';E2E._krReceived=true;
+  const st=E2E.state||{v:1,seq:1,idfp:'',trust:{},ch:{},dm:{}};
+  E2E.state={...st,dm:{...(st.dm||{})},ch:st.ch||{},trust:st.trust||{}};
+  const k=_e2eDmKey('fixpeer2',cid);
+  E2E.state.dm[k]={x:1,n:1}; E2E.trustStore[k]={fingerprint:'fp-a'};
+  e2eOnDmPolicy({enabled:false,asked:true,explicit:[k],plain:[]});
+  setActive(cid,'fixpeer2');
+  e2eShowFix('peer',cid,'fixpeer2');
+  await new Promise(r=>setTimeout(r,50));
+  const dlg=document.getElementById('e2e-fix-dialog');
+  const runs=[...(dlg?.querySelectorAll('.e2e-fix-cmd')||[])].map(l=>[l.querySelector('code')?.textContent||'',l.querySelector('.e2e-fix-run')?.textContent||'']);
+  const offLine=[...(dlg?.querySelectorAll('.e2e-fix-cmd')||[])].find(l=>/^\\/encrypt off/.test(l.querySelector('code')?.textContent||''));
+  offLine?.querySelector('.e2e-fix-run')?.click();
+  await new Promise(r=>setTimeout(r,50));
+  const opened=document.getElementById('encrypt-overlay').classList.contains('show');
+  const ranAfterOpen=[...ran];
+  closeEncryptPanel(); document.getElementById('e2e-fix-dialog')?.remove();
+  // Stop with an identity swapped while asked.
+  showEncryptPanel(); await new Promise(r=>setTimeout(r,30));
+  ran.length=0;
+  customConfirm=async()=>{ E2E.trustStore[k]={fingerprint:'fp-b'}; return true; };
+  document.querySelector('#encrypt-panel-body .encrypt-stop [data-encrypt-cmd=off]')?.click(); await new Promise(r=>setTimeout(r,60));
+  const swapped=ran.length;
+  closeEncryptPanel();
+  // Group-send help about the blocking target.
+  setActive(cid,'#dev');
+  _e2eBlockedWarn({e2eBlocked:true,reason:"Encryption is on for this chat but isn't set up. Use /encrypt on status to set it up."},{conn_id:cid,target:'#dev'},currentUser,null,'status');
+  await new Promise(r=>setTimeout(r,30));
+  const statusLine=getBuf(cid,'#dev').filter(m=>m._notSent).at(-1);
+  return {runs,opened,ranAfterOpen,swapped,statusOn:statusLine?._notSent?.on||null};
+ }finally{
+  wsend=saved.wsend;handleEncryptCommand=saved.cmd;customConfirm=saved.confirm;E2E.trustStore=saved.trust;
+  E2E.state=saved.state;E2E.dmPolicy=saved.policy;E2E.keyReady=saved.ready;E2E.identityReady=saved.id;E2E._bootPhase=saved.boot;E2E._krReceived=saved.kr;
+  if(E2E._dmPolicyPending){clearTimeout(E2E._dmPolicyPending.timer);E2E._dmPolicyPending=null;}
+  closeEncryptPanel();document.getElementById('e2e-fix-dialog')?.remove();setActive('preview','#dev');
+ }
+})()`);
+ok('How to fix: a step that turns encryption off opens the lock menu instead of running it',
+ round10.runs.some(([c,b])=>/^\/encrypt off/.test(c)&&b==='Open lock menu')&&round10.opened&&round10.ranAfterOpen.length===0);
+ok('Stop encrypting does nothing when another identity was accepted while its question was open',round10.swapped===0);
+ok('a send to several targets blocked by the real nick "status": its help is about "status"',JSON.stringify(round10.statusOn)==='["on","status"]');
+if(checks.slice(-3).some(c=>!c.pass))console.error('ROUND10',JSON.stringify(round10));
+// Tenth review: the "status" help from the server window, and one navigation per notification
+// tap (the service worker's message and the cache bridge carry the same click id).
+const round11=await ev(`(async()=>{
+ const cid=active.conn_id;
+ setActive(cid,'status');
+ _e2eBlockedWarn({e2eBlocked:true,reason:"Encryption is on for this chat but isn't set up. Use /encrypt on status to set it up."},{conn_id:cid,target:'status'},currentUser,null,'status');
+ await new Promise(r=>setTimeout(r,30));
+ const line=getBuf(cid,'status').filter(m=>m._notSent).at(-1);
+ // One tap, delivered both ways.
+ setActive(cid,'#dev');
+ let navs=0; const orig=jumpToMessage; jumpToMessage=(...a)=>{navs++;return orig(...a);};
+ const t=Date.now(), payload={type:'notification_click',conn_id:cid,target:'tapdup',ts:Math.floor(t/1000),from:'tapdup',t};
+ const cache=await caches.open('cryptirc-notif-intent');
+ await cache.put('/__notif_click__',new Response(JSON.stringify(payload),{headers:{'Content-Type':'application/json'}}));
+ await Promise.all([_readNotifClickCache(),_readNotifClickCache()]);
+ navigator.serviceWorker.dispatchEvent(new MessageEvent('message',{data:payload}));
+ await new Promise(r=>setTimeout(r,300));
+ jumpToMessage=orig;
+ const at=active.target; setActive('preview','#dev');
+ return {statusOn:line?._notSent?.on||null,navs,at};
+})()`);
+ok('a refusal about the real nick "status" shown in the server window keeps its help',JSON.stringify(round11.statusOn)==='["on","status"]');
+ok('one notification tap navigates once (cache read twice and the service worker message)',round11.navs===1&&round11.at==='tapdup');
+if(checks.slice(-2).some(c=>!c.pass))console.error('ROUND11',JSON.stringify(round11));
+// Eleventh review: a "Not sent" line takes over only a help line about the same person; an
+// older tap's record read late does not jump back.
+const round12=await ev(`(async()=>{
+ const cid=active.conn_id;
+ setActive(cid,'bobfold');
+ sysMsg(cid,'bobfold','🔧 Bob help.','system',{e2eFixCode:'renamed',e2eFixConn:cid,e2eFixTarget:'bobfold'});
+ _notSentNotice(cid,'bobfold','Nothing was sent to carolfold.',null,'carolfold');
+ await new Promise(r=>setTimeout(r,30));
+ const buf=getBuf(cid,'bobfold');
+ const bobHelpKept=buf.some(m=>m.e2eFixCode==='renamed'&&!m._notSent);
+ const carolLine=buf.filter(m=>m._notSent).at(-1);
+ // Two taps: the newer one followed first (worker message), the older one's record read late.
+ setActive(cid,'#dev');
+ const t=Date.now();
+ navigator.serviceWorker.dispatchEvent(new MessageEvent('message',{data:{type:'notification_click',conn_id:cid,target:'newertap',ts:Math.floor(t/1000),from:'newertap',t:t+5}}));
+ await new Promise(r=>setTimeout(r,100));
+ const cache=await caches.open('cryptirc-notif-intent');
+ await cache.put('/__notif_click__',new Response(JSON.stringify({type:'notification_click',conn_id:cid,target:'oldertap',ts:Math.floor(t/1000),from:'oldertap',t}),{headers:{'Content-Type':'application/json'}}));
+ await _readNotifClickCache();
+ await new Promise(r=>setTimeout(r,200));
+ const at=active.target; setActive('preview','#dev');
+ return {bobHelpKept,carolFix:carolLine?.e2eFixCode||null,at};
+})()`);
+ok('a "Not sent" line about someone else does not take over another person\'s help line',round12.bobHelpKept&&round12.carolFix===null);
+ok('an older notification tap read late does not jump back',round12.at==='newertap');
+if(checks.slice(-2).some(c=>!c.pass))console.error('ROUND12',JSON.stringify(round12));
+// Twelfth review: two refused /msg to different people from one chat keep both lines; each
+// notification tap has its own record, and a newer one written during a read is not lost.
+const round13=await ev(`(async()=>{
+ const cid=active.conn_id;
+ setActive(cid,'twolines');
+ _notSentNotice(cid,'twolines','Nothing was sent to annaline.',null,'annaline');
+ _notSentNotice(cid,'twolines','Nothing was sent to benline.',null,'benline');
+ _notSentNotice(cid,'twolines','Nothing was sent to benline again.',null,'benline');
+ await new Promise(r=>setTimeout(r,30));
+ const lines=getBuf(cid,'twolines').filter(m=>m._notSent).map(m=>m._notSent.about);
+ // Per-tap records: an older one and a newer one; the newer is followed, both are taken.
+ setActive(cid,'#dev');
+ const cache=await caches.open('cryptirc-notif-intent'), t=Date.now();
+ for(const [tt,tg] of [[t,'olderrec'],[t+7,'newerrec']])
+   await cache.put('/__notif_click__/'+tt,new Response(JSON.stringify({type:'notification_click',conn_id:cid,target:tg,ts:Math.floor(t/1000),from:tg,t:tt}),{headers:{'Content-Type':'application/json'}}));
+ await _readNotifClickCache();
+ await new Promise(r=>setTimeout(r,200));
+ const left=(await cache.keys()).filter(r=>new URL(r.url).pathname.startsWith('/__notif_click__')).length;
+ const at=active.target; setActive('preview','#dev');
+ return {lines,at,left};
+})()`);
+ok('two refused /msg to different people from one chat keep a line each (a retry replaces only its own)',JSON.stringify(round13.lines)==='["annaline","benline"]');
+ok('per-tap notification records: the newest is followed and every record read is removed',round13.at==='newerrec'&&round13.left===0);
+if(checks.slice(-2).some(c=>!c.pass))console.error('ROUND13',JSON.stringify(round13));
 // "Fix encryption": every problem text maps to a kind with next steps; the first time it
 // hits the open chat a pop-up shows them (Run / Copy), the chat gets a How to fix button,
 // and when the other person has to act their steps are sent to them once (fixed notice).
@@ -2807,6 +3420,1035 @@ const passwordSave=await ev(`(()=>{
 ok('password safe keeps a rejected socket write dirty and retries the same change',passwordSave.stillDirty&&passwordSave.retried);
 ok('fallback news distinguishes Signal encryption from the server-readable unlocked vault',
  (await ev(`NEWS_DEFAULT.posts.some(post=>post.body.some(line=>line.includes('end-to-end encrypted')&&line.includes('server can read while it is unlocked')))`))===true);
+// Encrypted reactions made while every browser was away come with history as hidden rows: the
+// page asks for them, takes them out of the answer before anything reads it (never a chat row,
+// never unread), opens them (here a shared-key one; the crypto is stubbed) and keeps the result
+// for the account's other browsers; a result it cannot open lets the reaction itself be opened.
+const sealedAway=await ev(`(async()=>{
+ const saved={target:e2eTargetState,decrypt:e2eDecryptIncoming,ingress:_e2eCapturePskIngress,attempt:_e2eCapturePskAttempt,
+   ws,user:currentUser,authed:_wsAuthed,ready:E2E.keyReady,key:E2E.e2eEncKey};
+ const chat='SealedAwayFixture',ref='e'.repeat(32),frames=[],now=Math.floor(Date.now()/1000);
+ // (A shared-key reaction's wire as it is shaped: nonce, ciphertext, the time sealed in, scope.)
+ const wire='e2r1p:'+'A'.repeat(16)+'.'+'B'.repeat(40)+'.'+(now-20)+'.0', resultKeyPlaceholder={};
+ try{
+  currentUser='sealed-away-'+crypto.randomUUID(); _wsAuthed=true; E2E.keyReady=true;
+  E2E.e2eEncKey=await crypto.subtle.importKey('raw',new Uint8Array(32).fill(9),'AES-GCM',false,['encrypt','decrypt']);
+  reactionSupport('preview',true);
+  e2eTargetState=(t,o)=>t===chat?{mode:'psk'}:saved.target(t,o);
+  _e2eCapturePskIngress=()=>({}); _e2eCapturePskAttempt=()=>({slots:['fixture-away-slot']});
+  E2E.channelKeys['fixture-away-slot']=resultKeyPlaceholder;
+  e2eDecryptIncoming=async(from,target,text,opts)=>opts?.reaction&&text===wire?
+   {encrypted:true,plaintext:JSON.stringify({v:1,ref,emoji:1,remove:0,s:1}),reactionId:'fixture-away',reactionTime:now-20}:saved.decrypt(from,target,text,opts);
+  // (No server here: the chat's shared record is kept in memory.)
+  saved.put=sealedRecordPut; saved.load=sealedRecordLoad; window.__recordRows=[];
+  sealedRecordPut=async(c,t,entries,rows=[])=>{window.__recordRows.push(...rows);return true;}; sealedRecordLoad=async()=>null;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  setActive('preview',chat);
+  addMessage('preview',chat,{id:880001,kind:'privmsg',from:'FixturePeer',text:'away fixture',ts:now-60,encrypted:true,reactionRef:ref});
+  wsend({type:'get_logs',conn_id:'preview',target:chat,limit:200});
+  const asked=frames.at(-1);
+  const unreadBefore=unread.get(bk('preview',chat))||0;
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[
+   {id:880002,ts:now-30,from:'FixturePeer',text:'plain after',kind:'privmsg'},
+   {id:880003,ts:now-20,from:'FixturePeer',text:wire,kind:'sealed-reaction'},
+   {id:880004,ts:now-10,from:'',text:'880003:e2e3.'+'QUJD'.repeat(10),kind:'sealed-result'}],covered:880005});
+  const chip=()=>[...document.querySelectorAll('#chat-area .reaction-count')].map(c=>c.textContent);
+  const kept=()=>window.__recordRows.includes(880003);
+  for(let i=0;i<60&&!(chip().includes('👍 1')&&kept());i++) await new Promise(r=>setTimeout(r,50));
+  wsend({type:'sync',conn_id:'preview',target:chat,after_id:_lastMsgId[bk('preview',chat)]});
+  return {asked:asked?.sealed===true,rows:getBuf('preview',chat).map(r=>r.text),chips:chip(),
+   hiddenInDom:document.getElementById('chat-area').textContent.includes('e2r1p')||document.getElementById('chat-area').textContent.includes('e2e3.'),
+   unreadSame:(unread.get(bk('preview',chat))||0)===unreadBefore,lastId:_lastMsgId[bk('preview',chat)],
+   result:kept(),syncAfter:frames.filter(f=>f.type==='sync').at(-1)};
+ }finally{
+  e2eTargetState=saved.target;e2eDecryptIncoming=saved.decrypt;_e2eCapturePskIngress=saved.ingress;_e2eCapturePskAttempt=saved.attempt;
+  ws=saved.ws;currentUser=saved.user;_wsAuthed=saved.authed;E2E.keyReady=saved.ready;E2E.e2eEncKey=saved.key;
+  if(saved.put){ sealedRecordPut=saved.put; sealedRecordLoad=saved.load; }
+  delete E2E.channelKeys['fixture-away-slot'];
+ }
+})()`);
+ok('history requests ask for encrypted reactions kept while away',sealedAway.asked);
+ok('hidden rows of a history answer never become chat rows, unread or visible text',
+ JSON.stringify(sealedAway.rows)===JSON.stringify(['away fixture','plain after'])&&!sealedAway.hiddenInDom&&sealedAway.unreadSame&&sealedAway.lastId===880002);
+const olderGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const chat='OlderStretchFixture',frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='older-stretch-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  setActive('preview',chat);
+  addMessage('preview',chat,{id:890010,kind:'privmsg',from:'FixturePeer',text:'newest',ts:now-5});
+  loadOlderMessages();
+  const asks=()=>frames.filter(f=>f.type==='get_logs'&&f.target===chat);
+  const first=asks().length;
+  // The older page held encrypted reactions only: the server says where the next one starts.
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[{id:890005,ts:now-50,from:'FixturePeer',text:'e2r1:x',kind:'sealed-reaction'}],older:[now-50,890005]});
+  for(let i=0;i<40&&asks().length<=first;i++) await new Promise(r=>setTimeout(r,50));
+  const next=asks().length>first?asks().at(-1):null;
+  return {next:next&&{before:next.before,before_id:next.before_id},want:now-50,rows:getBuf('preview',chat).map(r=>r.text)};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('an older history page of encrypted reactions only goes on from where the server says it starts (codex-rx8)',
+ olderGo.next&&olderGo.next.before===olderGo.want&&olderGo.next.before_id===890005&&JSON.stringify(olderGo.rows)===JSON.stringify(['newest']));
+const clearGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const chat='ClearMarkFixture',frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='clear-mark-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  setActive('preview',chat);
+  addMessage('preview',chat,{id:891001,kind:'privmsg',from:'FixturePeer',text:'before the clear',ts:now-50});
+  addMessage('preview',chat,{id:891005,kind:'privmsg',from:'FixturePeer',text:'after the clear',ts:now-10});
+  // The clear's mark: what came after it stays.
+  handleEvent({type:'target_cleared',conn_id:'preview',target:chat,mark:891003});
+  const afterClear=getBuf('preview',chat).map(m=>m.text);
+  // A history answer read before the clear, delivered after it, brings nothing of it back.
+  wsend({type:'get_logs',conn_id:'preview',target:chat,limit:200});
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[{id:891001,ts:now-50,from:'FixturePeer',text:'before the clear',kind:'privmsg'},
+   {id:891006,ts:now-5,from:'FixturePeer',text:'newer still',kind:'privmsg'}]});
+  for(let i=0;i<40&&!getBuf('preview',chat).some(m=>m.text==='newer still');i++) await new Promise(r=>setTimeout(r,50));
+  return {afterClear,rows:getBuf('preview',chat).map(m=>m.text)};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('Clear History keeps what came after its mark, and a late history answer brings nothing it cleared back (codex-rx10)',
+ JSON.stringify(clearGo.afterClear)===JSON.stringify(['after the clear'])&&!clearGo.rows.includes('before the clear')&&clearGo.rows.includes('newer still'));
+const previewGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,stage:stageLogSignalRecovery};
+ const chat='PreviewPeer',frames=[],now=Math.floor(Date.now()/1000);
+ let staged=0;
+ try{
+  currentUser='preview-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  stageLogSignalRecovery=(...a)=>{ staged++; return saved.stage(...a); };
+  // The Messages inbox asks for a chat's newest line…
+  if(wsend({type:'get_logs',conn_id:'preview',target:chat,limit:1})&&typeof _msgsPreviewInFlight!=='undefined') _msgsPreviewInFlight.add('preview/'+chat);
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[{id:892001,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  for(let i=0;i<40&&!getBuf('preview',chat).length;i++) await new Promise(r=>setTimeout(r,25));
+  const stagedForPreview=staged;
+  // …then the chat is opened: its newest page, not a catch-up after the preview.
+  frames.length=0;
+  setActive('preview',chat);
+  const asked=frames.find(f=>f.target===chat&&(f.type==='get_logs'||f.type==='sync'));
+  return {stagedForPreview,asked:asked&&asked.type,preview:getBuf('preview',chat).every(m=>m._msgsPreview)};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; stageLogSignalRecovery=saved.stage; }
+})()`);
+ok('an inbox preview is opened as in 0.5.49, and opening the chat loads its newest page',
+ previewGo.stagedForPreview===1&&previewGo.asked==='get_logs'&&previewGo.preview);
+const openGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const chat='OpenRacePeer',live='LiveFirstPeer',frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='open-race-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  // The inbox asks for a preview; the chat is opened before its answer.
+  if(wsend({type:'get_logs',conn_id:'preview',target:chat,limit:1})&&typeof _msgsPreviewInFlight!=='undefined') _msgsPreviewInFlight.add('preview/'+chat);
+  setActive('preview',chat);
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[{id:893003,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,lines:[{id:893001,ts:now-50,from:chat,text:'older',kind:'privmsg'},{id:893003,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  for(let i=0;i<40&&!getBuf('preview',chat).some(m=>m.text==='older');i++) await new Promise(r=>setTimeout(r,25));
+  // A chat with only a live line since this page connected: its first open loads the newest page.
+  addMessage('preview',live,{id:893100,kind:'privmsg',from:live,text:'live one',ts:now,encrypted:true});
+  frames.length=0;
+  setActive('preview',live);
+  const asked=frames.find(f=>f.target===live&&(f.type==='get_logs'||f.type==='sync'));
+  return {full:getBuf('preview',chat).map(m=>m.text),asked:asked&&asked.type};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('opening a chat while its inbox preview loads still loads its full history; a first open after only live lines loads the newest page (codex-rx12)',
+ openGo.full.includes('older')&&openGo.full.includes('newest')&&openGo.asked==='get_logs');
+const wakeGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const chat='WakePeer'+Math.floor(Math.random()*1e6),frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='wake-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  // One live encrypted line, then a background catch-up after it (the app waking): the chat's
+  // newest page is still not in this page.
+  addMessage('preview',chat,{id:898100,kind:'privmsg',from:chat,text:'live one',ts:now,encrypted:true});
+  handleEvent({type:'sync_lines',conn_id:'preview',target:chat,lines:[{id:898101,ts:now,from:chat,text:'after it',kind:'privmsg'}]});
+  await new Promise(r=>setTimeout(r,100));
+  frames.length=0;
+  setActive('preview',chat);
+  const asked=frames.find(f=>f.target===chat&&(f.type==='get_logs'||f.type==='sync'));
+  return {asked:asked&&asked.type,before:asked?.before};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('a first open after a live line and a background catch-up still loads the chat’s newest page (codex-rx18)',
+ wakeGo.asked==='get_logs'&&wakeGo.before==null);
+const plainFirstGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,state:e2eTargetState,hints:E2E._serverHints};
+ const enc='PlainLineEnc'+Math.floor(Math.random()*1e6),plain='PlainLineOnly'+Math.floor(Math.random()*1e6),hinted='#PlainLineHinted'+Math.floor(Math.random()*1e6),frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='plainfirst-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  e2eTargetState=(t,o)=>t===enc?{mode:'dm'}:saved.state(t,o);
+  // A newer plain IRC line in an encrypted chat before its first open: its newest page (the
+  // encrypted messages and reactions before that line come with it).
+  addMessage('preview',enc,{id:898200,kind:'privmsg',from:enc,text:'plain line',ts:now}); trackMsgId('preview',enc,898200);
+  frames.length=0;
+  setActive('preview',enc);
+  const encAsked=frames.find(f=>f.target===enc&&(f.type==='get_logs'||f.type==='sync'));
+  // A chat that is not encrypted: a catch-up after its line, as in 0.5.49.
+  addMessage('preview',plain,{id:898300,kind:'privmsg',from:plain,text:'plain line',ts:now}); trackMsgId('preview',plain,898300);
+  frames.length=0;
+  setActive('preview',plain);
+  const plainAsked=frames.find(f=>f.target===plain&&(f.type==='get_logs'||f.type==='sync'));
+  // The encrypted chat with the user named "status" (its own window), and one this account's
+  // hints name as encrypted while encrypted chats are locked or loading (codex-rx23).
+  e2eTargetState=(t,o)=>t==='status'?{mode:'dm'}:{mode:'none'};
+  _historyLoaded.delete(bk('preview',_STATUS_NICK_Q));
+  addMessage('preview',_STATUS_NICK_Q,{id:898400,kind:'privmsg',from:'status',text:'plain line',ts:now}); trackMsgId('preview',_STATUS_NICK_Q,898400);
+  frames.length=0;
+  setActive('preview',_STATUS_NICK_Q);
+  // (Its requests go out as "status" with the query view: wsend.)
+  const statusAsked=frames.find(f=>(f.target===_STATUS_NICK_Q||(f.target==='status'&&f.status_view==='query'))&&(f.type==='get_logs'||f.type==='sync'));
+  E2E._serverHints={peers:[],channels:[hinted.toLowerCase()]};
+  addMessage('preview',hinted,{id:898500,kind:'privmsg',from:hinted,text:'plain line',ts:now}); trackMsgId('preview',hinted,898500);
+  frames.length=0;
+  setActive('preview',hinted);
+  const hintedAsked=frames.find(f=>f.target===hinted&&(f.type==='get_logs'||f.type==='sync'));
+  return {enc:encAsked&&encAsked.type,plain:plainAsked&&plainAsked.type,status:statusAsked&&statusAsked.type,hinted:hintedAsked&&hintedAsked.type};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; e2eTargetState=saved.state; E2E._serverHints=saved.hints; }
+})()`);
+ok('a first open of an encrypted chat after a plain IRC line loads its newest page; a plain chat catches up after its line, as in 0.5.49 (codex-rx22)',
+ plainFirstGo.enc==='get_logs'&&plainFirstGo.plain==='sync');
+ok('a first open after a plain line loads the newest page also for the user named status and for a chat known encrypted only from hints (codex-rx23)',
+ plainFirstGo.status==='get_logs'&&plainFirstGo.hinted==='get_logs');
+const lateEncGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,state:e2eTargetState,hints:E2E._serverHints};
+ const chan='#LateEnc'+Math.floor(Math.random()*1e6),frames=[],now=Math.floor(Date.now()/1000);
+ const wants=()=>typeof _firstOpenWantsNewest==='function'&&_firstOpenWantsNewest('preview',chan);
+ try{
+  currentUser='lateenc-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  e2eTargetState=()=>({mode:'none'}); E2E._serverHints={peers:[],channels:[]};
+  // A shared-key channel opened after a plain line, before its encryption is known: a catch-up.
+  addMessage('preview',chan,{id:898600,kind:'privmsg',from:'someone',text:'plain line',ts:now}); trackMsgId('preview',chan,898600);
+  frames.length=0;
+  setActive('preview',chan);
+  const first=frames.find(f=>f.target===chan&&(f.type==='get_logs'||f.type==='sync'));
+  const before=wants();
+  // Encrypted chats are ready: it is known encrypted now, and its history is still not loaded here.
+  E2E._serverHints={peers:[],channels:[chan.toLowerCase()]};
+  const after=wants();
+  frames.length=0;
+  if(after) _askNewestPage('preview',chan);
+  const asked=frames.find(f=>f.target===chan&&f.type==='get_logs');
+  return {first:first&&first.type,before,after,asked:!!asked&&asked.before==null};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; e2eTargetState=saved.state; E2E._serverHints=saved.hints; }
+})()`);
+const e2eBootSrc=await fs.readFile(path.join(staticRoot,'e2e.js'),'utf8');
+ok('a chat whose encryption is known only after its first open (a shared-key channel, the chat with the user named status) gets its newest page once it is (codex-rx24)',
+ lateEncGo.first==='sync'&&!lateEncGo.before&&lateEncGo.after&&lateEncGo.asked&&e2eBootSrc.includes('_firstOpenWantsNewest(active.conn_id,active.target)'));
+ok('encryption settings reloaded after a reconnect run the same first-page check for the open chat as startup (codex-rx25)',
+ /re-synced after the reconnect[\s\S]{0,240}_e2eActiveFirstPage\(\)/.test(e2eBootSrc)&&/else _e2eActiveFirstPage\(\)/.test(e2eBootSrc));
+const discardGo=await ev(`(async()=>{
+ const chat='DiscardPeer'+Math.floor(Math.random()*1e6),now=Math.floor(Date.now()/1000),out={};
+ for(const [name,fn] of [['sync',appendSyncLines],['page',prependLogs]]){
+  addMessage('preview',chat,{id:899500,kind:'privmsg',from:chat,text:'shown',ts:now-10});
+  // Message expiry replaces the chat's buffer while the answer is decrypted.
+  const pending=fn('preview',chat,[{id:899501,ts:now,from:chat,text:'an answer',kind:'privmsg'}]);
+  buffers[bk('preview',chat)]=[...getBuf('preview',chat)];
+  let error=null; try{ await pending; }catch(e){ error=e; }
+  out[name]=!!error?.discarded&&!getBuf('preview',chat).some(m=>m.id===899501);
+  delete buffers[bk('preview',chat)];
+ }
+ return out;
+})()`);
+ok('a history answer set aside because its buffer was replaced meanwhile (message expiry) is said so, never counted as in the page (codex-rx27)',
+ discardGo.sync===true&&discardGo.page===true);
+const frozenSyncGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,view:_historyView};
+ const chat='FrozenPeer'+Math.floor(Math.random()*1e6),now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='frozen-'+crypto.randomUUID(); _wsAuthed=true; ws={readyState:1,send:()=>{}};
+  addMessage('preview',chat,{id:899001,kind:'privmsg',from:chat,text:'old',ts:now-100});
+  _historyView={bk:bk('preview',chat)};
+  _pendingSyncs.add('preview/'+chat);
+  handleEvent({type:'sync_lines',conn_id:'preview',target:chat,lines:[{id:899050,ts:now,from:chat,text:'e2r1:'+'A'.repeat(87)+'.0.3.'+'B'.repeat(40),kind:'sealed-reaction'},{id:899051,ts:now,from:chat,text:'new',kind:'privmsg'}]});
+  await new Promise(r=>setTimeout(r,50));
+  return {rows:typeof sealedRows!=='undefined'?(sealedRows.get(reactionLogKey('preview',chat))?.size||0):0,pending:_pendingSyncs.has('preview/'+chat),
+   shown:getBuf('preview',chat).map(m=>m.text)};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; _historyView=saved.view; }
+})()`);
+ok('a catch-up for a chat showing a window of its past is dropped with its reactions (codex-rx19)',
+ frozenSyncGo.rows===0&&!frozenSyncGo.pending&&JSON.stringify(frozenSyncGo.shown)===JSON.stringify(['old']));
+const caseClearGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='case-clear-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  // Two windows of one RFC1459 chat ({bob} and [bob]), and two ASCII channels (#a{b} and #a[b]).
+  addMessage('preview','[Bob]',{id:894001,kind:'privmsg',from:'[Bob]',text:'old in [Bob]',ts:now-50});
+  addMessage('preview','{bob}',{id:894002,kind:'privmsg',from:'{bob}',text:'old in {bob}',ts:now-40});
+  addMessage('preview','[Bob]',{id:894009,kind:'privmsg',from:'[Bob]',text:'after the clear',ts:now-5});
+  addMessage('preview','#a[b]',{id:894003,kind:'privmsg',from:'carol',text:'in #a[b]',ts:now-30});
+  addMessage('preview','#a{b}',{id:894004,kind:'privmsg',from:'carol',text:'in #a{b}',ts:now-30});
+  handleEvent({type:'target_cleared',conn_id:'preview',target:'{bob}',mark:894005,casemapping:'rfc1459'});
+  handleEvent({type:'target_cleared',conn_id:'preview',target:'#a{b}',mark:894005,casemapping:'ascii'});
+  const bob=getBuf('preview','[Bob]').map(m=>m.text), brace=getBuf('preview','{bob}').map(m=>m.text);
+  const ascii=[getBuf('preview','#a[b]').map(m=>m.text),getBuf('preview','#a{b}').map(m=>m.text)];
+  // A late answer for the other window, read before the clear: nothing cleared comes back.
+  wsend({type:'get_logs',conn_id:'preview',target:'[Bob]',limit:200});
+  const req=frames.filter(f=>f.type==='get_logs').pop()?.req;
+  handleEvent({type:'log_lines',conn_id:'preview',target:'[Bob]',req,lines:[{id:894001,ts:now-50,from:'[Bob]',text:'old in [Bob]',kind:'privmsg'},
+   {id:894010,ts:now-2,from:'[Bob]',text:'newer still',kind:'privmsg'}]});
+  for(let i=0;i<40&&!getBuf('preview','[Bob]').some(m=>m.text==='newer still');i++) await new Promise(r=>setTimeout(r,50));
+  return {bob,brace,ascii,late:getBuf('preview','[Bob]').map(m=>m.text),req};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('Clear History of {bob} on an RFC1459 network clears the [Bob] window too, late answers included; on an ASCII network #a[b] stays (codex-rx13)',
+ JSON.stringify(caseClearGo.bob)===JSON.stringify(['after the clear'])&&caseClearGo.brace.length===0&&
+ caseClearGo.ascii[0].length===1&&caseClearGo.ascii[1].length===0&&typeof caseClearGo.req==='string'&&
+ !caseClearGo.late.includes('old in [Bob]')&&caseClearGo.late.includes('newer still'));
+const reqGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed};
+ const chat='ReqPeer',frames=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='req-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  // The inbox asks for this chat's preview, and the chat is opened while it loads.
+  const preq='p'+(++_logsReqSeq);
+  if(wsend({type:'get_logs',conn_id:'preview',target:chat,limit:1,req:preq})){ _msgsPreviewInFlight.add('preview/'+chat); _logsReqs.set(preq,{key:'preview/'+chat,preview:true,superseded:false}); }
+  setActive('preview',chat);
+  const full=frames.filter(f=>f.type==='get_logs'&&f.target===chat&&f.limit===200).pop()?.req;
+  // Another browser's preview answer (its own id): not this page's.
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:'p999999',lines:[{id:895003,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  const stillPending=_pendingLogs.has('preview/'+chat);
+  // The full answer, then this page's own preview answer (late): the full history stays.
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:full,lines:[{id:895001,ts:now-50,from:chat,text:'older',kind:'privmsg'},{id:895003,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  for(let i=0;i<40&&!getBuf('preview',chat).some(m=>m.text==='older');i++) await new Promise(r=>setTimeout(r,25));
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:preq,lines:[{id:895003,ts:now-5,from:chat,text:'newest',kind:'privmsg'}]});
+  await new Promise(r=>setTimeout(r,100));
+  return {distinct:typeof full==='string'&&full!==preq,stillPending,rows:getBuf('preview',chat).map(m=>m.text),
+   previews:getBuf('preview',chat).filter(m=>m._msgsPreview).length,loaded:_historyLoaded.has(bk('preview',chat)),
+   settled:!_pendingLogs.has('preview/'+chat)&&![..._logsReqs.values()].some(r=>r.key==='preview/'+chat)};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; }
+})()`);
+ok('each history request has its own id: another browser’s preview answer is ignored, and a late preview never replaces the chat’s full history (codex-rx13)',
+ reqGo.distinct&&reqGo.stillPending&&reqGo.rows.includes('older')&&reqGo.rows.includes('newest')&&reqGo.previews===0&&reqGo.loaded&&reqGo.settled);
+// codex-rx32: every catch-up names its request; a catch-up or newest page whose reactions' read
+// was cut off (the vault locked during it, on another device: nothing covered) leaves the chat to
+// be asked again; a skipped-key catch-up ends only with the answer to its own request.
+const rx32Go=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,ready:E2E.keyReady,load:typeof sealedRecordLoad==='function'?sealedRecordLoad:null};
+ const chat='Rx32Peer'+Math.floor(Math.random()*1e6),frames=[],now=Math.floor(Date.now()/1000);
+ const wait=async test=>{ for(let i=0;i<40&&!test();i++) await new Promise(r=>setTimeout(r,25)); };
+ try{
+  currentUser='rx32-'+crypto.randomUUID(); _wsAuthed=true; E2E.keyReady=true;
+  if(saved.load) sealedRecordLoad=async()=>null;
+  reactionSupport('preview',true);
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  addMessage('preview',chat,{id:896001,kind:'privmsg',from:chat,text:'one',ts:now-60});
+  // (Cut off: the chat no longer counts as caught up here — codex-rx34: its reactions come with
+  // a later catch-up.)
+  const live=()=>sealedLive.set(reactionLogKey('preview',chat),ws);
+  const cut=()=>sealedLive.get(reactionLogKey('preview',chat))!==ws;
+  // A catch-up answered with nothing covered.
+  live();
+  wsend({type:'sync',conn_id:'preview',target:chat,after_id:896001});
+  const sync=frames.filter(f=>f.type==='sync'&&f.target===chat).at(-1);
+  handleEvent({type:'sync_lines',conn_id:'preview',target:chat,req:sync?.req,lines:[]});
+  await wait(cut);
+  const syncCut=cut();
+  // A newest page answered with its messages and nothing covered.
+  live();
+  wsend({type:'get_logs',conn_id:'preview',target:chat,limit:200});
+  const newest=frames.filter(f=>f.type==='get_logs'&&f.target===chat).at(-1);
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:newest.req,lines:[{id:896002,ts:now-30,from:chat,text:'two',kind:'privmsg'}]});
+  await wait(cut);
+  const pageCut=cut();
+  // A skipped-key catch-up of a chat with no reactions in the page yet: its newest page.
+  sealedInstalled.delete(reactionLogKey('preview',chat));
+  const before=frames.length;
+  sealedCatchUpSkipped('preview',chat);
+  await wait(()=>frames.slice(before).some(f=>f.type==='get_logs'&&f.target===chat));
+  const own=frames.slice(before).find(f=>f.type==='get_logs'&&f.target===chat);
+  const pending=()=>sealedSkipPending.has(bk('preview',chat));
+  // A newest page of another request (asked before it; it came late): not its answer.
+  wsend({type:'get_logs',conn_id:'preview',target:chat,limit:200});
+  const other=frames.filter(f=>f.type==='get_logs'&&f.target===chat).at(-1);
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:other.req,covered:896010,
+   lines:[{id:896002,ts:now-30,from:chat,text:'two',kind:'privmsg'}]});
+  await wait(()=>!_logsReqs.has(other.req)&&!_processingLogs.has('preview/'+chat));
+  await new Promise(r=>setTimeout(r,100));
+  const afterOther=pending();
+  handleEvent({type:'log_lines',conn_id:'preview',target:chat,req:own?.req,covered:896011,
+   lines:[{id:896002,ts:now-30,from:chat,text:'two',kind:'privmsg'}]});
+  await wait(()=>!pending());
+  return {syncReq:typeof sync?.req==='string',syncCut,pageCut,ownReq:typeof own?.req==='string'&&own.req!==other.req,afterOther,afterOwn:pending()};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; E2E.keyReady=saved.ready; if(saved.load) sealedRecordLoad=saved.load; }
+})()`);
+ok('every catch-up names its request; one whose reactions’ read was cut off (nothing covered), and a newest page cut off, leave the chat not caught up; a skipped-key catch-up ends only with its own answer (codex-rx32/34)',
+ rx32Go.syncReq&&rx32Go.syncCut&&rx32Go.pageCut&&rx32Go.ownReq&&rx32Go.afterOther===true&&rx32Go.afterOwn===false);
+if(!(rx32Go.syncCut&&rx32Go.afterOther===true&&rx32Go.afterOwn===false)) console.error('rx32:',JSON.stringify(rx32Go));
+// codex-rx33 / rule 0 (codex-rxfinal2): an answer the server read across a vault lock
+// (`interrupted`) holds its messages as that read gave them — used as 0.5.49 used them — and none
+// of its reactions (it covers nothing of them); nothing is asked again by itself, and the chat's
+// next catch-up asks as 0.5.49 does, from its newest line.
+const rx33Go=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,locked:_vaultNeedsUnlock};
+ const chat='Rx33Peer'+Math.floor(Math.random()*1e6),frames=[],now=Math.floor(Date.now()/1000);
+ const wait=async(test,n=60)=>{ for(let i=0;i<n&&!test();i++) await new Promise(r=>setTimeout(r,25)); };
+ try{
+  currentUser='rx33-'+crypto.randomUUID(); _wsAuthed=true; _vaultNeedsUnlock=false;
+  reactionSupport('preview',true);
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  addMessage('preview',chat,{id:897001,kind:'privmsg',from:chat,text:'one',ts:now-60});
+  wsend({type:'sync',conn_id:'preview',target:chat,after_id:897001});
+  const first=frames.filter(f=>f.type==='sync'&&f.target===chat).at(-1);
+  const before=frames.length;
+  handleEvent({type:'sync_lines',conn_id:'preview',target:chat,req:first.req,interrupted:true,lines:[{id:897005,ts:now-5,from:chat,text:'as read',kind:'privmsg'}]});
+  await wait(()=>getBuf('preview',chat).some(m=>m.text==='as read'));
+  const used=getBuf('preview',chat).some(m=>m.text==='as read');
+  await new Promise(r=>setTimeout(r,900));
+  const askedAgain=frames.slice(before).some(f=>(f.type==='sync'||f.type==='get_logs')&&f.target===chat);
+  wsend({type:'sync',conn_id:'preview',target:chat,after_id:897005});
+  const next=frames.filter(f=>f.type==='sync'&&f.target===chat).at(-1);
+  return {used,askedAgain,next:next?.after_id};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; _vaultNeedsUnlock=saved.locked; }
+})()`);
+ok('an answer read across a vault lock is used as 0.5.49 used it (its messages as read), covers none of its reactions, and the next catch-up asks as 0.5.49 (codex-rx33 / rule 0)',
+ rx33Go.used&&rx33Go.askedAgain===false&&rx33Go.next===897005);
+if(!(rx33Go.used&&rx33Go.askedAgain===false&&rx33Go.next===897005)) console.error('rx33:',JSON.stringify(rx33Go));
+const clearRaceGo=await ev(`(async()=>{
+ const saved={ws,user:currentUser,authed:_wsAuthed,notify:_notifyChatMessage,decrypt:e2eDecryptIncoming};
+ const peer='RacePeer'+Math.floor(Math.random()*1e6),frames=[],notes=[],now=Math.floor(Date.now()/1000);
+ try{
+  currentUser='race-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  let release; const opened=new Promise(r=>release=r);
+  e2eDecryptIncoming=async()=>{ await opened; return {plaintext:'opened after the clear',encrypted:true,reactionReady:true}; };
+  _notifyChatMessage=(c,t,m,dm)=>{ if(t===peer) notes.push(m.text); };
+  handleEvent({type:'irc_message',conn_id:'preview',target:peer,from:peer,prefix:peer+'!u@h.example',kind:'Privmsg',text:'[e2edm2]x',msg_id:897001,ts:now});
+  await new Promise(r=>setTimeout(r,30));
+  // The clear finishes while the line is being opened.
+  handleEvent({type:'target_cleared',conn_id:'preview',target:peer,mark:897005});
+  release();
+  await new Promise(r=>setTimeout(r,200));
+  return {rows:getBuf('preview',peer).map(m=>m.text),notes};
+ }finally{ ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; _notifyChatMessage=saved.notify; e2eDecryptIncoming=saved.decrypt; }
+})()`);
+ok('a live line being opened when Clear History of its chat finishes is not shown or alerted (codex-rx17)',
+ clearRaceGo.rows.length===0&&clearRaceGo.notes.length===0);
+const liveGo=await ev(`(async()=>{
+ const net=networks.find(n=>n.config.id==='preview');
+ const saved={ws,user:currentUser,authed:_wsAuthed,notify:_notifyChatMessage,mention:checkMention,decrypt:e2eDecryptIncoming,
+  ready:window.e2eSealedPassReady,enabled:net.reactions,stage:e2eStageSealedReactions,keyReady:E2E.keyReady};
+ const peer='LivePeer'+Math.floor(Math.random()*1e6),frames=[],notes=[],mentions=[],now=Math.floor(Date.now()/1000);
+ const wire='[e2edm2]'+btoa(JSON.stringify({v:2,h:{d:'x',n:0,p:0},c:'x'}));
+ const k=bk('preview',peer);
+ try{
+  currentUser='live-'+crypto.randomUUID(); _wsAuthed=true;
+  ws={readyState:1,send:s=>frames.push(JSON.parse(s))};
+  E2E.keyReady=true;
+  // (A trusted Signal chat whose catch-up on this connection is not in the page yet: an earlier
+  // build held its live messages for it; window.e2eSealedPassReady is that build's own check.)
+  window.e2eSealedPassReady=()=>true; net.reactions=true; e2eStageSealedReactions=()=>{};
+  e2eDecryptIncoming=async()=>({plaintext:'the real words',encrypted:true,reactionReady:true});
+  _notifyChatMessage=(c,t,m,dm)=>{ if(t===peer) notes.push(m.text); };
+  checkMention=(c,t,f,text,...rest)=>{ if(t===peer) mentions.push(text); return saved.mention(c,t,f,text,...rest); };
+  handleEvent({type:'irc_message',conn_id:'preview',target:peer,from:peer,prefix:peer+'!u@h.example',kind:'Privmsg',text:wire,msg_id:896001,ts:now});
+  for(let i=0;i<40&&!getBuf('preview',peer).length;i++) await new Promise(r=>setTimeout(r,25));
+  await new Promise(r=>setTimeout(r,100));
+  return {rows:getBuf('preview',peer).map(m=>m.text),notes,mentions,unread:unread.get(k)||0};
+ }finally{
+  ws=saved.ws; currentUser=saved.user; _wsAuthed=saved.authed; _notifyChatMessage=saved.notify; checkMention=saved.mention;
+  e2eDecryptIncoming=saved.decrypt; if(saved.ready===undefined) delete window.e2eSealedPassReady; else window.e2eSealedPassReady=saved.ready;
+  net.reactions=saved.enabled; e2eStageSealedReactions=saved.stage; E2E.keyReady=saved.keyReady;
+ }
+})()`);
+{const pass=JSON.stringify(liveGo.rows)===JSON.stringify(['the real words'])&&JSON.stringify(liveGo.notes)===JSON.stringify(['the real words'])&&
+  JSON.stringify(liveGo.mentions)===JSON.stringify(['the real words'])&&liveGo.unread===1;
+ if(!pass) console.error('live message:',JSON.stringify(liveGo));
+ ok('a live Signal message opens at once with its words, alert and count, as in 0.5.49 — never held for the chat’s catch-up',pass);}
+ok('an encrypted reaction made while away is shown on return and its result kept for the other browsers',
+ sealedAway.chips.includes('👍 1')&&sealedAway.result);
+ok('the next catch-up names where the answer ended for hidden rows, apart from its messages',sealedAway.syncAfter?.type==='sync'&&
+ sealedAway.syncAfter.after_id===880002&&sealedAway.syncAfter.hidden_after===880005&&sealedAway.syncAfter.sealed===true);
+// The message box's emoji button: computers only by default; the big picker puts the emoji
+// where the cursor is (also at the very start), replaces a selection, and gives the box its
+// cursor back on Escape; it is off while the box can't take a message.
+await load(1280,800,false);
+const emojiBtn=await ev(`(async()=>{
+ const b=document.getElementById('emoji-btn'), inp=document.getElementById('msg-input');
+ const wait=async f=>{for(let i=0;i<60&&!f();i++) await new Promise(r=>setTimeout(r,50));};
+ const shown=!!b&&getComputedStyle(b).display!=='none';
+ const left=!!b&&b.getBoundingClientRect().right<=inp.getBoundingClientRect().left+1;
+ const named=b?.getAttribute('aria-label')==='Add an emoji';
+ updateInputPlaceholder(); const enabled=!b.disabled;
+ inp.value='hello'; inp.focus(); inp.setSelectionRange(0,0);
+ b.click(); await wait(()=>document.querySelector('#reaction-picker .rp-emoji'));
+ const picker=document.getElementById('reaction-picker');
+ const title=picker?.querySelector('.rp-title')?.textContent||'';
+ const pick=picker?.querySelector('.rp-emoji'), e=pick?.dataset.e||'';
+ const usedBefore=(JSON.parse(localStorage.getItem(REACTION_RECENT_PREF)||'{}')[e]||[0])[0];
+ pick?.click();
+ const counted=(JSON.parse(localStorage.getItem(REACTION_RECENT_PREF)||'{}')[e]||[0])[0]===usedBefore+1;
+ const atStart=!!e&&inp.value===e+'hello'&&inp.selectionStart===e.length&&document.activeElement===inp&&!document.getElementById('reaction-picker');
+ inp.value='abc def'; inp.setSelectionRange(4,7); insertEmoji('\u{1F642}');
+ const replaced=inp.value==='abc \u{1F642}'&&inp.selectionStart===inp.value.length;
+ // Opened with the mouse while the box had the cursor: Escape gives the box its cursor back.
+ inp.focus(); b.dispatchEvent(new MouseEvent('click',{detail:1,bubbles:true,cancelable:true})); await wait(()=>document.querySelector('#reaction-picker .rp-search'));
+ let search=document.querySelector('#reaction-picker .rp-search');
+ search?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ const escBox=!document.getElementById('reaction-picker')&&document.activeElement===inp;
+ // Opened from the keyboard (a click with no pointer): Escape goes back to the emoji button, so the
+ // next Enter opens the picker again instead of sending the message.
+ b.focus(); b.click(); await wait(()=>document.querySelector('#reaction-picker .rp-search'));
+ search=document.querySelector('#reaction-picker .rp-search');
+ search?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ const escBack=escBox&&!document.getElementById('reaction-picker')&&document.activeElement===b;
+ const net=networks.find(n=>n.config.id===active.conn_id); net.connected=false; updateInputPlaceholder();
+ const offWhenDown=b.disabled===true; b.click(); await new Promise(r=>setTimeout(r,50));
+ const noPicker=!document.getElementById('reaction-picker');
+ net.connected=true; updateInputPlaceholder(); inp.value='';
+ return {shown,left,named,enabled,title,atStart,replaced,escBack,offWhenDown,noPicker,back:!b.disabled,
+  counted, defaults:APPEAR_DEFAULTS.barEmojiD===true&&APPEAR_DEFAULTS.barEmojiM===false};
+})()`);
+ok('emoji button: shown on a computer, left of the message box, with a spoken name',emojiBtn.shown&&emojiBtn.left&&emojiBtn.named&&emojiBtn.enabled);
+ok('emoji button: opens the big picker to add an emoji; the emoji goes where the cursor is, even at the start',emojiBtn.title==='Add an emoji'&&emojiBtn.atStart);
+ok('emoji button: replaces selected text; Escape returns to the box (mouse) or to the button (keyboard)',emojiBtn.replaced&&emojiBtn.escBack);
+ok('emoji button: an emoji put in a message counts towards Frequently Used',emojiBtn.counted);
+ok('emoji button: off while the box cannot take a message, on again after',emojiBtn.offWhenDown&&emojiBtn.noPicker&&emojiBtn.back);
+await load(390,844,true);
+const emojiPhone=await ev(`(async()=>{
+ const b=document.getElementById('emoji-btn'), inp=document.getElementById('msg-input');
+ const hidden=getComputedStyle(b).display==='none';
+ _applyBarButtons({...loadAppearance(),barEmojiM:true}); const canShow=getComputedStyle(b).display!=='none';
+ // Turned on: closing the picker does not put the cursor in the box (it would bring up the
+ // phone's keyboard) when the box did not have it.
+ inp.blur(); updateInputPlaceholder(); b.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));
+ for(let i=0;i<40&&!document.querySelector('#reaction-picker .rp-close');i++) await new Promise(r=>setTimeout(r,50));
+ document.querySelector('#reaction-picker .rp-close')?.click();
+ let noKeyboard=!document.getElementById('reaction-picker')&&document.activeElement!==inp;
+ // Choosing an emoji puts it in the box without bringing up the keyboard either.
+ inp.value='hi'; inp.blur(); b.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));
+ for(let i=0;i<40&&!document.querySelector('#reaction-picker .rp-emoji');i++) await new Promise(r=>setTimeout(r,50));
+ const pick=document.querySelector('#reaction-picker .rp-emoji'), e=pick?.dataset.e||'';
+ pick?.click();
+ noKeyboard=noKeyboard&&!!e&&inp.value.includes(e)&&document.activeElement!==inp; inp.value='';
+ _applyBarButtons(); return {hidden,canShow,noKeyboard,defaults:APPEAR_DEFAULTS.barEmojiD===true&&APPEAR_DEFAULTS.barEmojiM===false};
+})()`);
+ok('emoji button: hidden on phones unless turned on in Chat Bar Buttons',emojiPhone.hidden&&emojiPhone.canShow&&emojiPhone.defaults);
+ok('emoji button on a phone: closing the picker does not bring up the keyboard',emojiPhone.noKeyboard);
+// A phone turned sideways (wider than 768px) is still a phone: no emoji button by default.
+await load(844,390,true);
+ok('emoji button: hidden on a phone in landscape too',await ev(`getComputedStyle(document.getElementById('emoji-btn')).display==='none'`));
+if(checks.slice(-7).some(c=>!c.pass))console.error('EMOJIBTN',JSON.stringify({emojiBtn,emojiPhone}));
+// A tapped notification scrolls to its message and highlights it, like a Notices click, also
+// when the app comes back from the background: the tap can be followed while the page is
+// still hidden (then it is done again when the page shows), the message can arrive late (the
+// app connects and catches up first: up to a minute), and scrolling yourself stops the wait.
+await load(390,844,true);
+const tapShow=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ const where=id=>{const row=document.querySelector('#chat-area .msg-row[data-msg-id="'+id+'"]');if(!row)return null;const a=area.getBoundingClientRect(),b=row.getBoundingClientRect();
+  return {inView:b.top>=a.top-2&&b.bottom<=a.bottom+2,flash:row.classList.contains('flash'),atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10};};
+ const fill=(chan,base,n,at,text)=>{for(let i=0;i<n;i++) addMessage('preview',chan,{ts:now-900+i*5,from:i===at?'alex':'river',text:i===at?text:'line '+i,kind:'privmsg',id:base+i});};
+ const out={};
+ // 1. hidden while followed: highlighted again once shown
+ fill('#lounge',7100,60,5,'ghost: hidden tap'); setActive('preview','#dev'); await wait(200);
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#lounge',now-900+25,'alex',{id:7105},{live:true}); await wait(5600); out.hiddenGone=!where(7105)?.flash; }
+ finally{ delete document.hidden; }
+ document.dispatchEvent(new Event('visibilitychange')); await wait(400);
+ out.shown=where(7105);
+ // 2. the message arrives 13 s after the tap (the old limit was 12 s)
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#music',now-900+25,'alex',{id:7205},{live:true}); await wait(13000);
+ fill('#music',7200,60,5,'ghost: late tap'); await wait(600);
+ out.late=where(7205);
+ // 3. scrolling the chat yourself while it waits: no jump when it arrives
+ setActive('preview','#dev'); await wait(200);
+ addMessage('preview','#tapq',{ts:now-2000,from:'river',text:'older',kind:'privmsg',id:7299});
+ jumpToMessage('preview','#tapq',now-900+25,'alex',{id:7305},{live:true}); await wait(500);
+ // (a touch that scrolls: down, then moved 100 px)
+ const t=y=>new Touch({identifier:1,target:area,clientX:50,clientY:y});
+ area.dispatchEvent(new TouchEvent('touchstart',{touches:[t(300)],bubbles:true}));
+ area.dispatchEvent(new TouchEvent('touchmove',{touches:[t(200)],bubbles:true})); await wait(300);
+ fill('#tapq',7300,60,5,'ghost: not followed'); await wait(800);
+ out.left=where(7305);
+ // 4. a plain tap on the chat while it waits (no scroll): the jump still happens
+ setActive('preview','#dev'); await wait(200);
+ addMessage('preview','#tapr',{ts:now-2000,from:'river',text:'older',kind:'privmsg',id:7399});
+ jumpToMessage('preview','#tapr',now-900+25,'alex',{id:7405},{live:true}); await wait(500);
+ area.dispatchEvent(new TouchEvent('touchstart',{touches:[t(300)],bubbles:true})); await wait(300);
+ fill('#tapr',7400,60,5,'ghost: tap followed'); await wait(800);
+ out.tapped=where(7405);
+ return out;
+})()`);
+ok('a tap followed while the app is hidden scrolls to the message and highlights it once the app shows',tapShow.hiddenGone&&tapShow.shown?.inView&&tapShow.shown?.flash&&!tapShow.shown?.atBottom);
+ok('a tap whose message arrives 13 s later (catch-up after waking) still scrolls to it and highlights it',tapShow.late?.inView&&tapShow.late?.flash);
+ok('scrolling the chat yourself while a tap waits for its message: the view is not moved',tapShow.left&&!tapShow.left.flash);
+ok('a plain tap on the chat while a notification waits does not cancel its jump',tapShow.tapped?.inView&&tapShow.tapped?.flash);
+if(checks.slice(-3).some(c=>!c.pass))console.error('TAPSHOW',JSON.stringify(tapShow));
+// A tap with the line's id waits for that line (not another line of the same sender in the
+// same second); "Jump to latest" and scroll keys end a tap's wait like a touch does; choosing
+// an emoji with a mouse gives the message box its cursor back when it had it.
+await load(1280,800,false);
+const tapMore=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), now=Math.floor(Date.now()/1000), out={};
+ const row=id=>document.querySelector('#chat-area .msg-row[data-msg-id="'+id+'"]');
+ for(let i=0;i<40;i++) addMessage('preview','#same',{ts:i===5?now-600:now-900+i,from:i===5?'alex':'river',text:i===5?'first line':'x '+i,kind:'privmsg',id:7400+i});
+ addMessage('preview','#same',{ts:now-600,from:'alex',text:'no id yet, same second',kind:'privmsg'});
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#same',now-600,'alex',{id:7450},{live:true}); await wait(800);
+ out.notOther=!row(7405)?.classList.contains('flash')&&![...document.querySelectorAll('#chat-area .msg-row.flash')].length;
+ addMessage('preview','#same',{ts:now-600,from:'alex',text:'second line, the tapped one',kind:'privmsg',id:7450});
+ for(let i=0;i<30;i++) addMessage('preview','#same',{ts:now-500+i,from:'sam',text:'after '+i,kind:'privmsg',id:7460+i});
+ await wait(800); out.exact=!!row(7450)?.classList.contains('flash');
+ const area=document.getElementById('chat-area'), bottom=()=>area.scrollHeight-area.scrollTop-area.clientHeight<10;
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#later1',now-600,'alex',{id:7605},{live:true}); await wait(400);
+ document.getElementById('scroll-bottom-btn').click(); await wait(200);
+ for(let i=0;i<40;i++) addMessage('preview','#later1',{ts:now-625+i*5,from:i===5?'alex':'sam',text:'l '+i,kind:'privmsg',id:7600+i});
+ await wait(700); out.latestStops=!row(7605)?.classList.contains('flash');
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#later2',now-600,'alex',{id:7705},{live:true}); await wait(400);
+ document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'PageUp',bubbles:true})); await wait(200);
+ for(let i=0;i<40;i++) addMessage('preview','#later2',{ts:now-625+i*5,from:i===5?'alex':'sam',text:'k '+i,kind:'privmsg',id:7700+i});
+ await wait(700); out.keyStops=!row(7705)?.classList.contains('flash');
+ setActive('preview','#dev'); await wait(200);
+ const inp=document.getElementById('msg-input'), b=document.getElementById('emoji-btn');
+ inp.value='hi'; inp.focus(); inp.setSelectionRange(2,2);
+ b.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true})); b.focus(); b.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}));
+ for(let i=0;i<40&&!document.querySelector('#reaction-picker .rp-emoji');i++) await wait(50);
+ document.querySelector('#reaction-picker .rp-emoji')?.click();
+ out.typing=document.activeElement===inp&&inp.value.length>2; inp.value='';
+ return out;
+})()`);
+ok('a tap with the line id waits for that line, not another line of the sender in the same second',tapMore.notOther&&tapMore.exact);
+ok('"Jump to latest" and scroll keys end a tap\'s wait for its message',tapMore.latestStops&&tapMore.keyStops);
+ok('choosing an emoji with the mouse gives the message box its cursor back when it had it',tapMore.typing);
+if(checks.slice(-3).some(c=>!c.pass))console.error('TAPMORE',JSON.stringify(tapMore));
+// DeepSeek is offered for Translation and AI bots, with deepseek-v4-pro filled in.
+ok('DeepSeek is an AI provider for Translation and bots, deepseek-v4-pro by default',await ev(`AI_PROVIDER_OPTIONS.some(([id,label])=>id==='deepseek'&&label==='DeepSeek')&&translationModel('deepseek')==='deepseek-v4-pro'&&_aiModelHint('deepseek')==='deepseek-v4-pro'`));
+// DeepSeek's models as a list (V4 Pro, Flash, Other model…) in Translation and the AI bots;
+// the box below is what is saved, and "Other model…" shows it for any other name.
+const modelPick=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), out={};
+ openTranslationPanel(); await wait(200);
+ const f=translationFields();
+ f.provider.value='deepseek'; populateTranslationProvider();
+ out.trList=!f.modelChoice.hidden&&[...f.modelChoice.options].map(o=>o.value).join(',')==='deepseek-v4-pro,deepseek-flash,'&&f.modelChoice.value==='deepseek-v4-pro'&&f.model.hidden&&f.model.value==='deepseek-v4-pro'&&getComputedStyle(f.model).display==='none';
+ f.modelChoice.value='deepseek-flash'; f.modelChoice.dispatchEvent(new Event('change',{bubbles:true}));
+ out.trFlash=f.model.value==='deepseek-flash';
+ f.modelChoice.value=''; f.modelChoice.dispatchEvent(new Event('change',{bubbles:true}));
+ out.trOther=!f.model.hidden&&f.model.value===''&&getComputedStyle(f.model).display!=='none';
+ // A typed Other name survives trying a preset and coming back.
+ f.model.value='deepseek-mine'; f.modelChoice.value='deepseek-flash'; f.modelChoice.dispatchEvent(new Event('change',{bubbles:true}));
+ f.modelChoice.value=''; f.modelChoice.dispatchEvent(new Event('change',{bubbles:true}));
+ out.trOtherKept=f.model.value==='deepseek-mine'; f.model.value='';
+ const lab=()=>document.querySelector('#translation-panel label[for="translation-model"],#translation-panel label[for="translation-model-choice"]');
+ out.trLabel=lab()?.textContent==='Model'&&lab()?.htmlFor==='translation-model-choice';
+ f.provider.value='openai'; populateTranslationProvider();
+ out.trPlain=f.modelChoice.hidden&&!f.model.hidden&&lab()?.textContent==='Model ID'&&lab()?.htmlFor==='translation-model';
+ // A model typed for DeepSeek (not saved) is kept while looking at another service.
+ f.provider.value='deepseek'; populateTranslationProvider(); f.modelChoice.value=''; f.modelChoice.dispatchEvent(new Event('change',{bubbles:true}));
+ f.model.value='deepseek-typed-x'; f.provider.value='openai'; populateTranslationProvider(); f.provider.value='deepseek'; populateTranslationProvider();
+ out.trKeep=f.model.value==='deepseek-typed-x'&&!f.model.hidden&&f.modelChoice.value==='';
+ try{ closeTranslationPanel(); }catch(_){}
+ // AI bots card: a model of another provider becomes DeepSeek's first when DeepSeek is picked.
+ const box=document.createElement('div'); box.innerHTML=_aiCard({provider:'openai',model:'gpt-4o-mini'}); document.body.appendChild(box);
+ try{
+  const sel=box.querySelector('[data-ai-modelchoice]'), inp=box.querySelector('[data-ai="model"]'), prov=box.querySelector('[data-ai="provider"]');
+  _syncModelChoice(sel,inp,'openai'); out.botPlain=sel.hidden&&!inp.hidden&&inp.value==='gpt-4o-mini';
+  prov.value='deepseek'; _syncModelChoice(sel,inp,'deepseek',{fresh:true});
+  out.botList=!sel.hidden&&inp.hidden&&inp.value==='deepseek-v4-pro';
+  sel.value='deepseek-flash'; _pickModelChoice(sel,inp); out.botFlash=inp.value==='deepseek-flash';
+  // A saved custom DeepSeek model shows as "Other model…" with its name in the box.
+  inp.value='deepseek-something-new'; _syncModelChoice(sel,inp,'deepseek'); out.botOther=sel.value===''&&!inp.hidden;
+ }finally{ box.remove(); }
+ // A bot card opened with DeepSeek and no model saved gets V4 Pro in its box (saved as such);
+ // a key typed for one provider is cleared when another provider is picked.
+ const card=document.createElement('div'); card.innerHTML=_aiCard({provider:'deepseek'}); document.body.appendChild(card);
+ try{
+  _aiProviderChange(); out.botDefault=card.querySelector('[data-ai="model"]').value==='deepseek-v4-pro';
+  document.getElementById('ai-key-input').value='sk-test-dummy';
+  card.querySelector('[data-ai="provider"]').value='openai'; _aiProviderChange(true);
+  out.keyCleared=document.getElementById('ai-key-input').value==='';
+  // Back and forth: each provider gets its own model again.
+  const pv=card.querySelector('[data-ai="provider"]'), mv=card.querySelector('[data-ai="model"]');
+  mv.value='gpt-4o-mini'; pv.value='deepseek'; _aiProviderChange(true);
+  const ds=mv.value; pv.value='openai'; _aiProviderChange(true);
+  out.modelBack=ds==='deepseek-v4-pro'&&mv.value==='gpt-4o-mini'&&!mv.hidden;
+  // An "Other model…" DeepSeek model comes back too after switching away and back.
+  pv.value='deepseek'; _aiProviderChange(true); mv.value='deepseek-custom-x';
+  pv.value='openai'; _aiProviderChange(true); pv.value='deepseek'; _aiProviderChange(true);
+  out.otherBack=mv.value==='deepseek-custom-x'&&!mv.hidden&&card.querySelector('[data-ai-modelchoice]').value==='';
+  // "Other model…" chosen, model not typed yet, then a key saved: the server's key report leaves
+  // the choice alone (it used to put V4 Pro back, which the next Save bots would have saved).
+  const mc=card.querySelector('[data-ai-modelchoice]'); mc.value=''; _pickModelChoice(mc,mv); mv.value='';
+  const ov=document.getElementById('bot-overlay'), wasShown=ov?.classList.contains('show');
+  ov?.classList.add('show');
+  try{ handleEvent({type:'ai_keys_set',providers:['deepseek']}); }catch(e){ out.keyErr=String(e); }
+  if(!wasShown) ov?.classList.remove('show');
+  out.keyState={choice:mc.value,model:mv.value,hidden:mv.hidden,status:document.getElementById('ai-key-status')?.textContent};
+  out.keyLeavesOther=mc.value===''&&mv.value===''&&!mv.hidden&&document.getElementById('ai-key-status')?.textContent==='key saved ✓';
+ }finally{ card.remove(); }
+ return out;
+})()`);
+ok('DeepSeek in Translation: V4 Pro / Flash / Other model… list fills the model box; other providers keep the box',modelPick.trList&&modelPick.trFlash&&modelPick.trOther&&modelPick.trOtherKept&&modelPick.trLabel&&modelPick.trPlain&&modelPick.trKeep);
+ok('DeepSeek in AI bots: the same list; another provider\'s model becomes V4 Pro; a saved other name shows as Other',modelPick.botPlain&&modelPick.botList&&modelPick.botFlash&&modelPick.botOther&&modelPick.botDefault&&modelPick.keyCleared&&modelPick.modelBack&&modelPick.otherBack);
+ok('DeepSeek in AI bots: a saved key leaves "Other model…" (being typed) as it is',modelPick.keyLeavesOther);
+if(checks.slice(-3).some(c=>!c.pass))console.error('MODELPICK',JSON.stringify(modelPick));
+// The highlight done again when the app shows lasts its full time: the timer of the pass made
+// while hidden (and a mention's own timer) do not take it off early.
+await load(390,844,true);
+const flashKeep=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<50;i++) addMessage('preview','#keep',{ts:now-900+i*5,from:i===5?'alex':'river',text:i===5?'ghost: keep it':'k '+i,kind:'privmsg',id:7800+i,mentioned:i===5});
+ setActive('preview','#dev'); await wait(200);
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#keep',now-900+25,'alex',{id:7805},{live:true}); await wait(1000); }finally{ delete document.hidden; }
+ document.dispatchEvent(new Event('visibilitychange'));
+ await wait(4700);   // past the hidden pass's 5 s, within the shown pass's 5 s
+ const row=document.querySelector('#chat-area .msg-row[data-msg-id="7805"]');
+ const still=!!row?.classList.contains('flash');
+ await wait(1200);
+ return {still,gone:!row?.classList.contains('flash')};
+})()`);
+ok('the highlight done again when the app shows lasts its full 5 s, then goes',flashKeep.still&&flashKeep.gone);
+if(!checks.at(-1).pass)console.error('FLASHKEEP',JSON.stringify(flashKeep));
+// A channel mention the server marks as history (bouncer playback) is shown but raises no
+// alert, Notices entry or unread, as its push is skipped; the same line live does.
+const playbackQuiet=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), now=Math.floor(Date.now()/1000), seen=[];
+ const scn=_showChatNotification, hf=document.hasFocus;
+ _showChatNotification=(t,b,m)=>{seen.push(m.target);}; document.hasFocus=()=>false;
+ try{
+  setActive('preview','#dev'); await wait(100);
+  const before=(unread.get('preview/#music')||0), notes=mentionsList.length;
+  handleEvent({type:'irc_message',conn_id:'preview',from:'replayer',target:'#music',text:'ghost: from the bouncer',ts:now-20,kind:'Privmsg',msg_id:991001,history:true});
+  await wait(400);
+  const quiet={unread:(unread.get('preview/#music')||0)===before,notes:mentionsList.length===notes,alerts:seen.length===0,
+   shown:getBuf('preview','#music').some(m=>m.text==='ghost: from the bouncer')};
+  handleEvent({type:'irc_message',conn_id:'preview',from:'liveone',target:'#music',text:'ghost: live now',ts:now,kind:'Privmsg',msg_id:991002});
+  await wait(400);
+  return {quiet,liveAlert:seen.includes('#music'),liveUnread:(unread.get('preview/#music')||0)>before};
+ }finally{ _showChatNotification=scn; document.hasFocus=hf; }
+})()`);
+ok('a channel mention marked as bouncer playback shows without alert, Notices entry or unread; a live one alerts',
+ playbackQuiet.quiet.unread&&playbackQuiet.quiet.notes&&playbackQuiet.quiet.alerts&&playbackQuiet.quiet.shown&&playbackQuiet.liveAlert&&playbackQuiet.liveUnread);
+if(!checks.at(-1).pass)console.error('PLAYBACKQUIET',JSON.stringify(playbackQuiet));
+// A tapped notification waits behind Translation settings (an unsaved key or model choice is
+// not thrown away), and runs once it is closed.
+ok('a tap waits behind Translation settings until they are closed',await ev(`(async()=>{openTranslationPanel();await new Promise(r=>setTimeout(r,200));const b=_tapBlocked();closeTranslationPanel();await new Promise(r=>setTimeout(r,200));return b&&!_tapBlocked();})()`));
+// Bots: an enabled AI chatbot with no model is not saved (it could not answer), with a message.
+const botBlank=await ev(`(()=>{
+ const body=document.createElement('div'); body.id='bot-body-test'; document.body.appendChild(body);
+ const sent=[], ow=wsend, toasts=[], ot=showToast;
+ wsend=f=>{sent.push(f);return true;}; showToast=t=>toasts.push(t);
+ try{
+  body.innerHTML='<button id="bot-master" class="on"></button>'+_aiCard({provider:'deepseek',enabled:true,model:''});
+  _aiProviderChange(); const sel=body.querySelector('[data-ai-modelchoice]'), inp=body.querySelector('[data-ai="model"]');
+  sel.value=''; _pickModelChoice(sel,inp); inp.value='';
+  saveBotConfig();
+  const refused=!sent.some(f=>f.type==='save_bot_config')&&toasts.some(t=>/needs a model/.test(t));
+  inp.value='deepseek-flash'; saveBotConfig();
+  return {refused,saved:sent.some(f=>f.type==='save_bot_config'&&JSON.parse(f.config).ai.model==='deepseek-flash')};
+ }finally{ wsend=ow; showToast=ot; body.remove(); }
+})()`);
+ok('Bots: an enabled AI chatbot with no model is not saved; with one it is',botBlank.refused&&botBlank.saved);
+if(!checks.at(-1).pass)console.error('BOTBLANK',JSON.stringify(botBlank));
+// The exact-line rule also holds when the app shows again and on redraws: if the tapped row is
+// gone, another line of the same sender and second is not highlighted instead.
+await load(390,844,true);
+const wakeExact=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<40;i++) addMessage('preview','#wx',{ts:i===5?now-600:now-900+i,from:i===5?'alex':'river',text:i===5?'the tapped line':'w '+i,kind:'privmsg',id:i===5?7905:7900+i});
+ setActive('preview','#dev'); await wait(200);
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#wx',now-600,'alex',{id:7905},{live:true}); await wait(600); }finally{ delete document.hidden; }
+ const buf=getBuf('preview','#wx'); const at=buf.findIndex(m=>m.id===7905);
+ buf.splice(at,1,{ts:now-600,from:'alex',text:'another line, same second, no id',kind:'privmsg'}); renderChat(); await wait(100);
+ document.dispatchEvent(new Event('visibilitychange')); await wait(500);
+ return {wrong:[...document.querySelectorAll('#chat-area .msg-row.flash')].some(r=>/another line/.test(r.textContent))};
+})()`);
+ok('after waking, a tap never highlights another line of the same sender and second',!wakeExact.wrong);
+// A tap waits behind the paste prompt and a text question (it doesn't switch chats beneath them).
+ok('a tap waits behind the paste prompt and a text question',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)); _overlayOpen('smartPaste',()=>{}); const a=_tapBlocked(); _overlayClose('smartPaste'); await w(150);
+ const p=customPrompt('q',''); await w(150); const b=_tapBlocked(); document.getElementById('custom-prompt-ok').click(); await p; await w(150);
+ return a&&b&&!_tapBlocked();})()`));
+// Waking up: the tapped line gone in a redraw comes back a second later — it is still scrolled
+// to and highlighted (the wait covers the redraw).
+await load(390,844,true);
+const wakeLate=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<40;i++) addMessage('preview','#wl',{ts:now-900+i*5,from:i===5?'alex':'river',text:i===5?'late row':'l '+i,kind:'privmsg',id:7950+i});
+ setActive('preview','#dev'); await wait(200);
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#wl',now-900+25,'alex',{id:7955},{live:true}); await wait(600); }finally{ delete document.hidden; }
+ const buf=getBuf('preview','#wl'), at=buf.findIndex(m=>m.id===7955), kept=buf[at];
+ buf.splice(at,1); renderChat(); await wait(50);
+ document.dispatchEvent(new Event('visibilitychange')); await wait(1000);
+ buf.splice(at,0,kept); renderChat(); await wait(600);
+ const row=document.querySelector('#chat-area .msg-row[data-msg-id="7955"]');
+ return {flash:!!row?.classList.contains('flash')};
+})()`);
+ok('waking: a tapped line that comes back after a redraw is still highlighted',wakeLate.flash);
+// One question closing and the next opening at once (a passphrase change asks twice): a
+// waiting tap does not run beneath the second one; it runs once that one is answered too.
+ok('a waiting tap does not slip in between two questions asked one after the other',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)); let ran=false;
+ const p1=customPrompt('first',''); await w(100); _afterCoverGone(()=>{ran=true;});
+ document.getElementById('custom-prompt-ok').click(); await p1; const p2=customPrompt('second',''); await w(500);
+ const under=ran; document.getElementById('custom-prompt-ok').click(); await p2; await w(500);
+ return !under&&ran;})()`));
+// A tap on a push from the user named "status" opens that person's chat, not the server window.
+ok('a push from the user named status opens their chat, not the server window',await ev(`_tapTarget('status','status')===_dmTarget('status')&&_tapTarget('status','*')==='status'&&_tapTarget('#dev','status')==='#dev'`));
+// Muting the private chat with the user named "status" mutes its pushes too (the IRC nick).
+ok('muting the status chat sends the IRC nick to the push settings',await ev(`(()=>{
+ const sent=[], op=_pushSettingsPut, np=_notifPrefs, st=sessionToken, m0=localStorage.getItem('cryptirc_muted');
+ _pushSettingsPut=async p=>{sent.push(p);return true;}; _notifPrefs={enabled:true,muted_channels:[],muted_networks:[]}; sessionToken=sessionToken||'t';
+ try{ const m=loadMuted(); m['preview/'+_STATUS_NICK_Q]=true; localStorage.setItem('cryptirc_muted',JSON.stringify(m)); _syncMutedChannelsToServer();
+  const c=(sent[0]||{}).muted_channels||[];
+  return c.includes('preview/status')&&!c.includes('preview/'+_STATUS_NICK_Q);
+ }finally{ _pushSettingsPut=op; _notifPrefs=np; sessionToken=st; if(m0==null) localStorage.removeItem('cryptirc_muted'); else localStorage.setItem('cryptirc_muted',m0); }
+})()`));
+// A tap while a reply is being written waits (opening another chat would leave the reply's
+// words ready to go there); it goes ahead once the reply is sent, cancelled or emptied.
+await load(1280,800,false);
+ok('a tap waits while a reply is written; cancelling the reply with its words still in the box keeps it waiting; an empty box lets it go',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input'); let ran=false;
+ setActive('preview','#dev'); await w(100);
+ _replyTo={nick:'Alex',text:'hi',conn_id:'preview',target:'#dev'}; inp.value='my private reply';
+ _afterCoverGone(()=>{ran=true;},{conn_id:'preview',target:'#lounge'}); await w(500); const waited=!ran&&inp.value==='my private reply';
+ cancelReply(); await w(500); const stillWaits=!ran;
+ inp.value=''; inp.dispatchEvent(new Event('input',{bubbles:true})); await w(500);
+ return waited&&stillWaits&&ran;})()`));
+// A plain draft (no reply) holds a FIRST tap for another chat; a tap for the chat on screen goes
+// at once; once a send empties the box, the held tap goes ahead. (The fixture has no network, so
+// the IRC send itself is stubbed: the composer's own clearing after a send runs for real.)
+ok('a draft holds a first tap for another chat; one for this chat goes; Send lets the held one go',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input');
+ const saved={hi:handleInput}; const sent=[]; let here=false,there=false;
+ try{
+  handleInput=async(text)=>{sent.push(text);};
+  setActive('preview','#dev'); await w(100); _replyTo=null; inp.value='draft for dev';
+  _afterCoverGone(()=>{here=true;},{conn_id:'preview',target:'#dev'});
+  _afterCoverGone(()=>{there=true;},{conn_id:'preview',target:'#lounge'}); await w(500);
+  const held=here&&!there&&inp.value==='draft for dev';
+  // Same chat only by the careful comparison: "#DEV" is #dev; "#Ä" is not "#ä" (a network can
+  // keep them apart), so a tap for it is held too.
+  const ascii=_tapHeldByText({conn_id:'preview',target:'#DEV'})===false;
+  const was=active; active={conn_id:'preview',target:'#ä'};
+  const uni=_tapHeldByText({conn_id:'preview',target:'#Ä'})===true; active=was;
+  if(!ascii||!uni) return false;
+  await doSend(); await w(800);
+  return held&&sent.includes('draft for dev')&&inp.value===''&&there;
+ }finally{ handleInput=saved.hi; inp.value=''; }
+})()`));
+// A tap while the app is still signing in (waking) waits for sign-in, then goes the way any tap
+// goes: words typed meanwhile for the chat on screen hold it (they never move to the tapped chat).
+ok('a tap waiting for sign-in keeps a draft typed meanwhile, checks sign-in again when it goes on, and a newer tap wins',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input');
+ const saved={ws,authed:_wsAuthed};
+ try{
+  setActive('preview','#dev'); await w(100); _replyTo=null; inp.value='';
+  ws={readyState:1,send(){},close(){}}; _wsAuthed=false;
+  jumpToMessage('preview','#lounge',Date.now()/1000,'someone',undefined,{live:true});
+  await w(300); const waited=active.target==='#dev';
+  inp.value='private words for dev';
+  _wsAuthed=true; await w(600);
+  const stayed=active.target==='#dev'&&inp.value==='private words for dev';
+  // Another reconnect while it waits for the draft: clearing the box then does not open the chat
+  // before the new connection has signed in (the tap checks again, with its first deadline).
+  _wsAuthed=false; inp.value=''; inp.dispatchEvent(new Event('input',{bubbles:true})); await w(600);
+  const notBeforeSignIn=active.target==='#dev';
+  _wsAuthed=true; await w(600);
+  const opened=active.target==='#lounge';
+  setActive('preview','#dev'); await w(100);
+  // One tap at a time: an older tap still waiting for sign-in never pulls the app back to its
+  // chat after a newer tap opened another.
+  _wsAuthed=false;
+  jumpToMessage('preview','#lounge',Date.now()/1000,'someone',undefined,{live:true}); await w(250);
+  _wsAuthed=true; jumpToMessage('preview','#dev',Date.now()/1000,'someone',undefined,{live:true}); await w(600);
+  const newestWins=active.target==='#dev';
+  // A newer tap held by a draft, an older one still waiting for sign-in: when sign-in comes, the
+  // older one does not take the newer one's place (clearing the box opens the newer chat).
+  _wsAuthed=false;
+  jumpToMessage('preview','#lounge',Date.now()/1000,'someone',undefined,{live:true}); await w(250);
+  inp.value='words for dev';
+  _afterCoverGone(()=>jumpToMessage('preview','#newer',Date.now()/1000,'someone',undefined,{live:true}),{conn_id:'preview',target:'#newer'});
+  _wsAuthed=true; await w(500);
+  inp.value=''; inp.dispatchEvent(new Event('input',{bubbles:true})); await w(600);
+  const newerHeld=active.target==='#newer';
+  setActive('preview','#dev'); await w(100);
+  return waited&&stayed&&notBeforeSignIn&&opened&&newestWins&&newerHeld;
+ }finally{ ws=saved.ws; _wsAuthed=saved.authed; inp.value=''; _tapWaiting=null; _tapWaitingFor=null; }
+})()`));
+// A tap kept through a lock keeps its number: a newer tap that came meanwhile (held by a draft) is
+// the one that opens, not the older one when the app is unlocked.
+ok('a tap kept through a lock does not replace a newer tap waiting for a draft',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input');
+ try{
+  setActive('preview','#dev'); await w(100); _replyTo=null; inp.value='draft for dev';
+  _vaultNeedsUnlock=true;
+  _afterCoverGone(()=>jumpToMessage('preview','#dev',Date.now()/1000,'someone',undefined,{live:true}),{conn_id:'preview',target:'#dev'});
+  await w(100); const kept=!!_pendingNotifNav;
+  _afterCoverGone(()=>jumpToMessage('preview','#lounge',Date.now()/1000,'someone',undefined,{live:true}),{conn_id:'preview',target:'#lounge'});
+  await w(100);
+  _vaultNeedsUnlock=false; _drainPendingNotifNav(); await w(500);
+  const newerWaits=!!_tapWaiting&&active.target==='#dev';
+  inp.value=''; inp.dispatchEvent(new Event('input',{bubbles:true})); await w(600);
+  return kept&&newerWaits&&active.target==='#lounge';
+ }finally{ _vaultNeedsUnlock=false; inp.value=''; _tapWaiting=null; _tapWaitingFor=null; setActive('preview','#dev'); }
+})()`));
+// /shorten: a slow answer puts the link in the box only while the box and the chat are as the
+// command left them; newer words are never replaced (the link is in the note instead).
+ok('/shorten never replaces words typed while it waited',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input'), f0=window.fetch;
+ let release; const gate=new Promise(r=>release=r);
+ const e2eWas={k:E2E.keyReady,b:E2E._bootPhase,r:E2E._resyncPending,kr:E2E._krReceived};
+ try{
+  E2E.keyReady=true; E2E._bootPhase='ready'; E2E._resyncPending=false; E2E._krReceived=true;   // (encryption state known: #dev is plain)
+  setActive('preview','#dev'); await w(100);
+  window.fetch=async(url,opt)=>{ if(String(url).endsWith('/s')){ await gate; return {json:async()=>({url:'https://x.example/abc'})}; } return f0(url,opt); };
+  inp.value='/shorten https://example.com/long';
+  const run=handleInput(inp.value); await w(100);
+  inp.value='my newer words'; release(); await run; await w(100);
+  const kept=inp.value==='my newer words';
+  const noted=getBuf('preview','#dev').some(r=>String(r.text||'').includes('https://x.example/abc'));
+  // Untouched: the link goes in the box as before.
+  let release2; const gate2=new Promise(r=>release2=r);
+  window.fetch=async(url,opt)=>{ if(String(url).endsWith('/s')){ await gate2; return {json:async()=>({url:'https://x.example/def'})}; } return f0(url,opt); };
+  inp.value='/shorten https://example.com/other';
+  const run2=handleInput(inp.value); await w(100); release2(); await run2; await w(100);
+  const filled=inp.value==='https://x.example/def';
+  return kept&&noted&&filled;
+ }finally{ window.fetch=f0; inp.value=''; E2E.keyReady=e2eWas.k; E2E._bootPhase=e2eWas.b; E2E._resyncPending=e2eWas.r; E2E._krReceived=e2eWas.kr; }
+})()`));
+// GIF picker: Enter right after the search words changed sends none of the old results (it
+// starts the new search); Enter on results of the words in the box sends the selected one.
+ok('GIF picker: earlier words never sent; a draft from another chat asks first, is never searched, and a refused one is kept',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input');
+ const saved={cfg:_gifCfg,ok:_gifCfgOk,fetch:giphyFetchList,has:_gifHasSource,send:wsend};
+ const e2eWas={k:E2E.keyReady,b:E2E._bootPhase,r:E2E._resyncPending,kr:E2E._krReceived};
+ const asked=[], sent=[];
+ try{
+  E2E.keyReady=true; E2E._bootPhase='ready'; E2E._resyncPending=false; E2E._krReceived=true;   // (#dev known to be plain)
+  setActive('preview','#dev'); await w(100);
+  _gifCfg={provider:'giphy',mode:'server',server_available:true}; _gifCfgOk=true; _gifHasSource=()=>true;
+  giphyFetchList=async(q)=>{ asked.push(q); return [{id:q+'1',title:q+' gif',url:'https://media.example/'+q+'.gif',preview:'data:image/gif;base64,R0lGODlhAQABAAAAACw=',width:1,height:1}]; };
+  wsend=f=>{ sent.push(JSON.stringify(f)); return true; };
+  // (Typing in the open chat: only text typed there since the box was empty is searched as it is
+  // typed — the box's own record of it, which real key presses keep.)
+  const type=v=>{ inp.value=v; _boxTyped=active?{conn_id:active.conn_id,target:active.target,value:v}:null; inp.dispatchEvent(new Event('input',{bubbles:true})); };
+  type('/gif cats'); await w(700);
+  const shown=asked.includes('cats');
+  inp.focus(); inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})); await w(50);
+  type('/gif dogs');
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(100);
+  const noCat=!sent.some(f=>f.includes('cats'))&&inp.value==='/gif dogs';
+  await w(500);
+  // A click on a result of earlier words (words changed, new search not started) sends nothing.
+  type('/gif birds');
+  document.querySelector('#giphy-picker .giphy-cell')?.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})); await w(100);
+  const noStaleClick=!sent.some(f=>f.includes('dogs'))&&inp.value==='/gif birds';
+  await w(600);
+  // A /gif draft written in another chat asks before the GIF goes here; "Don't send" sends nothing.
+  const cc=customConfirm; let asked2=0; customConfirm=async()=>{asked2++;return false;};
+  _composerOrigin={conn_id:'preview',target:'alice'};
+  inp.focus(); inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})); await w(50);
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(200);
+  customConfirm=cc; _composerOrigin=null;
+  const askedFirst=asked2===1&&!sent.some(f=>f.includes('birds'));
+  // Approved, but the send is refused: the draft comes back with the chat it was written in.
+  const sc=_sendChat; customConfirm=async()=>true; _sendChat=async()=>false;
+  _composerOrigin={conn_id:'preview',target:'alice'};
+  inp.focus(); inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})); await w(50);
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(300);
+  const kept=inp.value==='/gif birds'&&_composerOrigin?.target==='alice';
+  // Refused while a new draft was typed meanwhile: the refused words are kept with Up.
+  customConfirm=cc; _composerOrigin=null;
+  _sendChat=async()=>{ inp.value='my next words'; return false; };
+  type('/gif birds'); await w(700);
+  inp.focus(); inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})); await w(50);
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(300);
+  const keptWithUp=inp.value==='my next words'&&_histDrafts.some(d=>d.value==='/gif birds'&&d.conv?.target==='#dev');
+  _histDrafts=_histDrafts.filter(d=>d.value!=='/gif birds');
+  // Refused after another chat was opened (box empty there): the search does not appear in that
+  // chat; it is kept with Up, with its chat.
+  _sendChat=async()=>{ setActive('preview','#lounge'); inp.value=''; return false; };
+  setActive('preview','#dev'); await w(100); type('/gif birds'); await w(700);
+  inp.focus(); inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true})); await w(50);
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(300);
+  const notMoved=active.target==='#lounge'&&inp.value===''&&_histDrafts.some(d=>d.value==='/gif birds'&&d.conv?.target==='#dev');
+  _histDrafts=_histDrafts.filter(d=>d.value!=='/gif birds'); setActive('preview','#dev'); await w(100);
+  customConfirm=cc; _sendChat=sc; _composerOrigin=null;
+  // A draft written in another chat is never searched while it is edited here.
+  const before2=asked.length; _composerOrigin={conn_id:'preview',target:'alice'};
+  type('/gif private words'); await w(700);
+  const noLeak=asked.length===before2&&!asked.includes('private words');
+  _composerOrigin=null;
+  // Undoing a quick edit back to the words shown makes their results choosable again.
+  type('/gif owls'); await w(700); type('/gif owlsx'); await w(50); type('/gif owls'); await w(50);
+  const undone=document.getElementById('giphy-grid')?.style.pointerEvents==='';
+  // Lookups follow the chat on screen (the settled policy): in a plain chat a lookup does not ask,
+  // whatever chat the words came from; in an encrypted one it asks, naming the service.
+  const lp=_lookupProtected, ek=_e2eKnown; let lookupQ='';
+  _lookupProtected=(c,t)=>t==='alice'; _e2eKnown=()=>true; customConfirm=async(m)=>{lookupQ=m;return false;};
+  _composerOrigin={conn_id:'preview',target:'alice'};
+  const allowed=await _lookupConfirmed('preview','#dev','Giphy');
+  const askedThere=await _lookupConfirmed('preview','alice','Giphy');
+  _lookupProtected=lp; _e2eKnown=ek; customConfirm=cc; _composerOrigin=null;
+  const lookupAsks=allowed===true&&askedThere===false&&lookupQ.includes('Giphy');
+  return shown&&noCat&&asked.includes('dogs')&&noStaleClick&&askedFirst&&kept&&keptWithUp&&notMoved&&noLeak&&undone&&lookupAsks;
+ }finally{ _gifCfg=saved.cfg; _gifCfgOk=saved.ok; giphyFetchList=saved.fetch; _gifHasSource=saved.has; wsend=saved.send;
+   E2E.keyReady=e2eWas.k; E2E._bootPhase=e2eWas.b; E2E._resyncPending=e2eWas.r; E2E._krReceived=e2eWas.kr;
+   inp.value=''; inp.dispatchEvent(new Event('input',{bubbles:true})); }
+})()`));
+// A draft written in another chat (put back after an update reload) asks "Send here" first; refused,
+// nothing is sent (no line, no lookup, no input history) and the draft stays. (The settled policy:
+// words from an encrypted chat are recalled only there; a chat switch by the user carries the box.)
+ok('a draft written in another chat asks before it is sent here; refused, nothing is sent',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input');
+ const saved={hi:handleInput,cc:customConfirm,lp:_lookupProtected,ek:_e2eKnown}; const qs=[]; let ran=0;
+ try{
+  setActive('preview','#dev'); await w(100);
+  _lookupProtected=(c,t)=>t==='alice'; _e2eKnown=()=>true;
+  customConfirm=async(m)=>{ qs.push(m); return false; };
+  handleInput=async()=>{ ran++; };
+  inp.value='/gif secret plans'; _composerOrigin={conn_id:'preview',target:'alice'};
+  const before=inputHistory.length;
+  await doSend(); await w(300);
+  const told=qs.length===1&&qs[0].includes('This draft was written in alice. Send it to #dev?');
+  return told&&ran===0&&inp.value==='/gif secret plans'&&inputHistory.length===before;
+ }finally{ handleInput=saved.hi; customConfirm=saved.cc; _lookupProtected=saved.lp; _e2eKnown=saved.ek; _composerOrigin=null; inp.value=''; }
+})()`));
+// A tap recovered while the app starts is numbered then: a newer tap that arrives before the
+// network list loads stays the one that opens.
+ok('a tap recovered at startup never overtakes a newer tap',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)); let newer=false;
+ setActive('preview','#dev'); await w(100);
+ _pendingNotifNav={conn_id:'preview',target:'#lounge',ts:Date.now()/1000,from:'x',live:true,_tapNo:++_liveTapSerial,_tapAt:Date.now(),_tapSameChat:false};
+ _afterCoverGone(()=>{newer=true;},{conn_id:'preview',target:'#dev'});
+ _drainPendingNotifNav(); await w(400);
+ return newer&&active.target==='#dev';
+})()`));
+// A held Enter repeats: only the first press counts (a repeat would send a set-aside draft).
+ok('a repeated Enter in the message box sends nothing; a fresh Enter sends',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)), inp=document.getElementById('msg-input'); const sent=[]; const hi=handleInput;
+ try{
+  handleInput=async(t)=>{ sent.push(t); };
+  setActive('preview','#dev'); await w(100); inp.value='held key'; inp.focus();
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true,cancelable:true})); await w(300);
+  const none=sent.length===0&&inp.value==='held key';
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await w(400);
+  return none&&sent.length===1&&sent[0]==='held key';
+ }finally{ handleInput=hi; inp.value=''; }
+})()`));
+// A tap waits behind an informational alert (its highlight is not used up behind it).
+ok('a tap waits behind an informational alert',await ev(`(async()=>{
+ const w=ms=>new Promise(r=>setTimeout(r,ms)); let ran=false;
+ const p=customAlert('notice'); await w(100); _afterCoverGone(()=>{ran=true;},null); await w(300); const waited=!ran;
+ [...document.querySelectorAll('button')].reverse().find(b=>b.textContent==='OK'&&b.isConnected&&b.offsetParent)?.click();
+ await p.catch(()=>{}); await w(600);
+ return waited&&ran;})()`));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

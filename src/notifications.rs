@@ -229,12 +229,16 @@ pub struct PmProtect {
     /// Lower-cased nicks allowed to PM regardless of protection.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// "Turn off private messages": nobody but the allow list can write in private; each
+    /// sender gets one short automatic reply (see `pm_off_reply_due`), even with no browser open.
+    #[serde(default)]
+    pub off: bool,
 }
 fn default_pm_cooldown_hours() -> u32 { 24 }
 fn default_true() -> bool { true }
 impl Default for PmProtect {
     fn default() -> Self {
-        PmProtect { enabled: false, cooldown_hours: 24, deliver_first: true, allow: vec![] }
+        PmProtect { enabled: false, cooldown_hours: 24, deliver_first: true, allow: vec![], off: false }
     }
 }
 
@@ -511,7 +515,7 @@ pub(crate) fn private_line_noted_for_test(username: &str, conn_id: &str, from: &
 fn pm_protect_blocks(prefs: &NotifPrefs, conn_id: &str, from: &str, prev: Option<Instant>, now: Instant) -> bool {
     if !pm_protect_stranger(prefs, conn_id, from) { return false; }
     let s = pm_settings(prefs, conn_id);
-    if !s.deliver_first { return true; }
+    if s.off || !s.deliver_first { return true; }
     let cooldown = Duration::from_secs(u64::from(s.cooldown_hours.max(1)) * 3600) + PM_PROTECT_GRACE;
     prev.is_some_and(|p| now.saturating_duration_since(p) <= cooldown)
 }
@@ -535,7 +539,62 @@ fn pm_settings<'a>(prefs: &'a NotifPrefs, conn_id: &str) -> &'a PmProtect {
 /// does not make them less of a stranger. Used for private lines (`pm_protect_blocks`) and for
 /// CTCP key requests (e2e_bridge, which never lets a request count as that first message).
 pub(crate) fn pm_protect_stranger(prefs: &NotifPrefs, conn_id: &str, nick: &str) -> bool {
-    pm_settings(prefs, conn_id).enabled && !pm_allow_listed(prefs, conn_id, nick)
+    let s = pm_settings(prefs, conn_id);
+    (s.enabled || s.off) && !pm_allow_listed(prefs, conn_id, nick)
+}
+
+/// Private messages are turned off on `conn_id` and `nick` is not on the allow list there.
+pub(crate) fn pm_off_for(prefs: &NotifPrefs, conn_id: &str, nick: &str) -> bool {
+    pm_settings(prefs, conn_id).off && !pm_allow_listed(prefs, conn_id, nick)
+}
+
+/// The automatic reply of "private messages off" is due for `from` (once an hour per sender
+/// and network, at most 20 an hour per account: a crowd or a flood cannot make the account
+/// spam IRC). Reserves the reply when it is due (`pm_off_reply_release` gives it back when
+/// it was not sent after all).
+fn pm_off_limits() -> &'static std::sync::Mutex<(std::collections::HashMap<String, Instant>, std::collections::HashMap<String, Vec<Instant>>)> {
+    static LIMITS: std::sync::OnceLock<std::sync::Mutex<(std::collections::HashMap<String, Instant>, std::collections::HashMap<String, Vec<Instant>>)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(Default::default)
+}
+const PM_OFF_PER_SENDER: Duration = Duration::from_secs(3600);
+const PM_OFF_PER_ACCOUNT: usize = 20;
+fn pm_off_key(username: &str, conn_id: &str, from: &str) -> String { format!("{username}\n{conn_id}\n{}", from.to_lowercase()) }
+pub(crate) fn pm_off_reply_due(username: &str, conn_id: &str, from: &str, now: Instant) -> bool {
+    let key = pm_off_key(username, conn_id, from);
+    let mut guard = pm_off_limits().lock().unwrap_or_else(|e| e.into_inner());
+    let (sent, account) = &mut *guard;
+    if sent.get(&key).is_some_and(|t| now.saturating_duration_since(*t) < PM_OFF_PER_SENDER) { return false; }
+    let recent = account.entry(username.to_string()).or_default();
+    recent.retain(|t| now.saturating_duration_since(*t) < PM_OFF_PER_SENDER);
+    if recent.len() >= PM_OFF_PER_ACCOUNT { return false; }
+    recent.push(now);
+    if sent.len() > 4096 { sent.retain(|_, t| now.saturating_duration_since(*t) < PM_OFF_PER_SENDER); }
+    sent.insert(key, now);
+    true
+}
+
+/// The reply reserved at `at` by `pm_off_reply_due` was not sent after all (paced out, refused,
+/// the setting changed meanwhile): the sender's hour and the account's count are given back.
+pub(crate) fn pm_off_reply_release(username: &str, conn_id: &str, from: &str, at: Instant) {
+    let key = pm_off_key(username, conn_id, from);
+    let mut guard = pm_off_limits().lock().unwrap_or_else(|e| e.into_inner());
+    let (sent, account) = &mut *guard;
+    if sent.get(&key) == Some(&at) { sent.remove(&key); }
+    if let Some(recent) = account.get_mut(username) {
+        if let Some(i) = recent.iter().position(|t| *t == at) { recent.remove(i); }
+    }
+}
+
+/// The automatic reply's words (plain, polite, says it is automatic and that nothing arrived).
+pub(crate) fn pm_off_reply_text(own_nick: &str) -> String {
+    format!("Automatic reply: {own_nick} has private messages turned off right now, so your message was not delivered. Feel free to say hi in a shared channel instead.")
+}
+
+/// Whether a private line from `from` may get the automatic reply at all: not a service
+/// (NickServ, …), not a server, not a bouncer (*status) or ourselves.
+pub(crate) fn pm_off_reply_allowed(from: &str, own_nick: &str) -> bool {
+    !from.is_empty() && !from.contains('.') && !from.starts_with('*') && !is_service_nick(from)
+        && !from.eq_ignore_ascii_case(own_nick)
 }
 
 /// PM Protection as the browser stores it in the account's synced preferences (`pmBlock`,
@@ -556,6 +615,7 @@ pub(crate) fn pm_prefs_from_synced(fields: &serde_json::Map<String, serde_json::
         cooldown_hours: hours(fields.get("pmCooldown")),
         deliver_first: fields.get("pmDeliverFirst").and_then(Value::as_bool) != Some(false),
         allow: global_allow.clone(),
+        off: fields.get("pmOff").and_then(Value::as_bool) == Some(true),
     };
     if let Some(net) = fields.get("pmNet").and_then(Value::as_object) {
         for (conn_id, n) in net.iter().take(256) {
@@ -566,6 +626,7 @@ pub(crate) fn pm_prefs_from_synced(fields: &serde_json::Map<String, serde_json::
                 deliver_first: n.get("deliverFirst").and_then(Value::as_bool) != Some(false),
                 // app.js isPmAllowedFor: an override without its own list uses the global one.
                 allow: nicks(n.get("allowList")).unwrap_or_else(|| global_allow.clone()),
+                off: n.get("off").and_then(Value::as_bool) == Some(true),
             });
         }
     }
@@ -689,6 +750,13 @@ fn claim_burst(username: &str, conn_id: &str, conversation: &str, from: &str, ar
     }
 }
 
+/// A highlight-only push dropped before it went out (see `send_push_raw`): its sender's window
+/// is released, so a real mention right after it is not held back by a push nobody received.
+fn release_burst(username: &str, conn_id: &str, conversation: &str, from: &str) {
+    let key = format!("{}\u{0}{}\u{0}{}\u{0}{}", username, conn_id, conversation.to_lowercase(), from.to_lowercase());
+    burst_state().remove(&key);
+}
+
 /// Mirrors app.js `_isServiceNick`: services and bouncer (`*status`) notices are never
 /// private messages for PM Protection.
 fn is_service_nick(nick: &str) -> bool {
@@ -722,6 +790,8 @@ pub struct IncomingChat<'a> {
     pub push_ok:      bool,
     /// No CryptIRC session of the account is active (none connected, or all idle).
     pub away:         bool,
+    /// The line's log id (0 when not logged): a tap on its notification finds exactly this line.
+    pub msg_id:       u64,
 }
 
 /// What the read loop learned about a line, in arrival order, for the detached push task.
@@ -758,6 +828,7 @@ struct PushJob {
     prefix:       Option<String>,
     text:         String,
     ts:           i64,
+    msg_id:       u64,
     note:         LineNote,
 }
 
@@ -790,7 +861,9 @@ impl Drop for PendingPush {
 /// order they arrived).
 fn note_line(chat: &IncomingChat<'_>, now: Instant) -> LineNote {
     let wire = line_wire(chat.text);
-    let private = !is_channel_name(chat.conversation) && chat.conversation != "status"
+    // ("status" is the server window, except for a private line from the user named "status",
+    // which the app shows and counts in that person's own chat.)
+    let private = !is_channel_name(chat.conversation) && (chat.conversation != "status" || chat.from.eq_ignore_ascii_case("status"))
         && !chat.from.is_empty() && chat.from != "*"
         && !(chat.notice && (is_service_nick(chat.from) || chat.from.contains('.')));
     // app.js counts every private line it shows, except X3DH setup (never shown).
@@ -827,6 +900,14 @@ pub struct NotificationManager {
     /// PM Protection as the account's synced preferences last showed it (`note_synced_pm`),
     /// for decisions made while the vault is locked (see `synced_pm_fallback`).
     synced_pm:    DashMap<String, NotifPrefs>,
+    /// The account's own highlight words (synced preferences `highlightWords`), read while the
+    /// vault is open and kept in memory only, never written anywhere (see `note_highlight_words`).
+    highlight_words: DashMap<String, Arc<Vec<String>>>,
+    /// Per account: how many times its highlight words were dropped for a vault lock, and the
+    /// preferences revision they were last taken from (a read that started before a lock, or
+    /// that is older than what was already taken — a save overtook it — is not kept), and a
+    /// digest of the words themselves (a highlight-only push goes out only while it is the same).
+    highlight_gen: DashMap<String, (u64, u64, u64)>,
 }
 
 /// Which networks PM Protection is on for, as last seen in the account's synced preferences:
@@ -838,17 +919,26 @@ struct PmGuardFlags {
     enabled: bool,
     #[serde(default)]
     net: std::collections::BTreeMap<String, bool>,
+    /// "Turn off private messages" (globally / per network): nothing from strangers is pushed
+    /// while the settings cannot be read either.
+    #[serde(default)]
+    off: bool,
+    #[serde(default)]
+    net_off: std::collections::BTreeMap<String, bool>,
 }
 
 impl PmGuardFlags {
     fn of(p: &NotifPrefs) -> Self {
-        PmGuardFlags { enabled: p.pm_protect.enabled, net: p.pm_protect_net.iter().map(|(k, v)| (k.clone(), v.enabled)).collect() }
+        PmGuardFlags { enabled: p.pm_protect.enabled, net: p.pm_protect_net.iter().map(|(k, v)| (k.clone(), v.enabled)).collect(),
+            off: p.pm_protect.off, net_off: p.pm_protect_net.iter().map(|(k, v)| (k.clone(), v.off)).collect() }
     }
     fn prefs(&self) -> NotifPrefs {
         let mut p = NotifPrefs::default();
         p.pm_protect.enabled = self.enabled;
+        p.pm_protect.off = self.off;
         for (conn_id, enabled) in &self.net {
-            p.pm_protect_net.insert(conn_id.clone(), PmProtect { enabled: *enabled, ..PmProtect::default() });
+            let off = self.net_off.get(conn_id).copied().unwrap_or(false);
+            p.pm_protect_net.insert(conn_id.clone(), PmProtect { enabled: *enabled, off, ..PmProtect::default() });
         }
         p
     }
@@ -866,6 +956,8 @@ impl NotificationManager {
             test_outbox: std::sync::Mutex::new(None),
             push_queues: DashMap::new(),
             synced_pm: DashMap::new(),
+            highlight_words: DashMap::new(),
+            highlight_gen: DashMap::new(),
         }
     }
 
@@ -899,7 +991,7 @@ impl NotificationManager {
                 let Some(job) = job else { continue };
                 // A panic in one decision must not stop the account's queue for good.
                 let decided = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(manager.maybe_notify_noted(&username,
-                    &job.user_nick, &job.conn_id, &job.net_label, &job.conversation, &job.from, job.prefix.as_deref(), &job.text, job.ts, job.note))).await;
+                    &job.user_nick, &job.conn_id, &job.net_label, &job.conversation, &job.from, job.prefix.as_deref(), &job.text, job.ts, job.msg_id, job.note))).await;
                 if let Ok(Some(payload)) = decided {
                     let (manager, username) = (Arc::clone(&manager), username.clone());
                     tokio::spawn(async move { manager.deliver(&username, payload).await });
@@ -1048,6 +1140,8 @@ impl NotificationManager {
         let _ = tokio::fs::remove_file(self.prefs_path(username)).await;
         let _ = tokio::fs::remove_file(self.pm_guard_path(username)).await;
         self.synced_pm.remove(username);
+        self.highlight_words.remove(username);
+        self.highlight_gen.remove(username);
     }
 
     pub async fn load_subscriptions(&self, username: &str) -> Vec<PushSubscription> {
@@ -1138,7 +1232,7 @@ impl NotificationManager {
                 user_nick: chat.user_nick.to_string(),
                 conn_id: chat.conn_id.to_string(), net_label: chat.net_label.to_string(),
                 conversation: chat.conversation.to_string(), from: chat.from.to_string(),
-                prefix: chat.prefix.map(str::to_string), text: chat.text.to_string(), ts: chat.ts, note,
+                prefix: chat.prefix.map(str::to_string), text: chat.text.to_string(), ts: chat.ts, msg_id: chat.msg_id, note,
             }),
         })
     }
@@ -1159,7 +1253,7 @@ impl NotificationManager {
         ts:        i64,
     ) {
         let chat = IncomingChat { username, user_nick, conn_id, net_label, conversation: target, from, prefix: None,
-            text, ts, notice: false, push_ok: true, away: true };
+            text, ts, notice: false, push_ok: true, away: true, msg_id: 0 };
         if let Some(push) = self.incoming(chat) { push.submit(); }
     }
 
@@ -1177,6 +1271,7 @@ impl NotificationManager {
         prefix:    Option<&str>,
         text:      &str,
         ts:        i64,
+        msg_id:    u64,
         note:      LineNote,
     ) -> Option<String> {
         if note.skip.is_some() { return None; }
@@ -1199,7 +1294,34 @@ impl NotificationManager {
         if prefs.muted_channels.iter().any(|c| c.eq_ignore_ascii_case(&chan_key)) { return None; }
 
         let is_dm      = !target.starts_with(['#', '&', '+', '!']);
-        let is_mention = text_mentions_nick(text, user_nick);
+        let mut is_mention = text_mentions_nick(text, user_nick);
+        // The account's own highlight words count as a mention, as they do inside the app
+        // (app.js checkMention), where the choice depends on one. Never in an encrypted chat:
+        // not inside an encrypted line's wire text (a short word could turn up inside the
+        // ciphertext), and not a readable line in a chat this account encrypts either (looked
+        // up only when a word matched).
+        let needs_mention = match prefs.trigger.as_str() {
+            "all_messages" | "dms_only" => false,
+            "mentions_only" => true,
+            _ => !is_dm,
+        };
+        // The unlock session the words were read in, taken together with the match: a lock
+        // (and a new unlock) while the chat is looked up ends it, and the push goes nowhere.
+        let mut highlight_only = None;
+        let mark = self.highlight_mark(username);
+        // (The exact encryption wire forms only: a plain line that merely starts with "[e2e" is
+        // matched, as the app matches it.)
+        if needs_mention && !is_mention && !e2e_wire_exact(text) && self.highlight_hit(username, text)
+            && !chat_is_encrypted(username, conn_id, target).await
+            && !vault_locked(username) {
+            // Words changed while the chat was looked up (same unlock session): the line is
+            // checked against the words as they are now, not dropped for the change itself.
+            let now = self.highlight_mark(username);
+            if now == mark || (now.0 == mark.0 && self.highlight_hit(username, text)) {
+                is_mention = true;
+                highlight_only = Some(now);
+            }
+        }
 
         let should_notify = match prefs.trigger.as_str() {
             "all_messages"      => true,
@@ -1232,7 +1354,9 @@ impl NotificationManager {
 
         // R3-S: one push per burst from one sender in one conversation (see COALESCE_*).
         // After every filter, so only a push that really goes out starts a window.
-        let window = if e2e_wire_like(text) { COALESCE_ENCRYPTED } else { COALESCE_PLAIN };
+        // (The encrypted interval for the exact wire forms only: a plain line that merely starts
+        // like one is a plain line.)
+        let window = if e2e_wire_exact(text) { COALESCE_ENCRYPTED } else { COALESCE_PLAIN };
         if !claim_burst(username, conn_id, target, from, note.arrival, window) {
             debug!("Push for {} coalesced with the previous one from the same sender", username);
             return None;
@@ -1245,7 +1369,18 @@ impl NotificationManager {
             return None;
         }
 
-        let payload = push_payload(conn_id, net_label, target, from, text, ts, is_dm);
+        let mut payload = push_payload(conn_id, net_label, target, from, text, ts, is_dm, vault_locked(username));
+        if msg_id > 0 { payload["msg_id"] = serde_json::json!(msg_id); }   // (a tap finds exactly this line)
+        // Only a highlight word made this push: dropped at sending time if the vault is locked
+        // by then (the words are gone with the key). The mark never leaves the server.
+        // (With the words' revision: a change of the words since, or of anything saved with them,
+        // drops it too.)
+        if let Some((session, rev)) = highlight_only {
+            payload[HIGHLIGHT_ONLY] = serde_json::json!([session, rev]);
+            // (The line, to check it again against the words as they are when it goes out; kept
+            // on the server only, removed with the mark.)
+            payload[HIGHLIGHT_TEXT] = serde_json::json!(text);
+        }
 
         #[cfg(test)]
         if let Some(outbox) = self.test_outbox.lock().unwrap().as_mut() { outbox.push(payload); return None; }
@@ -1310,6 +1445,13 @@ impl NotificationManager {
         // fans out one signed web-push per endpoint. Route through the SAME
         // per-user rate limit as maybe_notify so a MonitorPush flood (across
         // sockets) cannot drive unbounded outbound POSTs / self-spam devices.
+        // Every open page reports the same change: one push per nick and status a minute; Do Not
+        // Disturb and push turned off apply too. (Checked before the shared push allowance is
+        // charged, so duplicates do not use up the allowance chat pushes need.)
+        // (Settings first: an alert held back by Do Not Disturb does not use up the minute.)
+        let prefs = self.load_prefs(username).await;
+        if !prefs.enabled || dnd_active_now(&prefs) { return; }
+        if !monitor_push_due(username, nick, status, std::time::Instant::now()) { return; }
         if !rate_limit_allow(username) {
             warn!("Push rate limit hit for {} — dropping monitor notification", username);
             return;
@@ -1408,6 +1550,30 @@ impl NotificationManager {
         let signature = sig_builder.build()?;
 
         let mut builder = WebPushMessageBuilder::new(&subscription_info)?;
+        // Checked again right before it is encrypted: a vault locked while the subscriptions
+        // and the endpoint were being looked up sends no message text either.
+        // A highlight-only push: its chat looked up again too (marked for encryption meanwhile).
+        let highlight_chat = highlight_only_chat(payload);
+        if let Some((conn_id, target, from)) = &highlight_chat {
+            if chat_is_encrypted(username, conn_id, target).await {
+                debug!("Highlight-only push for {} dropped: the chat is encrypted now", username);
+                release_burst(username, conn_id, target, from);
+                return Ok(reqwest::StatusCode::OK);
+            }
+        }
+        // Words changed meanwhile in the same unlock session: still sent if the line matches the
+        // words as they are now (editing another word does not cancel it).
+        let mut mark_now = self.highlight_mark(username);
+        if highlight_chat.is_some() {
+            if let Some((decided, line)) = highlight_decided(payload) {
+                if decided.0 == mark_now.0 && decided.1 != mark_now.1 && self.highlight_hit(username, &line) { mark_now = decided; }
+            }
+        }
+        let Some(payload) = payload_for_now(username, payload, mark_now) else {
+            debug!("Highlight-only push for {} dropped: the vault was locked or the words changed meanwhile", username);
+            if let Some((conn_id, target, from)) = &highlight_chat { release_burst(username, conn_id, target, from); }
+            return Ok(reqwest::StatusCode::OK);
+        };
         builder.set_payload(ContentEncoding::Aes128Gcm, payload.as_bytes());
         builder.set_vapid_signature(signature);
         builder.set_ttl(86400); // 24 hours — push service will retry delivery
@@ -1522,6 +1688,61 @@ impl NotificationManager {
         }
     }
 
+    /// The account's highlight words as its synced preferences hold them right now (read or
+    /// written while the vault is open). Kept in memory only: a restart, or a lock of the vault,
+    /// forgets them until the next unlock reads them again.
+    /// Taken before reading the preferences whose words `note_highlight_words` keeps.
+    pub(crate) fn highlight_session(&self, username: &str) -> u64 {
+        self.highlight_gen.get(username).map_or(0, |g| g.0)
+    }
+    /// The unlock session and the revision of the preferences the words were taken from: a
+    /// highlight-only push is sent only while both are still the same.
+    fn highlight_mark(&self, username: &str) -> (u64, u64) {
+        // (The words themselves, not the revision of every saved setting: a favourite or an
+        // unread mark saved meanwhile leaves the push alone.)
+        self.highlight_gen.get(username).map_or((0, 0), |g| (g.0, g.2))
+    }
+
+    pub(crate) fn note_highlight_words(&self, username: &str, session: u64, fields: &serde_json::Map<String, serde_json::Value>) {
+        let revision = crate::preferences::revision(fields);
+        let words = highlight_words_from_synced(fields);
+        {
+            // Under this account's entry: a lock's forget_highlight_words waits for it.
+            let mut g = self.highlight_gen.entry(username.to_owned()).or_insert((0, 0, 0));
+            if g.0 != session || revision < g.1 { return; }   // a lock came, or a newer save
+            g.1 = revision;
+            g.2 = words_digest(&words);
+            if words.is_empty() { self.highlight_words.remove(username); }
+            else { self.highlight_words.insert(username.to_owned(), Arc::new(words)); }
+        }
+        // Read before a lock that came meanwhile: not kept. Checked after the insert, so a
+        // lock either sees them here or its own forget_highlight_words removes them.
+        if vault_locked(username) { self.highlight_words.remove(username); }
+    }
+
+    /// Tests: whether highlight words are held for `username`.
+    #[cfg(test)]
+    pub(crate) fn holds_highlight_words(&self, username: &str) -> bool { self.highlight_words.contains_key(username) }
+
+    /// The vault was locked: the highlight words go until an unlock reads them again.
+    pub(crate) fn forget_highlight_words(&self, username: &str) {
+        let mut g = self.highlight_gen.entry(username.to_owned()).or_insert((0, 0, 0));
+        g.0 += 1;
+        g.1 = 0;   // the next unlock starts afresh
+        g.2 = 0;
+        self.highlight_words.remove(username);
+    }
+
+    /// Whether `text` holds one of the account's highlight words, matched as the app matches
+    /// them (anywhere in the line, any case, IRC formatting ignored). Never while the vault is
+    /// locked: the words are dropped then.
+    fn highlight_hit(&self, username: &str, text: &str) -> bool {
+        if vault_locked(username) { self.highlight_words.remove(username); return false; }
+        let Some(words) = self.highlight_words.get(username).map(|w| w.clone()) else { return false };
+        let line = irc_plain(text).to_lowercase();
+        words.iter().any(|w| line.contains(w.as_str()))
+    }
+
     /// While the synced preferences can't be read (vault locked): PM Protection as they last
     /// showed it, or after a restart which networks it was on for (no allow list then, so only
     /// the push copy's list and the other contact evidence let anyone through).
@@ -1536,9 +1757,64 @@ impl NotificationManager {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+/// Most highlight words (and characters per word) a push decision looks at.
+const MAX_HIGHLIGHT_WORDS: usize = 200;
+const MAX_HIGHLIGHT_WORD_CHARS: usize = 200;
+
+/// `highlightWords` from the synced preferences (app.js addHighlightWord): lower-cased,
+/// trimmed, no empty or repeated words.
+fn highlight_words_from_synced(fields: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for w in fields.get("highlightWords").and_then(serde_json::Value::as_array).into_iter().flatten() {
+        let Some(w) = w.as_str() else { continue };
+        let w = w.trim().to_lowercase();
+        if w.is_empty() || w.chars().count() > MAX_HIGHLIGHT_WORD_CHARS || words.contains(&w) { continue; }
+        words.push(w);
+        if words.len() >= MAX_HIGHLIGHT_WORDS { break; }
+    }
+    words
+}
+
+/// A line without its IRC formatting codes, as app.js `_msgsPlain` shows it: a colour code
+/// takes up to two digits, and a comma only when background digits follow it.
+fn irc_plain(text: &str) -> String {
+    let b: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let digits = |i: usize, max: usize, hex: bool| {
+        let mut n = 0;
+        while n < max && b.get(i + n).is_some_and(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() }) { n += 1; }
+        n
+    };
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            '\x03' => {
+                i += 1;
+                let fg = digits(i, 2, false);
+                if fg > 0 {
+                    i += fg;
+                    if b.get(i) == Some(&',') { let bg = digits(i + 1, 2, false); if bg > 0 { i += 1 + bg; } }
+                }
+            }
+            '\x04' => {
+                i += 1;
+                if digits(i, 6, true) == 6 {
+                    i += 6;
+                    if b.get(i) == Some(&',') && digits(i + 1, 6, true) == 6 { i += 7; }
+                }
+            }
+            '\x02' | '\x1d' | '\x1e' | '\x1f' | '\x16' | '\x0f' | '\x11' | '\x12' | '\x13' => i += 1,
+            c => { out.push(c); i += 1; }
+        }
+    }
+    out
+}
+
 fn text_mentions_nick(text: &str, nick: &str) -> bool {
     if nick.is_empty() { return false; }
-    let t = text.to_lowercase();
+    // (IRC formatting removed first, as the app matches the line it shows: a colour code right
+    // before the nick is not part of the word around it.)
+    let t = irc_plain(text).to_lowercase();
     let n = nick.to_lowercase();
     // Whole-word matching: nick must be bounded by non-alphanumeric chars or string edges
     let is_boundary = |c: char| !c.is_alphanumeric() && c != '_';
@@ -1571,6 +1847,18 @@ fn parse_hhmm(s: &str) -> Option<i64> {
 /// `dnd_tz_offset` (JS `getTimezoneOffset()`, minutes to ADD to local to reach UTC,
 /// so local = UTC − offset). A bad/zero offset degrades to UTC evaluation, never a
 /// panic; the `% 1440` bounds any absurd client-supplied offset.
+/// One Monitor push per account, nick and status a minute (each open page asks for it).
+fn monitor_push_due(username: &str, nick: &str, status: &str, now: Instant) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<std::collections::HashMap<String, Instant>>> = OnceLock::new();
+    let key = format!("{username}\n{}\n{status}", nick.to_lowercase());
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 4096 { seen.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(60)); }
+    if seen.get(&key).is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(60)) { return false; }
+    seen.insert(key, now);
+    true
+}
+
 fn dnd_active_now(prefs: &NotifPrefs) -> bool {
     if prefs.dnd { return true; }
     let (Some(sv), Some(ev)) = (parse_hhmm(&prefs.dnd_start), parse_hhmm(&prefs.dnd_end)) else {
@@ -1593,6 +1881,8 @@ fn dnd_active_now(prefs: &NotifPrefs) -> bool {
 
 /// Body shown for an end-to-end encrypted message. The server cannot read it.
 const ENCRYPTED_PUSH_BODY: &str = "🔒 Encrypted message";
+/// The body for a line that only starts like an encryption line.
+const AMBIGUOUS_PUSH_BODY: &str = "New message";
 
 /// Text in the E2E wire namespace (Signal DMs, X3DH setup, shared-key channels),
 /// or any other `[e2e…]` frame. A broad match is the safe direction here: it only
@@ -1601,19 +1891,138 @@ fn e2e_wire_like(text: &str) -> bool {
     crate::e2e_wire_text(text) || text.starts_with("[e2e")
 }
 
+/// The encryption wire forms exactly as the browser recognises them (e2e.js / app.js): a plain
+/// line that only starts like one ("[e2edm-notes] …") is ordinary text for highlight words.
+/// Any numbered version of the DM form counts too ("[e2edm3]…" from a newer client).
+fn e2e_wire_exact(text: &str) -> bool {
+    if ["sd8~", "[e2ex3dh]"].iter().any(|p| text.starts_with(p)) { return true; }
+    text.strip_prefix("[e2edm").and_then(|rest| {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        (digits > 0).then(|| rest[digits..].starts_with(']'))
+    }).unwrap_or(false)
+}
+
+/// Whether an account's vault is locked (set once at start-up from the vault manager).
+type VaultProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+static VAULT_LOCKED: std::sync::OnceLock<VaultProbe> = std::sync::OnceLock::new();
+pub fn set_vault_probe(probe: VaultProbe) { let _ = VAULT_LOCKED.set(probe); }
+fn vault_locked(username: &str) -> bool {
+    VAULT_LOCKED.get().map(|f| f(username)).unwrap_or(false)
+}
+/// Tests: mark `username`'s vault locked or open for the push engine (other accounts stay open).
+#[cfg(test)]
+pub(crate) fn test_vault_locked(username: &str, locked: bool) {
+    static LOCKED: std::sync::OnceLock<DashMap<String, ()>> = std::sync::OnceLock::new();
+    let set = LOCKED.get_or_init(DashMap::new);
+    let _ = VAULT_LOCKED.set(Arc::new(|u: &str| LOCKED.get().is_some_and(|s| s.contains_key(u))));
+    if locked { set.insert(username.to_owned(), ()); } else { set.remove(username); }
+}
+/// Whether a conversation is one this account encrypts (e2e protected names; set once at
+/// start-up). Unknown counts as encrypted.
+type ProtectedProbe = Arc<dyn Fn(String, String, String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+static PROTECTED_CHAT: std::sync::OnceLock<ProtectedProbe> = std::sync::OnceLock::new();
+pub fn set_protected_probe(probe: ProtectedProbe) { let _ = PROTECTED_CHAT.set(probe); }
+async fn chat_is_encrypted(username: &str, conn_id: &str, target: &str) -> bool {
+    match PROTECTED_CHAT.get() {
+        Some(f) => f(username.to_owned(), conn_id.to_owned(), target.to_owned()).await,
+        None => false,
+    }
+}
+/// Tests: `username`'s conversation `target` counts as encrypted (others do not).
+#[cfg(test)]
+pub(crate) fn test_encrypted_chat(username: &str, target: &str) {
+    static ENCRYPTED: std::sync::OnceLock<DashMap<(String, String), ()>> = std::sync::OnceLock::new();
+    let set = ENCRYPTED.get_or_init(DashMap::new);
+    let _ = PROTECTED_CHAT.set(Arc::new(|u: String, _c: String, t: String| {
+        let hit = ENCRYPTED.get().is_some_and(|s| s.contains_key(&(u, t.to_lowercase())));
+        Box::pin(async move { hit })
+    }));
+    set.insert((username.to_owned(), target.to_lowercase()), ());
+}
+/// The body of a push while the vault is locked (the same words the app uses).
+const LOCKED_PUSH_BODY: &str = "🔒 Unlock CryptIRC to read this message";
+/// A chat push decided before the vault was locked: its text goes (Monitor and test
+/// pushes, which carry no chat, keep theirs).
+/// The internal mark of a push that only a highlight word made (see `payload_for_now`).
+const HIGHLIGHT_ONLY: &str = "_highlight_only";
+/// The line a highlight-only push was decided on (server-side only, like the mark).
+const HIGHLIGHT_TEXT: &str = "_highlight_text";
+/// The mark and the line of a highlight-only push.
+fn highlight_decided(payload: &str) -> Option<((u64, u64), String)> {
+    let v = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let a = v.get(HIGHLIGHT_ONLY)?.as_array()?;
+    Some(((a.first()?.as_u64()?, a.get(1)?.as_u64()?), v.get(HIGHLIGHT_TEXT)?.as_str()?.to_owned()))
+}
+/// The payload as it may go out right now: without the internal highlight mark; with no
+/// message text while the vault is locked; None for a highlight-only push while it is locked,
+/// or once the unlock session it was decided in has ended (a lock since, even if unlocked
+/// again: `session` is the account's highlight session now).
+fn payload_for_now<'a>(username: &str, payload: &'a str, mark: (u64, u64)) -> Option<std::borrow::Cow<'a, str>> {
+    // (Only the payload's own field marks it: the same words inside a message's text do not.)
+    let mut v = match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(v) if v.get(HIGHLIGHT_ONLY).is_some() => v,
+        _ => return Some(redact_if_vault_locked(username, payload)),
+    };
+    if vault_locked(username) { return None; }
+    let Some(o) = v.as_object_mut() else { return None };
+    o.remove(HIGHLIGHT_TEXT);
+    let decided = o.remove(HIGHLIGHT_ONLY).and_then(|m| {
+        let a = m.as_array()?;
+        Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?))
+    });
+    if decided != Some(mark) { return None; }
+    Some(std::borrow::Cow::Owned(v.to_string()))
+}
+/// A digest of the highlight words (in memory only; compared within this process).
+fn words_digest(words: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut h);
+    h.finish() | 1   // (never 0: 0 is "no words read")
+}
+/// The chat and sender of a highlight-only push (None for any other push).
+fn highlight_only_chat(payload: &str) -> Option<(String, String, String)> {
+    if !payload.contains(HIGHLIGHT_ONLY) { return None; }
+    let v = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    v.get(HIGHLIGHT_ONLY)?;
+    Some((v.get("conn_id")?.as_str()?.to_owned(), v.get("target")?.as_str()?.to_owned(),
+          v.get("from").and_then(|f| f.as_str()).unwrap_or("").to_owned()))
+}
+fn redact_if_vault_locked<'a>(username: &str, payload: &'a str) -> std::borrow::Cow<'a, str> {
+    if !vault_locked(username) { return std::borrow::Cow::Borrowed(payload); }
+    redact_chat_payload(payload)
+}
+fn redact_chat_payload(payload: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(payload) else { return std::borrow::Cow::Borrowed(payload); };
+    let chat = v.get("conn_id").and_then(|c| c.as_str()).is_some_and(|c| !c.is_empty())
+        || v.get("target").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty());
+    if !chat || v.get("locked").and_then(|l| l.as_bool()) == Some(true) { return std::borrow::Cow::Borrowed(payload); }
+    v["body"] = serde_json::Value::String(LOCKED_PUSH_BODY.to_string());
+    v["locked"] = serde_json::Value::Bool(true);
+    std::borrow::Cow::Owned(v.to_string())
+}
+
 /// Build the push payload. DSE-6-4/7-3: for E2E wire the body is a fixed
 /// placeholder, so no ciphertext (or its length) is handed to the push service
 /// and the lock screen shows no base64 gibberish. The routing fields stay: the
 /// service worker needs them to open the right chat, and they sit inside the
 /// RFC 8291 envelope the provider cannot open.
-fn push_payload(conn_id: &str, net_label: &str, target: &str, from: &str, text: &str, ts: i64, is_dm: bool) -> serde_json::Value {
+fn push_payload(conn_id: &str, net_label: &str, target: &str, from: &str, text: &str, ts: i64, is_dm: bool, locked: bool) -> serde_json::Value {
     let title = if is_dm {
         format!("CryptIRC — DM from {}", from)
     } else {
         format!("CryptIRC — {} ({})", target, net_label)
     };
-    let body = if e2e_wire_like(text) {
+    // (No message text in the body: an encryption line, or one that only starts like one.)
+    let encrypted = e2e_wire_like(text);
+    let body = if locked {
+        LOCKED_PUSH_BODY.to_string()
+    } else if e2e_wire_exact(text) {
         format!("<{}> {}", from, ENCRYPTED_PUSH_BODY)
+    } else if e2e_wire_like(text) {
+        // Starts like an encryption line but isn't one: no text (it may still be one a newer
+        // client sends), and not called encrypted either.
+        format!("<{}> {}", from, AMBIGUOUS_PUSH_BODY)
     } else {
         format!("<{}> {}", from, truncate(text, 120))
     };
@@ -1625,6 +2034,10 @@ fn push_payload(conn_id: &str, net_label: &str, target: &str, from: &str, text: 
         "from":     from,
         "ts":       ts,
         "is_dm":    is_dm,
+        // (The service worker marks whether the notification shows message text from this, not
+        // from the wording: a plain message can end in the same words.)
+        "encrypted": encrypted,
+        "locked":   locked,
         "tag":      format!("{}/{}", conn_id, target),
     })
 }
@@ -1980,16 +2393,39 @@ mod push_filter_tests {
         // DSE-6-4/7-3: Signal DM, X3DH header (whole and fragmented), shared-key channel.
         for wire in ["[e2edm2]eyJoIjp7ImQiOiJBQUFBIn0sImMiOiJCQkJCIn0=", "[e2ex3dh]AAAA~BBBB",
                      "[e2ex3dh]~abcd~1~2~AAAA", "sd8~eyJ2IjoxLCJjIjoiQUFBQSJ9", "[e2edm3]future"] {
-            let p = push_payload("c1", "Libera", "alice", "alice", wire, 7, true);
+            let p = push_payload("c1", "Libera", "alice", "alice", wire, 7, true, false);
             assert_eq!(p["body"], "<alice> 🔒 Encrypted message", "{wire}");
+            assert_eq!(p["encrypted"], true, "{wire}");
             assert!(!p.to_string().contains(&wire[4..]), "{wire}");
         }
-        let p = push_payload("c1", "Libera", "#sec", "bob", "sd8~eyJ2IjoxfQ==", 7, false);
+        // A plain line that only starts like one: no text, and not called encrypted.
+        let p = push_payload("c1", "Libera", "#dev", "bob", "[e2edm-notes] deploy", 7, false, false);
+        assert_eq!(p["body"], "<bob> New message");
+        assert!(e2e_wire_exact("[e2edm12]x") && !e2e_wire_exact("[e2edm]x") && !e2e_wire_exact("[e2edm-notes] x"));
+        let p = push_payload("c1", "Libera", "#sec", "bob", "sd8~eyJ2IjoxfQ==", 7, false, false);
         assert_eq!(p["body"], "<bob> 🔒 Encrypted message");
         assert_eq!(p["tag"], "c1/#sec");
         // Ordinary text keeps its preview.
-        let p = push_payload("c1", "Libera", "alice", "alice", "hello there", 7, true);
+        let p = push_payload("c1", "Libera", "alice", "alice", "hello there", 7, true, false);
         assert_eq!(p["body"], "<alice> hello there");
+        assert_eq!(p["encrypted"], false);
+        // A plain message that only ends in the same words is still a readable preview.
+        let p = push_payload("c1", "Libera", "alice", "alice", "look: 🔒 Encrypted message", 7, true, false);
+        assert_eq!(p["encrypted"], false);
+        // The vault locked: no message text, also for a phone whose app is asleep.
+        let p = push_payload("c1", "Libera", "alice", "alice", "a secret", 7, true, true);
+        assert_eq!(p["body"], "🔒 Unlock CryptIRC to read this message");
+        assert_eq!(p["locked"], true);
+        assert!(!p.to_string().contains("a secret"));
+        // A push decided before the lock loses its text when it is sent; Monitor keeps its own.
+        let early = push_payload("c1", "Libera", "alice", "alice", "a secret", 7, true, false).to_string();
+        let sent = redact_chat_payload(&early);
+        assert!(!sent.contains("a secret"));
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(sent["locked"], true);
+        assert_eq!(sent["target"], "alice");
+        let monitor = serde_json::json!({"title": "CryptIRC — Monitor", "body": "🟢 bob is online"}).to_string();
+        assert_eq!(redact_chat_payload(&monitor), monitor);
         assert_eq!(p["title"], "CryptIRC — DM from alice");
     }
 
@@ -2009,6 +2445,91 @@ mod push_filter_tests {
         // and the oldest form (pre-DND) still parses
         let older = r#"{"enabled":false,"trigger":"dms_only","muted_networks":[],"muted_channels":[]}"#;
         assert!(serde_json::from_str::<NotifPrefs>(older).is_ok());
+    }
+
+    /// A push only a highlight word made goes out without its internal mark, and not at all
+    /// once the vault is locked; other pushes keep today's behaviour (text hidden when locked).
+    #[test]
+    fn highlight_only_push_is_dropped_once_locked() {
+        let user = "hl-only-send";
+        let mut p = serde_json::json!({"title": "t", "body": "<a> deploy", "conn_id": "c", "target": "#dev"});
+        p[HIGHLIGHT_ONLY] = serde_json::json!([0u64, 7u64]);
+        let p = p.to_string();
+        let sent = payload_for_now(user, &p, (3, 7)).unwrap_or_default();
+        assert!(sent.is_empty(), "decided in session 0, sent in session 3 (a lock and unlock since): dropped");
+        assert!(payload_for_now(user, &p, (0, 8)).is_none(), "the words were saved again since: dropped");
+        let sent = payload_for_now(user, &p, (0, 7)).unwrap();
+        assert!(!sent.contains(HIGHLIGHT_ONLY) && sent.contains("deploy"));
+        // The line kept for the second check never leaves the server.
+        let mut q: serde_json::Value = serde_json::from_str(&p).unwrap();
+        q[HIGHLIGHT_TEXT] = serde_json::json!("<a> deploy now");
+        let q = q.to_string();
+        assert_eq!(highlight_decided(&q), Some(((0, 7), "<a> deploy now".to_owned())));
+        assert!(!payload_for_now(user, &q, (0, 7)).unwrap().contains(HIGHLIGHT_TEXT));
+        assert_eq!(highlight_only_chat(&p), Some(("c".to_owned(), "#dev".to_owned(), String::new())));
+        // A dropped highlight push releases its sender's window: a mention right after it pushes.
+        let t0 = Instant::now();
+        assert!(claim_burst(user, "c", "#dev", "a", t0, COALESCE_PLAIN));
+        assert!(!claim_burst(user, "c", "#dev", "a", t0 + Duration::from_secs(1), COALESCE_PLAIN));
+        release_burst(user, "c", "#dev", "a");
+        assert!(claim_burst(user, "c", "#dev", "a", t0 + Duration::from_secs(1), COALESCE_PLAIN));
+        super::test_vault_locked(user, true);
+        assert!(payload_for_now(user, &p, (0, 7)).is_none());
+        let plain = serde_json::json!({"title": "t", "body": "<a> me: hi", "conn_id": "c", "target": "#dev"}).to_string();
+        assert!(payload_for_now(user, &plain, (0, 7)).unwrap().contains(LOCKED_PUSH_BODY));
+        super::test_vault_locked(user, false);
+        // The same words in a message's text are not the flag: an ordinary push still goes out.
+        let words = serde_json::json!({"title": "t", "body": "<a> me: see _highlight_only here", "conn_id": "c", "target": "#dev"}).to_string();
+        assert!(payload_for_now(user, &words, (0, 7)).is_some_and(|p| p.contains("see _highlight_only here")));
+        assert_eq!(highlight_only_chat(&words), None);
+        super::test_vault_locked(user, false);
+    }
+
+    /// A read of the preferences that a vault lock or a newer save overtook is not kept.
+    #[test]
+    fn highlight_words_from_an_overtaken_read_are_not_kept() {
+        let m = NotificationManager::new(std::env::temp_dir().join(format!("cryptirc-hl-gen-{}", std::process::id())).to_str().unwrap(),
+            VapidKeys { public_key: String::new(), private_key: String::new() });
+        let words = |w: &str, rev: u64| {
+            let mut f = serde_json::Map::new();
+            f.insert("highlightWords".into(), serde_json::json!([w]));
+            f.insert("_prefsFieldVersions".into(), serde_json::json!({}));
+            f.insert("_prefsRevision".into(), serde_json::json!(rev));
+            f
+        };
+        let u = "hl-gen";
+        let before = m.highlight_session(u);
+        m.forget_highlight_words(u);                       // a lock while the read was under way
+        m.note_highlight_words(u, before, &words("old", 1));
+        assert!(!m.holds_highlight_words(u));
+        let s = m.highlight_session(u);
+        m.note_highlight_words(u, s, &words("new", 5));     // a save
+        m.note_highlight_words(u, s, &words("older", 4));   // a read that started before it
+        assert!(m.highlight_hit(u, "brand new") && !m.highlight_hit(u, "older"));
+        // A push's mark: the same after an unrelated save (same words, newer revision), not after
+        // the words change.
+        let mark = m.highlight_mark(u);
+        m.note_highlight_words(u, s, &words("new", 6));
+        assert_eq!(m.highlight_mark(u), mark, "a save of other settings leaves the words' mark alone");
+        m.note_highlight_words(u, s, &words("other", 7));
+        assert_ne!(m.highlight_mark(u), mark, "changed words: a push decided before is dropped");
+    }
+
+    /// Highlight matching sees the line as app.js `_msgsPlain` shows it, and the word list as
+    /// app.js keeps it.
+    #[test]
+    fn highlight_text_and_words_match_app_js() {
+        assert_eq!(irc_plain("\x0304,01red\x03 \x02bold\x02 \x1ditalic\x0f"), "red bold italic");
+        // A coloured nick is still a mention (the app strips the code too).
+        assert!(text_mentions_nick("hi \x0304ghost\x03!", "ghost") && !text_mentions_nick("hi ghostly", "ghost"));
+        assert_eq!(irc_plain("\x034,x"), ",x");              // a comma stays when no digits follow it
+        assert_eq!(irc_plain("\x03123"), "3");               // at most two digits
+        assert_eq!(irc_plain("\x04ff0000,00ff00hex\x04zz"), "hexzz");
+        assert_eq!(irc_plain("\u{1F642} ünïcode"), "\u{1F642} ünïcode");
+        let mut f = serde_json::Map::new();
+        f.insert("highlightWords".into(), serde_json::json!([" Deploy ", "", 7, "deploy", "Ünï"]));
+        assert_eq!(highlight_words_from_synced(&f), vec!["deploy".to_string(), "ünï".to_string()]);
+        assert!(highlight_words_from_synced(&serde_json::Map::new()).is_empty());
     }
 
     #[test]
@@ -2104,7 +2625,7 @@ mod push_filter_tests {
     #[test]
     fn pm_protection_deliver_first_then_cooldown() {
         let mut p = prefs();
-        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["friend".into()] };
+        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 24, deliver_first: true, allow: vec!["friend".into()], off: false };
         let t0 = Instant::now();
         let u = "u-pm-first";
         // first DM from a stranger passes (client delivers it too) …
@@ -2132,10 +2653,43 @@ mod push_filter_tests {
 
     /// R3-S: lines noted out of order (a replayed copy after a newer live line) never move the
     /// state back, and a browser's late processing is covered by the grace period.
+    /// "Turn off private messages": read from the synced preferences (globally and per network),
+    /// the allow list still gets through, nothing from a stranger is pushed, and the automatic
+    /// reply goes out once an hour per sender and at most 20 an hour per account.
+    #[test]
+    fn pm_off_blocks_strangers_and_replies_sparingly() {
+        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+            r#"{"pmOff":true,"pmAllow":["Friend"],"pmNet":{"c2":{"override":true,"off":false}}}"#).unwrap();
+        let p = pm_prefs_from_synced(&fields);
+        assert!(p.pm_protect.off && !p.pm_protect.enabled, "off on its own, without the other protection");
+        assert!(pm_off_for(&p, "c1", "stranger"));
+        assert!(!pm_off_for(&p, "c1", "friend"), "the allow list still gets through");
+        assert!(!pm_off_for(&p, "c2", "stranger"), "a network that overrides it");
+        assert!(pm_protect_stranger(&p, "c1", "stranger"), "a stranger's key request is not answered either");
+        let now = Instant::now();
+        assert!(pm_protect_blocks(&p, "c1", "stranger", None, now), "not pushed, not even the first message");
+        assert!(!pm_protect_blocks(&p, "c1", "friend", None, now));
+        assert!(!pm_off_reply_allowed("NickServ", "me") && !pm_off_reply_allowed("irc.example.net", "me")
+            && !pm_off_reply_allowed("*status", "me") && !pm_off_reply_allowed("Me", "me") && pm_off_reply_allowed("bob", "me"));
+        let u = "pm-off-test-account";
+        assert!(pm_off_reply_due(u, "c1", "bob", now));
+        assert!(!pm_off_reply_due(u, "c1", "BOB", now + Duration::from_secs(60)), "once an hour per sender");
+        assert!(pm_off_reply_due(u, "c1", "bob", now + Duration::from_secs(3601)));
+        for i in 0..19 { assert!(pm_off_reply_due(u, "c1", &format!("s{i}"), now + Duration::from_secs(3602))); }   // 20 within the hour
+        assert!(!pm_off_reply_due(u, "c1", "one-too-many", now + Duration::from_secs(3603)), "20 an hour per account");
+        assert!(pm_off_reply_text("gh0st").contains("gh0st has private messages turned off"));
+        // A reply that did not go out gives its slot back.
+        let v = "pm-off-release-account";
+        let at = now + Duration::from_secs(10);
+        assert!(pm_off_reply_due(v, "c1", "carol", at));
+        pm_off_reply_release(v, "c1", "carol", at);
+        assert!(pm_off_reply_due(v, "c1", "carol", at + Duration::from_secs(1)), "released: due again");
+    }
+
     #[test]
     fn pm_protection_state_only_moves_forward() {
         let mut p = prefs();
-        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: true, allow: vec![] };
+        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: true, allow: vec![], off: false };
         let u = "u-pm-forward";
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(3000);
@@ -2152,7 +2706,7 @@ mod push_filter_tests {
     #[test]
     fn pm_protection_without_deliver_first_and_net_override() {
         let mut p = prefs();
-        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec![] };
+        p.pm_protect = PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec![], off: false };
         let t0 = Instant::now();
         let u = "u-pm-none";
         assert_eq!(pm_line(&p, u, "c1", "x", true, t0), Some("PM Protection"));
@@ -2162,7 +2716,7 @@ mod push_filter_tests {
         assert_eq!(pm_line(&p, u, "c1", "x", true, t0), Some("PM Protection"));
         // override allow list replaces the global one (app.js isPmAllowedFor)
         p.pm_protect.allow = vec!["pal".into()];
-        p.pm_protect_net.insert("c8".into(), PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec!["other".into()] });
+        p.pm_protect_net.insert("c8".into(), PmProtect { enabled: true, cooldown_hours: 1, deliver_first: false, allow: vec!["other".into()], off: false });
         assert_eq!(pm_line(&p, u, "c8", "pal", true, t0), Some("PM Protection"));
         assert_eq!(pm_line(&p, u, "c8", "other", true, t0), None);
         assert_eq!(pm_line(&p, u, "c1", "pal", true, t0), None);

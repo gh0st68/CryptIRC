@@ -407,7 +407,7 @@ mod tests {
         // No policy record (an account from before the setting existed), then "off", then a plain mark.
         assert!(refused(&store, "alice", NET, "bob").await);
         store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), asked: Some(true), ..Default::default() }).await.unwrap();
-        assert!(store.protected_names("alice").await.unwrap().1.is_empty());
+        assert_eq!(store.protected_names("alice").await.unwrap().1.len(), 2, "saved sessions stay protected with auto-encrypt off");
         assert!(refused(&store, "alice", NET, "bob").await && refused(&store, "alice", NET, "carol").await);
         store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), plain_add: vec![key("bob")], ..Default::default() }).await.unwrap();
         assert!(refused(&store, "alice", NET, "bob").await, "a plain mark does not release it either");
@@ -415,13 +415,16 @@ mod tests {
         store.update_dm_policy("alice", DmPolicyChange { enabled: Some(false), plain_remove: vec![key("bob")], ..Default::default() }).await.unwrap();
         assert!(store.set_guard_report("alice", DEVICE, vec![key("Bob")], vec![], vec![]).await.unwrap());
         assert!(refused(&store, "alice", NET, "bob").await, "reported: the policy file cannot release it");
-        assert!(!refused(&store, "alice", NET, "carol").await, "left out by the browser: the owner's confirmed choice");
+        assert!(refused(&store, "alice", NET, "carol").await, "left out by the browser: still a saved session, still protected");
+        store.update_dm_policy("alice", DmPolicyChange { off_add: vec![key("carol")], ..Default::default() }).await.unwrap();
+        assert!(!refused(&store, "alice", NET, "carol").await, "the owner turned encryption off for carol (/encrypt off)");
         store.update_dm_policy("alice", DmPolicyChange { enabled: Some(true), plain_add: vec![key("bob")], ..Default::default() }).await.unwrap();
         assert!(refused(&store, "alice", NET, "bob").await);
         // An empty report (or a forged one) never drops what the server's own files protect.
         store.update_dm_policy("alice", DmPolicyChange { plain_remove: vec![key("bob")], ..Default::default() }).await.unwrap();
         assert!(store.set_guard_report("alice", DEVICE, vec![], vec![format!("~off:@{NET}:#sec"), "__state__".into()], vec![]).await.unwrap());
-        assert!(refused(&store, "alice", NET, "bob").await && refused(&store, "alice", NET, "carol").await, "the policy encrypts them");
+        assert!(refused(&store, "alice", NET, "bob").await, "the saved session protects bob");
+        assert!(!refused(&store, "alice", NET, "carol").await, "the owner turned carol off: that wins over auto-encrypt");
         assert!(refused(&store, "alice", NET, "#sec").await, "a report cannot carry an opt-out marker");
         // A reported shared-key channel whose slot the server lost stays protected.
         assert!(store.set_guard_report("alice", DEVICE, vec![], vec![format!("@{NET}:#gone")], vec![]).await.unwrap());

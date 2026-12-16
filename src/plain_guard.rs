@@ -53,7 +53,7 @@ pub(crate) async fn send_permit(
 }
 
 fn notice(conn_id: &str, target: String, text: String) -> ServerEvent {
-    ServerEvent::IrcMessage {
+    ServerEvent::IrcMessage { history: false,
         replayed: false, conn_id: conn_id.to_owned(), from: "*".into(), target, text,
         ts: chrono::Utc::now().timestamp(), kind: MessageKind::Notice, msg_id: 0, prefix: None,
     }

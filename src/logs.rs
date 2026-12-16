@@ -99,6 +99,37 @@ pub struct EncryptedLogger {
     /// Newest reaction-log timestamp per reaction file (a catch-up Sync reads the file only
     /// when something newer than the browser has seen was recorded).
     reaction_log_newest: dashmap::DashMap<PathBuf, i64>,
+    /// One writer at a time per conversation (account + network + ASCII-folded target): a
+    /// line's id is taken and the line written under it, so within a conversation a later id
+    /// is never on disk before an earlier one (a catch-up from an id never skips a line that
+    /// was still being written). See `conversation_lock`.
+    conversation_locks: dashmap::DashMap<String, Arc<Mutex<()>>>,
+    /// Per account: every append holds it shared; Clear All Data holds it alone, so its
+    /// position and deletion are one boundary no write crosses (hold_appends).
+    clear_gates: dashmap::DashMap<String, Arc<tokio::sync::RwLock<()>>>,
+    /// Conversation directories whose expired `.rx` files were removed today (the date).
+    rx_pruned: dashmap::DashMap<PathBuf, String>,
+    /// Newest hidden-row id written (or read) per conversation (hidden_key): a catch-up that
+    /// is already past it reads no file. Every hidden row is written through append_irc_line,
+    /// which raises it, so it is never below what is on disk once known.
+    hidden_newest: dashmap::DashMap<String, u64>,
+    /// Day-log files written since they were last synced to disk (ordinary lines are not
+    /// synced at each write): committed_upto syncs those of a conversation before it hands
+    /// out a position, and only those. The value is the file's newest write's number (from
+    /// write_seq, never reused), so a sync clears the mark only when nothing was written since.
+    unsynced: dashmap::DashMap<PathBuf, u64>,
+    write_seq: std::sync::atomic::AtomicU64,
+}
+
+/// Why a hidden row was not appended (append_checked).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AppendRefused {
+    /// The reaction row a result is for is not in the conversation (cleared, or never was).
+    Missing,
+    /// The conversation's hidden rows are at their byte budget (RX_BUDGET_BYTES).
+    Full,
+    /// Not written (vault locked, no such conversation, an I/O error).
+    NotWritten,
 }
 
 /// r4 C1-6: concurrent history reads, process-wide and per account (a socket handles its
@@ -123,11 +154,66 @@ impl EncryptedLogger {
             read_slots: Arc::new(tokio::sync::Semaphore::new(LOG_READS_MAX_CONCURRENT)),
             user_read_slots: dashmap::DashMap::new(),
             reaction_log_newest: dashmap::DashMap::new(),
+            conversation_locks: dashmap::DashMap::new(),
+            clear_gates: dashmap::DashMap::new(),
+            rx_pruned: dashmap::DashMap::new(),
+            hidden_newest: dashmap::DashMap::new(),
+            unsynced: dashmap::DashMap::new(),
+            write_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The key of one conversation in hidden_newest (account, network, ASCII-folded target:
+    /// case variants are read as one conversation).
+    fn hidden_key(username: &str, conn_id: &str, target: &str) -> Option<String> {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        Some(format!("{}\n{}\n{}", username, encode_path_component(conn_id).ok()?, encode_path_component(target).ok()?.to_ascii_lowercase()))
+    }
+    fn note_hidden_newest(&self, key: Option<String>, id: u64) {
+        let Some(key) = key else { return };
+        if self.hidden_newest.len() > 16_384 { self.hidden_newest.clear(); }
+        let mut entry = self.hidden_newest.entry(key).or_insert(0);
+        if *entry < id { *entry = id; }
+    }
+
+    /// The writer lock of one conversation (see `conversation_locks`). Case variants of a
+    /// nick or channel share it (their directories are read as one conversation). Unused
+    /// locks are dropped once the map grows.
+    fn clear_gate(&self, username: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.clear_gates.entry(username.to_string()).or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))).clone()
+    }
+
+    /// Clear All Data (main.rs): no line of the account is written while this is held, so the
+    /// position taken under it, and the deletions made under it, are one boundary.
+    pub(crate) async fn hold_appends(&self, username: &str) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.clear_gate(username).write_owned().await
+    }
+
+    fn conversation_lock(&self, username: &str, enc_conn: &str, enc_target: &str) -> Arc<Mutex<()>> {
+        let key = format!("{}\n{}\n{}", username, enc_conn, conversation_lock_name(enc_target));
+        if self.conversation_locks.len() > 4096 {
+            self.conversation_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        self.conversation_locks.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
     /// r4 C1-6: wait for a per-account, then a process-wide history-read slot (always in
     /// that order, so no two readers can hold them crosswise).
+    /// Tests: holds the conversation's writer (as a write in progress would).
+    #[cfg(test)]
+    pub(crate) async fn hold_writer_for_tests(&self, username: &str, conn_id: &str, target: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.conversation_lock(username, &encode_path_component(conn_id).unwrap(), &encode_path_component(target).unwrap()).lock_owned().await
+    }
+
+    /// Tests: takes every read slot of the account (reads wait for them until it is dropped).
+    #[cfg(test)]
+    pub(crate) async fn hold_read_slots_for_tests(&self, username: &str) -> Vec<Box<dyn std::any::Any + Send>> {
+        let mut slots: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        for _ in 0..LOG_READS_PER_USER { slots.push(Box::new(self.read_slot(username).await)); }
+        slots
+    }
+
     async fn read_slot(&self, username: &str) -> ReadSlot {
         let user_sem = self.user_read_slots.entry(username.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(LOG_READS_PER_USER)))
@@ -299,7 +385,8 @@ impl EncryptedLogger {
                     };
                     while let Ok(Some(day_entry)) = days.next_entry().await {
                         let p = day_entry.path();
-                        if p.extension().map(|x| x == "log").unwrap_or(false) {
+                        // Hidden rows (`.rx`) take ids from the same sequence.
+                        if p.extension().map(|x| x == "log" || x == RX_EXT).unwrap_or(false) {
                             day_files.push(p);
                         }
                     }
@@ -324,10 +411,7 @@ impl EncryptedLogger {
             // encoded conn/target that append() bound the line to) plus the
             // date-named file, so AAD-bound lines decrypt and count toward
             // max_id; pre-#11 lines fall back to a plain decrypt.
-            let date       = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let enc_target = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-            let enc_conn   = p.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-            let aad        = log_aad(enc_conn, enc_target, date);
+            let aad        = file_aad(p);
             // #F21: bounded streaming read of the newest lines instead of
             // read_to_string materializing the whole day file.
             let enc_lines = read_recent_lines(p, MAX_DECRYPT_LINES).await;
@@ -378,7 +462,25 @@ impl EncryptedLogger {
         ts: i64, from: &str, text: &str, kind: &str,
         irc_recipient: Option<&str>, irc_network: Option<&str>, pm_prefix: Option<&str>,
     ) -> u64 {
-        if !self.crypto.is_unlocked(username).await { return 0; }
+        self.append_checked(username, conn_id, target, ts, from, text, kind, irc_recipient, irc_network, pm_prefix, None).await.unwrap_or(0)
+    }
+
+    /// append_irc_line, saying why a line was not written. `reaction_row`: a browser's result
+    /// for the encrypted reaction kept as that hidden row: written only while that row is in
+    /// the conversation, checked under the same writer lock the append takes (Clear History
+    /// takes it too), so a result never outlives its reaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_checked(
+        &self, username: &str, conn_id: &str, target: &str,
+        ts: i64, from: &str, text: &str, kind: &str,
+        irc_recipient: Option<&str>, irc_network: Option<&str>, pm_prefix: Option<&str>,
+        reaction_row: Option<u64>,
+    ) -> std::result::Result<u64, AppendRefused> {
+        use AppendRefused::NotWritten;
+        if !self.crypto.is_unlocked(username).await { return Err(NotWritten); }
+        // (Never across a Clear All Data: hold_appends.)
+        let gate = self.clear_gate(username);
+        let _gate = gate.read().await;
         // F2: a network UUID is always logged under its canonical (lower-case)
         // spelling, so no new re-cased `logs/<Variant>/` dir can ever be created.
         // Identity for every id the server generates (they are already lower-case).
@@ -389,9 +491,39 @@ impl EncryptedLogger {
         // encoding — see #52), and the reader validates the same way; reject
         // anything that can't be addressed.
         if encode_path_component(conn_id).is_err() || encode_path_component(target).is_err() {
-            return 0;
+            return Err(NotWritten);
+        }
+        let hidden = is_hidden_kind(kind);
+        // A hidden row goes in the file of the day the server received it (its byte budget is
+        // counted by those dates), whatever time its IRC line carries.
+        let path = self.log_path(conn_id, target, if hidden { chrono::Utc::now().timestamp() } else { ts }, kind);
+        // Bind the ciphertext to conn/target/date so it can't be relocated
+        // between log files and still decrypt (#11). Encoded components + the
+        // date-named file match exactly what the reader reconstructs.
+        let enc_conn   = encode_path_component(conn_id).unwrap_or_else(|_| "_".to_string());
+        let enc_target = encode_path_component(target).unwrap_or_else(|_| "_".to_string());
+        let aad        = file_aad(&path);
+        // One writer per conversation: the id is taken and the line written under the same
+        // lock, so ids reach the disk in order within the conversation (conversation_lock).
+        let lock = self.conversation_lock(username, &enc_conn, &enc_target);
+        let _writer = lock.lock().await;
+        // A hidden row (encrypted reaction, see is_hidden_kind) never starts a conversation:
+        // it is kept only beside messages already logged (checked under the lock Clear History
+        // takes, so it never brings a cleared conversation back), within its byte budget.
+        if hidden {
+            // (Its messages may be only in a directory of an older format: the same rules as for
+            // reading its history tell whether the chat is logged, codex-rx16.)
+            if !conversation_dir_exists(&path).await && !self.has_history(conn_id, target).await { return Err(NotWritten); }
+            if let Some(row) = reaction_row {
+                if !self.hidden_reaction_exists(username, conn_id, target, row).await { return Err(AppendRefused::Missing); }
+            }
+            if !self.rx_room(&path).await { return Err(AppendRefused::Full); }
         }
         let id = self.next_id(username).await;
+        #[cfg(test)]
+        if username == "slow-appends" && TEST_SLOW_APPENDS.load(std::sync::atomic::Ordering::Relaxed) && id % 3 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
         let (kind, bot_reply) = if kind == Self::BOT_REPLY_KIND { ("privmsg", true) } else { (kind, false) };
         let mut record = serde_json::json!({ "id": id, "ts": ts, "from": from, "text": text, "kind": kind });
         if bot_reply { record["bot"] = serde_json::Value::Bool(true); }
@@ -399,46 +531,191 @@ impl EncryptedLogger {
         if let Some(name) = irc_network { record["irc_network"] = serde_json::Value::String(name.into()); }
         if let Some(prefix) = pm_prefix { record["pm_prefix"] = serde_json::Value::String(prefix.into()); }
         let plaintext = record.to_string();
-        let path = self.log_path(conn_id, target, ts);
-        // Bind the ciphertext to conn/target/date so it can't be relocated
-        // between log files and still decrypt (#11). Encoded components + the
-        // date-named file match exactly what the reader reconstructs.
-        let enc_conn   = encode_path_component(conn_id).unwrap_or_else(|_| "_".to_string());
-        let enc_target = encode_path_component(target).unwrap_or_else(|_| "_".to_string());
-        let date       = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let aad        = log_aad(&enc_conn, &enc_target, date);
         let enc = match self.crypto.encrypt_aad(username, plaintext.as_bytes(), &aad).await {
             Ok(enc) => enc,
             Err(e) => {
                 tracing::error!("Log encrypt failed for {}: {}", username, e);
-                return 0;
+                return Err(NotWritten);
             }
         };
+        // (The nearest directory that exists before this write: a new file's name, and every
+        // directory made for it, are synced into it below.)
+        let mut existing = path.parent().map(Path::to_path_buf);
+        while let Some(dir) = existing.as_mut() {
+            if tokio::fs::metadata(&dir).await.is_ok() || !dir.pop() { break; }
+        }
         if let Some(parent) = path.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 tracing::error!("Log dir create failed ({:?}): {}", parent, e);
-                return 0;
+                return Err(NotWritten);
             }
         }
+        let new_file = tokio::fs::metadata(&path).await.is_err();
         let mut file = match tokio::fs::OpenOptions::new()
             .create(true).append(true).open(&path).await
         {
             Ok(f) => f,
             Err(e) => {
                 tracing::error!("Log open failed ({:?}): {}", path, e);
-                return 0;
+                return Err(NotWritten);
             }
         };
         if let Err(e) = file.write_all(format!("{}\n", enc).as_bytes()).await {
             tracing::error!("Log write failed ({:?}): {}", path, e);
-            return 0;
+            return Err(NotWritten);
         }
         if let Err(e) = file.flush().await {
             tracing::error!("Log flush failed ({:?}): {}", path, e);
-            return 0;
+            return Err(NotWritten);
+        }
+        // A hidden row's id is handed to the browsers as soon as it is written (a live event,
+        // a result's binding): it is on disk first, so no power loss can take back a row a
+        // browser already counts as there. An ordinary line's file is synced before a position
+        // that names it is handed out (committed_upto).
+        if hidden {
+            if let Err(e) = file.sync_data().await {
+                tracing::error!("Log sync failed ({:?}): {}", path, e);
+                return Err(NotWritten);
+            }
+        } else {
+            // (The write's number: a sync clears the mark only when nothing was written since.)
+            if self.unsynced.len() > 16_384 { self.unsynced.clear(); }
+            let seq = self.write_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            self.unsynced.insert(path.clone(), seq);
+        }
+        drop(file);
+        // A new day file (and any directory made for it): its name is synced into its directory
+        // before its id is reported, so no power loss takes back a file whose lines a position
+        // handed out later names (committed_upto syncs only file contents).
+        if new_file {
+            let mut dir = path.parent().map(Path::to_path_buf);
+            while let Some(d) = dir {
+                if d.as_os_str().is_empty() { break; }
+                let synced = async { tokio::fs::File::open(&d).await?.sync_all().await }.await;
+                if let Err(e) = synced {
+                    tracing::error!("Log dir sync failed ({:?}): {}", d, e);
+                    return Err(NotWritten);
+                }
+                if existing.as_deref() == Some(d.as_path()) { break; }
+                dir = d.parent().map(Path::to_path_buf);
+            }
+        }
+        if hidden {
+            self.note_hidden_newest(Self::hidden_key(username, conn_id, target), id);
+            self.prune_rx_files(&path).await;
         }
         // Only now is the line durably appended — safe to report its id.
-        id
+        Ok(id)
+    }
+
+    /// Whether the conversation of `written` (a hidden-row file) has room for another hidden
+    /// row: all its `.rx` files together below RX_BUDGET_BYTES, after its oldest days (never
+    /// today's) are given up for room. Call under the conversation's writer lock.
+    async fn rx_room(&self, written: &Path) -> bool {
+        let Some(dir) = written.parent() else { return false };
+        let today = chrono::Utc::now().date_naive().to_string();
+        let mut days: Vec<(String, PathBuf, u64)> = Vec::new();
+        let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return true };
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some(RX_EXT) { continue; }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let len = e.metadata().await.map(|m| m.len()).unwrap_or(0);
+            if is_day_stem(&stem) { days.push((stem, p, len)); }
+        }
+        days.sort();
+        let mut total: u64 = days.iter().map(|d| d.2).sum();
+        for (stem, p, len) in &days {
+            if total < RX_BUDGET_BYTES || *stem >= today { break; }
+            if tokio::fs::remove_file(p).await.is_ok() { total = total.saturating_sub(*len); }
+        }
+        total < RX_BUDGET_BYTES
+    }
+
+    /// Retention of hidden rows on disk: a conversation's `.rx` files older than
+    /// RX_RETENTION_DAYS are deleted (here when a hidden row is written there, at most once a
+    /// day per conversation; and by sweep_expired_rx for every conversation, also the quiet
+    /// ones). Past RX_BUDGET_BYTES the oldest days go too (never today's). Day logs are never
+    /// touched.
+    async fn prune_rx_files(&self, written: &Path) {
+        let Some(dir) = written.parent() else { return };
+        let today = chrono::Utc::now().date_naive();
+        let stamp = today.to_string();
+        let checked = self.rx_pruned.get(dir).is_some_and(|d| *d == stamp);
+        if !checked {
+            if self.rx_pruned.len() > 4096 { self.rx_pruned.clear(); }
+            self.rx_pruned.insert(dir.to_path_buf(), stamp.clone());
+            prune_rx_dir(dir, &(today - chrono::Duration::days(RX_RETENTION_DAYS)).to_string()).await;
+        }
+        // The budget, at every write.
+        let mut days: Vec<(String, PathBuf, u64)> = Vec::new();
+        let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return };
+        while let Ok(Some(e)) = rd.next_entry().await {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some(RX_EXT) { continue; }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let len = e.metadata().await.map(|m| m.len()).unwrap_or(0);
+            if is_day_stem(&stem) { days.push((stem, p, len)); }
+        }
+        days.sort();
+        let mut total: u64 = days.iter().map(|d| d.2).sum();
+        for (stem, p, len) in &days {
+            if total <= RX_BUDGET_BYTES || *stem >= stamp { break; }
+            if tokio::fs::remove_file(p).await.is_ok() { total = total.saturating_sub(*len); }
+        }
+    }
+
+    /// Whether the conversation (logged under `target`) can take another hidden row: all its
+    /// `.rx` files together are below RX_BUDGET_BYTES once its oldest days are given up (the
+    /// same rule the append checks under the writer lock, rx_room).
+    pub(crate) async fn hidden_budget_ok(&self, conn_id: &str, target: &str) -> bool {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let path = self.log_path(conn_id, target, chrono::Utc::now().timestamp(), SEALED_REACTION_KIND);
+        self.rx_room(&path).await
+    }
+
+    /// Retention for every conversation, also the quiet ones: deletes all `.rx` files older
+    /// than RX_RETENTION_DAYS (file names only: no vault needed). Run at start and then
+    /// every few hours (main.rs). Returns how many were deleted.
+    /// Every conversation that has history on this server, as (network id, name): what the
+    /// sweep of the accounts' encrypted-reaction records keeps (main.rs).
+    /// None when one could not be named (a directory whose name is a hash of a long name, or
+    /// unreadable): then the sweep removes nothing (codex-rx9).
+    pub(crate) async fn conversations(&self) -> Option<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        // (A listing that fails part way is not complete: None, codex-rx10.)
+        let mut conns = match tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("logs")).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(out),
+            Err(_) => return None,
+        };
+        while let Some(conn) = conns.next_entry().await.ok()? {
+            let Some(conn_id) = conn.file_name().to_str().and_then(crate::auth::validate_uuid) else { continue };
+            let mut targets = tokio::fs::read_dir(conn.path()).await.ok()?;
+            while let Some(t) = targets.next_entry().await.ok()? {
+                if !t.file_type().await.ok()?.is_dir() { continue; }
+                let name = t.file_name().to_str().and_then(decode_path_component)?;
+                // (A long name's directory holds a hash of it, not the name: not one this knows.)
+                if encode_path_component(&name).ok().as_deref() != t.file_name().to_str() { return None; }
+                out.push((conn_id.clone(), name));
+            }
+        }
+        Some(out)
+    }
+
+    pub async fn sweep_expired_rx(&self) -> usize {
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(RX_RETENTION_DAYS)).to_string();
+        let mut deleted = 0;
+        let Ok(mut conns) = tokio::fs::read_dir(PathBuf::from(&self.data_dir).join("logs")).await else { return 0 };
+        while let Ok(Some(conn)) = conns.next_entry().await {
+            if !conn.file_type().await.is_ok_and(|t| t.is_dir()) { continue; }
+            let Ok(mut targets) = tokio::fs::read_dir(conn.path()).await else { continue };
+            while let Ok(Some(t)) = targets.next_entry().await {
+                if t.file_type().await.is_ok_and(|ty| ty.is_dir()) { deleted += prune_rx_dir(&t.path(), &cutoff).await; }
+            }
+        }
+        deleted
     }
 
     /// Discover recent incoming PMs without sending any message bodies. Only
@@ -662,6 +939,341 @@ impl EncryptedLogger {
         collected.reverse();
         collected.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(collected)
+    }
+
+    /// A catch-up page of the conversation's lines with `after_id < id <= upto`, the OLDEST
+    /// `limit` of them (and at most MAX_REPLY_BYTES), oldest first. Every day file that can
+    /// hold one is read whole (a line logged late goes to the file of its IRC date, so file
+    /// dates do not follow ids). Returns (lines, covered): every line up to `covered` is in
+    /// the page — `upto` when they all fit, the last one kept when the page is full — or None
+    /// when the read stopped at its scan budget before every file was read (nothing beyond
+    /// `after_id` can be vouched for then).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_logs_after_view(&self, username: &str, conn_id: &str, target: &str, after_id: u64, upto: u64,
+                                      limit: usize, view: Option<StatusView>) -> Result<(Vec<LogLine>, Option<u64>)> {
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        let _slot = self.read_slot(username).await;
+        let day_files = self.day_files(conn_id, target).await?;
+        let mut collected: Vec<LogLine> = Vec::new();
+        let mut scanned: usize = 0;
+        let mut complete = true;
+        'files: for path in day_files.iter().rev() {
+            let date       = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let enc_target = path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+            let enc_conn   = path.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+            let aad        = log_aad(enc_conn, enc_target, date);
+            let mut lines = BudgetLines::open(path, MAX_DECRYPT_LINES, MAX_READ_BYTES).await;
+            let mut probe: Vec<String> = Vec::new();
+            while probe.len() < 32 {
+                match lines.next().await { Some(l) => probe.push(l), None => break }
+            }
+            // A file whose newest lines are all at or before after_id holds nothing newer
+            // (see read_logs_since_view on write reordering).
+            let mut probe_max: Option<u64> = None;
+            for enc in &probe {
+                if let Ok(plain) = self.decrypt_log_line(username, enc, &aad).await {
+                    if let Some(line) = Self::parse_line(&plain) { probe_max = Some(probe_max.map_or(line.id, |m| m.max(line.id))); }
+                }
+            }
+            if probe_max.is_some_and(|m| m <= after_id) { continue; }
+            let mut probed = probe.into_iter();
+            // A file's lines are in id order (one writer per conversation; at most a few
+            // reordered in files of older versions): once PROBE_DEPTH lines in a row are at or
+            // before the position, the rest of the file is older still — the read stops there,
+            // so a short absence in a busy day reads only what is new (codex-rx9).
+            let mut older_in_a_row = 0usize;
+            let mut reached = false;
+            loop {
+                let Some(enc) = (match probed.next() { Some(l) => Some(l), None => lines.next().await }) else { break };
+                if scanned >= MAX_DECRYPT_LINES { complete = false; break 'files; }
+                scanned += 1;
+                match self.decrypt_log_line(username, &enc, &aad).await {
+                    Ok(plain) => {
+                        if let Some(line) = Self::parse_line(&plain) {
+                            if line.id <= after_id {
+                                older_in_a_row += 1;
+                                if older_in_a_row >= PROBE_DEPTH { reached = true; break; }
+                                continue;
+                            }
+                            older_in_a_row = 0;
+                            if line.id <= upto && view.map_or(true, |v| v.keeps(&line)) && shown(&line) {
+                                collected.push(line);
+                            }
+                        }
+                    }
+                    Err(e) => self.warn_decrypt_failure(&enc, &e).await,
+                }
+            }
+            // (Stopped at the byte cap before the file's start, and before the position: not complete.)
+            if lines.truncated && !reached { complete = false; break; }
+        }
+        if !complete { return Ok((Vec::new(), None)); }
+        collected.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut bytes = 0usize;
+        let mut keep = collected.len().min(limit);
+        for (i, line) in collected.iter().enumerate().take(keep) {
+            bytes += line_cost(line);
+            if bytes > MAX_REPLY_BYTES { keep = i.max(1); break; }
+        }
+        let covered = if keep < collected.len() { collected[keep - 1].id } else { upto };
+        collected.truncate(keep);
+        Ok((collected, Some(covered)))
+    }
+
+    /// The conversation's hidden rows (encrypted reactions and their results, see
+    /// is_hidden_kind) with `after < id` (and `id < before` when given), oldest first: every
+    /// one of them (tests and callers that need no page), see hidden_page.
+    pub async fn hidden_rows(&self, username: &str, conn_id: &str, target: &str, after: u64, before: Option<u64>,
+                             view: Option<StatusView>) -> Result<Vec<LogLine>> {
+        Ok(self.hidden_page(username, conn_id, target, after, before, view, KeepEnd::Oldest).await?.rows)
+    }
+
+    /// One page of the conversation's hidden rows with `after < id < before`, oldest first.
+    /// Read only from its `.rx` files within the retention period, under the same read slots
+    /// as history. At most MAX_HIDDEN_ROWS rows and MAX_HIDDEN_BYTES go in one page: `keep`
+    /// says which end (the oldest, for a catch-up that goes on from the page's end; the
+    /// newest, for an older history page that goes on below it), and `cut` is then the last
+    /// row the page holds at the other end (the page covers the range only up to it). A
+    /// conversation's files hold at most RX_BUDGET_BYTES, which MAX_HIDDEN_SCAN lines always
+    /// cover, so the page is exact. In the shared "status" log only for the view of the user
+    /// named `status` (their private chat), never the server's own output.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hidden_page(&self, username: &str, conn_id: &str, target: &str, after: u64, before: Option<u64>,
+                             view: Option<StatusView>, keep: KeepEnd) -> Result<HiddenPage> {
+        // (Taken first: a lock from here on — also one unlocked again — is seen below.)
+        let epoch = self.crypto.lock_epoch(username);
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        if target.eq_ignore_ascii_case("status") && view != Some(StatusView::Query) { return Ok(HiddenPage::default()); }
+        // Nothing newer than the position was written since this process knows the newest.
+        let key = Self::hidden_key(username, conn_id, target);
+        if key.as_ref().and_then(|k| self.hidden_newest.get(k).map(|n| *n)).is_some_and(|newest| newest <= after) {
+            return Ok(HiddenPage::default());
+        }
+        let _slot = self.read_slot(username).await;
+        let files = self.rx_files(conn_id, target).await?;
+        let mut rows: Vec<LogLine> = Vec::new();
+        let mut scanned = 0usize;
+        'files: for path in files.iter().rev() {
+            let aad = file_aad(path);
+            let mut lines = BudgetLines::open(path, MAX_HIDDEN_SCAN, MAX_READ_BYTES).await;
+            // (A file it lists but cannot open is an error, never "no rows".)
+            if lines.rev.is_none() && tokio::fs::metadata(path).await.is_ok_and(|m| m.len() > 0) { anyhow::bail!("could not read {:?}", path); }
+            // A file the reader could not read to its start (past the byte cap) is not taken
+            // for complete: nothing beyond `after` is vouched for then.
+            let truncated = |lines: &BudgetLines| lines.truncated;
+            while let Some(enc) = lines.next().await {
+                if scanned >= MAX_HIDDEN_SCAN { break 'files; }
+                scanned += 1;
+                // (The vault locked meanwhile — on another device, perhaps unlocked again since:
+                // the read stops, and covers nothing; never a page that skipped rows as if it
+                // held them all, codex-rx32.)
+                let plain = match self.decrypt_log_line(username, &enc, &aad).await {
+                    Ok(plain) => plain,
+                    Err(_) if self.crypto.lock_epoch(username) != epoch || !self.crypto.is_unlocked(username).await =>
+                        anyhow::bail!("Vault locked during the read"),
+                    Err(_) => continue,
+                };
+                let Some(line) = Self::parse_line(&plain) else { continue };
+                // One writer per conversation: a file's lines are in id order, so everything
+                // before an already-seen row is older still.
+                if line.id <= after { break; }
+                if before.is_some_and(|b| line.id >= b) || !is_hidden_kind(&line.kind) { continue; }
+                if line.kind == SEALED_REACTION_KIND && line.from.is_empty() { continue; }
+                rows.push(line);
+            }
+            if truncated(&lines) { return Ok(HiddenPage { rows: Vec::new(), cut: Some(after) }); }
+        }
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows.dedup_by(|a, b| a.id == b.id);
+        // A full read with no upper bound saw the newest row on disk (or there is none newer
+        // than `after`): later catch-ups past it read nothing until a new one is written.
+        if before.is_none() && scanned < MAX_HIDDEN_SCAN {
+            self.note_hidden_newest(key, rows.last().map_or(after, |r| r.id.max(after)));
+        }
+        if keep == KeepEnd::Newest { rows.reverse(); }
+        let all = rows.len();
+        rows.truncate(MAX_HIDDEN_ROWS);
+        let mut left = MAX_HIDDEN_BYTES;
+        keep_within(&mut rows, &mut left);
+        let cut = (rows.len() < all || scanned >= MAX_HIDDEN_SCAN).then(|| rows.last().map_or(after, |r| r.id));
+        if keep == KeepEnd::Newest { rows.reverse(); }
+        Ok(HiddenPage { rows, cut })
+    }
+
+    /// An older page's hidden rows: those among its own messages — (after, inner] — first (the
+    /// newest of them when they are more than a page), then, in the room left, those after its
+    /// last message up to `outer` (before the browser's oldest shown line), nearest that line
+    /// first, as before: rows beyond the page never crowd out rows between its messages
+    /// (codex-rx34).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hidden_page_around(&self, username: &str, conn_id: &str, target: &str, after: u64, inner: u64, outer: u64,
+                                    view: Option<StatusView>) -> Result<HiddenPage> {
+        let mut page = self.hidden_page(username, conn_id, target, after, inner.checked_add(1), view, KeepEnd::Newest).await?;
+        if outer <= inner || page.cut.is_some() || page.rows.len() >= MAX_HIDDEN_ROWS { return Ok(page); }
+        let rest = self.hidden_page(username, conn_id, target, inner.max(after), outer.checked_add(1), view, KeepEnd::Newest).await?;
+        // (The newest of them that fit: kept from the newer end.)
+        let mut more = rest.rows;
+        more.reverse();
+        more.truncate(MAX_HIDDEN_ROWS - page.rows.len());
+        let mut left = MAX_HIDDEN_BYTES.saturating_sub(page.rows.iter().map(line_cost).sum::<usize>());
+        keep_within(&mut more, &mut left);
+        more.reverse();
+        page.rows.extend(more);
+        Ok(page)
+    }
+
+    /// The conversation's `.rx` files within the retention period, oldest date first (the
+    /// directories its history is read from, never an ambiguous legacy one).
+    async fn rx_files(&self, conn_id: &str, target: &str) -> Result<Vec<PathBuf>> {
+        let cutoff = (chrono::Utc::now().date_naive() - chrono::Duration::days(RX_RETENTION_DAYS)).to_string();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for dir in self.resolve_read_dirs(conn_id, target).await? {
+            if dir.before.is_some() { continue; }
+            // (A directory that cannot be listed is an error, never "no rows", codex-rx11.)
+            let mut rd = match tokio::fs::read_dir(&dir.path).await {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            while let Some(e) = rd.next_entry().await? {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some(RX_EXT) { continue; }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+                if is_day_stem(stem) && stem >= cutoff.as_str() { files.push(p); }
+            }
+        }
+        files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+        Ok(files)
+    }
+
+    /// Whether the hidden row `row` of the conversation is an encrypted reaction (someone
+    /// else's, or the place of our own) that is still kept: a result is only ever stored for
+    /// one (not for a row Clear History removed, or one that never was).
+    pub async fn hidden_reaction_exists(&self, username: &str, conn_id: &str, target: &str, row: u64) -> bool {
+        if row == 0 || !self.crypto.is_unlocked(username).await { return false; }
+        let Ok(files) = self.rx_files(conn_id, target).await else { return false };
+        let _slot = self.read_slot(username).await;
+        let mut scanned = 0usize;
+        for path in files.iter().rev() {
+            let aad = file_aad(path);
+            let mut lines = BudgetLines::open(path, MAX_HIDDEN_SCAN, MAX_READ_BYTES).await;
+            while let Some(enc) = lines.next().await {
+                scanned += 1;
+                if scanned > MAX_HIDDEN_SCAN { return false; }
+                let Ok(plain) = self.decrypt_log_line(username, &enc, &aad).await else { continue };
+                let Some(line) = Self::parse_line(&plain) else { continue };
+                if line.id < row { break; }
+                if line.id == row { return line.kind == SEALED_REACTION_KIND || line.kind == SEALED_OWN_KIND; }
+            }
+        }
+        false
+    }
+
+    /// The newest id of the conversation whose write has finished (a committed position):
+    /// every line of it with an id up to this one is on disk. Ids are taken and written under
+    /// the conversation's writer lock, so once the lock was free after the account's newest
+    /// id was read, nothing of this conversation up to that id is still being written. Its
+    /// files are synced to disk too, so a position handed out never names a line a power loss
+    /// could still take back.
+    /// None when a file could not be synced: no position is handed out then.
+    pub async fn committed_upto(&self, username: &str, conn_id: &str, target: &str) -> Option<u64> {
+        let issued = self.current_id(username).await;
+        if issued == u64::MAX { return None; }
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        if let (Ok(enc_conn), Ok(enc_target)) = (encode_path_component(conn_id), encode_path_component(target)) {
+            let lock = self.conversation_lock(username, &enc_conn, &enc_target);
+            drop(lock.lock().await);
+        }
+        // (Hidden rows are synced at their write; ordinary lines' files written since their
+        // last sync are synced now, every one of them, and nothing else.)
+        let dirs = self.resolve_read_dirs(conn_id, target).await.ok()?;
+        let pending: Vec<(PathBuf, u64)> = self.unsynced.iter().map(|e| (e.key().clone(), *e.value()))
+            .filter(|(p, _)| dirs.iter().any(|d| p.parent() == Some(d.path.as_path()))).collect();
+        for (path, writes) in pending {
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => {
+                    if let Err(e) = file.sync_data().await {
+                        tracing::warn!("Log sync failed ({:?}): {}", path, e);
+                        return None;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => { tracing::warn!("Log sync failed ({:?}): {}", path, e); return None; }
+            }
+            self.unsynced.remove_if(&path, |_, now| *now == writes);
+        }
+        Some(issued)
+    }
+
+    /// Where a Clear History happens in the account's log: its newest id (recovered from the
+    /// logs when the counter cannot be read), within what a browser holds exactly (2^53 - 1).
+    pub(crate) async fn clear_position(&self, username: &str) -> u64 {
+        let current = self.current_id(username).await;
+        let position = if current == u64::MAX { self.recover_max_id(username).await } else { current };
+        position.min((1u64 << 53) - 1)
+    }
+
+    /// The account's newest id issued so far (0 = none yet), without taking a new one.
+    async fn current_id(&self, username: &str) -> u64 {
+        let lock = self.user_seq_lock(username).await;
+        let cur = lock.lock().await;
+        if *cur != 0 { return *cur; }
+        drop(cur);
+        match tokio::fs::read_to_string(self.seq_path(username)).await {
+            Ok(content) => content.trim().parse::<u64>().unwrap_or(u64::MAX),
+            Err(_) => u64::MAX,
+        }
+    }
+
+    /// Whether the conversation has history in any directory its history is read from (an older
+    /// format's too: resolve_read_dirs).
+    pub(crate) async fn has_history(&self, conn_id: &str, target: &str) -> bool {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        self.resolve_read_dirs(conn_id, target).await.is_ok_and(|dirs| !dirs.is_empty())
+    }
+
+    /// The conversation's name as it is logged when it already has a log directory: `target`
+    /// itself, or the spelling of an existing ASCII-case variant of it (`Bob` for `bob`).
+    /// None when there is no conversation yet. Hidden rows are only ever written there.
+    pub(crate) async fn logged_spelling(&self, conn_id: &str, target: &str) -> Option<String> {
+        self.logged_spelling_as(conn_id, target, |s: &str| s.to_ascii_lowercase()).await
+    }
+
+    /// logged_spelling under the network's own case rules (`fold`: its CASEMAPPING, under
+    /// which `[bob]` and `{bob}` are one nick): an existing directory whose name folds to the
+    /// same is the conversation's spelling.
+    pub(crate) async fn logged_spelling_as(&self, conn_id: &str, target: &str, fold: impl Fn(&str) -> String) -> Option<String> {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let enc_target = encode_path_component(target).ok()?;
+        let conn_dir = PathBuf::from(&self.data_dir).join("logs").join(encode_path_component(conn_id).ok()?);
+        if tokio::fs::metadata(conn_dir.join(&enc_target)).await.is_ok_and(|m| m.is_dir()) { return Some(target.to_string()); }
+        self.logged_spellings_as(conn_id, target, fold, 1).await.into_iter().next()
+    }
+
+    /// Every spelling the conversation is logged under that folds as `target` does (`fold`: the
+    /// network's own case rule), at most `max` of them (Clear History clears them all).
+    pub(crate) async fn logged_spellings_as(&self, conn_id: &str, target: &str, fold: impl Fn(&str) -> String, max: usize) -> Vec<String> {
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let mut out = Vec::new();
+        let Ok(enc_conn) = encode_path_component(conn_id) else { return out };
+        let conn_dir = PathBuf::from(&self.data_dir).join("logs").join(&enc_conn);
+        let Ok(mut rd) = tokio::fs::read_dir(&conn_dir).await else { return out };
+        let mut checked = 0usize;
+        while let Ok(Some(e)) = rd.next_entry().await {
+            checked += 1;
+            if checked > 16_384 || out.len() >= max { break; }
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // (A hashed long name cannot be read back: it is only matched by its encoding.)
+            let Some(spelled) = decode_path_component(name) else { continue };
+            if fold(&spelled) != fold(target) || !e.file_type().await.is_ok_and(|t| t.is_dir()) { continue; }
+            out.push(spelled);
+        }
+        out
     }
 
     /// Search ALL logs for a target, returning matching lines in chronological
@@ -1245,12 +1857,125 @@ impl EncryptedLogger {
             // r6 (codex P1 logs.rs:645): never through an ambiguous legacy dir — it is also
             // another target's current dir (`alice` for `#alice`: the DM with Alice).
             if !dir.deletable { continue; }
+            // Under the conversation's writer lock: a hidden row (a result checked against its
+            // reaction's row) is written wholly before, or not at all.
+            let enc_target = dir.path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let enc_conn = dir.path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()).unwrap_or("").to_string();
+            let lock = self.conversation_lock(username, &enc_conn, &enc_target);
+            let _writer = lock.lock().await;
             if tokio::fs::metadata(&dir.path).await.is_ok() {
                 tokio::fs::remove_dir_all(&dir.path).await?;
                 removed = true;
             }
         }
         Ok(removed)
+    }
+
+    /// Clear History of one conversation (src/main.rs), under every spelling given, and (`rule`:
+    /// the network's announced case rule) every spelling it is logged under that the rule makes
+    /// the same chat — listed under the writer lock every such spelling takes, so none is made
+    /// between the listing and the clear (codex-rx14). Every directory its history is read from
+    /// is removed with the writer locks held, and the clear's position (the account's newest log
+    /// id) is taken while they are held. So every row at or below it is gone, and every row after
+    /// it is written after the clear, and kept. Returns that position.
+    pub(crate) async fn clear_conversation(&self, username: &str, conn_id: &str, targets: &[&str],
+                                           rule: Option<cryptirc::ircproto::CaseMapping>) -> Result<ClearHeld> {
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let enc_conn = encode_path_component(conn_id)?;
+        let logs_root = PathBuf::from(&self.data_dir).join("logs");
+        for name in self.conn_dir_names(conn_id).await? { let _ = legacy_cutover(&logs_root.join(name)).await; }
+        // The writer locks of every spelling first (ASCII-case variants share one), in one
+        // order; the directories are found under them, so none made meanwhile is left out.
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for target in targets { let enc = encode_path_component(target)?; keys.push((conversation_lock_name(&enc), enc)); }
+        keys.sort();
+        keys.dedup_by(|a, b| a.0 == b.0);
+        let mut writers = Vec::with_capacity(keys.len());
+        for (_, enc) in &keys { writers.push(self.conversation_lock(username, &enc_conn, enc).lock_owned().await); }
+        let position = self.clear_position(username).await;
+        // (Under those locks: a spelling the rule makes the same chat takes one of them.)
+        let mut spellings: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+        if let Some(mapping) = rule {
+            for target in targets {
+                for spelled in self.logged_spellings_as(conn_id, target, |s: &str| mapping.fold(s), 64).await {
+                    if !spellings.contains(&spelled) { spellings.push(spelled); }
+                }
+            }
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for target in &spellings {
+            for dir in self.resolve_read_dirs(conn_id, target).await? {
+                // r6 (codex P1 logs.rs:645): never through an ambiguous legacy dir.
+                if dir.deletable && !dirs.contains(&dir.path) { dirs.push(dir.path); }
+            }
+        }
+        for dir in &dirs {
+            if tokio::fs::metadata(dir).await.is_ok() { tokio::fs::remove_dir_all(dir).await?; }
+        }
+        Ok(ClearHeld { position, _writers: writers })
+    }
+
+    /// Clear History of one of the two windows that share the "status" log (src/main.rs): the
+    /// network's own output (StatusView::Server) or the private chat with the user named
+    /// "status" (StatusView::Query) — the lines that window reads (StatusView::keeps, the one
+    /// rule for reads and clears) go and the other's stay. The private chat's hidden rows and
+    /// reaction files go with it (the network's output has none). The position is taken under
+    /// the log's writer lock, as clear_conversation.
+    pub(crate) async fn clear_status_view(&self, username: &str, conn_id: &str, view: StatusView) -> Result<ClearHeld> {
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        let canon = crate::auth::validate_uuid(conn_id);
+        let conn_id = canon.as_deref().unwrap_or(conn_id);
+        let writer = self.conversation_lock(username, &encode_path_component(conn_id)?, "status").lock_owned().await;
+        let position = self.clear_position(username).await;
+        // Every file of the log is read first: one that cannot be listed or read fails the clear
+        // before anything is removed (codex-rx13: a clear confirmed over lines it skipped
+        // brought them back at the next load).
+        let (mut removals, mut rewrites) = (Vec::new(), Vec::new());
+        for dir in self.resolve_read_dirs(conn_id, "status").await? {
+            if !dir.deletable { continue; }
+            let mut entries = match tokio::fs::read_dir(&dir.path).await {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_string();
+                if ext == RX_EXT || name == REACTION_LOG_FILE || name == ANCHOR_FILE {
+                    if view == StatusView::Query { removals.push(path); }
+                    continue;
+                }
+                if ext != "log" { continue; }
+                let all = tokio::fs::read_to_string(&path).await?;
+                let aad = file_aad(&path);
+                let (mut kept, mut dropped) = (String::new(), false);
+                for line in all.lines().filter(|l| !l.is_empty()) {
+                    let gone = match self.crypto.decrypt_aad(username, line, &aad).await {
+                        Ok(plain) => Self::parse_line(&plain).is_some_and(|l| view.keeps(&l)),
+                        // (The vault locked meanwhile — on another device: nothing could be told,
+                        // so nothing is removed and the clear fails, codex-rx30. A line that does
+                        // not open with the vault open stays, as before.)
+                        Err(_) if !self.crypto.is_unlocked(username).await => anyhow::bail!("Vault locked during the clear"),
+                        Err(_) => false,
+                    };
+                    if gone { dropped = true; } else { kept.push_str(line); kept.push('\n'); }
+                }
+                if !dropped { continue; }
+                if kept.is_empty() { removals.push(path); } else { rewrites.push((path, kept)); }
+            }
+        }
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked during the clear"); }
+        for (path, kept) in rewrites { atomic_write(&path, kept.as_bytes()).await?; }
+        for path in removals {
+            match tokio::fs::remove_file(&path).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(ClearHeld { position, _writers: vec![writer] })
     }
 
     /// F16: remove ALL history of one network (RemoveNetwork / Clear All Data): the
@@ -1490,7 +2215,7 @@ impl EncryptedLogger {
             && seen.remove == op.remove && seen.reference == op.reference && seen.emoji == op.emoji && seen.actor == op.actor)
     }
 
-    fn log_path(&self, conn_id: &str, target: &str, ts: i64) -> PathBuf {
+    fn log_path(&self, conn_id: &str, target: &str, ts: i64, kind: &str) -> PathBuf {
         // Write with the disambiguating encoding so distinct targets/conn_ids
         // never collide onto the same directory (#52). encode_path_component is
         // validated in append() before we get here.
@@ -1503,16 +2228,21 @@ impl EncryptedLogger {
             .join("logs")
             .join(safe_conn)
             .join(safe_target)
-            .join(format!("{}.log", date))
+            .join(format!("{}.{}", date, if is_hidden_kind(kind) { RX_EXT } else { "log" }))
     }
 }
 
 /// Per-file AAD from the file's ACTUAL date stem and parent/grandparent dir names
 /// (#11/#F7), so lines under both the new-scheme and the legacy dir decrypt.
+/// A hidden-row file (`YYYY-MM-DD.rx`) is bound to "rx:" + its date, so no line can move
+/// between a day log and the hidden rows of the same day and still open.
 pub(crate) fn file_aad(path: &std::path::Path) -> Vec<u8> {
     let date       = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let enc_target = path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
     let enc_conn   = path.parent().and_then(|d| d.parent()).and_then(|d| d.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+    if path.extension().and_then(|x| x.to_str()) == Some(RX_EXT) {
+        return log_aad(enc_conn, enc_target, &format!("rx:{date}"));
+    }
     log_aad(enc_conn, enc_target, date)
 }
 
@@ -1554,18 +2284,102 @@ impl StatusView {
     pub fn parse(s: &str) -> Option<Self> {
         match s { "server" => Some(StatusView::Server), "query" => Some(StatusView::Query), _ => None }
     }
-    pub fn keeps(self, l: &LogLine) -> bool {
-        let query = matches!(l.kind.as_str(), "privmsg" | "action")
-            || (l.kind == "notice" && l.from.eq_ignore_ascii_case("status"));
+    pub fn keeps(self, l: &LogLine) -> bool { self.keeps_kind(&l.kind, &l.from) }
+    /// (Also for lines still held while the vault is locked: irc::clear_status_with_held. The
+    /// private chat's hidden rows are its own.)
+    pub fn keeps_kind(self, kind: &str, from: &str) -> bool {
+        let query = matches!(kind, "privmsg" | "action") || (kind == "notice" && from.eq_ignore_ascii_case("status"))
+            || is_hidden_kind(kind);
         match self { StatusView::Query => query, StatusView::Server => !query }
     }
 }
 
 /// Whether a logged line is read back as a message. A reaction line (kind "reaction": the
 /// readable line of a plaintext reaction, kept in the log as it was sent, see
-/// reactions::receive_line) is shown as a chip from the reaction log instead.
+/// reactions::receive_line) is shown as a chip from the reaction log instead. Hidden rows
+/// (is_hidden_kind) are never messages either: they live in `.rx` files, which no history,
+/// search or catch-up read of messages opens, and are read only by `hidden_rows`.
 fn shown(line: &LogLine) -> bool {
-    line.kind != "reaction"
+    line.kind != "reaction" && !is_hidden_kind(&line.kind)
+}
+
+// ── Hidden rows: encrypted reactions in the conversation's order ───────────────────────────
+// An encrypted ("sealed") reaction someone makes is ciphertext only the account's browsers
+// can open. It is kept in its conversation like a message (same per-account id sequence,
+// written in arrival order by the same path, held while the vault is locked), but as a
+// hidden row: in the conversation directory's `YYYY-MM-DD.rx` files, never in a day log.
+// A browser asks for them with its own history load or catch-up (GetLogs / Sync with
+// `sealed`), and opens them in log order together with the messages around them. When a
+// browser has opened one, it keeps what it said (the result) for the account's other
+// browsers: sealed under the account's end-to-end key, as a hidden row of its own.
+
+/// An encrypted reaction someone else made: `from` = their nick as IRC gave it, `text` = the
+/// `e2r1:` / `e2r1p:` wire, `ts` = the line's time.
+pub const SEALED_REACTION_KIND: &str = "sealed-reaction";
+/// What a browser of this account read in one: `text` = "<row id>:<blob sealed under the
+/// account's end-to-end key>", `from` empty.
+pub const SEALED_RESULT_KIND: &str = "sealed-result";
+/// An encrypted reaction this account made (IRC's echo of it): only its place, `from` = our
+/// nick, no text. The browser that made it keeps what it said for the account's other
+/// browsers as the result of this row; the ciphertext is not kept (no other browser of the
+/// account could open it from history).
+pub const SEALED_OWN_KIND: &str = "sealed-own";
+/// File extension of the hidden-row files.
+const RX_EXT: &str = "rx";
+/// Hidden rows are deleted from disk after this many days (prune_rx_files).
+pub const RX_RETENTION_DAYS: i64 = 30;
+/// At most this many hidden rows, and this many bytes of them, go with one reply, read from
+/// at most this many lines (the newest are kept).
+/// A Clear History done (logs::clear_conversation, clear_status_view): its position, and the
+/// conversation's writer locks, still held, so nothing new is written to it until the caller
+/// has cleared the chat's shared record and told the browsers (then it is dropped).
+pub(crate) struct ClearHeld {
+    pub position: u64,
+    _writers: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// How many lines in a row at or before a position end a read back through a day file (its
+/// lines are in id order but for at most a few reordered writes of older versions).
+const PROBE_DEPTH: usize = 32;
+const MAX_HIDDEN_ROWS: usize = 256;
+const MAX_HIDDEN_BYTES: usize = 256 * 1024;
+/// Every row a conversation can hold (RX_BUDGET_BYTES; an encrypted row line is far longer
+/// than 128 bytes), so a page's scan is always complete: it never leaves out older rows and
+/// then covers past them.
+const MAX_HIDDEN_SCAN: usize = (RX_BUDGET_BYTES / 128) as usize;
+/// A conversation's hidden-row files hold at most this much: past it, the oldest days go;
+/// a day that alone reached it takes no more hidden rows (live ones are still shown).
+pub const RX_BUDGET_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Deletes the `.rx` files of one conversation directory dated before `cutoff`.
+async fn prune_rx_dir(dir: &Path, cutoff: &str) -> usize {
+    let mut deleted = 0;
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else { return 0 };
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some(RX_EXT) { continue; }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if is_day_stem(stem) && stem < cutoff && tokio::fs::remove_file(&p).await.is_ok() { deleted += 1; }
+    }
+    deleted
+}
+
+/// Tests: every third append waits after taking its id (a slow encrypt or disk), so appends
+/// that are not serialized per conversation would reach the disk out of id order.
+#[cfg(test)]
+pub(crate) static TEST_SLOW_APPENDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which end of a range a page of hidden rows keeps when the range holds more (hidden_page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepEnd { Oldest, Newest }
+
+/// One page of hidden rows, oldest first; `cut`: the range was more than one page, and the
+/// page covers it only up to this row (KeepEnd::Oldest) or down to it (KeepEnd::Newest).
+#[derive(Debug, Default)]
+pub struct HiddenPage { pub rows: Vec<LogLine>, pub cut: Option<u64> }
+
+pub fn is_hidden_kind(kind: &str) -> bool {
+    kind == SEALED_REACTION_KIND || kind == SEALED_RESULT_KIND || kind == SEALED_OWN_KIND
 }
 
 enum BeforeClass { Qualifies, Boundary, Neither }
@@ -2148,6 +2962,40 @@ pub(crate) fn encode_path_component(s: &str) -> Result<String> {
     Ok(format!("{}_z{}", prefix, hex))
 }
 
+/// The name `encode_path_component` was given, from its encoding (None for a hashed long
+/// name or anything that is not an encoding).
+/// The writer lock a conversation's spelling takes: one for every spelling any IRC case rule can
+/// make the same chat — any letter case, and `[]\~` / `{}|^` (RFC1459, the widest rule) — so a
+/// Clear History that holds it lists the chat's spellings with none made meanwhile (codex-rx14).
+/// (Two chats of an ASCII network that only RFC1459 would join merely share a lock.)
+fn conversation_lock_name(enc_target: &str) -> String {
+    match decode_path_component(enc_target) {
+        Some(name) => format!("d:{}", cryptirc::ircproto::CaseMapping::Rfc1459.fold(&name)),
+        None => format!("e:{}", enc_target.to_ascii_lowercase()),
+    }
+}
+
+fn decode_path_component(name: &str) -> Option<String> {
+    let b = name.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'_' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c)) { return None; }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else if is_plain_byte(b[i]) {
+            out.push(b[i]);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    (encode_path_component(&s).ok()? == name).then_some(s)
+}
+
 /// The raw 1:1 encoding (see encode_path_component), with no length cap.
 fn encode_path_component_unbounded(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
@@ -2221,6 +3069,224 @@ mod ws_fix_tests {
     }
 
     const CONN: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// codex-rx30: the vault locks (on another device) while Clear History of a "status" window
+    /// scans the log: nothing is removed, and the clear fails rather than look done.
+    #[tokio::test]
+    async fn a_status_clear_fails_when_the_vault_locks_during_it() {
+        let (lg, dir) = setup("statuslock", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        assert!(lg.append("alice", CONN, "status", t, "irc.example.net", "Welcome", "notice").await > 0);
+        assert!(lg.append("alice", CONN, "status", t + 1, "status", "a private line", "privmsg").await > 0);
+        // The clear waits for the conversation's writer (held here); the vault locks meanwhile.
+        let writer = lg.conversation_lock("alice", &encode_path_component(CONN).unwrap(), "status").lock_owned().await;
+        let (cleared, _) = tokio::join!(lg.clear_status_view("alice", CONN, StatusView::Query), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            lg.crypto.lock("alice").await;
+            drop(writer);
+        });
+        assert!(cleared.is_err(), "not confirmed");
+        lg.crypto.unlock("alice", "vault pass for alice").await.unwrap();
+        let texts: Vec<String> = lg.read_logs("alice", CONN, "status", 50).await.unwrap().into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["Welcome".to_string(), "a private line".to_string()], "nothing removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx32: the vault locks (on another device) while a page of hidden rows is read: the
+    /// read fails, never a page that skipped the rows as if it held them all.
+    #[tokio::test]
+    async fn a_hidden_read_interrupted_by_a_lock_fails() {
+        let (lg, dir) = setup("hiddenlock", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        assert!(lg.append("alice", CONN, "bob", t, "bob", "a message", "privmsg").await > 0);
+        assert!(lg.append_checked("alice", CONN, "bob", t + 1, "bob", "e2r1:x", SEALED_REACTION_KIND, None, None, None, None).await.is_ok());
+        assert_eq!(lg.hidden_rows("alice", CONN, "bob", 0, None, None).await.unwrap().len(), 1);
+        // The read waits for a read slot (all held here); the vault locks meanwhile.
+        let slots = lg.hold_read_slots_for_tests("alice").await;
+        let (page, _) = tokio::join!(lg.hidden_page("alice", CONN, "bob", 0, None, None, KeepEnd::Oldest), async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            lg.crypto.lock("alice").await;
+            drop(slots);
+        });
+        assert!(page.is_err(), "the read fails: {:?}", page.map(|p| (p.rows.len(), p.cut)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx6 #4 / codex-rx8: the two windows of the "status" log are cleared apart, each by
+    /// the rule it reads its lines with (StatusView::keeps): the private chat with the user
+    /// named "status" loses its lines (theirs, and ours to them under any nick we had) and its
+    /// hidden rows, the network's own output stays; clearing that output keeps the private
+    /// chat's. (In 7b60c0f clearing the private chat cleared the query window's name and left
+    /// the real "status" log; clearing the output removed the private chat too.)
+    #[tokio::test]
+    async fn the_status_log_windows_are_cleared_apart() {
+        let (lg, dir) = setup("statusq", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        async fn write(lg: &EncryptedLogger, t: i64) {
+            assert!(lg.append("alice", CONN, "status", t, "irc.example.net", "Welcome to ExampleNet", "notice").await > 0);
+            assert!(lg.append("alice", CONN, "status", t + 1, "*", "Connected", "server").await > 0);
+            assert!(lg.append("alice", CONN, "status", t + 2, "status", "hi, I am a person named status", "privmsg").await > 0);
+            assert!(lg.append("alice", CONN, "status", t + 3, "me", "hello status", "privmsg").await > 0);
+            assert!(lg.append("alice", CONN, "status", t + 4, "oldnick", "sent under the nick I had before", "privmsg").await > 0);
+            assert!(lg.append("alice", CONN, "status", t + 5, "Status", "a notice from them", "notice").await > 0);
+            assert!(lg.append_checked("alice", CONN, "status", t + 6, "status", "e2r1:x", SEALED_REACTION_KIND, None, None, None, None).await.is_ok());
+        }
+        async fn texts(lg: &EncryptedLogger) -> Vec<String> {
+            lg.read_logs("alice", CONN, "status", 50).await.unwrap().into_iter().map(|l| l.text).collect()
+        }
+        let rx = |dir: &str| std::fs::read_dir(std::path::Path::new(dir).join("logs")).unwrap().flatten()
+            .flat_map(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten())
+            .flat_map(|t| std::fs::read_dir(t.path()).into_iter().flatten().flatten())
+            .filter(|f| f.path().extension().is_some_and(|x| x == RX_EXT)).count();
+        write(&lg, t).await;
+        assert_eq!(texts(&lg).await.len(), 6);
+        let mark = lg.clear_status_view("alice", CONN, StatusView::Query).await.unwrap().position;
+        assert!(mark >= 7, "the clear's position is past every line it removed");
+        assert_eq!(texts(&lg).await, vec!["Welcome to ExampleNet".to_string(), "Connected".to_string()]);
+        assert_eq!(rx(&dir), 0, "its hidden rows are gone");
+        // The other way: clearing the network's output keeps the private chat.
+        write(&lg, t + 10).await;
+        lg.clear_status_view("alice", CONN, StatusView::Server).await.unwrap();
+        assert_eq!(texts(&lg).await.len(), 4, "the output's lines go (the earlier two and the new two); the private chat's four stay");
+        assert!(texts(&lg).await.iter().all(|t| !t.starts_with("Welcome") && t != "Connected"));
+        assert_eq!(rx(&dir), 1, "and its hidden row");
+        // codex-rx13: a day file that cannot be read fails the clear, and nothing is removed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let logs: Vec<_> = std::fs::read_dir(std::path::Path::new(&dir).join("logs")).unwrap().flatten()
+                .flat_map(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten())
+                .flat_map(|t| std::fs::read_dir(t.path()).into_iter().flatten().flatten())
+                .map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "log")).collect();
+            let other = logs[0].with_file_name("2000-01-01.log");
+            std::fs::copy(&logs[0], &other).unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&other).is_err() {
+                let before = texts(&lg).await;
+                assert!(lg.clear_status_view("alice", CONN, StatusView::Query).await.is_err(), "not confirmed over a file it could not read");
+                assert_eq!(rx(&dir), 1, "its hidden row stays");
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::remove_file(&other).unwrap();
+                assert_eq!(texts(&lg).await, before, "and every line");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx8: Clear History takes its position under the conversation's writer locks, for
+    /// every spelling of the chat at once (`[bob]` and `{bob}` under RFC1459): what it removed is
+    /// at or below it, what comes after is above it and stays.
+    #[tokio::test]
+    async fn a_clear_takes_its_position_under_the_writer_locks() {
+        let (lg, dir) = setup("clearpos", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        let a = lg.append("alice", CONN, "[bob]", t, "[bob]", "one", "privmsg").await;
+        let b = lg.append("alice", CONN, "{bob}", t, "{bob}", "two", "privmsg").await;
+        let held = lg.clear_conversation("alice", CONN, &["[bob]", "{bob}"], None).await.unwrap();
+        let mark = held.position;
+        assert!(mark >= a.max(b));
+        assert!(lg.read_logs("alice", CONN, "[bob]", 10).await.unwrap().is_empty());
+        assert!(lg.read_logs("alice", CONN, "{bob}", 10).await.unwrap().is_empty());
+        // codex-rx9: a write waits while the clear is held (the record is cleared and the
+        // browsers told meanwhile), then comes after it.
+        let lg = std::sync::Arc::new(lg);
+        let writer = { let lg = lg.clone(); tokio::spawn(async move { lg.append("alice", CONN, "[bob]", t, "[bob]", "after", "privmsg").await }) };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "waits for the clear");
+        drop(held);
+        let c = writer.await.unwrap();
+        assert!(c > mark);
+        assert_eq!(lg.read_logs("alice", CONN, "[bob]", 10).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx14: Clear History of `{bob}` on an RFC1459 network holds the one writer lock every
+    /// spelling of the chat takes, and lists its spellings under it: a first line under `[bob]`
+    /// waits for the clear (then comes after it), and one logged before is cleared with it.
+    #[tokio::test]
+    async fn a_clear_lists_the_chats_spellings_under_the_lock_they_all_take() {
+        use cryptirc::ircproto::CaseMapping;
+        let (lg, dir) = setup("clearfold", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        lg.append("alice", CONN, "{bob}", t, "{bob}", "one", "privmsg").await;
+        lg.append("alice", CONN, "[BOB]", t, "[BOB]", "logged under another spelling", "privmsg").await;
+        let held = lg.clear_conversation("alice", CONN, &["{bob}"], Some(CaseMapping::Rfc1459)).await.unwrap();
+        let mark = held.position;
+        assert!(lg.read_logs("alice", CONN, "[BOB]", 10).await.unwrap().is_empty(), "a spelling only the rule names is cleared");
+        let lg = std::sync::Arc::new(lg);
+        let writer = { let lg = lg.clone(); tokio::spawn(async move { lg.append("alice", CONN, "[bob]", t, "[bob]", "a first line under [bob]", "privmsg").await }) };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "a new spelling's first line waits for the clear");
+        drop(held);
+        assert!(writer.await.unwrap() > mark, "and comes after it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx9: a short absence in a busy day: the catch-up reads back through the day file
+    /// only to the browser's position (its lines are in id order), never into the read budget
+    /// (50,000 lines) for the rest of the day, so it covers what it read.
+    #[tokio::test]
+    async fn a_short_absence_in_a_busy_day_reads_only_what_is_new() {
+        let (lg, dir) = setup("busyday", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        // 50,040 lines of the day already (written as the logger writes them, at once).
+        let path = lg.log_path(CONN, "bob", t, "privmsg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let aad = file_aad(&path);
+        let mut day = String::new();
+        for id in 1..=50_040u64 {
+            let line = serde_json::json!({"id": id, "ts": t, "from": "bob", "text": "busy", "kind": "privmsg"}).to_string();
+            day.push_str(&lg.crypto.encrypt_aad("alice", line.as_bytes(), &aad).await.unwrap());
+            day.push('\n');
+        }
+        std::fs::write(&path, day).unwrap();
+        let seq = lg.seq_path("alice");
+        std::fs::create_dir_all(seq.parent().unwrap()).unwrap();
+        std::fs::write(&seq, "50040").unwrap();
+        let new = lg.append("alice", CONN, "bob", t, "bob", "new one", "privmsg").await;
+        assert!(new > 50_040);
+        let (lines, covered) = lg.read_logs_after_view("alice", CONN, "bob", 50_035, new, 2000, None).await.unwrap();
+        assert_eq!(covered, Some(new), "it covers what it read");
+        assert_eq!(lines.iter().map(|l| l.id).collect::<Vec<_>>(), (50_036..=50_040).chain([new]).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx9: Clear All Data holds every write of the account while it takes its position
+    /// and deletes (hold_appends): a write waits, then comes after.
+    #[tokio::test]
+    async fn clear_all_data_is_one_boundary_for_writes() {
+        let (lg, dir) = setup("cleargate", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        let lg = std::sync::Arc::new(lg);
+        let before = lg.append("alice", CONN, "bob", t, "bob", "before", "privmsg").await;
+        let gate = lg.hold_appends("alice").await;
+        let mark = lg.clear_position("alice").await;
+        let writer = { let lg = lg.clone(); tokio::spawn(async move { lg.append("alice", CONN, "bob", t, "bob", "after", "privmsg").await }) };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!writer.is_finished(), "waits while the clear holds the account");
+        drop(gate);
+        assert!(mark >= before && writer.await.unwrap() > mark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx8: a catch-up page of hidden rows starts at the oldest after the position even
+    /// when the conversation holds more rows than the old scan limit (8192): the scan always
+    /// covers what the conversation can hold, so a page never covers past rows it left out.
+    #[tokio::test]
+    async fn a_hidden_page_starts_at_the_oldest_row_whatever_their_number() {
+        let (lg, dir) = setup("rxscan", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp();
+        assert!(lg.append("alice", CONN, "bob", t, "bob", "hello", "privmsg").await > 0);
+        let mut first = 0;
+        for i in 0..8300u32 {
+            let id = lg.append_checked("alice", CONN, "bob", t, "bob", &format!("e2r1:{i}"), SEALED_REACTION_KIND, None, None, None, None).await.unwrap();
+            if i == 0 { first = id; }
+        }
+        let page = lg.hidden_page("alice", CONN, "bob", 0, None, None, KeepEnd::Oldest).await.unwrap();
+        assert_eq!(page.rows.first().map(|r| r.id), Some(first), "from the oldest");
+        assert_eq!(page.cut, page.rows.last().map(|r| r.id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Reactions after a reload: a logged message's IRC msgid comes back with its id, only for
     /// that conversation and account, is never read as a chat line, and goes with the logs.
@@ -2331,6 +3397,345 @@ mod ws_fix_tests {
         assert_eq!(ids(lg.read_logs_since("alice", CONN, "#chan", 0).await.unwrap()), vec![first, me], "catch-up Sync");
         assert_eq!(ids(lg.read_logs_before("alice", CONN, "#chan", t + 3, 50).await.unwrap()), vec![first, me], "load older");
         assert_eq!(ids(lg.search_logs("alice", CONN, "#chan", "hearted", 50).await.unwrap()), vec![me], "search");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Encrypted reactions (and browsers' results for them) are hidden rows of their
+    /// conversation: written in its `.rx` files with ids from the same sequence as its
+    /// messages, never read back by history, catch-up, "load older", search or the private
+    /// message inbox, never starting a conversation, read only by hidden_rows in log order
+    /// within the asked range. A line moved between a day log and a hidden-row file does not
+    /// open there.
+    #[tokio::test]
+    async fn hidden_rows_are_kept_in_order_with_messages_and_read_only_on_request() {
+        let (lg, dir) = setup("hidden-rows", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp() - 600;
+        let wire = |n: u32| format!("e2r1:{}.0.{n}.{}", "A".repeat(87), "B".repeat(40));
+        assert_eq!(lg.append("alice", CONN, "bob", t, "bob", &wire(0), SEALED_REACTION_KIND).await, 0, "no conversation yet: not kept");
+        assert!(!std::path::Path::new(&dir).join("logs").join(CONN).join("bob").exists(), "and no directory made for it");
+        let m1 = lg.append("alice", CONN, "bob", t, "bob", "[e2edm2]one", "privmsg").await;
+        let r1 = lg.append("alice", CONN, "bob", t + 1, "bob", &wire(1), SEALED_REACTION_KIND).await;
+        let m2 = lg.append("alice", CONN, "bob", t + 2, "bob", "[e2edm2]two", "privmsg").await;
+        let x1 = lg.append("alice", CONN, "bob", t + 3, "", &format!("{r1}:e2e3.result"), SEALED_RESULT_KIND).await;
+        let r2 = lg.append("alice", CONN, "bob", t + 4, "bob", &wire(2), SEALED_REACTION_KIND).await;
+        assert!(m1 > 0 && r1 > m1 && m2 > r1 && x1 > m2 && r2 > x1, "one id sequence, in arrival order");
+        let ids = |lines: Vec<LogLine>| lines.into_iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(lg.read_logs("alice", CONN, "bob", 50).await.unwrap()), vec![m1, m2], "history: messages only");
+        assert_eq!(ids(lg.read_logs_since("alice", CONN, "bob", 0).await.unwrap()), vec![m1, m2], "catch-up Sync");
+        assert_eq!(ids(lg.read_logs_before("alice", CONN, "bob", t + 10, 50).await.unwrap()), vec![m1, m2], "load older");
+        assert!(lg.search_logs("alice", CONN, "bob", "e2r1", 50).await.unwrap().is_empty(), "search");
+        let day = chrono::DateTime::from_timestamp(t, 0).unwrap().date_naive();
+        let conv = std::path::Path::new(&dir).join("logs").join(CONN).join("bob");
+        assert!(conv.join(format!("{day}.rx")).exists() && conv.join(format!("{day}.log")).exists());
+        // Read on request, in order, within the range.
+        let rows = lg.hidden_rows("alice", CONN, "bob", 0, None, None).await.unwrap();
+        assert_eq!(ids(rows.clone()), vec![r1, x1, r2]);
+        assert_eq!(rows[0].kind, SEALED_REACTION_KIND);
+        assert_eq!((rows[0].from.as_str(), rows[0].text.as_str(), rows[0].ts), ("bob", wire(1).as_str(), t + 1));
+        assert_eq!(ids(lg.hidden_rows("alice", CONN, "bob", r1, None, None).await.unwrap()), vec![x1, r2], "after a position");
+        assert!(lg.hidden_rows("alice", CONN, "bob", r2, None, None).await.unwrap().is_empty(), "past the newest: none");
+        assert_eq!(lg.hidden_newest.get(&EncryptedLogger::hidden_key("alice", CONN, "BOB").unwrap()).map(|n| *n), Some(r2), "known without a read");
+        assert_eq!(ids(lg.hidden_rows("alice", CONN, "bob", m1, Some(r2), None).await.unwrap()), vec![r1, x1], "an older page's range");
+        // Another conversation and another account have none of them.
+        lg.append("alice", CONN, "carol", t, "carol", "hi", "privmsg").await;
+        assert!(lg.hidden_rows("alice", CONN, "carol", 0, None, None).await.unwrap().is_empty());
+        // Moved between files: does not open (AAD binds the hidden-row file).
+        let rx = std::fs::read_to_string(conv.join(format!("{day}.rx"))).unwrap();
+        let log = std::fs::read_to_string(conv.join(format!("{day}.log"))).unwrap();
+        std::fs::write(conv.join(format!("{day}.log")), format!("{log}{rx}")).unwrap();
+        std::fs::write(conv.join(format!("{day}.rx")), format!("{rx}{log}")).unwrap();
+        assert_eq!(ids(lg.read_logs("alice", CONN, "bob", 50).await.unwrap()), vec![m1, m2]);
+        assert_eq!(ids(lg.hidden_rows("alice", CONN, "bob", 0, None, None).await.unwrap()), vec![r1, x1, r2]);
+        // Clear History removes them with the conversation.
+        assert!(lg.delete_target("alice", CONN, "bob").await.unwrap());
+        assert!(lg.hidden_rows("alice", CONN, "bob", 0, None, None).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The conversation as it is logged (`Bob`) takes a hidden row asked for in another case,
+    /// and is read under either spelling; the shared "status" log gives its hidden rows only to
+    /// the view of the user named `status`.
+    #[tokio::test]
+    async fn hidden_rows_follow_nick_case_and_the_status_query() {
+        let (lg, dir) = setup("hidden-case", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("alice", CONN, "Bob", t, "Bob", "[e2edm2]hi", "privmsg").await;
+        assert_eq!(lg.logged_spelling(CONN, "bob").await.as_deref(), Some("Bob"));
+        assert_eq!(lg.logged_spelling(CONN, "Bob").await.as_deref(), Some("Bob"));
+        assert_eq!(lg.logged_spelling(CONN, "dave").await, None);
+        let r = lg.append("alice", CONN, "Bob", t + 1, "Bob", "e2r1:x", SEALED_REACTION_KIND).await;
+        assert!(r > 0);
+        for spelling in ["bob", "BOB", "Bob"] {
+            assert_eq!(lg.hidden_rows("alice", CONN, spelling, 0, None, None).await.unwrap().len(), 1, "{spelling}");
+        }
+        lg.append("alice", CONN, "status", t, "*", "server notice", "notice").await;
+        let s = lg.append("alice", CONN, "status", t + 1, "status", "e2r1:y", SEALED_REACTION_KIND).await;
+        assert!(s > 0);
+        assert!(lg.hidden_rows("alice", CONN, "status", 0, None, None).await.unwrap().is_empty(), "the server's view");
+        assert!(lg.hidden_rows("alice", CONN, "status", 0, None, Some(StatusView::Server)).await.unwrap().is_empty());
+        assert_eq!(lg.hidden_rows("alice", CONN, "status", 0, None, Some(StatusView::Query)).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retention on disk: a conversation's hidden-row files older than RX_RETENTION_DAYS are
+    /// deleted when the next hidden row is written there, and never read before that.
+    #[tokio::test]
+    async fn hidden_row_files_past_retention_are_deleted() {
+        let (lg, dir) = setup("hidden-retention", &["alice"]).await;
+        let now = chrono::Utc::now().timestamp();
+        let old = now - (RX_RETENTION_DAYS + 2) * 86_400;
+        lg.append("alice", CONN, "#chan", old, "bob", "old message", "privmsg").await;
+        let conv = std::path::Path::new(&dir).join("logs").join(CONN).join("_23chan");
+        // (Already checked today: the expired file made below stays until the next check.)
+        lg.rx_pruned.insert(conv.clone(), chrono::Utc::now().date_naive().to_string());
+        // A hidden row goes in the file of the day the server received it, whatever time its
+        // IRC line carries (its byte budget counts by those days).
+        let gone = lg.append("alice", CONN, "#chan", old, "bob", "e2r1p:old", SEALED_REACTION_KIND).await;
+        assert!(gone > 0);
+        let today = chrono::Utc::now().date_naive();
+        let old_day = chrono::DateTime::from_timestamp(old, 0).unwrap().date_naive();
+        assert!(conv.join(format!("{today}.rx")).exists() && !conv.join(format!("{old_day}.rx")).exists());
+        // A file from that long ago (kept by an earlier version, or a clock): never read.
+        std::fs::rename(conv.join(format!("{today}.rx")), conv.join(format!("{old_day}.rx"))).unwrap();
+        assert!(lg.hidden_rows("alice", CONN, "#chan", 0, None, None).await.unwrap().is_empty(), "past retention: not read");
+        lg.rx_pruned.clear();   // as on a new day
+        let kept = lg.append("alice", CONN, "#chan", now, "bob", "e2r1p:new", SEALED_REACTION_KIND).await;
+        assert!(!conv.join(format!("{old_day}.rx")).exists(), "deleted from disk");
+        assert!(conv.join(format!("{old_day}.log")).exists(), "the day log is never touched");
+        assert_eq!(lg.hidden_rows("alice", CONN, "#chan", 0, None, None).await.unwrap().iter().map(|l| l.id).collect::<Vec<_>>(), vec![kept]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx2 #11: a catch-up page is the OLDEST lines after the browser's position (one
+    /// end chosen first), also those logged late into an earlier day's file (a playback with
+    /// its original times); a full page says how far it covers, and the rest follows from
+    /// there. (It used to be the newest window, leaving a hole below it.)
+    #[tokio::test]
+    async fn a_catch_up_page_is_the_oldest_lines_after_the_position_and_says_how_far_it_covers() {
+        let (lg, dir) = setup("after-view", &["alice"]).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ids = Vec::new();
+        for i in 0..5 { ids.push(lg.append("alice", CONN, "bob", now - 10 + i, "bob", &format!("today {i}"), "privmsg").await); }
+        // A playback line from two days ago, logged after them: in an older day's file.
+        let late = lg.append("alice", CONN, "bob", now - 2 * 86_400, "bob", "played back", "privmsg").await;
+        let upto = lg.committed_upto("alice", CONN, "bob").await.unwrap();
+        let (all, covered) = lg.read_logs_after_view("alice", CONN, "bob", ids[0], upto, 100, None).await.unwrap();
+        assert_eq!(all.iter().map(|l| l.id).collect::<Vec<_>>(), vec![ids[1], ids[2], ids[3], ids[4], late]);
+        assert_eq!(covered, Some(upto));
+        let (page, covered) = lg.read_logs_after_view("alice", CONN, "bob", ids[0], upto, 2, None).await.unwrap();
+        assert_eq!(page.iter().map(|l| l.id).collect::<Vec<_>>(), vec![ids[1], ids[2]], "the oldest first");
+        assert_eq!(covered, Some(ids[2]));
+        let (rest, covered) = lg.read_logs_after_view("alice", CONN, "bob", ids[2], upto, 100, None).await.unwrap();
+        assert_eq!(rest.iter().map(|l| l.id).collect::<Vec<_>>(), vec![ids[3], ids[4], late]);
+        assert_eq!(covered, Some(upto));
+        // Nothing after the chosen end, even when written meanwhile.
+        let after = lg.append("alice", CONN, "bob", now, "bob", "later", "privmsg").await;
+        let (page, _) = lg.read_logs_after_view("alice", CONN, "bob", ids[2], upto, 100, None).await.unwrap();
+        assert!(!page.iter().any(|l| l.id == after));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// codex-rx2 #13: the budget of a conversation's hidden rows counts all of its `.rx`
+    /// files under the writer lock (not only today's), and a row past it is refused as full
+    /// (never held to be retried).
+    #[tokio::test]
+    async fn the_hidden_row_budget_counts_every_day_under_the_writer_lock() {
+        let (lg, dir) = setup("rx-budget", &["alice"]).await;
+        let now = chrono::Utc::now().timestamp();
+        lg.append("alice", CONN, "bob", now, "bob", "hello", "privmsg").await;
+        let conv = std::path::Path::new(&dir).join("logs").join(CONN).join("bob");
+        // Yesterday's rows already take the whole budget (today's file is empty).
+        let yesterday = (chrono::Utc::now().date_naive() - chrono::Duration::days(1)).to_string();
+        let today = chrono::Utc::now().date_naive().to_string();
+        std::fs::write(conv.join(format!("{yesterday}.rx")), vec![b'x'; RX_BUDGET_BYTES as usize]).unwrap();
+        // Room is made by giving up the oldest day, never today's.
+        assert!(lg.append_checked("alice", CONN, "bob", now, "bob", "e2r1:a", SEALED_REACTION_KIND, None, None, None, None).await.is_ok());
+        assert!(!conv.join(format!("{yesterday}.rx")).exists());
+        let big = std::fs::read(conv.join(format!("{today}.rx"))).unwrap();
+        std::fs::write(conv.join(format!("{today}.rx")), [big, vec![b'\n'; RX_BUDGET_BYTES as usize]].concat()).unwrap();
+        assert_eq!(lg.append_checked("alice", CONN, "bob", now, "bob", "e2r1:b", SEALED_REACTION_KIND, None, None, None, None).await,
+                   Err(AppendRefused::Full));
+        assert!(!lg.hidden_budget_ok(CONN, "bob").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restart of the web server keeps positions right: ids continue from where they were
+    /// (also when the counter file is lost and recovered from the logs, hidden rows included),
+    /// and a catch-up from a position taken before the restart gets exactly the later rows.
+    #[tokio::test]
+    async fn hidden_row_positions_survive_a_restart() {
+        let (lg, dir) = setup("hidden-restart", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("alice", CONN, "bob", t, "bob", "[e2edm2]one", "privmsg").await;
+        let before = lg.append("alice", CONN, "bob", t + 1, "bob", "e2r1:a", SEALED_REACTION_KIND).await;
+        let crypto = lg.crypto.clone();
+        drop(lg);
+        // Restart: a new logger on the same data.
+        let lg = EncryptedLogger::new(&dir, crypto.clone());
+        let after = lg.append("alice", CONN, "bob", t + 2, "bob", "e2r1:b", SEALED_REACTION_KIND).await;
+        assert!(after > before);
+        assert_eq!(lg.hidden_rows("alice", CONN, "bob", before, None, None).await.unwrap().iter().map(|l| l.id).collect::<Vec<_>>(), vec![after]);
+        // The counter file is lost: the highest id is recovered from the logs AND the
+        // hidden rows (the newest line written was a hidden row).
+        drop(lg);
+        std::fs::remove_file(std::path::Path::new(&dir).join("logs").join(".seq_alice")).unwrap();
+        // The networks list names the conversation's network (recover_max_id reads only those).
+        std::fs::create_dir_all(std::path::Path::new(&dir).join("networks").join("alice")).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("networks").join("alice").join(format!("{CONN}.json")), "{}").unwrap();
+        let lg = EncryptedLogger::new(&dir, crypto);
+        let next = lg.append("alice", CONN, "bob", t + 3, "bob", "[e2edm2]two", "privmsg").await;
+        assert!(next > after, "{next} > {after}: no id is issued twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One writer per conversation: under concurrent appends to one conversation (messages
+    /// and hidden rows, from several tasks), every file holds its lines in id order, so a
+    /// position (the newest id a browser has) never passes a line still being written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_reach_the_disk_in_id_order() {
+        let (lg, dir) = setup("hidden-order", &["slow-appends"]).await;
+        let lg = Arc::new(lg);
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("slow-appends", CONN, "bob", t, "bob", "first", "privmsg").await;
+        lg.append("slow-appends", CONN, "BOB", t, "BOB", "second", "privmsg").await;
+        TEST_SLOW_APPENDS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut tasks = Vec::new();
+        for task in 0..8 {
+            let lg = lg.clone();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..25 {
+                    let (text, kind) = if (task + i) % 2 == 0 { (format!("m{task}-{i}"), "privmsg") } else { (format!("e2r1:{task}-{i}"), SEALED_REACTION_KIND) };
+                    assert!(lg.append("slow-appends", CONN, if i % 3 == 0 { "BOB" } else { "bob" }, t, "bob", &text, kind).await > 0);
+                }
+            }));
+        }
+        for task in tasks { task.await.unwrap(); }
+        TEST_SLOW_APPENDS.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut files = 0;
+        for variant in ["bob", "BOB"] {
+            let conv = std::path::Path::new(&dir).join("logs").join(CONN).join(variant);
+            for entry in std::fs::read_dir(&conv).unwrap() {
+                let path = entry.unwrap().path();
+                let aad = file_aad(&path);
+                let mut last = 0;
+                for enc in std::fs::read_to_string(&path).unwrap().lines() {
+                    let plain = lg.decrypt_log_line("slow-appends", enc, &aad).await.unwrap();
+                    let id = EncryptedLogger::parse_line(&plain).unwrap().id;
+                    assert!(id > last, "{path:?}: {id} after {last}");
+                    last = id;
+                }
+                files += 1;
+            }
+        }
+        assert!(files >= 3);
+        let lines = lg.read_logs_since("slow-appends", CONN, "bob", 0).await.unwrap();
+        let hidden = lg.hidden_rows("slow-appends", CONN, "bob", 0, None, None).await.unwrap();
+        assert_eq!(lines.len() + hidden.len(), 202);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page of hidden rows is exact: more than a page gives the oldest (or, for an older
+    /// history page, the newest) MAX_HIDDEN_ROWS and the row it ends at, and going on from
+    /// there gives the rest, none twice, none skipped.
+    #[tokio::test]
+    async fn hidden_rows_come_in_exact_pages() {
+        let (lg, dir) = setup("hidden-pages", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("alice", CONN, "#chan", t, "bob", "hello", "privmsg").await;
+        let mut ids = Vec::new();
+        for i in 0..(MAX_HIDDEN_ROWS + 40) {
+            ids.push(lg.append("alice", CONN, "#chan", t, "bob", &format!("e2r1p:{i}"), SEALED_REACTION_KIND).await);
+        }
+        let first = lg.hidden_page("alice", CONN, "#chan", 0, None, None, KeepEnd::Oldest).await.unwrap();
+        assert_eq!(first.rows.len(), MAX_HIDDEN_ROWS);
+        assert_eq!(first.rows[0].id, ids[0]);
+        assert_eq!(first.cut, Some(ids[MAX_HIDDEN_ROWS - 1]), "it ends at its last row");
+        let rest = lg.hidden_page("alice", CONN, "#chan", first.cut.unwrap(), None, None, KeepEnd::Oldest).await.unwrap();
+        assert_eq!(rest.cut, None, "the rest fits");
+        let all: Vec<u64> = first.rows.iter().chain(rest.rows.iter()).map(|l| l.id).collect();
+        assert_eq!(all, ids, "every row once, in order");
+        let newest = lg.hidden_page("alice", CONN, "#chan", 0, Some(ids[100]), None, KeepEnd::Newest).await.unwrap();
+        assert_eq!(newest.rows.len(), 100);
+        assert_eq!(newest.cut, None);
+        let near = lg.hidden_page("alice", CONN, "#chan", 0, None, None, KeepEnd::Newest).await.unwrap();
+        assert_eq!(near.rows.last().map(|l| l.id), ids.last().copied());
+        assert_eq!(near.cut, Some(ids[40]), "an older page keeps the rows nearest its cursor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A committed position: when committed_upto returns, every line of the conversation up to
+    /// it is written (a write that took its id before is waited for), so a catch-up that
+    /// covers up to it can never pass a line still being written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn committed_position_waits_for_writes_in_flight() {
+        let (lg, dir) = setup("hidden-committed", &["slow-appends"]).await;
+        let lg = Arc::new(lg);
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("slow-appends", CONN, "bob", t, "bob", "first", "privmsg").await;
+        TEST_SLOW_APPENDS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut writers = Vec::new();
+        for i in 0..12 {
+            let lg = lg.clone();
+            writers.push(tokio::spawn(async move { lg.append("slow-appends", CONN, "bob", t, "bob", &format!("e2r1:{i}"), SEALED_REACTION_KIND).await }));
+        }
+        for _ in 0..6 {
+            tokio::time::sleep(std::time::Duration::from_millis(7)).await;
+            let upto = lg.committed_upto("slow-appends", CONN, "bob").await.expect("synced");
+            let rows = lg.hidden_rows("slow-appends", CONN, "bob", 0, Some(upto + 1), None).await.unwrap();
+            let hidden_ids: Vec<u64> = rows.iter().map(|l| l.id).collect();
+            // Every id up to the position that is this conversation's is there.
+            for id in 2..=upto { assert!(hidden_ids.contains(&id), "id {id} <= {upto} is on disk: {hidden_ids:?}"); }
+        }
+        for w in writers { assert!(w.await.unwrap() > 0); }
+        TEST_SLOW_APPENDS.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Retention also for quiet conversations: the sweep deletes expired hidden-row files of
+    /// every conversation; a conversation's hidden rows stay within RX_BUDGET_BYTES (the oldest
+    /// days go), and a day that reached it takes no more.
+    #[tokio::test]
+    async fn hidden_row_files_are_swept_and_kept_within_a_budget() {
+        let (lg, dir) = setup("hidden-sweep", &["alice"]).await;
+        let now = chrono::Utc::now().timestamp();
+        lg.append("alice", CONN, "quiet", now - 60, "quiet", "hi", "privmsg").await;
+        let conv = std::path::Path::new(&dir).join("logs").join(CONN).join("quiet");
+        let old = chrono::DateTime::from_timestamp(now - (RX_RETENTION_DAYS + 3) * 86_400, 0).unwrap().date_naive();
+        std::fs::write(conv.join(format!("{old}.rx")), "x\n").unwrap();
+        assert_eq!(lg.sweep_expired_rx().await, 1);
+        assert!(!conv.join(format!("{old}.rx")).exists() && conv.join(format!("{}.log", chrono::DateTime::from_timestamp(now - 60, 0).unwrap().date_naive())).exists());
+        // Budget: two old days that together pass it; the oldest goes at the next write.
+        let day = |n: i64| chrono::DateTime::from_timestamp(now - n * 86_400, 0).unwrap().date_naive();
+        let big = "y".repeat((RX_BUDGET_BYTES / 2 + 10) as usize);
+        std::fs::write(conv.join(format!("{}.rx", day(3))), &big).unwrap();
+        std::fs::write(conv.join(format!("{}.rx", day(2))), &big).unwrap();
+        assert!(lg.hidden_budget_ok(CONN, "quiet").await);
+        assert!(lg.append("alice", CONN, "quiet", now, "quiet", "e2r1:a", SEALED_REACTION_KIND).await > 0);
+        assert!(!conv.join(format!("{}.rx", day(3))).exists(), "the oldest day went");
+        assert!(conv.join(format!("{}.rx", day(2))).exists());
+        // Today's file at the budget: no more today.
+        std::fs::write(conv.join(format!("{}.rx", day(0))), "z".repeat(RX_BUDGET_BYTES as usize)).unwrap();
+        assert!(!lg.hidden_budget_ok(CONN, "quiet").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The conversation's spelling under the network's case rules: `{bob}` is the `[bob]`
+    /// already logged on an RFC1459 network; a kept encrypted reaction is found by its row.
+    #[tokio::test]
+    async fn hidden_rows_use_the_networks_case_rules_and_are_found_by_row() {
+        let (lg, dir) = setup("hidden-casemap", &["alice"]).await;
+        let t = chrono::Utc::now().timestamp() - 60;
+        lg.append("alice", CONN, "[bob]", t, "[bob]", "hi", "privmsg").await;
+        let rfc = cryptirc::ircproto::CaseMapping::Rfc1459;
+        assert_eq!(lg.logged_spelling_as(CONN, "{BOB}", |s: &str| rfc.fold(s)).await.as_deref(), Some("[bob]"));
+        assert_eq!(lg.logged_spelling(CONN, "{bob}").await, None, "not by ASCII rules");
+        let r = lg.append("alice", CONN, "[bob]", t + 1, "{bob}", "e2r1:x", SEALED_REACTION_KIND).await;
+        let x = lg.append("alice", CONN, "[bob]", t + 2, "", &format!("{r}:e2e3.x"), SEALED_RESULT_KIND).await;
+        assert!(lg.hidden_reaction_exists("alice", CONN, "[bob]", r).await);
+        assert!(!lg.hidden_reaction_exists("alice", CONN, "[bob]", x).await, "a result is not a reaction");
+        assert!(!lg.hidden_reaction_exists("alice", CONN, "[bob]", r + 100).await);
+        lg.delete_target("alice", CONN, "[bob]").await.unwrap();
+        assert!(!lg.hidden_reaction_exists("alice", CONN, "[bob]", r).await, "gone with Clear History");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3112,6 +4517,25 @@ mod srv_b_r6_legacy_tests {
         assert!(got.contains(&"old-ab".to_string()) && got.contains(&"new-ab".to_string()), "{got:?}");
         assert!(lg.delete_target(U, CONN, "#a.b").await.unwrap());
         assert!(!legacy.exists(), "unambiguous legacy dir cleared with its channel");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// codex-rx16: a quiet chat whose messages are only in a directory of an older format still
+    /// keeps a new encrypted reaction (in the current directory), as its history is read.
+    #[tokio::test]
+    async fn a_chat_logged_only_in_an_older_format_keeps_a_new_reaction() {
+        let (lg, dir) = setup("legacyrx").await;
+        let legacy = PathBuf::from(&lg.data_dir).join("logs").join(CONN).join("a_b");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let date = "2025-11-01";
+        let rec = serde_json::json!({"id": 1, "ts": ts(date), "from": "bob", "text": "old-ab", "kind": "privmsg"}).to_string();
+        let enc = lg.crypto.encrypt_aad(U, rec.as_bytes(), &log_aad(CONN, "a_b", date)).await.unwrap();
+        std::fs::write(legacy.join(format!("{date}.log")), enc + "\n").unwrap();
+        assert!(lg.append_checked(U, CONN, "#a.b", chrono::Utc::now().timestamp(), "bob", "e2r1p:x", SEALED_REACTION_KIND, None, None, None, None).await.is_ok(),
+            "kept beside its messages");
+        assert_eq!(lg.hidden_rows(U, CONN, "#a.b", 0, None, None).await.unwrap().len(), 1);
+        // (A chat with no history at all still starts none.)
+        assert!(lg.append_checked(U, CONN, "#nowhere", chrono::Utc::now().timestamp(), "bob", "e2r1p:x", SEALED_REACTION_KIND, None, None, None, None).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
