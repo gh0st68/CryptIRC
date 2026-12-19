@@ -127,7 +127,7 @@ test('a push while the device is locked keeps the title but not the message (DS-
     open: async name => {
       if (!stores.has(name)) stores.set(name, new Map());
       const m = stores.get(name);
-      return { put: async (k, v) => { m.set(String(k), v); }, match: async k => m.get(String(k)), keys: async () => [] };
+      return { put: async (k, v) => { m.set(String(k), v); }, match: async k => m.get(String(k)), keys: async () => [...m.keys()].map(k => ({ url: new URL(k, origin).href })) };
     },
     delete: async name => stores.delete(name),
     keys: async () => [...stores.keys()],
@@ -141,6 +141,8 @@ test('a push while the device is locked keeps the title but not the message (DS-
   assert.ok(!shown[0].options.body.includes('4321'), 'no message text while locked');
   assert.match(shown[0].options.body, /Unlock CryptIRC to read this message/);
   await Promise.all(dispatch('message', { data: { type: 'device_lock', locked: false } }).work);
+  // (the app also reports recent use; with no record of it the worker keeps hiding the text on purpose)
+  await Promise.all(dispatch('message', { data: { type: 'device_activity', at: Date.now(), mins: 0 } }).work);
   await Promise.all(dispatch('push', { data: { json: () => data } }).work);
   assert.equal(shown[1].options.body, data.body, 'the full text again after unlock');
 });

@@ -287,9 +287,12 @@ for(const [name,open] of [['PM Protection','showPmProtectionPanel()'],['Appearan
  const np=await ev(`(async()=>{let line=null;const f=window.fetch,sc=_sendChatLine;
    window.fetch=async()=>({ok:true,json:async()=>({user:'x',artist:'The Weeknd',track:'Blinding Lights\\r\\nPRIVMSG #x :hi',album:'After Hours',now_playing:true,source:'listenbrainz'})});
    _sendChatLine=async(c,t,l)=>{line=l;return true;};
-   try{await doNowPlaying('preview','#dev','');}finally{window.fetch=f;_sendChatLine=sc;}return line;})()`);
- ok('/np: "♫ nick is listening to *Track* by *Artist* · Album", one line, no injected control characters',
-   np==='♫ ghost is listening to \x02Blinding Lights PRIVMSG #x :hi\x02 by \x02The Weeknd\x02 · After Hours');
+   const lines=[];
+   try{await doNowPlaying('preview','#dev','');lines.push(line);await doNowPlaying('preview','#dev','bob');lines.push(line);}finally{window.fetch=f;_sendChatLine=sc;}return lines;})()`);
+ ok('/np: your own "♫ listening to *Track* by *Artist* · Album" (no second copy of your nick), one line, no injected control characters',
+   np[0]==='♫ listening to \x02Blinding Lights PRIVMSG #x :hi\x02 by \x02The Weeknd\x02 · After Hours');
+ ok('/np bob: "♫ x is listening to …" keeps the other person\'s name',
+   np[1]==='♫ x is listening to \x02Blinding Lights PRIVMSG #x :hi\x02 by \x02The Weeknd\x02 · After Hours');
  const rank=await ev(`(()=>{const now=Math.floor(Date.now()/1000);
    addMessage('preview','#dev',{ts:now-30,from:'ghost',text:'me here',kind:'privmsg',id:990});
    addMessage('preview','#dev',{ts:now-20,from:'Sam',text:'latest',kind:'privmsg',id:991});

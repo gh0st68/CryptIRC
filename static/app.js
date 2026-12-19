@@ -16639,9 +16639,11 @@ async function doNowPlaying(conn_id,target,who,provider=''){
     const name=c(who?(d.user||who):getNick(conn_id)), track=c(d.track), artist=c(d.artist), album=c(d.album);
     if(!track&&!artist){ sysMsg(conn_id,target,'Nothing to show for that user.','error'); return; }
     const B='\x02';
-    // ♫ gh0st is listening to *Blinding Lights* by *The Weeknd* · After Hours
+    // Your own: "♫ listening to *Blinding Lights* by *The Weeknd* · After Hours" (the line already
+    // shows your nick as its sender). Someone else's (/np bob): "♫ bob is listening to …".
     const what=track&&artist?`${B}${track}${B} by ${B}${artist}${B}`:`${B}${track||artist}${B}`;
-    const line=`♫ ${name} ${d.now_playing?'is listening to':'last played'} ${what}${album&&album!==track?' · '+album:''}`;
+    const verb=d.now_playing?'listening to':'last played';
+    const line=`♫ ${who?`${name} ${d.now_playing?'is ':''}`:''}${verb} ${what}${album&&album!==track?' · '+album:''}`;
     await _sendChatLine(conn_id,target,line);   // #6: E2E like any typed message
   }catch(e){ sysMsg(conn_id,target,'Network error talking to Last.fm.','error'); }
 }
