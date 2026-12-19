@@ -50,7 +50,8 @@ try {
   await until('isolated core is listening',()=>fs.stat(path.join(data,'irc-core.sock')).catch(()=>null));
   start(CRYPTIRC_BIN,[],env);
   const status=await until('isolated web server is ready',()=>fetch(base+'/auth/status').then(r=>r.ok&&r.json()).catch(()=>null));
-  assert.equal(status.guest_chat_enabled,true,'persisted guest access enabled on isolated web instance');
+  assert.equal(status.guest_networks.length,1,'persisted guest access enabled on isolated web instance');
+  assert.equal(status.guest_chat_enabled,true,'older pages can join the host server too');
 
   observer=net.createConnection(Number(IRC_LEAF_PORT),'127.0.0.1');
   const wire=[];
@@ -103,7 +104,8 @@ try {
   await until('guest entry visible with registration closed',()=>evalPage(displayed('guest-open')+'&& !'+displayed('tab-register')));
   await evalPage("document.getElementById('guest-open').click()");
   await until('guest nickname and channel form visible',()=>evalPage(displayed('guest-nick')+'&&'+displayed('guest-channel')));
-  assert.equal(await evalPage(displayed('guest-ip-notice')),false,'no forwarding notice without WEBIRC configuration');
+  assert.equal(await evalPage("document.getElementById('guest-ip-live').textContent"),'','no forwarding notice without WEBIRC configuration');
+  assert.equal(await evalPage(displayed('guest-ip-notice')),false,'the notice older scripts use stays hidden');
   await evalPage([inputValue('#guest-nick',guest),inputValue('#guest-channel',channel),"document.querySelector('#guest-connect').click()"].join(';'));
   const hostmask=new RegExp(`^:${guest}!`);
   try {

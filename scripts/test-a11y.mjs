@@ -646,8 +646,55 @@ await load();
  }
  await click('#chan-title');
  ok('a click ends keyboard mode and hides the outline again',await ev(`!document.documentElement.hasAttribute('data-kbd')`));
- // Tab from the message box reaches the send button with an outline.
- await ev(`document.getElementById('msg-input').focus()`);
+ // Tab that completes a nick is typing, not moving around: no keyboard mode, no outline.
+ const boxRing=()=>ev(`(()=>{const i=document.getElementById('msg-input');const s=getComputedStyle(document.getElementById('input-inner'));return {value:i.value,active:document.activeElement.id,kbd:document.documentElement.hasAttribute('data-kbd'),style:s.outlineStyle,width:s.outlineWidth};})()`);
+ await ev(`setActive('preview','#dev');networks[0].channels[0].names.push('nix');document.getElementById('msg-input').value='';`);
+ await click('#msg-input');
+ await key('n');await key('i');await key('Tab');await sleep(120);
+ const done1=await boxRing();
+ ok('Tab completing a nick does not turn on the focus outline',done1.value==='nipsey: '&&done1.active==='msg-input'&&!done1.kbd&&done1.style==='none',done1);
+ await key('Tab');await sleep(120);
+ const done2=await boxRing();
+ ok('Tab cycling to another nick keeps focus in the box without an outline',done2.value==='nix: '&&done2.active==='msg-input'&&!done2.kbd&&done2.style==='none',done2);
+ await click('#chan-title');
+ // @nick suggestion list: Tab picks the highlighted nick, focus stays, no outline.
+ await ev(`{const i=document.getElementById('msg-input');i.value='';i.focus();}`);
+ await click('#msg-input');
+ await send('Input.insertText',{text:'@M'});await sleep(150);
+ const nacOpen=await ev(`(document.getElementById('nick-autocomplete')?.style.display||'none')!=='none'`);
+ await key('Tab');await sleep(120);
+ const done3=await boxRing();
+ ok('Tab picking from the @nick list does not turn on the focus outline',nacOpen&&/Maya/.test(done3.value)&&done3.active==='msg-input'&&!done3.kbd&&done3.style==='none',{nacOpen,...done3});
+ // Tab with nothing to complete leaves the box: keyboard mode, and the next control has its outline.
+ await ev(`{const i=document.getElementById('msg-input');i.value='';i.focus();}`);
+ await click('#msg-input');
+ await key('Tab');await sleep(120);
+ const left=await ring('#send-btn');
+ ok('Tab that leaves the message box turns on keyboard mode with an outline on Send',left.focused&&left.kbd&&left.style==='solid'&&left.width==='2px',left);
+ await key('Tab',8);
+ await key('r');await key('i');await key('Tab');await sleep(120);
+ const kept=await boxRing();
+ ok('Tab completion keeps the outline when the box was reached by keyboard',kept.value==='river: '&&kept.active==='msg-input'&&kept.kbd&&kept.style==='solid'&&kept.width==='2px',kept);
+ // Dispatch in one task so the pointer and next key both arrive before the Tab timer.
+ const completingTab=`const i=document.getElementById('msg-input');i.value='ri';i.focus();i.setSelectionRange(2,2);
+  i.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}));`;
+ await click('#chan-title');
+ await ev(`{${completingTab}
+  // (Pressed elsewhere: a press on Send keeps focus in the message box on purpose.)
+  document.getElementById('chan-title').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  const next=document.getElementById('send-btn');next.focus();
+  next.dispatchEvent(new KeyboardEvent('keydown',{key:'Shift',bubbles:true}));}`);
+ await sleep(60);
+ const afterClick=await boxRing();
+ ok('a pointer press cancels the Tab outline even if another key follows',afterClick.value==='river: '&&afterClick.active==='send-btn'&&!afterClick.kbd,afterClick);
+ // A later key can move focus on its own, including before the Tab timer runs.
+ await click('#chan-title');
+ await ev(`{${completingTab}
+  i.addEventListener('keydown',()=>document.getElementById('send-btn').focus(),{once:true});
+  i.dispatchEvent(new KeyboardEvent('keydown',{key:'Shift',bubbles:true}));}`);
+ await sleep(60);
+ const afterKey=await boxRing();
+ ok('focus moved by a later key does not count as leaving the message box with Tab',afterKey.value==='river: '&&afterKey.active==='send-btn'&&!afterKey.kbd,afterKey);
  ok('the focus outline colour is set for the theme',/^#[0-9a-f]{6}$/i.test(await ev(`getComputedStyle(document.documentElement).getPropertyValue('--focus-ring').trim()`)));
 }
 

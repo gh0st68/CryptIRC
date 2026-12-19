@@ -6212,7 +6212,7 @@ mod tests {
         }).expect("an answer");
         // The page before the newest message: its message, and the reactions nearest the cursor.
         let (lines, older) = page(ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(10),
-            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None }).await);
+            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }).await);
         assert!(older.is_none());
         assert_eq!(lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect::<Vec<_>>(), vec![messages[0].id]);
         let rows: Vec<u64> = lines.iter().filter(|l| crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect();
@@ -6281,7 +6281,7 @@ mod tests {
             out.expect("an answer")
         } };
         let (lines, older) = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(10),
-            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None }).await;
+            before: Some(recv), before_id: Some(messages[1].id), status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }).await;
         assert!(older.is_none());
         assert!(lines.iter().any(|l| l.id == messages[0].id), "the first message is in the page");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -6313,7 +6313,7 @@ mod tests {
             std::iter::from_fn(|| own.try_recv().ok()).collect::<Vec<_>>()
         } };
         let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(2), before: None,
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, true).await;
         let (lines, more) = page.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, more, .. } => Some((lines, more)), _ => None }).unwrap();
         assert!(more, "the newer part goes on");
         // (A Signal reaction from before the page's first message: with the older page that holds
@@ -6328,7 +6328,7 @@ mod tests {
         // A terminal client's "status" answer: to it alone.
         let mut broadcast = state.user_subscribe(user);
         let own = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
-            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None }, false).await;
+            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None, search_cursor: None }, false).await;
         assert!(own.iter().any(|e| matches!(e, crate::ServerEvent::LogLines { .. })));
         assert!(!std::iter::from_fn(|| broadcast.try_recv().ok()).any(|e| matches!(e, crate::ServerEvent::LogLines { .. })), "not to the account's pages");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -6445,7 +6445,7 @@ mod tests {
             let oldest = seen.iter().map(|l| l.ts).min();
             let before_id = oldest.and_then(|ts| seen.iter().filter(|l| l.ts == ts && l.id > 0).map(|l| l.id).min());
             crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(if page == 0 { 3 } else { 6 }),
-                before: oldest, before_id, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+                before: oldest, before_id, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx,
                 crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
             let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
                 crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
@@ -6716,7 +6716,7 @@ mod tests {
         dispatch_line(&state, user, conn_id, &conn, ":carol!u@h PRIVMSG me :locked again", false, false, recv + 1).await.unwrap();
         state.crypto.unlock(user, "correct horse battery staple").await.unwrap();
         let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: None,
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }).await;
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }).await;
         assert!(page.iter().any(|l| l.text == "locked again"), "the newest page has it");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -6844,10 +6844,10 @@ mod tests {
                 for (nick, ids) in [(&p, &p_ids), (&q, &q_ids)] {
                     let (cmd, expected) = match kind {
                         0 => (crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: nick.clone(), limit: Some(lim), before: None, before_id: None,
-                                status_view: None, sealed, hidden_after, req: Some("d1".into()) },
+                                status_view: None, sealed, hidden_after, req: Some("d1".into()), search_cursor: None },
                               state.logger.read_logs_view(user, conn_id, nick, lim, None).await.unwrap()),
                         1 => (crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: nick.clone(), limit: Some(lim), before: Some(stamps[k]), before_id: Some(ids[k]),
-                                status_view: None, sealed, hidden_after: None, req: Some("d2".into()) },
+                                status_view: None, sealed, hidden_after: None, req: Some("d2".into()), search_cursor: None },
                               state.logger.read_logs_before_view(user, conn_id, nick, stamps[k], Some(ids[k]), lim, None).await.unwrap()),
                         _ => (crate::ClientMessage::Sync { conn_id: conn_id.into(), target: nick.clone(), after_id: ids[k], status_view: None, reactions_after: None,
                                 sealed, hidden_after, req: Some("d3".into()) },
@@ -6977,7 +6977,7 @@ mod tests {
             crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None, reactions_after: None,
                 sealed: true, hidden_after: None, req: Some("rxq1".into()) },
             crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(200), before: None,
-                before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()) },
+                before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()), search_cursor: None },
         ];
         let answer = |own: &mut tokio::sync::mpsc::Receiver<crate::ServerEvent>| std::iter::from_fn(|| own.try_recv().ok())
             .find(|e| matches!(e, crate::ServerEvent::SyncLines { .. } | crate::ServerEvent::LogLines { .. })).map(|e| serde_json::to_value(&e).unwrap()).unwrap();
@@ -6992,7 +6992,7 @@ mod tests {
                     crate::ClientMessage::Sync { .. } => crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "carol".into(), after_id: 0, status_view: None,
                         reactions_after: None, sealed: true, hidden_after: None, req: Some("rxq1".into()) },
                     _ => crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(200), before: None,
-                        before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()) },
+                        before_id: None, status_view: None, sealed: true, hidden_after: None, req: Some("h1".into()), search_cursor: None },
                 };
                 tokio::join!(crate::handle_command(ask, user, &state, &tx,
                     crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }), async {
@@ -7051,7 +7051,7 @@ mod tests {
         let (tx, mut own) = tokio::sync::mpsc::channel(64);
         let mut basis = crate::preferences::SocketBasis::default();
         crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: Some(shown.ts),
-            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx,
             crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
         let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
             crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
@@ -7116,7 +7116,7 @@ mod tests {
             ("a catch-up", crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "bob".into(), after_id: 0, status_view: None,
                 reactions_after: None, sealed: true, hidden_after: None, req: None }),
             ("the newest page", crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(200), before: None,
-                before_id: None, status_view: None, sealed: true, hidden_after: Some(0), req: None }),
+                before_id: None, status_view: None, sealed: true, hidden_after: Some(0), req: None, search_cursor: None }),
         ] {
             let (lines, covered, more) = ask(cmd).await;
             let ids: Vec<u64> = lines.iter().filter(|l| !crate::logs::is_hidden_kind(&l.kind)).map(|l| l.id).collect();
@@ -7205,7 +7205,7 @@ mod tests {
                 let (tx, mut own) = tokio::sync::mpsc::channel(64);
                 let mut basis = crate::preferences::SocketBasis::default();
                 crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: chat.into(), limit: Some(2), before: None,
-                    before_id: None, status_view: None, sealed: true, hidden_after, req: None }, user, &state, &tx,
+                    before_id: None, status_view: None, sealed: true, hidden_after, req: None, search_cursor: None }, user, &state, &tx,
                     crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
                 let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
                     crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
@@ -7240,7 +7240,7 @@ mod tests {
         let (tx, mut own) = tokio::sync::mpsc::channel(64);
         let mut basis = crate::preferences::SocketBasis::default();
         crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(3), before: None,
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx,
             crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
         let (lines, covered, more) = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
             crate::ServerEvent::LogLines { lines, covered, more, .. } => Some((lines, covered, more)), _ => None }).unwrap();
@@ -7277,7 +7277,7 @@ mod tests {
         let (tx, mut own) = tokio::sync::mpsc::channel(64);
         let mut basis = crate::preferences::SocketBasis::default();
         crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(50), before: Some(shown.ts),
-            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            before_id: Some(shown.id), status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx,
             crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
         let lines = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
             crate::ServerEvent::LogLines { lines, .. } => Some(lines), _ => None }).unwrap();
@@ -7315,7 +7315,7 @@ mod tests {
         } };
         for view in [None, Some("query")] {
             let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(200), before: None,
-                before_id: None, status_view: view.map(Into::into), sealed: true, hidden_after: None, req: None }).await;
+                before_id: None, status_view: view.map(Into::into), sealed: true, hidden_after: None, req: None, search_cursor: None }).await;
             let sync = ask(crate::ClientMessage::Sync { conn_id: conn_id.into(), target: "status".into(), after_id: 0, status_view: view.map(Into::into),
                 reactions_after: None, sealed: true, hidden_after: None, req: None }).await;
             for (lines, covered) in [page, sync] {
@@ -7349,7 +7349,7 @@ mod tests {
         let (tx, mut own) = tokio::sync::mpsc::channel(64);
         let mut basis = crate::preferences::SocketBasis::default();
         crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "carol".into(), limit: Some(300), before: Some(recv + 1),
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, user, &state, &tx,
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx,
             crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
         let (lines, older) = std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
             crate::ServerEvent::LogLines { lines, older, .. } => Some((lines, older)), _ => None }).unwrap();
@@ -7445,7 +7445,7 @@ mod tests {
             let (tx, mut own) = tokio::sync::mpsc::channel(64);
             let mut basis = crate::preferences::SocketBasis::default();
             crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(1), before: None,
-                before_id: None, status_view: None, sealed: false, hidden_after: None, req: Some(req) }, user, state, &tx,
+                before_id: None, status_view: None, sealed: false, hidden_after: None, req: Some(req), search_cursor: None }, user, state, &tx,
                 crate::CommandSource::WebSocket { outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
             std::iter::from_fn(|| own.try_recv().ok()).find_map(|e| match e {
                 crate::ServerEvent::LogLines { req, lines, .. } => Some((req, lines.len())), _ => None })
@@ -7455,6 +7455,49 @@ mod tests {
             "never to the account's other pages");
         assert_eq!(ask("not an id!").await, Some((None, 1)), "(only a short token is echoed)");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn structured_search_replies_only_to_its_socket_and_checks_every_owner() {
+        let user = "search-owner";
+        let (state, _, tmp) = rx_state(user).await;
+        let own_id = "11111111-2222-3333-4444-555555555555";
+        let foreign = "ffffffff-2222-3333-4444-555555555555";
+        state.conn_owners.insert(foreign.into(), "another-account".into());
+        let now = chrono::Utc::now().timestamp();
+        state.logger.append(user, own_id, "#own", now, "bob", "needle own", "privmsg").await;
+        // Deliberately give this record the asking user's disk key. Ownership must
+        // reject the network before the log contents or decryption could matter.
+        state.logger.append(user, foreign, "#own", now, "bob", "needle foreign", "privmsg").await;
+        let mut broadcast = state.user_subscribe(user);
+        let ask = |frame: serde_json::Value| { let state = &state; async move {
+            let (tx, mut own) = tokio::sync::mpsc::channel(16);
+            let cmd = serde_json::from_value(frame).unwrap();
+            crate::handle_command(cmd, user, state, &tx, crate::CommandSource::WebSocket {
+                outdated_browser: false, supports_history_sync: true, browser: true,
+                preferences_basis: &mut crate::preferences::SocketBasis::default(),
+            }).await;
+            serde_json::to_value(own.try_recv().unwrap()).unwrap()
+        } };
+        let target = serde_json::json!({"conn_id":own_id,"target":"#own"});
+        let other = serde_json::json!({"conn_id":foreign.to_uppercase(),"target":"#own"});
+        let frame = |targets| serde_json::json!({"type":"search_history","req":"s-test","targets":targets,
+            "filter":{"text":["needle"]}});
+        let good = ask(frame(vec![target.clone()])).await;
+        assert_eq!(good["req"], "s-test");
+        assert_eq!(good["hits"][0]["line"]["text"], "needle own");
+        assert!(good.get("search_epoch").is_none());
+        let refused = ask(frame(vec![target, other])).await;
+        assert_eq!(refused["hits"], serde_json::json!([]));
+        assert_eq!(refused["error"], "not a chat of this account");
+        let private = ask(serde_json::json!({"type":"get_logs","req":"sb-private","conn_id":own_id,
+            "target":"#own","search_cursor":[],"limit":1})).await;
+        assert_eq!(private["type"], "log_lines");
+        assert_eq!(private["lines"][0]["text"], "needle own");
+        assert!(private.get("search_next").is_some());
+        assert!(private.get("covered").is_none());
+        assert!(broadcast.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     /// codex-rx12: a network's case rule, once announced, is kept across restarts.
@@ -7511,7 +7554,7 @@ mod tests {
             std::iter::from_fn(|| own.try_recv().ok()).collect::<Vec<_>>()
         } };
         let page = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(3), before: None,
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }).await;
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }).await;
         let (lines, from) = page.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, hidden_after, .. } => Some((lines, hidden_after)), _ => None }).unwrap();
         assert!(lines.iter().all(|l| l.id != hidden[0].id), "an earlier Signal reaction comes with the older page (codex-rx36)");
         assert_eq!(from, Some(0));
@@ -7520,7 +7563,7 @@ mod tests {
         dispatch_line(&state, user, conn_id, &conn, ":irc.example.net NOTICE me :Welcome", false, false, recv).await.unwrap();
         dispatch_line(&state, user, conn_id, &conn, ":status!u@h PRIVMSG me :a private line", false, false, recv).await.unwrap();
         let answer = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
-            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None }).await;
+            before_id: None, status_view: None, sealed: false, hidden_after: None, req: None, search_cursor: None }).await;
         let (lines, view) = answer.into_iter().find_map(|e| match e { crate::ServerEvent::LogLines { lines, view, .. } => Some((lines, view)), _ => None }).unwrap();
         assert_eq!(view.as_deref(), Some("server"));
         assert!(lines.iter().any(|l| l.text == "a private line") && lines.iter().any(|l| l.text == "Welcome"), "the whole log");
@@ -7546,7 +7589,7 @@ mod tests {
             let (tx, mut own) = tokio::sync::mpsc::channel(64);
             let mut basis = crate::preferences::SocketBasis::default();
             crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(3), before: None,
-                before_id: None, status_view: None, sealed: true, hidden_after, req: None }, user, state, &tx, crate::CommandSource::WebSocket {
+                before_id: None, status_view: None, sealed: true, hidden_after, req: None, search_cursor: None }, user, state, &tx, crate::CommandSource::WebSocket {
                 outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
             let mut out = None;
             while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { lines, covered, hidden_after, .. } = ev { out = Some((lines, covered, hidden_after)); } }
@@ -7580,7 +7623,7 @@ mod tests {
             let (tx, mut own) = tokio::sync::mpsc::channel(64);
             let mut basis = crate::preferences::SocketBasis::default();
             crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
-                before_id: None, status_view: Some(view.into()), sealed, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+                before_id: None, status_view: Some(view.into()), sealed, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx, crate::CommandSource::WebSocket {
                 outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
             let mut seen = None;
             while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { view: v, .. } = ev { seen = Some(v); } }
@@ -7608,7 +7651,7 @@ mod tests {
         let (tx, mut own) = tokio::sync::mpsc::channel(64);
         let mut basis = crate::preferences::SocketBasis::default();
         crate::handle_command(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "status".into(), limit: Some(50), before: None,
-            before_id: None, status_view: Some("server".into()), sealed: true, hidden_after: None, req: None }, user, &state, &tx, crate::CommandSource::WebSocket {
+            before_id: None, status_view: Some("server".into()), sealed: true, hidden_after: None, req: None, search_cursor: None }, user, &state, &tx, crate::CommandSource::WebSocket {
             outdated_browser: false, supports_history_sync: true, preferences_basis: &mut basis, browser: true }).await;
         let mut covered = Some(Some(0));
         while let Ok(ev) = own.try_recv() { if let crate::ServerEvent::LogLines { covered: c, .. } = ev { covered = Some(c); } }
@@ -7770,7 +7813,7 @@ mod tests {
         // The newest page of 4 messages: the hidden rows from its oldest line on, in order (a
         // first visit's two earlier Signal ones come with the older page, codex-rx36).
         let newest = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(4), before: None,
-            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+            before_id: None, status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, true).await;
         let page = lines_of(&newest).expect("answered to the asking socket");
         assert!(page.windows(2).all(|w| w[0].0 < w[1].0), "log order: {page:?}");
         assert_eq!((page.len() - kinds(&page), kinds(&page)), (4, 4), "{page:?}");
@@ -7778,7 +7821,7 @@ mod tests {
         // An older page up to its cursor (the page's oldest message): the rest.
         let cursor = page.iter().find(|(_, k)| k != crate::logs::SEALED_REACTION_KIND).unwrap().0;
         let older = ask(crate::ClientMessage::GetLogs { conn_id: conn_id.into(), target: "bob".into(), limit: Some(4), before: Some(recv),
-            before_id: Some(cursor), status_view: None, sealed: true, hidden_after: None, req: None }, true).await;
+            before_id: Some(cursor), status_view: None, sealed: true, hidden_after: None, req: None, search_cursor: None }, true).await;
         let older = lines_of(&older).unwrap();
         assert!(older.iter().all(|(id, _)| *id < cursor));
         assert_eq!((older.len() - kinds(&older), kinds(&older)), (2, 2), "{older:?}");

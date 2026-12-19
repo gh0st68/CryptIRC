@@ -95,18 +95,25 @@ async def run(tmp):
         await wait(health, 'web ready')
         status = await health()
         assert status is not None
-        return ('ws'+base[4:]+'/guest/ws', status)
+        # A WEBIRC network is joined with the settings token the guest page showed. With
+        # nothing listed, the host's network is still asked for by id (it must be refused).
+        nets = status.get('guest_networks') or []
+        query = f"?network={nets[0]['id']}&rev={nets[0]['rev']}" if nets else '?network=operator&rev=0.1'
+        return ('ws'+base[4:]+'/guest/ws2'+query, status)
+    def legacy_of(uri):
+        # The endpoint pages before 0.5.52 use: never WEBIRC, never a network choice.
+        return uri.split('/guest/ws2')[0] + '/guest/ws'
 
     async def guest(uri, headers, nick='webguest'):
         async with connect(uri, additional_headers=headers, proxy=None) as ws:
             await ws.send(json.dumps({'type':'connect','nick':nick,'channel':'#webirc-guest'}))
             return await asyncio.wait_for(seen.get(), 4)
-    async def refused(uri, headers):
+    async def refused(uri, headers, codes=(403, 503)):
         try:
             async with connect(uri, additional_headers=headers, proxy=None):
                 raise AssertionError('unsafe or ambiguous address admitted')
         except InvalidStatus as exc:
-            assert exc.response.status_code in (403, 503)
+            assert exc.response.status_code in codes, exc.response.status_code
     def assert_wire(lines, ip):
         assert len(lines) == 3 and lines[0].startswith('WEBIRC '), 'WEBIRC must precede both registration commands'
         command, supplied, tag, host, address = lines[0].split()
@@ -117,24 +124,32 @@ async def run(tmp):
 
     try:
         uri, status = await setup('proxy', 'x-forwarded-for')
-        assert status['guest_chat_enabled'] and status['guest_webirc_enabled']
+        assert [n['webirc'] for n in status['guest_networks']] == [True], status
+        # Older pages join through /guest/ws, which never sends WEBIRC: they offer nothing.
+        assert not status['guest_chat_enabled'] and not status['guest_webirc_enabled']
         assert_wire(await guest(uri, {'X-Forwarded-For': '192.0.2.22, 2001:db8:1234:5678::dead:beef',
                                      'X-Real-IP': '198.51.100.9'}), '2001:db8:1234:5678::dead:beef')
         await refused(uri, {'X-Forwarded-For': '192.0.2.5, garbage'})
         await refused(uri, {})
         await refused(uri, {'X-Forwarded-For': '127.0.0.1'})
         await refused(uri, {'X-Forwarded-For': '::ffff:127.0.0.2'})
+        await refused(legacy_of(uri), {'X-Forwarded-For': '192.0.2.22'}, codes=(409,))
         assert seen.empty(), 'rejected requests never dial IRC'
         print('ok explicit trusted XFF preserves the full IPv6 address, rejects malformed/missing addresses, sends WEBIRC first')
-        uri, _ = await setup('direct', 'off')
+        uri, status = await setup('direct', 'off')
+        assert status['guest_networks'] == []
         await refused(uri, {'X-Forwarded-For': '192.0.2.1', 'X-Real-IP': '192.0.2.1'})
+        await refused(legacy_of(uri), {'X-Forwarded-For': '192.0.2.1', 'X-Real-IP': '192.0.2.1'})
         print('ok WEBIRC never vouches for loopback in off mode')
-        uri, _ = await setup('auto', 'auto')
+        uri, status = await setup('auto', 'auto')
+        assert status['guest_networks'] == []
         await refused(uri, {'X-Forwarded-For':'192.0.2.10','X-Real-IP':'192.0.2.10'})
+        await refused(legacy_of(uri), {'X-Forwarded-For':'192.0.2.10','X-Real-IP':'192.0.2.10'})
         print('ok implicit auto mode cannot supply a WEBIRC address through a trusted proxy')
         uri, status = await setup('plaintext','x-real-ip',tls_name=None)
-        assert not status['guest_chat_enabled']
+        assert not status['guest_chat_enabled'] and status['guest_networks'] == []
         await refused(uri,{'X-Real-IP':'192.0.2.10'})
+        await refused(legacy_of(uri),{'X-Real-IP':'192.0.2.10'})
         for label, name, trusted in [('wrong-name','other.lab.invalid',True),
                                       ('untrusted','webirclab.lab.invalid',False)]:
             uri, _ = await setup(label,'x-real-ip',tls_name=name,trusted=trusted)
@@ -145,8 +160,9 @@ async def run(tmp):
             assert seen.empty(), 'unverified TLS must not receive any IRC bytes'
         print('ok WEBIRC requires TLS with a trusted certificate and matching hostname')
         uri, status = await setup('bad-password', 'off', secret_file=root/'not-present')
-        assert not status['guest_chat_enabled'] and not status['guest_webirc_enabled']
+        assert not status['guest_chat_enabled'] and not status['guest_webirc_enabled'] and status['guest_networks'] == []
         await refused(uri,{})
+        await refused(legacy_of(uri),{})
         print('ok configured but unreadable WEBIRC secret fails closed')
         if install := os.getenv('GUEST_WEBIRC_TEST_UNREAL_ROOT'):
             install = Path(install)

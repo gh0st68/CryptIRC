@@ -1742,13 +1742,15 @@ async function _e2eDmRowCopyKind(connId,target,from,wire,row) {
 // lines): rows this page itself already showed readable (re-read after an unlock); they are
 // not judged again. `cachedOnly` (a sibling device asks for the texts of its own rows): no
 // row is bound or judged here; `bounds` (a Map) receives the row each text belongs to.
-async function e2eReadDmHistory(connId,target,lines,{cachedOnly = false, deviceCopies = null, copies = null, shown = null, bounds = null} = {}) {
+async function e2eReadDmHistory(connId,target,lines,{cachedOnly = false, deviceCopies = null, copies = null, shown = null, bounds = null, readOnly = false, signal = null} = {}) {
   const scope = _e2eHistoryScope(connId,target);
   const user = _e2eUser(), key = E2E.e2eEncKey, generation = E2E._lockGen;
   const sameHistory = _e2eHistoryCurrent(user,scope);
-  const current = () => E2E.keyReady && E2E.e2eEncKey === key && E2E._lockGen === generation && sameHistory();
+  const current = () => !signal?.aborted && E2E.keyReady && E2E.e2eEncKey === key && E2E._lockGen === generation && sameHistory();
   const results = new Map(), refused = new Set();
-  if (!scope || !user || !key || !E2E.keyReady || !lines.length) return results;
+  if (!scope || !user || !key || !E2E.keyReady || !lines.length || signal?.aborted) return results;
+  const scrub = () => results.clear();
+  signal?.addEventListener('abort',scrub,{once:true});
   try {
     const candidates = lines.filter(l=>l?.from && ((e2eIsDmHistoryWire(l.text) && l.text.length<=_e2eHistoryWireMax(l.text)) ||
       E2E_HISTORY_KEY_RE.test(l.text)));
@@ -1778,7 +1780,7 @@ async function e2eReadDmHistory(connId,target,lines,{cachedOnly = false, deviceC
       const had = binds.get(entry.id);
       if (!had || (entry.row[0] && (!had[0] || entry.row[0] < had[0]))) binds.set(entry.id,entry.row);
     }
-    if (binds.size) {
+    if (binds.size && !readOnly) {
       // The first binding wins, also against another tab that bound the text meanwhile.
       await _e2eIdbOp('readwrite',store=>{
         for (const [id,row] of binds) {
@@ -1800,16 +1802,21 @@ async function e2eReadDmHistory(connId,target,lines,{cachedOnly = false, deviceC
         const deviceCopy = blob.deviceCopy === true;
         const context = deviceCopy?'dmhistory-device\n':'dmhistory\n';
         const plaintext = await _e2eGcmDec(key,deviceCopy?blob.blob:blob,_e2eBlobAAD(context+id));
-        results.set(line,new TextDecoder().decode(plaintext));
-        if (deviceCopy) deviceCopies?.add(line);
+        if (current()) {
+          results.set(line,new TextDecoder().decode(plaintext));
+          if (deviceCopy) deviceCopies?.add(line);
+        }
         plaintext.fill(0);
       } catch (_) {}
     }));
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    signal?.removeEventListener('abort',scrub);
+  }
   // A reconnect may return the sibling's outgoing echoes long after they were
   // sent. Recover what this device's surviving chain can authenticate. Bound
   // the work per history page and perform at most one server refresh.
-  if (!cachedOnly && current() && typeof getNick === 'function') {
+  if (!readOnly && !cachedOnly && current() && typeof getNick === 'function') {
     const cm = _e2eRecvCaseMap(connId), me = _e2eRecvFold(getNick(connId),cm);
     const missing = lines.filter(l=>l?.from && !results.has(l) && !refused.has(l) && l.text?.startsWith(E2E_DM_PREFIX) &&
       _e2eRecvFold(l.from,cm) === me).sort((a,b)=>(a.ts||0)-(b.ts||0) || (a.id||0)-(b.id||0)).slice(-E2E_MAX_SKIP);
@@ -10600,6 +10607,7 @@ async function channelDecryptEx(slot, wire, sender = null, opts = {}) {
           if (r.proof) return {...r,pt:new TextDecoder().decode(pt),current};
         }
       }
+      if (opts.readOnly) return null;
       if (reaction && _e2ePskHistoryReactionTaken(opts, wire)) {
         // (A saved reaction from history: judged by the server's time, never this browser's clock,
         // codex-rx40.)

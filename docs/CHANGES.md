@@ -1,5 +1,46 @@
 # CryptIRC changelog
 
+## v0.5.55 (December 2026)
+
+### Search
+
+- Search now takes filters: `from:` and `-from:` a nick, `mentions:` a nick, `has:link`, `has:image`, `has:video` or `has:file`, `domain:` a website, `before:`, `after:` and `during:` a date (or a span such as `7d`, `2w`, `3m`), `"exact phrase"` and `-word` to leave a word out. Filters show as chips, and suggestions offer nicks, kinds, chats and dates as you type.
+- Search one chat or all chats (`in:#channel`), newest or oldest first, with Messages, Links and Media tabs and a button to load more results. A nick's menu can search their messages, the links they shared, or the pictures and videos they shared.
+- Encrypted chats are searched on your device, never on the server. "Search further back on this device" opens and decrypts older history here to search it. In a search across chats, only unencrypted chats are searched on the server.
+- Results are messages only, not joins, parts and other events.
+
+### Fixes
+
+- Tab completing a nick in the message box no longer turns on the green keyboard focus outline. The outline shows when Tab moves out of the box.
+- iPhone (Home Screen app): no more blank band under the message bar after the keyboard closes. iOS 26 can leave the page short after the keyboard goes; the app now sizes itself to the keyboard only while it is open, and holds its full height when iOS reports it a little short right after.
+
+## v0.5.54 (December 2026)
+
+### Notifications
+
+- On iPhone and iPad, tapping a notification now always opens its chat and message, including a PM tap while a channel is open and the other way round. iOS does not reliably tell an open home-screen app about a tap, so each notification now carries its own link to the message (iOS 18.4 and later).
+- Opening that link reloads the app. Text in the message box is kept, encrypted with your account key, and put back in its own chat. With no key set up, nothing is kept and the tap waits as before.
+- While a reply, lines brought back with Up, or a window with unsaved changes is open, new notifications get no link, so a tap never reloads that work away.
+- Auto-lock now carries across reloads: a reload does not restart the countdown, and if the limit has passed the app locks before the tapped chat opens.
+
+## v0.5.53 (December 2026)
+
+### Notifications
+
+- Tapping a notification now keeps the message you tapped in view while the chat finishes loading. Pictures and link cards loading above it, catch-up after the app wakes, and lines redrawn after decrypting no longer push it off screen (iPhone Safari does not keep it in place by itself). The same applies to jumps from Notices and Search.
+- The message stays put for 10 seconds, or until you scroll, send, click or tap Jump to latest. A plain tap on the chat keeps it there.
+- A tap still waiting for its message (the app catching up) stops waiting once you send or move on, so the chat is not pulled back up afterwards.
+
+## v0.5.52 (December 2026)
+
+### Guest Chat
+
+- Admin → Guest Chat now keeps a list of up to 10 IRC networks, and guests pick one by name. A network is the TwistedNET preset or a custom server entered by hostname or IP (private, LAN and tailnet addresses allowed), always over verified TLS.
+- Each network can share guests' IP addresses with the IRC server through its own WEBIRC password, set in the panel. A saved password is never shown again, is sent only to that network after its certificate is verified, and is removed if the network's server changes. WEBIRC needs the host's CRYPTIRC_REAL_IP_HEADER; the panel says what to set when it is missing.
+- Networks can be added, edited or removed while Guest Chat is on. Guests on a network that is removed, or whose server or WEBIRC setting changes, are disconnected with a message.
+- The guest page tells visitors when the network they chose receives their IP address.
+- A guest page from an older version still open after the update offers Guest Chat only when it can join: the host's own server without WEBIRC. Reload it to see the network list.
+
 ## v0.5.51 (December 2026)
 
 Everything the hosted client has gained since 0.5.50.

@@ -171,6 +171,7 @@ body > style, body > script { visibility:hidden; }
 #guest-open { margin-top:14px; }
 .auth-btn.guest-secondary { border:1px solid var(--border); background:var(--bg3); color:var(--text); }
 .guest-status { color:var(--text2); font-size:12px; line-height:1.45; margin:10px 0; overflow-wrap:anywhere; }
+#guest-ip-live:empty { margin:0; }
 #guest-log { height:clamp(130px,32dvh,290px); overflow:auto; overscroll-behavior:contain; padding:8px; background:var(--bg3); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:13px; overflow-wrap:anywhere; white-space:pre-wrap; }
 #guest-compose { display:flex; gap:6px; margin:8px 0; }
 #guest-compose [type=text] { min-width:0; flex:1; }
@@ -200,6 +201,9 @@ body > style, body > script { visibility:hidden; }
   -webkit-appearance:none; appearance:none;
 }
 .auth-input:focus { border-color:var(--accent); }
+select.auth-input { appearance:none; -webkit-appearance:none; padding-right:40px; cursor:pointer;
+  background-image:linear-gradient(45deg,transparent 50%,var(--text3) 50%),linear-gradient(135deg,var(--text3) 50%,transparent 50%);
+  background-position:calc(100% - 21px) 50%,calc(100% - 15px) 50%; background-size:6px 6px; background-repeat:no-repeat; }
 .auth-err { color:var(--error); font-size:11px; min-height:14px; margin-bottom:6px; }
 .auth-btn {
   width:100%; padding:14px; border-radius:7px; border:none;
@@ -462,12 +466,45 @@ body.force-no-select * { -webkit-user-select:none!important; user-select:none!im
 #mentions-panel-hdr { padding:10px 12px; font-size:12px; font-weight:600; color:var(--text); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
 #mentions-list { overflow-y:auto; flex:1; max-height:360px; }
 /* Search panel */
-#search-panel { display:none; position:absolute; top:36px; right:0; width:min(400px, 90vw); max-height:min(450px,70dvh); background:var(--bg1); border:1px solid var(--border); border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,.5); z-index:100; overflow:hidden; }
+#search-panel { display:none; position:absolute; top:36px; right:0; width:min(460px, 92vw); max-height:min(600px,80dvh); background:var(--bg1); border:1px solid var(--border); border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,.5); z-index:100; overflow:hidden; }
 #search-panel.show { display:flex; flex-direction:column; }
 #search-panel-hdr { padding:8px 10px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:6px; }
-#search-input { flex:1; background:var(--bg2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-family:var(--mono); font-size:16px; padding:8px 10px; outline:none; -webkit-appearance:none; }
+#search-input { flex:1; min-width:0; background:var(--bg2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-family:var(--mono); font-size:16px; padding:8px 10px; outline:none; -webkit-appearance:none; }
 #search-input:focus { border-color:var(--accent); }
-#search-results { overflow-y:auto; flex:1; max-height:380px; -webkit-overflow-scrolling:touch; }
+#search-submit { flex-shrink:0; background:var(--accent); color:var(--bg1); border:none; border-radius:6px; font-size:13px; padding:8px 12px; min-height:36px; cursor:pointer; }
+#search-results { overflow-y:auto; flex:1; min-height:0; -webkit-overflow-scrolling:touch; }
+#search-suggest { border-bottom:1px solid var(--border); max-height:220px; overflow-y:auto; }
+#search-suggest[hidden], #search-chips[hidden] { display:none; }
+.search-sug { display:flex; gap:8px; align-items:baseline; padding:7px 12px; cursor:pointer; font-size:12px; }
+.search-sug:hover, .search-sug.active { background:var(--bg3); }
+.search-sug-k { font-family:var(--mono); color:var(--accent); }
+.search-sug-d { color:var(--text3); font-size:11px; }
+.search-date-row input { background:var(--bg2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:16px; padding:4px 6px; }
+#search-chips { display:flex; flex-wrap:wrap; gap:4px; padding:6px 10px 0; }
+.search-chip { display:inline-flex; align-items:center; gap:2px; background:var(--bg3); border:1px solid var(--border); border-radius:12px; padding:1px 2px 1px 8px; font-family:var(--mono); font-size:11px; color:var(--text); }
+.search-chip-x { background:none; border:none; color:var(--text3); cursor:pointer; font-size:14px; line-height:1; padding:2px 6px; min-width:24px; min-height:24px; }
+#search-opts { display:flex; flex-wrap:wrap; gap:6px; padding:6px 10px; justify-content:space-between; }
+.search-seg { display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+.search-seg button { background:var(--bg2); border:none; color:var(--text2); font-size:11px; padding:5px 10px; cursor:pointer; min-height:28px; }
+.search-seg button + button { border-left:1px solid var(--border); }
+.search-seg button[aria-pressed="true"] { background:var(--accent); color:var(--bg1); }
+#search-tabs { display:flex; border-bottom:1px solid var(--border); padding:0 6px; }
+#search-tabs button { background:none; border:none; border-bottom:2px solid transparent; color:var(--text2); font-size:12px; padding:6px 10px; cursor:pointer; min-height:32px; }
+#search-tabs button.active { color:var(--text); border-bottom-color:var(--accent); }
+.search-count { padding:6px 10px !important; color:var(--text3); font-size:11px !important; text-align:left !important; }
+.search-note { padding:6px 10px !important; color:var(--text3); font-size:11px !important; line-height:1.4; text-align:left !important; }
+.search-error { color:var(--danger, #e17055) !important; padding:8px 10px !important; }
+.search-more { display:block; width:calc(100% - 20px); margin:8px 10px; padding:8px; background:var(--bg2); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:12px; cursor:pointer; }
+.search-more:disabled { opacity:.6; cursor:default; }
+.search-domains { display:flex; flex-wrap:wrap; gap:4px; padding:4px 10px 6px; }
+.search-domain { background:var(--bg2); border:1px solid var(--border); border-radius:10px; color:var(--text2); font-size:11px; padding:2px 8px; cursor:pointer; }
+.search-link-url { display:block; color:var(--accent); font-size:12px; word-break:break-all; text-decoration:none; }
+.search-link-url:hover { text-decoration:underline; }
+.search-show { margin-top:4px; background:none; border:1px solid var(--border); border-radius:4px; color:var(--text2); font-size:11px; padding:2px 8px; cursor:pointer; }
+.search-media { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; padding:6px 10px; }
+.search-tile { aspect-ratio:1; padding:0 !important; border:1px solid var(--border) !important; border-radius:6px; overflow:hidden; display:flex; align-items:center; justify-content:center; background:var(--bg2); }
+.search-tile img { width:100%; height:100%; object-fit:cover; display:block; }
+.search-tile-text { font-size:11px; color:var(--text2); text-align:center; padding:4px !important; word-break:break-all; }
 .search-empty { color:var(--text3); padding:20px; text-align:center; font-size:12px; }
 .search-result { padding:8px 12px; border-bottom:1px solid var(--border); cursor:pointer; transition:background .1s; }
 .search-result:hover { background:var(--bg3); }
@@ -3141,13 +3178,19 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
     <section id="guest-panel" aria-label="Guest Chat" hidden>
       <p class="guest-status">Join a channel without an account. Guest chat is not end-to-end encrypted. CryptIRC does not save guest history.</p>
       <p class="guest-status">IRC operators and channel members may log messages. Attachment links stop working when the uploader leaves. CryptIRC can't remove copies already downloaded.</p>
-      <p class="guest-status" id="guest-ip-notice" hidden>Your IP address is shared with the IRC network.</p>
+      <!-- guest-ip-notice is the notice as 0.5.51 scripts use it (they show it, with this text,
+           for a host WEBIRC server); this version's script keeps it hidden and uses guest-ip-live. -->
+      <p class="guest-status" id="guest-ip-notice" aria-live="polite" hidden>Your IP address is shared with the IRC network.</p>
+      <p class="guest-status" id="guest-ip-live" aria-live="polite"></p>
       <form id="guest-login" autocomplete="off">
-        <div class="auth-field"><label class="auth-label" for="guest-nick">IRC nickname</label><input class="auth-input" type="text" id="guest-nick" maxlength="30" required autocapitalize="none" spellcheck="false"></div>
+        <p class="guest-status" id="guest-network-only" hidden></p>
+        <div class="auth-field" id="guest-network-field" hidden><label class="auth-label" for="guest-network">IRC network</label><select class="auth-input" id="guest-network" aria-describedby="guest-ip-live"></select></div>
+        <div class="auth-field"><label class="auth-label" for="guest-nick">IRC nickname</label><input class="auth-input" type="text" id="guest-nick" maxlength="30" required autocapitalize="none" spellcheck="false" aria-describedby="guest-network-only guest-ip-live"></div>
         <div class="auth-field"><label class="auth-label" for="guest-channel">IRC channel</label><input class="auth-input" type="text" id="guest-channel" maxlength="50" placeholder="#channel" required autocapitalize="none" spellcheck="false"></div>
-        <button class="auth-btn" id="guest-connect" type="submit">Join as guest</button>
+        <button class="auth-btn" id="guest-connect" type="submit" aria-describedby="guest-network-only guest-ip-live">Join as guest</button>
       </form>
       <p class="guest-status" id="guest-status" role="status"></p>
+      <button class="auth-btn guest-secondary" id="guest-retry" type="button" hidden>Check again</button>
       <div id="guest-conversation" hidden>
         <div id="guest-log" role="log" aria-label="Channel messages" tabindex="0"></div>
         <form id="guest-compose" autocomplete="off">
@@ -4387,10 +4430,19 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
       </div>
       <div id="search-panel" role="dialog" aria-label="Search messages">
         <div id="search-panel-hdr">
-          <input id="search-input" aria-label="Search messages" placeholder="Search messages…" autocomplete="off" spellcheck="false">
+          <input id="search-input" aria-label="Search messages" placeholder="Search… from: has: in: before:" autocomplete="off" autocapitalize="none" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="search-suggest">
+          <button type="button" id="search-submit">Search</button>
           <button type="button" class="ui-close" aria-label="Close" data-cryptirc-click="closeSearchPanel"></button>
         </div>
-        <div id="search-results"><div class="search-empty">Type to search current conversation</div></div>
+        <div id="search-suggest" role="listbox" aria-label="Suggestions" hidden></div>
+        <div id="search-chips" hidden></div>
+        <div id="search-opts">
+          <div class="search-seg" role="group" aria-label="Where to search"><button type="button" data-scope="chat" aria-pressed="true">This chat</button><button type="button" data-scope="all" aria-pressed="false">All chats</button></div>
+          <div class="search-seg" role="group" aria-label="Order"><button type="button" data-order="new" aria-pressed="true">Newest</button><button type="button" data-order="old" aria-pressed="false">Oldest</button></div>
+        </div>
+        <div id="search-tabs" role="tablist" aria-label="Show"><button type="button" role="tab" id="search-tab-messages" aria-controls="search-results" data-tab="messages" aria-selected="true" class="active">Messages</button><button type="button" role="tab" id="search-tab-links" aria-controls="search-results" data-tab="links" aria-selected="false">Links</button><button type="button" role="tab" id="search-tab-media" aria-controls="search-results" data-tab="media" aria-selected="false">Media</button></div>
+        <div id="search-status" class="sr-only" role="status"></div>
+        <div id="search-results" role="tabpanel" aria-labelledby="search-tab-messages"><div class="search-empty">Type to search this chat</div></div>
       </div>
     </div>
     <div class="unlock-strip" id="vault-unlock-banner" hidden><span>Unlock the vault to use saved connections and history.</span><button type="button" data-cryptirc-click="reopenVault">Unlock vault</button></div>
@@ -4782,6 +4834,27 @@ r.setProperty('--accent','#00d4aa');r.setProperty('--accent2','#0099ff');r.setPr
 .adm-acts button.warn{border-color:rgba(255,170,0,.5);color:var(--warn)}
 .adm-acts button.bad{border-color:var(--error);color:var(--error);background:rgba(255,68,102,.05)}
 .adm-add{display:flex;flex-direction:column;gap:10px}
+.adm-gnets{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.adm-gnet{display:flex;align-items:center;gap:8px;padding:10px 12px;background:var(--bg3);border:1px solid var(--border);border-radius:10px}
+.adm-gnet .nm{flex:1;min-width:0}
+.adm-gnet .nm b{display:block;font-size:13px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
+.adm-gnet .nm span{display:block;font-family:var(--mono);font-size:10.5px;color:var(--text3);margin-top:2px;overflow-wrap:anywhere}
+.adm-gnet .nm span.bad{font-family:var(--sans);color:var(--warn)}
+.adm-gnet button,.adm-gnet-cancel{background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:12px;padding:7px 10px;cursor:pointer;flex:0 0 auto;min-height:var(--btn-min,0)}
+.adm-gnet button.del{color:var(--error);border-color:rgba(255,68,102,.45)}
+.adm-gnet button:disabled{opacity:.45;cursor:not-allowed}
+.adm-gnet .nm span.note{font-family:var(--sans)}
+.adm-gnet-form{display:flex;flex-direction:column;gap:10px;margin:0 0 12px;padding:12px;border:1px solid var(--border);border-radius:10px;background:var(--bg3)}
+.adm-gnet-form[hidden],.adm-gnet-form [hidden],.adm-gnet-form label.adm-gnet-check[hidden]{display:none}
+.adm-gnet-form label{display:block;font-size:10px;color:var(--text3);margin-bottom:4px}
+.adm-gnet-form .adm-in,.adm-gnet-form .adm-sel{width:100%;background:var(--bg2)}
+@media (pointer:coarse){.adm-gnet-form .adm-in,.adm-gnet-form .adm-sel{font-size:16px}}
+.adm-gnet-pair{display:flex;gap:8px}
+.adm-gnet-pair .host{flex:3;min-width:0}
+.adm-gnet-pair .port{flex:1;min-width:76px}
+.adm-gnet-form label.adm-gnet-check{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--text);margin:0}
+.adm-gnet-btns{display:flex;gap:8px;flex-wrap:wrap}
+@media (max-width:600px){.adm-gnet{flex-wrap:wrap}.adm-gnet .nm{flex-basis:100%}}
 .adm-add label{display:block;font-size:10px;color:var(--text3);margin-bottom:4px}
 @media (max-width: 600px) {
   #admin-overlay > div, #bot-overlay > div { width:100% !important;max-width:100% !important;border-radius:0 !important;max-height:100dvh !important;height:100dvh !important;padding-top:var(--sat);padding-bottom:var(--sab);padding-left:var(--sal);padding-right:var(--sar);box-sizing:border-box; }

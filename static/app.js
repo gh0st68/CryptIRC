@@ -834,9 +834,90 @@ const IMG_EXTS=/\.(jpg|jpeg|png|gif|webp|avif|heic|heif|bmp|tiff?|ico)(\?.*)?$/i
 const VID_EXTS=/\.(mp4|webm|mov|avi|mkv|m4v|3gp|3g2|flv|wmv)(\?.*)?$/i;
 
 // ─── M2: iOS keyboard fix ────────────────────────────────────────────────────
+// The app's height around the on-screen keyboard. While a text field has focus and the keyboard
+// takes part of the screen, the app is sized to the part above it (visualViewport.height), so the
+// message bar sits right on the keyboard. Otherwise the app follows the page's own height. (It
+// used to copy visualViewport.height on every resize, keyboard or not.)
+// iOS 26 and later, in an app added to the Home Screen, can leave the height short after the
+// keyboard closes (WebKit bug 301857, Apple forum thread 800125): visualViewport.height, and on
+// some versions window.innerHeight too, stay 24-70px under the screen until the app is closed,
+// which left a blank band under the message bar. On an iPhone Home Screen app the page is then
+// made to measure itself again; if it is still short right after the keyboard closed, by no more
+// than such a band, the app is held at the full height it had at this width before, until the
+// page's own height is right again.
+const _APP_FULL_H_KEY='cryptirc_full_h';
+const _APP_H_STUCK_MAX=100;   // (px: the bands reported are 24-70)
+let _appFullH=null;
+let _appHPending=false;
+let _appHWasTyping=false, _appHKbClosedAt=0, _appHHeld=0;
+function _appHTextEntry(el){
+  return !!(el?.matches&&el!==document.body&&!el.matches(':disabled')&&!el.readOnly&&el.inputMode!=='none'&&
+    (el.isContentEditable||(el.matches('input,textarea')&&/^(textarea|text|search|tel|url|email|password|number)$/.test(el.type))));
+}
+// Limit the re-measure to installed iPhone apps. iPad windows and browser toolbars can resize.
+function _appHSticky(){
+  return /\biPhone\b/.test(navigator.userAgent||'')&&_pwaInstalled();
+}
+function _appHFull(seen){
+  if(!_appFullH){
+    try{ _appFullH=JSON.parse(localStorage.getItem(_APP_FULL_H_KEY)||'{}'); }catch(_){}
+    if(!_appFullH||typeof _appFullH!=='object'||Array.isArray(_appFullH)) _appFullH={};
+  }
+  const w=String(innerWidth);
+  const saved=_appFullH[w];
+  const was=Number.isInteger(saved)&&saved>0&&saved<=4096?saved:0;
+  if(seen>was&&seen<=4096){
+    _appFullH[w]=seen;
+    const keys=Object.keys(_appFullH);
+    if(keys.length>8) delete _appFullH[keys.find(k=>k!==w)];
+    try{ localStorage.setItem(_APP_FULL_H_KEY,JSON.stringify(_appFullH)); }catch(_){}
+    return seen;
+  }
+  return was;
+}
+function _appHeightSync(){
+  if(_appHPending||document.hidden) return;
+  _appHPending=true;
+  requestAnimationFrame(()=>{ _appHPending=false; _appHeightApply(); });
+}
+function _appHeightApply(){
+  const app=document.getElementById('app'), vv=window.visualViewport;
+  if(!app||!vv||document.hidden) return;
+  const typing=_appHTextEntry(document.activeElement);
+  const unzoomed=vv.scale===1;
+  const aboveKeyboard=typing&&unzoomed&&vv.height>0&&innerHeight-vv.height>4;
+  if(_appHWasTyping&&!typing) _appHKbClosedAt=Date.now();
+  _appHWasTyping=typing;
+  let height=aboveKeyboard?vv.height+'px':'';
+  const iw=document.getElementById('input-wrap');
+  if(iw) iw.style.paddingBottom=aboveKeyboard?'0':'';
+  if(typing||!unzoomed||!_appHSticky()) _appHHeld=0;
+  else {
+    const full=_appHFull(innerHeight);
+    if(full-innerHeight>4){
+      // WebKit can leave the layout viewport short after the keyboard closes. Try a fresh
+      // layout first.
+      const probe=document.createElement('div');
+      probe.setAttribute('aria-hidden','true');
+      probe.style.cssText='position:fixed;left:0;top:0;width:1px;height:100vh;visibility:hidden;pointer-events:none';
+      document.body.appendChild(probe); void probe.offsetHeight; probe.remove(); void document.body.offsetHeight;
+    }
+    // Still short: held at the full height only for the band iOS leaves when the keyboard has just
+    // closed (or while that band lasts). Anything else (a remembered height that no longer fits,
+    // a reload) leaves the page's own height in charge.
+    const short=full-innerHeight;
+    if(short>4&&short<=_APP_H_STUCK_MAX&&(_appHHeld===full||Date.now()-_appHKbClosedAt<3000)){ _appHHeld=full; height=full+'px'; }
+    else _appHHeld=0;
+  }
+  app.style.height=height;
+  if(unzoomed) window.scrollTo(0,0);
+  // A resize can change the chat area even while the app's inline height is empty.
+  if(!_userScrolledAway&&!_jumpAnchor){
+    const area=document.getElementById('chat-area');
+    if(area&&!_isNearBottom(area,1)){ area.scrollTop=area.scrollHeight; _markProgrammaticScroll(area); }
+  }
+}
 function initViewportFix() {
-  const app = document.getElementById('app');
-
   // Prevent body-level scrolling. Walks ancestors looking for ANY scrollable
   // container (vertical OR horizontal). Previously only checked overflowY,
   // which killed horizontal-scroll elements like the Giphy picker — every
@@ -856,63 +937,36 @@ function initViewportFix() {
 
   // The keyboard viewport and safe-area adjustments are for touch devices.
   // Desktop focus must not resize the application or move the composer.
-  if(!_IS_IOS && !window.matchMedia('(pointer: coarse)').matches)return;
+  if(window.electronAPI?.isElectron||(!_IS_IOS&&!window.matchMedia('(pointer: coarse)').matches)) return;
 
-  // Use visualViewport to resize app when keyboard opens (critical for iOS PWA)
-  const iw = document.getElementById('input-wrap');
-  if (window.visualViewport) {
-    const vv = window.visualViewport;
-    // rAF-throttle — keyboard dismiss / rotation can fire resize dozens of
-    // times in rapid succession. Coalesce into one layout per frame.
-    let _vvPending = false;
-    function syncHeight() {
-      if (_vvPending) return;
-      _vvPending = true;
-      requestAnimationFrame(() => {
-        _vvPending = false;
-        app.style.height = vv.height + 'px';
-        window.scrollTo(0, 0);
-        // If the user was near the bottom before the viewport resized,
-        // re-anchor so they don't lose the latest message when the
-        // keyboard opens/closes or browser chrome hides. Never do this while
-        // anchored on a jumped-to message (mobile keyboard open/close must not
-        // yank the user off it).
-        if(!_userScrolledAway && !_jumpAnchor){
-          const area = document.getElementById('chat-area');
-          if(area) area.scrollTop = area.scrollHeight;
-        }
-      });
-    }
-    vv.addEventListener('resize', syncHeight);
-    vv.addEventListener('scroll', () => window.scrollTo(0, 0));
-  }
-
-  // Auto-scroll chat to bottom when keyboard opens, remove safe-area padding
-  const inp = document.getElementById('msg-input');
-  if (inp) {
-    inp.addEventListener('focus', () => {
-      // Remove safe-area bottom padding when keyboard is open (home bar is hidden)
-      if(iw) iw.style.paddingBottom = '0';
-      [200, 500, 1000].forEach(ms => setTimeout(() => {
-        if(!_userScrolledAway && !_jumpAnchor){
-          const area = document.getElementById('chat-area');
-          if (area) area.scrollTop = area.scrollHeight;
-        }
-        window.scrollTo(0, 0);
-      }, ms));
-    });
-    inp.addEventListener('blur', () => {
-      // Restore safe-area padding when keyboard closes
-      if(iw) iw.style.paddingBottom = '';
-      app.style.height = '';
-      setTimeout(() => {
-        window.scrollTo(0, 0);
-        // Chat area just grew (keyboard gone) — if the user was reading the
-        // tail before typing, put them back at the latest message.
-        if(!_userScrolledAway) scrollBottom();
-      }, 150);
-    });
-  }
+  const vv=window.visualViewport;
+  if(!vv) return;
+  let retries=[];
+  const clearRetries=()=>{
+    for(const id of retries) clearTimeout(id);
+    retries=[];
+  };
+  const retry=ms=>{
+    clearRetries();
+    _appHeightSync();
+    retries=ms.map(delay=>setTimeout(_appHeightSync,delay));
+  };
+  vv.addEventListener('resize',_appHeightSync);
+  vv.addEventListener('scroll',()=>{ if(!document.hidden&&vv.scale===1) window.scrollTo(0,0); });
+  window.addEventListener('resize',_appHeightSync);
+  document.addEventListener('focusin',e=>{ if(_appHTextEntry(e.target)) retry([200,500,1000]); });
+  // iOS does not always send a last resize when the keyboard closes.
+  document.addEventListener('focusout',e=>{
+    if(_appHTextEntry(e.target)) retry([350,800]);
+    else _appHeightSync();
+  });
+  window.addEventListener('orientationchange',()=>retry([350,800]));
+  window.addEventListener('pageshow',_appHeightSync);
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden) clearRetries();
+    else _appHeightSync();
+  });
+  _appHeightSync();
 }
 
 // ─── Message bar: a tap anywhere on it opens the keyboard ─────────────────────
@@ -1063,6 +1117,7 @@ async function completeLogin(data,lights) {
   document.cookie=`cryptirc_token=${sessionToken};path=/cryptirc;max-age=31536000;SameSite=Strict${location.protocol==='https:'?';Secure':''}`;
   await new Promise(r=>setTimeout(r,1500));
   lights.classList.remove('active');
+  try{ window._vaultLockOnShow=false; resetVaultAutoLock(); }catch(_){}   // (signing in is activity)
   showApp();
 }
 function passkeysSupported() {
@@ -1209,6 +1264,9 @@ async function doLogout() {
   }catch(_){}
   const _signOutQ=_unsent.length?`Sign out?\n\n${_unsent.join(' and ')} — signing out loses ${_unsentN>1?'them':'it'}.`:'Sign out?';
   if(!(await customConfirm(_signOutQ,'Sign out'))) return;
+  closeSearchPanel();
+  window._signingOut=true;   // (no draft is kept for a reload from here on: _keepDraftForTap)
+  try{ if(typeof _draftKept!=='undefined'&&_draftKept.wrote){ sessionStorage.removeItem('cryptirc_reload_draft'); _draftKept.wrote=false; _draftKept.text=''; } }catch(_){}
   _clearComposerSendAttempt();
   clearTranslationData();
   clearTweetData();
@@ -1382,6 +1440,7 @@ function _accountSwitchQuestion(owner,user){
     `If you did not just sign in as \u201c${user}\u201d yourself, press Cancel: nothing is removed and you are signed out.`;
 }
 async function _confirmAccountSwitch(user,token){
+  closeSearchPanel();
   let owner=null;
   try{ owner=localStorage.getItem('cryptirc_data_owner'); }catch(_){}
   try{ hideBootSplash(); }catch(_){}
@@ -1432,6 +1491,7 @@ function _savedAccountSpelling(user){
   return user;
 }
 async function _switchAccountWipe(user,token){
+  closeSearchPanel();
   try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
   // The previous account's browser push subscription would keep delivering ITS
   // DMs/mentions to this device (it never signed out). Kill it browser-side; the
@@ -1459,6 +1519,7 @@ window.addEventListener('storage',e=>{
     const signedOut = e.key===null || (e.key==='cryptirc_token' && e.newValue==null && !!sessionToken && e.oldValue===sessionToken);
     const switched = e.key==='cryptirc_data_owner' && !!e.newValue && e.newValue.toLowerCase()!==mine.toLowerCase();
     if(signedOut||switched){
+      closeSearchPanel();
       window._cryptircWiping=true;
       try{ if(ws){ ws.onclose=null; ws.onerror=null; ws.close(); } }catch(_){}
       _cryptircHardReload();
@@ -1541,12 +1602,81 @@ function hideBootSplash(){
 function enableGuestEntry() {
   const get=id=>document.getElementById('guest-'+id);
   const entry=get('open');
+  // A page from another version (a cached copy during an update or rollback) may lack
+  // what this script needs: then no guest entry, rather than one that does nothing.
+  if(!entry||!['panel','network','network-field','network-only','retry','ip-live','status','login'].every(id=>get(id)))return;
   entry.hidden=false;
   if(entry.dataset.initialized)return;
   entry.dataset.initialized='1';
-  let socket=null, joined=false;
+  // `views` changes when the guest panel is opened or left; `attempts` with each join.
+  let socket=null, joined=false, networks=[], attempts=0, views=0;
   const textBytes=new TextEncoder();
   const status=text=>{get('status').textContent=text;};
+  const chosenNetwork=()=>networks.find(n=>n.id===get('network').value);
+  // Only networks the server listed: id, name, and whether it receives the guest's IP.
+  function showNetworks(list){
+    const select=get('network'), keep=select.value;
+    networks=(Array.isArray(list)?list:[]).filter(n=>n&&typeof n.id==='string'&&typeof n.name==='string'&&typeof n.rev==='string');
+    select.replaceChildren(...networks.map(n=>{const option=document.createElement('option');option.value=n.id;option.textContent=n.name;return option;}));
+    const lost=keep&&!networks.some(n=>n.id===keep);
+    if(!lost&&keep)select.value=keep;
+    get('network-field').hidden=networks.length<2;
+    // Nothing to join: keep the reason on screen and Join unavailable; Check again asks anew.
+    const focusHere=get('panel').contains(document.activeElement)||document.activeElement===document.body;
+    if(!socket)get('connect').disabled=!networks.length;
+    const wasEmpty=!get('retry').hidden;
+    get('retry').hidden=networks.length>0;
+    // With one network there is no picker, but the destination is always named. The
+    // descriptions are current before focus moves to what they describe.
+    get('network-only').hidden=networks.length!==1;
+    get('network-only').textContent=networks.length===1?`IRC network: ${networks[0].name}`:'';
+    showIpNotice();
+    // Keep keyboard focus on something usable as the form changes.
+    if(focusHere&&!get('panel').hidden&&!socket){
+      if(!networks.length)get('retry').focus();
+      else if(wasEmpty||document.activeElement===document.body)get(networks.length>1?'network':'nick').focus();
+    }
+    // The network the visitor had chosen is gone: say what is selected now.
+    if(lost&&networks.length){
+      const now=chosenNetwork();
+      status(`${(get('status').textContent+' ').trimStart()}The network you chose is no longer offered; ${now.name} is selected now.`);
+    }
+  }
+  function showIpNotice(){
+    const network=chosenNetwork();
+    // A live region that stays mounted (empty when there is nothing to say), so the
+    // change is announced while focus stays on the picker.
+    get('ip-live').textContent=network?.webirc?`Your IP address is shared with ${network.name}.`:'';
+  }
+  // A list is applied only if the request is still current (`current()`): never
+  // after the visitor started another join, connected, went back, or reopened.
+  async function loadNetworks(current){
+    const r=await fetch('/cryptirc/auth/status',{cache:'no-store'});
+    // A failed request says nothing about the list: keep the last one shown.
+    if(!r.ok)throw new Error('status '+r.status);
+    const policy=await r.json();
+    if(!current()||socket)return null;
+    // `guest_networks` is what this page can join (`guest_chat_enabled` is for older pages).
+    showNetworks(Array.isArray(policy?.guest_networks)?policy.guest_networks:[]);
+    return networks.length>0;
+  }
+  get('network').addEventListener('change',showIpNotice);
+  get('retry').addEventListener('click',async()=>{
+    const view=views;
+    get('retry').disabled=true;
+    try{
+      const listed=await loadNetworks(()=>view===views);
+      if(listed)status('');
+      else if(listed===false)status('Guest Chat is still not available. Try again later.');
+    }catch(_){if(view===views)status('Could not check Guest Chat. Try again.');}
+    finally{
+      // Only this opening's button: a newer one has its own (reset when it opened).
+      if(view===views)get('retry').disabled=false;
+      // Still nothing to join: keep focus on the button (it could not take it while busy).
+      const a=document.activeElement;
+      if(view===views&&!get('retry').hidden&&(!a||a===document.body||a===get('retry')))get('retry').focus();
+    }
+  });
   function reset(text) {
     const active=socket;
     socket=null; joined=false;
@@ -1554,24 +1684,34 @@ function enableGuestEntry() {
     get('conversation').hidden=true;
     get('upload').hidden=true;
     get('login').hidden=false;
-    get('connect').disabled=get('nick').disabled=get('channel').disabled=false;
+    get('connect').disabled=get('nick').disabled=get('channel').disabled=get('network').disabled=false;
     get('input').disabled=get('send').disabled=true;
     get('log').replaceChildren();
     for(const id of ['input','nick','channel','file'])get(id).value='';
     status(text);
   }
   entry.addEventListener('click',async()=>{
+    const view=++views;
+    // A check still running from an earlier opening belongs to that opening.
+    get('retry').disabled=false;
+    let listed;
     try {
-      const r=await fetch('/cryptirc/auth/status',{cache:'no-store'});
-      const policy=r.ok?await r.json():null;
-      if(!policy?.guest_chat_enabled){entry.hidden=true;showToast('Guest Chat is unavailable.');return;}
-      get('ip-notice').hidden=!policy.guest_webirc_enabled;
-    } catch(_){showToast('Could not check Guest Chat availability.');return;}
+      listed=await loadNetworks(()=>view===views);
+      if(listed===null)return;
+    } catch(_){if(view===views)showToast('Could not check Guest Chat availability.');return;}
     get('account-view').hidden=true;
     get('panel').hidden=false;
-    get('nick').focus();
+    if(!listed){
+      // Unavailable since the page loaded: the panel says so, and Check again asks anew.
+      status('Guest Chat is not available right now.');
+      get('retry').focus();
+      return;
+    }
+    // With a choice, start at the network (its IP notice is read with it).
+    get(networks.length>1?'network':'nick').focus();
   });
   get('back').addEventListener('click',()=>{
+    views++;
     reset('');
     get('panel').hidden=true;
     get('account-view').hidden=false;
@@ -1582,20 +1722,46 @@ function enableGuestEntry() {
   get('login').addEventListener('submit',event=>{
     event.preventDefault();
     if(socket)return;
-    const nick=get('nick').value.trim(), channel=get('channel').value.trim();
+    const nick=get('nick').value.trim(), channel=get('channel').value.trim(), network=chosenNetwork();
+    if(!network){status('Choose an IRC network.');return;}
     if(!nick||!channel.startsWith('#')||channel.length<2||textBytes.encode(channel).length>50){status('Enter a nickname and a channel beginning with #.');return;}
     const proto=location.protocol==='https:'?'wss':'ws';
-    const ws=new WebSocket(`${proto}://${location.host}/cryptirc/guest/ws`);
+    // `rev` binds the join to the settings shown here (including the IP notice).
+    // /guest/ws2 takes the network choice; an older server has no such endpoint, so a
+    // page left open across a rollback can never be joined to some other network.
+    const ws=new WebSocket(`${proto}://${location.host}/cryptirc/guest/ws2?network=${encodeURIComponent(network.id)}&rev=${encodeURIComponent(network.rev)}`);
     socket=ws;
+    const attempt=++attempts;
     let filePrefix=guestFilePrefix();
-    get('connect').disabled=get('nick').disabled=get('channel').disabled=true;
-    status('Connecting to IRC…');
+    get('connect').disabled=get('nick').disabled=get('channel').disabled=get('network').disabled=true;
+    status(`Connecting to ${network.name}…`);
+    // The list may have changed (an administrator edited it): show the current one.
+    const view=views;
+    const current=()=>attempt===attempts&&view===views;
+    const refresh=()=>loadNetworks(current).catch(()=>{});
     ws.addEventListener('open',()=>{if(socket===ws)ws.send(JSON.stringify({type:'connect',nick,channel}));});
-    ws.addEventListener('close',()=>{if(socket===ws)reset(joined?'Disconnected from IRC.':'Could not start Guest Chat. It may be disabled or at capacity.');});
+    ws.addEventListener('close',()=>{
+      if(socket!==ws)return;
+      const wasJoined=joined;
+      reset(wasJoined?'Disconnected from IRC.':'Could not start Guest Chat. It may be disabled or at capacity.');
+      if(wasJoined){refresh();return;}
+      // Refused before joining: tell the visitor if this network's settings changed.
+      loadNetworks(current).then(shown=>{
+        if(shown===null)return;
+        const now=networks.find(n=>n.id===network.id);
+        if(!networks.length)status('Guest Chat is not available right now.');
+        else if(!now)status(networks.length>1?`${network.name} is no longer offered. Choose another network.`
+          // One left: there is no picker to choose with, so say which one is selected now.
+          :`${network.name} is no longer offered. ${networks[0].name} is selected now; check it, then join again.`);
+        // Only while it is still the visitor's choice (they may have picked another meanwhile).
+        else if(now.rev!==network.rev&&get('network').value===now.id)
+          status(`The settings for ${now.name} changed${now.webirc?': it now receives your IP address':''}. Check them, then join again.`);
+      }).catch(()=>{});
+    });
     ws.addEventListener('message',event=>{
       if(socket!==ws)return;
       let msg;try{msg=JSON.parse(event.data);}catch(_){return;}
-      if(msg.type==='error'){reset(msg.message);get('connect').focus();return;}
+      if(msg.type==='error'){reset(msg.message);refresh();get('connect').focus();return;}
       if(msg.type==='ready'){
         joined=true;
         get('login').hidden=true;
@@ -1603,7 +1769,9 @@ function enableGuestEntry() {
         get('input').disabled=get('send').disabled=false;
         get('upload').hidden=!msg.uploads;
         filePrefix=guestFilePrefix(msg.file_prefix);
-        status(`Connected to ${msg.channel} as ${msg.nick}.`);
+        // The notice describes the network this session joined, whatever the picker shows.
+        get('ip-live').textContent=network.webirc?`Your IP address is shared with ${network.name}.`:'';
+        status(`Connected to ${msg.channel} on ${network.name} as ${msg.nick}.`);
         get('input').focus();
       }else if(msg.type==='nick'&&joined&&typeof msg.nick==='string'){
         status(`The IRC server changed your nickname to ${msg.nick}.`);
@@ -1668,7 +1836,7 @@ async function checkAuth() {
     const sr=await fetch('/cryptirc/auth/status');
     if(sr.ok){
       const sd=await sr.json();
-      if(sd.guest_chat_enabled)enableGuestEntry();
+      if(Array.isArray(sd.guest_networks)&&sd.guest_networks.length)enableGuestEntry();
       if(!sd.registration_open){
         const regTab=document.getElementById('tab-register');
         if(regTab) regTab.style.display='none';
@@ -1724,7 +1892,7 @@ function showApp() {
   // This tab still holds another account's in-memory state (its session ended and a
   // different account signed in on the login screen): start clean.
   if(window._tabUser && window._tabUser.toLowerCase()!==String(currentUser).toLowerCase()){
-    window._cryptircWiping=true; _cryptircHardReload(); return;
+    closeSearchPanel(); window._cryptircWiping=true; _cryptircHardReload(); return;
   }
   window._tabUser=String(currentUser);
   try{ localStorage.setItem('cryptirc_data_owner',currentUser); }catch(_){}
@@ -2078,6 +2246,7 @@ function _overlayOpen(name, closeFn, el){
     try{ history.pushState({_overlay: _overlayStack.length}, ''); }catch(_){}
   }
   _a11yDialogOpened(entry);
+  try{ if(typeof _reportTapLink==='function') _reportTapLink(); }catch(_){}   // (a window with unsaved work holds the tap link at once)
 }
 function _overlayClose(name){
   const idx = _overlayStack.findIndex(o => o.name === name);
@@ -2090,6 +2259,7 @@ function _overlayClose(name){
   }
   _a11yDialogClosed(entry);
   try{ if(typeof _runWaitingTap==='function') _runWaitingTap(); }catch(_){}   // (a tap waiting for this window)
+  try{ if(typeof _reportTapLink==='function') _reportTapLink(); }catch(_){}
 }
 // A window that closes in several ways (✕, backdrop, its own buttons, removal): on the Back
 // stack while it is shown, taken off by itself when it goes away however it was closed.
@@ -2210,8 +2380,28 @@ window.addEventListener('keydown',e=>{
 },true);
 // html[data-kbd]: moving around with the keyboard (Tab, or arrow keys outside a text field).
 // Only then does the focus outline show (CSS); a click or tap removes it again.
+let _a11yComposerTab=0;
+function _a11yFinishComposerTab(){
+  if(!_a11yComposerTab) return;
+  clearTimeout(_a11yComposerTab);
+  _a11yComposerTab=0;
+  if(document.activeElement?.id==='msg-input') return;
+  if(!document.documentElement.hasAttribute('data-kbd')) document.documentElement.setAttribute('data-kbd','');
+}
 document.addEventListener('keydown',e=>{
+  // Check where the last Tab landed before another key can move focus.
+  _a11yFinishComposerTab();
   _a11yKey=true;
+  // Tab in the message box that completes a nick (or picks from a /command, @nick, :emoji:,
+  // #channel list, or moves through the GIF tray) keeps focus there: that is typing, not moving
+  // around, so no outline. Only a Tab that moves focus out of the box turns keyboard mode on,
+  // checked once the handlers and the browser are done with it (or at the next key); a click or
+  // tap before then cancels the check. (Shift+Tab always leaves: the handler above takes it.)
+  if(e.key==='Tab'&&e.target?.id==='msg-input'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey){
+    _a11yKeyboardSeen();   // (now: the Tab stops it adds must be there if this Tab leaves the box)
+    _a11yComposerTab=setTimeout(_a11yFinishComposerTab,0);
+    return;
+  }
   if(e.key==='Tab'||e.key==='F6'||(e.altKey&&/^Arrow(Up|Down)$/.test(e.key))||
      (/^(Arrow|Home$|End$|Page)/.test(e.key)&&!e.target?.closest?.(_A11Y_TEXT_ENTRY))){
     if(!document.documentElement.hasAttribute('data-kbd')) document.documentElement.setAttribute('data-kbd','');
@@ -2219,7 +2409,12 @@ document.addEventListener('keydown',e=>{
   }
 },true);
 {
-  const pointer=()=>{ _a11yKey=false; if(document.documentElement.hasAttribute('data-kbd')) document.documentElement.removeAttribute('data-kbd'); };
+  const pointer=()=>{
+    clearTimeout(_a11yComposerTab);
+    _a11yComposerTab=0;
+    _a11yKey=false;
+    if(document.documentElement.hasAttribute('data-kbd')) document.documentElement.removeAttribute('data-kbd');
+  };
   document.addEventListener('pointerdown',pointer,true);
   document.addEventListener('mousedown',pointer,true);
   document.addEventListener('touchstart',pointer,{capture:true,passive:true});
@@ -3593,6 +3788,7 @@ function wsend(obj){
   // Signing out / switching account: the page is about to reload — nothing more
   // (e.g. the beforeunload prefs flush of the OLD account's data) may go out.
   if(window._cryptircWiping) return false;
+  if((obj?.type==='search_history'||_srchPrivateLogs(obj?.req))&&!_wsAuthed) return false;
   if(obj&&obj.type==='send'&&typeof obj.raw==='string'){
     // r4 (C3-1): backstop for every sender (typed lines, emotes, uploads, CTCP, auto-
     // replies, /quote): no PRIVMSG/NOTICE leaves a page whose E2E engine is not loaded.
@@ -3622,10 +3818,10 @@ function wsend(obj){
     // "status" log (the pending marker below stays under the window's own name).
     const _sq=obj&&(obj.type==='get_logs'||obj.type==='sync')&&obj.target===_STATUS_NICK_Q;
     // History answers carry this chat's encrypted reactions (hidden rows, reactions.js).
-    const _hx=obj&&(obj.type==='get_logs'||obj.type==='sync')&&typeof sealedHistoryFrame==='function'?sealedHistoryFrame(obj):obj;
+    const _hx=obj&&(obj.type==='get_logs'||obj.type==='sync')&&!_srchPrivateLogs(obj.req)&&typeof sealedHistoryFrame==='function'?sealedHistoryFrame(obj):obj;
     const s=JSON.stringify(_sq?{..._hx,target:'status',status_view:'query'}:(obj&&obj.type==='send'&&typeof obj.raw==='string'&&obj.raw.indexOf(_STATUS_NICK_Q)>=0)?{...obj,raw:_wireRaw(obj.raw)}:_hx);_txBytes+=s.length;_txCount++;ws.send(s);flashLed('tx');updateStarfieldTitle();
     // Track log/sync requests from THIS session
-    if(obj.type==='get_logs'){
+    if(obj.type==='get_logs'&&!_srchPrivateLogs(obj.req)){
       _pendingLogs.set(obj.conn_id+'/'+obj.target, Date.now());
       if(!_logsReqs.has(obj.req)){
         if(_logsReqs.size>=512) _logsReqs.delete(_logsReqs.keys().next().value);
@@ -3963,6 +4159,9 @@ function handleEvent(ev) {
         if(active&&!isMessagesConn(active.conn_id)&&!isUploadsConn(active.conn_id)&&!isChanListActive()&&getBuf(active.conn_id,active.target).length===0)
           wsend({type:'get_logs',conn_id:active.conn_id,target:active.target,limit:200});
       }
+      // Auto-lock due from before this load (see the auto-lock at load): now that the vault's own
+      // state is known (a vault locked already is not locked twice), and before a tapped chat opens.
+      _vaultLockIfDueOnShow();
       // Drain any pending notification-click nav now that networks are loaded
       _drainPendingNotifNav();
       _composerHasNetworkState=_wsReady();
@@ -5225,6 +5424,14 @@ function handleEvent(ev) {
     case 'log_lines': {
       if(typeof e2eNoteServerTime==='function') e2eNoteServerTime(ev.server_now);   // (codex-rx39)
       _dropClearedLines(ev);
+      // A private search answer is never routed to a chat, even after cancellation.
+      if(_srchPrivateLogs(ev.req)){
+        const w=_srchWaits.get(ev.req);
+        if(w&&w.span.conn_id===ev.conn_id&&w.span.wire===ev.target&&(!w.span.view||w.span.view===ev.view)){
+          _srchWaits.delete(ev.req); w.resolve(ev);
+        }
+        break;
+      }
       // Encrypted reactions kept as hidden rows (reactions.js takeSealedRows): never chat rows.
       // Only a "status" answer for the query window carries any (status_view "query").
       const _hidden=typeof takeSealedRows==='function'?takeSealedRows(ev):[];
@@ -5298,14 +5505,10 @@ function handleEvent(ev) {
       });
       break;
     }
-    case 'search_results': {
-      // Drop stale/late responses (newer query typed, or channel switched).
-      const sr=window._searchReq;
-      if(!sr || sr.conn_id!==ev.conn_id || (sr.wire||sr.target)!==ev.target || sr.query!==ev.query) break;
-      // The user "status"'s conversation: only its lines of the shared "status" log.
-      renderSearchResults(ev.conn_id,sr.target,ev.query,sr.target===_STATUS_NICK_Q?(ev.lines||[]).filter(_isStatusQueryViewLine):ev.lines);
-      break;
-    }
+    // (The old one-chat search's answer, to another browser of the account: not this page's.)
+    case 'search_results': break;
+    // A page of the search panel's search (_srchPage).
+    case 'search_page': _srchOnPage(ev); break;
     case 'sync_lines': {
       if(typeof e2eNoteServerTime==='function') e2eNoteServerTime(ev.server_now);   // (codex-rx39)
       _dropClearedLines(ev);
@@ -5416,6 +5619,7 @@ function handleEvent(ev) {
       break;
     }
     case 'data_cleared': {
+      closeSearchPanel();
       // `mark`: the clear's log position — what came after it stays (codex-rx10).
       const mark=Number.isSafeInteger(ev.mark)?ev.mark:null;
       if(mark!==null) _clearedAllMark=Math.max(_clearedAllMark||0,mark);
@@ -5447,6 +5651,7 @@ function handleEvent(ev) {
       const mark=Number.isSafeInteger(ev.mark)?ev.mark:null;
       for(const name of _clearedWindows(ev.conn_id,ev.target,ev.casemapping,mark)){
         const k=bk(ev.conn_id,name);
+        if(_srch.spans.some(s=>bk(s.conn_id,s.target)===k)) closeSearchPanel();
         if(mark!==null) _clearedMarks.set(k,Math.max(_clearedMarks.get(k)||0,mark));
         _pskForgetWindowOwners(k);
         forgetSavedReactions(ev.conn_id,name,mark);
@@ -5781,6 +5986,113 @@ const _LOCKED_NOTE='\u{1F512} Unlock CryptIRC to read this message';
 function _previewsLockedNow(){
   try{ return (typeof _vaultNeedsUnlock!=='undefined'&&_vaultNeedsUnlock)||encryptionDeviceLocked()||getVaultAutoLock()>0; }catch(_){ return true; }
 }
+// The app's link for a tap on a chat's notification (as sw.js tapUrl builds it), set as the
+// notification's own link on an iPhone or iPad: iOS 18.4+ opens it itself when it is tapped, where
+// the service worker's click handling is not dependable (see sw.js IOS_TAP_LINK).
+// (An iPad's home-screen app can report a Mac: told apart by being a home-screen app with touch.)
+const _IOS_TAP_LINK=/\b(iPhone|iPad|iPod)\b/.test(navigator.userAgent||'')||(navigator.standalone===true&&(navigator.maxTouchPoints||0)>1);
+// Opening a notification's link reloads the app. The message box's text is kept for that reload
+// as it is written (_keepDraftForTap: the update-reload draft, sealed for a protected chat, put
+// back in its own chat). Work it cannot keep holds the link off the notifications posted
+// meanwhile, and their tap goes the old way, which waits for the work (_afterCoverGone): a reply
+// being written, lines set aside with Up, a window with unsaved work, a draft not stored (yet).
+function _tapLinkHeld(){
+  try{
+    if(_replyTo) return true;
+    if(_histUnsentLines().length) return true;
+    if(_overlayStack.some(o=>_TAP_KEEPS.test(o.name))) return true;
+    const real=_composerRealDraft();
+    if(real.value&&real.value.trim()&&!_draftKept.ok(_draftKeptKey(real))) return true;
+    return false;
+  }catch(_){ return true; }
+}
+// The draft as last stored for a reload (only by this page, only on these devices): its text with
+// the chat it is kept for and where it came from (the box follows you to another chat).
+// (sealed: once stored sealed, this draft stays sealed until the box is emptied — the box follows
+// you to a chat that would not need it, e.g. the status window, and its words stay protected.)
+const _draftKept={text:'',wrote:false,sealed:false,busy:false,again:false,ok(k){ return !this.busy&&this.text===k; }};
+function _draftKeptKey(real){
+  const v=real.chat||active;
+  // (and the hour: stored again now and then, so a draft left alone is not dropped as a day old)
+  return JSON.stringify([real.value,v?bk(v.conn_id,v.target):'',v?v.target:'',real.origin||null,real.from||null,real.held?real.held.user:null,Math.floor(Date.now()/3600000)]);
+}
+// It is always stored sealed (under the account's encryption key), never in clear: what is being
+// typed can be anything — an encrypted chat's words, a line recalled with Up, a /oper password.
+// Without the key here it is not stored, and the link waits for it (_tapLinkHeld).
+async function _keepDraftForTap(){
+  if(window._cryptircWiping||window._signingOut||!currentUser) return;   // (signing out: nothing is written)
+  // (A view without a message box of its own — Messages, Uploads, the channel list — keeps what
+  // was stored before it opened.)
+  try{ if(isUploadsActive()||isMessagesActive()||(typeof isChanListActive==='function'&&isChanListActive())) return; }catch(_){}
+  if(_draftKept.busy){ _draftKept.again=true; return; }
+  _draftKept.busy=true;
+  try{
+    do{
+      _draftKept.again=false;
+      // (A draft from before a reload, not put back yet, is not replaced: it stays the one stored.)
+      if(typeof _reloadDraft!=='undefined'&&_reloadDraft){ _draftKept.text=''; continue; }
+      const real=_composerRealDraft(), draft=real.value&&real.value.trim()?real.value:'';
+      if(!draft||!active){
+        if(_draftKept.wrote){ try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){} _draftKept.wrote=false; }
+        _draftKept.text=''; _draftKept.sealed=false; continue;
+      }
+      const key=_draftKeptKey(real);
+      if(key===_draftKept.text) continue;
+      try{
+        await _saveReloadDraft(real.chat||active,draft,real.held,real.origin,real.from,true);
+        if(window._cryptircWiping||window._signingOut){ try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){} return; }   // (a sign-out meanwhile)
+        _draftKept.text=key; _draftKept.wrote=true;
+        try{ if(typeof JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'{}').s==='string') _draftKept.sealed=true; }catch(_){}
+      }
+      catch(_){ _draftKept.text=''; }   // (e.g. a protected chat's draft while encryption is locked: held instead)
+    }while(_draftKept.again);
+  }finally{ _draftKept.busy=false; }
+}
+// The service worker is told (for the pushes it shows): whether this is an iOS home-screen app it
+// cannot tell from the user agent, and whether there is such work. Sent when either changes.
+let _tapLinkSent=null;
+function _reportTapLink(force){
+  if(!_IOS_TAP_LINK) return;
+  const held=_tapLinkHeld(), key=String(held);
+  if(!force&&_tapLinkSent===key) return;
+  try{
+    const post=r=>{ const w=r&&(r.active||r.waiting||r.installing); if(w){ w.postMessage({type:'tap_link',device:true,hold:held,v:_swVersion()}); _tapLinkSent=key; } };
+    if(typeof swRegistration!=='undefined'&&swRegistration) post(swRegistration);
+    else navigator.serviceWorker?.getRegistration('/cryptirc/').then(post).catch(()=>{});
+  }catch(_){}
+}
+if(_IOS_TAP_LINK){
+  // (Typing and clearing count at once — the draft is stored, then reported; a send, a reply or a
+  // window opening or closing within a second. A new service worker is told at once.)
+  // (The hold is reported before the store starts — the new text is not safe until it is stored —
+  // and again once it is.)
+  const sync=force=>{ _reportTapLink(force); void _keepDraftForTap().finally(()=>_reportTapLink(force)); };
+  window._syncTapLink=sync;
+  document.addEventListener('input',e=>{ if(e.target?.id==='msg-input') sync(); },true);
+  document.addEventListener('visibilitychange',()=>sync(true));
+  navigator.serviceWorker?.addEventListener('controllerchange',()=>_reportTapLink(true));
+  setInterval(()=>sync(),1000);
+  setTimeout(()=>sync(true),0);
+}
+function _withTapLink(options,reshow){
+  const d=options&&options.data;
+  if(options) delete options.navigate;
+  // (An alert shown again — without its text, on a lock — keeps the decision it was first shown
+  // with, d.tapLink, and one an older version showed (none kept) gets none; a new one is decided now.)
+  const on=d&&typeof d.tapLink==='boolean'?d.tapLink:reshow?false:(_IOS_TAP_LINK&&!_tapLinkHeld());
+  if(d&&(d.conn_id||d.target)) d.tapLink=!!on;
+  if(!on||!d||!(d.conn_id||d.target)) return options;
+  try{
+    const u=new URL('/cryptirc/',location.origin);
+    if(d.conn_id) u.searchParams.set('conn',d.conn_id);
+    if(d.target) u.searchParams.set('target',d.target);
+    if(d.ts) u.searchParams.set('ts',d.ts);
+    if(d.from) u.searchParams.set('from',d.from);
+    if(Number(d.msg_id)>0) u.searchParams.set('mid',String(Number(d.msg_id)));
+    options.navigate=u.href;
+  }catch(_){}
+  return options;
+}
 async function _showChatNotification(title,body,meta){
   if(window.electronAPI?.isElectron){window.electronAPI.showNotification(title,body,meta);return;}
   if(typeof Notification==='undefined'||Notification.permission!=='granted')return;
@@ -5795,7 +6107,7 @@ async function _showChatNotification(title,body,meta){
     if(options.data.hasText&&lockedNow()){ options.body=_LOCKED_NOTE; options.data.hasText=false; }
     if(registration?.showNotification){
       try{
-        await registration.showNotification(title,options);_watchNotifTaps();
+        await registration.showNotification(title,_withTapLink(options));_watchNotifTaps();
         // Locked while it was being posted: the same alert, quiet and without its text (still
         // there to tap), and any other previews go.
         if(options.data.hasText&&lockedNow()){
@@ -5804,7 +6116,7 @@ async function _showChatNotification(title,body,meta){
           try{ newer=((await Promise.race([registration.getNotifications({tag:options.tag}),new Promise(r=>setTimeout(()=>r([]),2000))]))||[]).some(n=>Number(n.data?.ts)>Number(options.data.ts)); }catch(_){}
           if(!newer){
             const {icon,...rest}=options;   // (text only: nothing to load; bounded)
-            await Promise.race([registration.showNotification(title,{...rest,body:_LOCKED_NOTE,data:{...options.data,hasText:false}}).catch(()=>{}),new Promise(r=>setTimeout(r,4000))]);
+            await Promise.race([registration.showNotification(title,_withTapLink({...rest,body:_LOCKED_NOTE,data:{...options.data,hasText:false}},true)).catch(()=>{}),new Promise(r=>setTimeout(r,4000))]);
             void _closeMessageNotifications(true);
           }
         }
@@ -6172,7 +6484,8 @@ function _reflagPlainRows(){
     if(typeof _splitActive!=='undefined'&&_splitActive&&changed.has(_splitTarget)) renderSplitChat();
   }catch(_){}
 }
-async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
+async function _decryptLogLines(target,lines,cid,{deferPsk=false,searchSignal=null}={}){
+  const searchCurrent=searchSignal?()=>!searchSignal.aborted&&!_srchUnavailable():null;
   if(!Array.isArray(lines)||!lines.length) return lines;
   // A line that is not ciphertext was not decrypted here, so nothing about it may say
   // otherwise: it is rebuilt from the server's LogLine fields only. Server JSON could
@@ -6186,20 +6499,24 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
     if(l.reactionRef!==undefined) row.reactionRef=l.reactionRef;
     return row;
   };
-  const dm=_isDMTarget(target)&&typeof e2eReadDmHistory==='function';
+  const engine=!searchCurrent||_e2eEngineOk();
+  const dm=engine&&_isDMTarget(target)&&typeof e2eReadDmHistory==='function';
   const generation=window.E2E?._lockGen;
   const historyReady=dm&&window.E2E?.keyReady;
   const deviceCopies=new Set();
   const pskRoutes=lines.map(line=>{
-    if(!_isPskHistoryWire(line?.text)) return null;
+    if(!engine||!_isPskHistoryWire(line?.text)) return null;
     const ingress=_e2eCapturePskIngress(cid,target,line.from,line.text,'history');
     return {ingress,attempt:deferPsk?null:_e2eCapturePskAttempt(ingress),defer:deferPsk};
   });
   // FBL-2-4: rows whose ciphertext this browser already showed in another log row.
   const dmCopies=new Set();
-  const dmText=historyReady ? await e2eReadDmHistory(cid,target,lines,{deviceCopies,copies:dmCopies}) : new Map();
+  const dmText=historyReady ? await e2eReadDmHistory(cid,target,lines,{deviceCopies,copies:dmCopies,readOnly:!!searchCurrent,signal:searchSignal}) : new Map();
   const out=new Array(lines.length);
+  const scrub=()=>{ dmText.clear(); out.fill(null); };
+  if(searchCurrent&&!searchCurrent()){ scrub(); return []; }
   for(let i=0;i<lines.length;i++){
+    if(searchCurrent&&!searchCurrent()) return [];
     const l=lines[i];
     if(dm&&e2eIsDmHistoryWire(l?.text)){
       // FBL-11-6: a Signal row is rebuilt from the plain log fields too. A server-supplied
@@ -6207,15 +6524,18 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
       // `reactionRef` must not replace what this client derives from the line's own text.
       const own=plainRow(l); delete own.reactionRef;
       out[i]=dmHistoryRow(own,dmText.get(l),historyReady,deviceCopies.has(l),dmCopies.has(l));
-      await restoreSignalReactionReference(cid,out[i]);
+      if(!searchCurrent) await restoreSignalReactionReference(cid,out[i]);
       continue;
     }
     if(dm&&typeof l?.text==='string'&&l.text.startsWith('[e2ex3dh]')){
       out[i]=Object.assign(plainRow(l),{text:'',_e2eSetupLine:true});
       continue;
     }
-    if(_isPskHistoryWire(l?.text)){
-      out[i]=await _pskNetworkRow(target,l,cid,pskRoutes[i]);
+    if(engine&&_isPskHistoryWire(l?.text)){
+      searchSignal?.addEventListener('abort',scrub,{once:true});
+      try{ out[i]=await _pskNetworkRow(target,l,cid,pskRoutes[i],searchCurrent); }
+      finally{ searchSignal?.removeEventListener('abort',scrub); }
+      if(searchCurrent&&!searchCurrent()){ scrub(); return []; }
       continue;
     }
     out[i]=plainRow(l);
@@ -6231,7 +6551,7 @@ async function _decryptLogLines(target,lines,cid,{deferPsk=false}={}){
       _pskCheckPublication(out[i]);
     }
   }
-  _markPlainLogRows(cid,target,lines,out);   // FBL-6-2 / FBL-6-4
+  if(!searchCurrent) _markPlainLogRows(cid,target,lines,out);   // FBL-6-2 / FBL-6-4
   return out;
 }
 
@@ -6437,7 +6757,7 @@ async function _pskOpen(target,line,cid,wire,cap={}){
       if(!slot||!attemptCurrent()||!E2E.channelKeys[slot]) continue;
       if(cap.proof&&!e2ePskProofValid(cap.proof,wire,slot,cid)) continue;
       result=await channelDecryptEx(slot,wire,from,{history:true,conn_id:cid,recipient,logId:line.id,logTs:line.ts,
-        network:first?undefined:loggedNetwork,proof:cap.proof,archive:cap.archive,origin:first?origin:undefined,attemptCurrent});
+        network:first?undefined:loggedNetwork,proof:cap.proof,archive:cap.archive,origin:first?origin:undefined,attemptCurrent,readOnly:cap.readOnly});
       if(result&&!result.authFailed&&!result.pending) break;
     }
   }catch(_){result=null;}
@@ -6477,7 +6797,7 @@ async function _pskResolve(target,line,cid,cap={}){
   const wire=line._pskHistoryWire, generation=E2E._lockGen;
   const {result,current}=await _pskOpen(target,line,cid,wire,cap);
   const proof=typeof result?.pt==='string'&&!result.archive&&(result.proof||(['proof','committed'].includes(result.trusted)?cap.proof:null))||null;
-  const reactionRef=proof&&reactionEnabled(cid)?await hashChatReactionReference(wire):null;
+  const reactionRef=proof&&!cap.readOnly&&reactionEnabled(cid)?await hashChatReactionReference(wire):null;
   const ready=E2E.keyReady&&E2E._lockGen===generation;
   const row=pskHistoryRow({...line,reactionRef:null},undefined,ready);
   _pskCarry(line,row);
@@ -6684,7 +7004,7 @@ function _keepFragOrder(lines){
 function _pskLaneTarget(target,from){ return /^[#&+!]/.test(target||'')?target:from||target; }
 // First display of a network line (log/sync/search/echo). Only its ciphertext is
 // trusted input; any server-supplied _psk* fields are discarded.
-async function _pskNetworkRow(target,line,cid,route=null){
+async function _pskNetworkRow(target,line,cid,route=null,searchCurrent=null){
   const wire=line.text;
   const base=_pskStripServerFields(line);
   base._pskHistoryWire=wire; base.reactionRef=null;
@@ -6716,7 +7036,7 @@ async function _pskNetworkRow(target,line,cid,route=null){
   const name=_resolveChanKeyName(target,cid);
   const valid=proof=>proof&&name&&e2ePskProofValid(proof,wire,name,cid)&&_pskLendable(proof,base)?proof:null;
   const known=typeof e2ePskKnownProof==='function'?e2ePskKnownProof(wire):null;
-  const opened=await _pskResolve(target,base,cid,{proof:valid(buffered?.state==='published'?buffered.proof:null)||valid(known),attempt:route?.attempt});
+  const opened=await _pskResolve(target,base,cid,{proof:valid(buffered?.state==='published'?buffered.proof:null)||valid(known),attempt:route?.attempt,eligible:searchCurrent,readOnly:!!searchCurrent});
   opened.text=_pskLabel(opened,opened.text);
   return opened;
 }
@@ -6916,7 +7236,7 @@ function lockCachedDmHistory(){
   }
   // Decrypted search/history results are not rows of any buffer: clear them.
   const results=typeof document!=='undefined'?document.getElementById('search-results'):null;
-  if(results?.querySelector('.search-result')){ results.replaceChildren(); window._searchReq=null; }
+  if(results) closeSearchPanel();
   // Repaint visible conversations now, so no plaintext stays in the DOM.
   for(const key of hidden){
     const [cid,target]=_splitParse(key);
@@ -7442,12 +7762,16 @@ async function appendSyncLines(conn_id,target,lines){
     buf.sort((a,b)=>(a._ord??a.ts)-(b._ord??b.ts));
     _pskTrimOwnedBuffer(bk(conn_id,target),buf,Math.max(2000,buf._pagedCap||0));
     if(isActive(conn_id,target)){
+      // (Anchored as this redraw starts: a jump the redraw itself lets go of — its line dropped
+      // from the buffer — leaves the chat where the redraw put it, not at the bottom.)
+      const anchored=_jumpAnchor && _jumpAnchorBk===bk(conn_id,target);
       renderChat();
       // renderChat preserved the anchored position; the explicit follow-up
       // scrollForce must honor the anchor too or it would undo that and
       // clear the anchor (checked at call time — anchor state can change
       // across the decrypt await above).
-      if(!(_jumpAnchor && _jumpAnchorBk===bk(conn_id,target))) scrollForce();
+      // (Nor a chat whose jump you let go of above its bottom: it stays where you left it.)
+      if(!anchored && !(_jumpAnchor && _jumpAnchorBk===bk(conn_id,target)) && !(_jumpLetGoKey===bk(conn_id,target) && _userScrolledAway)) scrollForce();
     }
   }
   await _pskScheduleOwners(buf,pskOwners);
@@ -7860,6 +8184,7 @@ function setActive(conn_id,target,options){
   if(conn_id&&target&&target!=='status'&&_pageFocused()) void _clearChatNotifications(conn_id,target);
   const key=bk(conn_id,target);
   const viewChanged=!active||bk(active.conn_id,active.target)!==key;
+  if(viewChanged&&_srch.scope==='chat'&&document.getElementById('search-panel')?.classList.contains('show')) closeSearchPanel();
   const composer=options?.composer;
   const followDraft=composer?.connId===conn_id&&_composerSendCurrent(composer);
   if(active&&viewChanged){
@@ -7869,7 +8194,7 @@ function setActive(conn_id,target,options){
     clearChatEffect();
     closeChatMessageActions();
     rememberChatPosition();
-    _jumpAnchor=false;
+    _jumpAnchor=false; _jumpLetGoKey=null;
     // Pages from "Load older" were kept only while reading here (see prependLogs).
     const left=buffers[bk(active.conn_id,active.target)]; if(left) delete left._pagedCap;
     // The box follows the user to the chat opened, and Send goes to the chat on screen (as it
@@ -7956,6 +8281,7 @@ function setActive(conn_id,target,options){
   const inpNick=document.getElementById('input-nick');if(inpNick)inpNick.textContent=net?.nick||net?.config.nick||currentUser||'—';
   updateCertBtn();
   try{ if(typeof _restoreReloadDraft==='function') _restoreReloadDraft(conn_id,target); }catch(_){}   // r10
+  try{ window._syncTapLink?.(); }catch(_){}   // (the box's text now belongs to this chat: kept for it)
 }
 
 function _prepareVisiblePmReply(){
@@ -8106,7 +8432,7 @@ function renderChat(position){
     hb.addEventListener('mousedown',e=>e.preventDefault());
     hb.onclick=()=>{
       const hadFocus=document.activeElement===hb;
-      _chatGestureAt=Date.now();
+      _chatGestureAt=Date.now(); _jumpEndedAt=Date.now();
       _exitHistoryView();
       if(hadFocus) setTimeout(()=>{ const a=document.activeElement; if(!hb.isConnected&&(!a||a===document.body)) document.getElementById('msg-input')?.focus({preventScroll:true}); },0);
     };
@@ -8715,6 +9041,12 @@ function buildCondensedRow(group){
   const summaryEl=row.querySelector('.sc-summary');
   summaryEl.addEventListener('click',()=>{
     row.classList.toggle('expanded');
+    // (Folding up the group a jump's held line is in lets go of the jump: it is not reopened.)
+    // (Also after its hold, and a jump waiting to be done again as the app shows is not done.)
+    if(!row.classList.contains('expanded')&&typeof _jumpHoldLive==='function'){
+      const j=_messageJump, r=j&&j.serial===_messageJumpSerial?_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)}):null;
+      if(r&&row.contains(r)){ _dropJumpHold(); _jumpEndedAt=Date.now(); }
+    }
     if(row.classList.contains('expanded'))requestAnimationFrame(()=>row.scrollIntoView({block:'end',behavior:'smooth'}));
   });
   return row;
@@ -10177,7 +10509,9 @@ function scheduleTweetLayoutRestore(){
   if(!_tweetLayoutFrame)_tweetLayoutFrame=requestAnimationFrame(()=>{
     _tweetLayoutFrame=0;const s=_tweetLayoutSnapshot;_tweetLayoutSnapshot=null;
     if(!s||!s.area.isConnected||s.generation!==_tweetViewGeneration||s.key!==(active?bk(active.conn_id,active.target):null)){_tweetStableLayout=captureTweetLayout();return;}
-    if(s.away||s.anchor){if(s.row?.isConnected){s.area.scrollTop+=s.row.getBoundingClientRect().top-s.top;_markProgrammaticScroll(s.area);}}
+    // (A jump's line being held: the hold keeps that line in place itself.)
+    if(typeof _jumpHoldLive==='function'&&_jumpHoldLive()) _applyJumpHold();
+    else if(s.away||s.anchor){if(s.row?.isConnected){s.area.scrollTop+=s.row.getBoundingClientRect().top-s.top;_markProgrammaticScroll(s.area);}}
     else if(!_userScrolledAway&&!_jumpAnchor)scrollBottom();
     _tweetStableLayout=captureTweetLayout();
   });
@@ -11253,6 +11587,7 @@ document.addEventListener('DOMContentLoaded',()=>{
       if(_acOpen(_slashAc)||_acOpen(_nickAc)||_acOpen(_emojiAc)||_acOpen(_chanAc)) return;
       if(_composerHeldByPaste()){ _composerHeldNote(); return; }
       sendTypingDone(); await _submitComposer(inp);   // (_submitComposer leaves the sent lines)
+      try{ window._syncTapLink?.(); }catch(_){}   // (the box was emptied by the send: the kept draft follows now)
     }
     // (Input history takes the plain arrows only: Alt/Ctrl/Shift/Meta+arrows are never history,
     // so a chat-switch shortcut that is not taken can never clear or replace the draft.)
@@ -11414,11 +11749,13 @@ function setReply(nick,text,conv){
   document.getElementById('reply-bar-text').textContent=text.slice(0,100);
   bar.classList.add('show');
   document.getElementById('msg-input').focus();
+  try{ if(typeof _reportTapLink==='function') _reportTapLink(); }catch(_){}   // (a reply holds the tap link at once)
 }
 function cancelReply(){
   _replyTo=null;
   document.getElementById('reply-bar').classList.remove('show');
   try{ if(typeof _runWaitingTap==='function') _runWaitingTap(); }catch(_){}   // (a tap waiting for this reply)
+  try{ if(typeof _reportTapLink==='function') _reportTapLink(); }catch(_){}
 }
 function _replyOnSwitch(conn_id,target){
   if(_replyTo&&!_sameConvAt(_replyTo.conn_id,_replyTo.target,conn_id,target)) cancelReply();
@@ -11631,6 +11968,7 @@ function _showComposerEncryptionStatus(attempt,readiness){
   action.hidden=!action.textContent;
 }
 async function _submitComposer(input){
+  _jumpEndedAt=Date.now();   // (sending — Enter or the Send button — ends a jump: it is not done again as the app shows)
   // A set-aside draft written in another chat: asked first, as a deliberate choice — the question
   // starts on "Don't send", an Enter or Space there sends nothing, and only "Send here" pressed
   // itself sends (customConfirm's explicit approval). The answer is for the chat it named only.
@@ -11989,7 +12327,7 @@ async function doSend(opts){
   let movedOn=false;
   const onDown=e=>{ if(!e.target?.closest?.('#send-btn,#msg-input')) movedOn=true; };
   document.addEventListener('pointerdown',onDown,true);
-  try{ await _submitComposer(inp); }
+  try{ await _submitComposer(inp); try{ window._syncTapLink?.(); }catch(_){} }
   catch(_){ showToast('Could not finish sending. Check the conversation before retrying.'); }
   finally{_sendPresses.delete(press);_sendLock=_sendPresses.size>0;document.removeEventListener('pointerdown',onDown,true);}
   // Focus back in the message box only while the user is still there: focus on the box or the
@@ -15725,12 +16063,7 @@ function _closeSecretPanels(){
   // r4 (C3-3)
   closeChatMessageActions();
   cancelReply();
-  window._searchReq=null;
   closeSearchPanel();
-  const searchResults=document.getElementById('search-results');
-  if(searchResults) searchResults.replaceChildren();
-  const searchInput=document.getElementById('search-input');
-  if(searchInput) searchInput.value='';
   clearTranslationData();
   try{ clearTweetData(); }catch(_){}   // X previews: drop cards, pending work and cached results on every lock
   try{ const mv=document.getElementById('monitor-msg-overlay'); if(mv) mv.remove(); }catch(_){}
@@ -15791,7 +16124,7 @@ async function _closeMessageNotifications(previewsOnly){
         if(!hasText) continue;
         // (Swapped for the same alert without its text: quiet, still there to tap, still unread.)
         n.close();
-        try{ await Promise.race([reg.showNotification(n.title||'CryptIRC',{body:_LOCKED_NOTE,tag:n.tag,silent:true,renotify:false,data:{...d,hasText:false}}),new Promise(r=>setTimeout(r,2000))]); }catch(_){}
+        try{ await Promise.race([reg.showNotification(n.title||'CryptIRC',_withTapLink({body:_LOCKED_NOTE,tag:n.tag,silent:true,renotify:false,data:{...d,hasText:false}},true)),new Promise(r=>setTimeout(r,2000))]); }catch(_){}
         continue;
       }
       n.close();
@@ -22463,7 +22796,29 @@ function resetVaultAutoLock(){
 },{passive:true}));
 // Start the countdown at load too (an untouched tab used to never arm the timer). The service
 // worker hears the setting either way (auto-lock off: it forgets the old time).
-if(getVaultAutoLock()) resetVaultAutoLock(); else { try{ _swDeviceActivity(Date.now(),0); }catch(_){} }
+// A load is not activity: the app reopened by iOS, or reloaded by a notification's link, goes on
+// counting from the last activity this device saw; already past the limit, it locks when the
+// first state arrives (the chat has nothing loaded before it; a tapped chat opens only after it,
+// and a tap waits for the unlock). Signing in is activity.
+if(getVaultAutoLock()){
+  let o=0; try{ o=+localStorage.getItem(_VAULT_ACT_KEY)||0; }catch(_){}
+  const mins=getVaultAutoLock(), now=Date.now();
+  if(o>0&&o<=now){
+    _vaultLastActivity=o; _vaultActShared=o;
+    if(now-o>=mins*60000) window._vaultLockOnShow=true;
+    else _vaultAutoLockTimer=setTimeout(_vaultAutoLockFire,Math.min(mins*60000-(now-o)+250,_VAULT_MAX_DELAY));
+  } else resetVaultAutoLock();
+} else { try{ _swDeviceActivity(Date.now(),0); }catch(_){} }
+// (Checked again when a state arrives, from the last activity: the limit can pass while signing in
+// — the timer then found no app shown and stopped — and the countdown is armed again if not due.)
+function _vaultLockIfDueOnShow(){
+  window._vaultLockOnShow=false;
+  try{
+    const mins=getVaultAutoLock(); if(!mins) return;
+    if(_vaultIdleMs()>=mins*60000){ _vaultAutoLockFire(); return; }
+    if(!_vaultAutoLockTimer) _vaultAutoLockTimer=setTimeout(_vaultAutoLockFire,Math.min(mins*60000-_vaultIdleMs()+250,_VAULT_MAX_DELAY));
+  }catch(_){}
+}
 
 // ─── Seen database ───────────────────────────────────────────────────────────
 // #16: null-prototype map — remote nicks like "__proto__" / "constructor" are keys.
@@ -25990,6 +26345,9 @@ function showNickMenu(e,nick){
     {label:'Info', title:'WHOIS', action:()=>{if(conv){if(!window._pendingWhois)window._pendingWhois={};window._pendingWhois[conv.conn_id]=nick;wsend({type:'send',conn_id:conv.conn_id,raw:`WHOIS ${nick}`});closeAfter();}}},
     {label:'Private message', title:'Query', action:()=>{if(conv){closeAfter();setActive(conv.conn_id,_dmTarget(nick));closeSidebar();}}},
     {label:'Mention',   action:()=>insertNick(nick)},
+    {label:'Search their messages', title:'from:'+nick, action:()=>{closeAfter();openSearchWith('from:'+nick,'messages');}},
+    {label:'Links they shared', title:'from:'+nick+' has:link', action:()=>{closeAfter();openSearchWith('from:'+nick+' has:link','links');}},
+    {label:'Pictures and videos they shared', title:'from:'+nick+' has:image has:video', action:()=>{closeAfter();openSearchWith('from:'+nick+' has:image has:video','media');}},
     {label:'Copy nickname', action:async()=>{const ok=typeof copyTextToClipboard==='function'?await copyTextToClipboard(nick):false;showToast(ok?`Copied ${nick}`:'Could not copy the nickname');}},
     {label:'Slap with a trout', title:'/slap', action:async()=>{if(!conv)return;if(conv.target==='status'){_statusWinRefuse(conv.conn_id);return;}const st=`slaps ${nick} around a bit with a large trout`;await _sendChat(conv.conn_id,conv.target,`\x01ACTION ${st}\x01`,{kind:'action'});}},   // r7: queued + tracked
     {label:loadMonitor()[nick.toLowerCase()]?'Stop watching':'Watch when online', title:'MONITOR', action:()=>{const k=nick.toLowerCase();if(loadMonitor()[k]){monitorRemove(nick);showToast(`Stopped watching ${nick}`);}else{monitorAdd(nick);showToast(`Watching ${nick}: you will see when they come online`);}}},
@@ -27476,7 +27834,20 @@ function _restoreMessageJump(){
   const j=_messageJump;
   if(!j || !_jumpAnchor || j.serial!==_messageJumpSerial || !active || bk(active.conn_id,active.target)!==j.key)return;
   const row=_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)});
-  if(row){row.scrollIntoView({behavior:'auto',block:'center'});_markProgrammaticScroll(document.getElementById('chat-area'));updateScrollBtn();}
+  // (The jump's line is gone from the chat — held or after its hold — : the jump is let go of.)
+  if(!row){ _dropJumpHold(); return; }
+  // (Held: the redrawn line goes back to where it was held, not to the middle. A hold whose time
+  // ran out during this redraw puts it back once more first: where the redraw left the view on
+  // its way is not where the hold ends.)
+  const h=_jumpHoldLive(true);
+  if(h){ if(row!==h.row) _jumpHoldOpen(row); h.row=row; _applyJumpHold(h); _jumpHoldLive(); return; }
+  if(!_jumpAnchor) return;   // (the hold just ended at the bottom: the chat follows new lines)
+  // (After its hold, a redraw puts the line where the hold last kept it, not in the middle.)
+  const last=_jumpLastHold, area=document.getElementById('chat-area');
+  _jumpHoldOpen(row);   // (a join/part line's group, folded up again by the redraw)
+  if(!row.getClientRects().length){ _dropJumpHold(); return; }   // (still not shown: let go)
+  if(last&&area&&last.serial===j.serial&&last.key===j.key){ _placeJumpRow(area,row,last,false); return; }
+  row.scrollIntoView({behavior:'auto',block:'center'});_markProgrammaticScroll(document.getElementById('chat-area'));updateScrollBtn();
 }
 // Scroll a found message to the middle of the chat and highlight it (Search, Notices and taps).
 // A tap's highlight lasts 5 s and counts from when the app is on screen: a tap that brings the
@@ -27492,6 +27863,105 @@ function _revealJumpRow(row,j){
   _messageJump={serial:j.serial,key:j.key,ts:j.ts,from:j.from,match:j.match,live:!!j.live,until:Date.now()+(j.live?5000:3000)};
   _refreshJumpHighlight();updateScrollBtn();
   _jumpOnVisible=document.hidden?{...j,at:Date.now()}:null;
+  _startJumpHold(row,j);
+}
+// For a while after a jump the line stays where it was put while the chat settles around it:
+// pictures and link cards loading above it, catch-up lines, decrypted lines redrawn shorter.
+// (iPhone Safari does not keep what you look at in place when content above it changes size.)
+// It ends after JUMP_HOLD_MS, when you scroll the chat, send, jump to the latest line or open
+// another chat (or another jump starts), or once the jump's anchor is let go.
+var JUMP_HOLD_MS=10000;
+var _jumpHold=null, _jumpHoldFrame=0;   // (var: scrollForce and renders can run before this line)
+// When a jump was last ended on purpose (a send, "Jump to latest", "Jump to present", a mouse
+// press in the chat): a jump being done again as the app shows (see _revealJumpRow) is not
+// done after that. (Not the page's own go-to-bottom of a redraw.)
+var _jumpEndedAt=0;
+var _jumpLastHold=null;   // (the place the last hold kept its line at: see _restoreMessageJump)
+var _jumpLetGoKey=null;   // (the chat whose jump was let go of above its bottom: see appendSyncLines)
+function _startJumpHold(row,j){
+  const area=document.getElementById('chat-area');
+  if(!area||!row) return;
+  const now=Date.now();
+  _jumpHold={serial:j.serial,key:j.key,ts:j.ts,from:j.from,match:j.match,live:!!j.live,row,since:now,until:now+JUMP_HOLD_MS,
+    offset:row.getBoundingClientRect().top-area.getBoundingClientRect().top,areaH:area.clientHeight};
+  if(!_jumpHoldFrame) _jumpHoldFrame=requestAnimationFrame(_jumpHoldStep);
+}
+// The hold while it still applies (null once it has ended). `anyTime`: one whose time has run
+// out still counts (for one last putting back, see _restoreMessageJump).
+function _jumpHoldLive(anyTime){
+  const h=_jumpHold;
+  if(!h) return null;
+  if(h.serial!==_messageJumpSerial||!active||bk(active.conn_id,active.target)!==h.key||
+     !_jumpAnchor||_jumpAnchorBk!==h.key||_chatGestureAt>h.since||(!anyTime&&Date.now()>h.until)){ _endJumpHold(); return null; }
+  return h;
+}
+// The held line is gone (dropped from the buffer, or folded away by you): the jump is let go of,
+// and the chat stays where it is (it follows new lines only if it is at its bottom).
+function _dropJumpHold(){
+  _endJumpHold();
+  _letGoOfJump();
+}
+// The jump is let go of: no hold, no anchor; whether the chat follows new lines is decided by
+// where it is now (a line added below meanwhile may have moved the bottom away).
+function _letGoOfJump(){
+  _jumpHold=null;
+  if(!_jumpAnchor) return;
+  _jumpAnchor=false;
+  const area=document.getElementById('chat-area');
+  if(area) _userScrolledAway=!_isNearBottom(area,8);
+  _jumpLetGoKey=_userScrolledAway&&active?bk(active.conn_id,active.target):null;
+  updateScrollBtn();
+}
+// A join/part line found again after a redraw is in a group the redraw folded up: it is opened
+// again, as the jump did (only then: a group you fold up yourself stays folded).
+function _jumpHoldOpen(row){ row?.closest?.('.status-condensed:not(.expanded)')?.classList.add('expanded'); }
+// The hold is over. If it leaves the chat at its bottom, the chat follows new lines again (while
+// held, reaching the bottom does not let go of the jump; nothing else would let go of it now).
+function _endJumpHold(){
+  const h=_jumpHold;
+  _jumpHold=null;
+  if(h) _jumpLastHold={serial:h.serial,key:h.key,offset:h.offset,areaH:h.areaH};
+  if(!h||!_jumpAnchor||_jumpAnchorBk!==h.key||!active||bk(active.conn_id,active.target)!==h.key) return;
+  const area=document.getElementById('chat-area');
+  if(area&&_isNearBottom(area,8)){ _jumpAnchor=false; _userScrolledAway=false; updateScrollBtn(); }
+}
+function _jumpHoldRow(h){
+  if(h.row?.isConnected) return h.row;
+  const row=_findJumpRow(h.ts,h.from,h.match,{exactOnly:!!(h.live&&h.match?.id>0)});
+  if(row){ h.row=row; _jumpHoldOpen(row); }
+  return row;
+}
+// Puts the line back where it is to stay, if it moved. (`held`: the hold to use, already checked.)
+function _applyJumpHold(held){
+  const h=held||_jumpHoldLive(), area=document.getElementById('chat-area');
+  if(!h||!area) return;
+  const row=_jumpHoldRow(h);
+  // The line is no longer in the chat (dropped from a full buffer), or not shown at all (its
+  // group folded up by you): nothing to hold.
+  if(!row||!row.getClientRects().length){ _dropJumpHold(); return; }
+  _placeJumpRow(area,row,h);
+}
+// Puts `row` at the place `p` keeps for it ({offset, areaH}). While held (`recentre`), a chat
+// that got shorter or taller re-centres it; after the hold its last place is kept (kept on screen).
+function _placeJumpRow(area,row,p,recentre=true){
+  // The chat got shorter or taller (the keyboard came up, the phone turned): the line goes to
+  // the middle of what is left.
+  if(recentre&&area.clientHeight!==p.areaH){ p.offset=(area.clientHeight-row.offsetHeight)/2; p.areaH=area.clientHeight; }
+  // (Kept on screen: a line redrawn shorter than it was is not held above or below the view.)
+  const room=area.clientHeight-row.offsetHeight;
+  const at=Math.max(Math.min(0,room),Math.min(Math.max(0,room),p.offset));
+  const moved=row.getBoundingClientRect().top-area.getBoundingClientRect().top-at;
+  const want=Math.max(0,Math.min(area.scrollHeight-area.clientHeight,area.scrollTop+moved));
+  if(Math.abs(moved)>1&&Math.abs(want-area.scrollTop)>1){
+    _jumpAnchorTs=Date.now();   // (landing at the bottom this way is not you scrolling there)
+    area.scrollTop=want; _markProgrammaticScroll(area); updateScrollBtn();
+  }
+}
+function _jumpHoldStep(){
+  _jumpHoldFrame=0;
+  if(!_jumpHoldLive()) return;
+  _applyJumpHold();
+  _jumpHoldFrame=requestAnimationFrame(_jumpHoldStep);
 }
 document.addEventListener('visibilitychange',()=>{
   const j=_jumpOnVisible;
@@ -27501,7 +27971,7 @@ document.addEventListener('visibilitychange',()=>{
   // the line is not on the page then (a redraw as the app wakes), it is waited for a while.
   const shown=Date.now();
   const tryReveal=()=>{
-    if(j.serial!==_messageJumpSerial||!active||bk(active.conn_id,active.target)!==j.key||_chatGestureAt>j.at||Date.now()-j.at>120000) return;
+    if(j.serial!==_messageJumpSerial||!active||bk(active.conn_id,active.target)!==j.key||_chatGestureAt>j.at||_jumpEndedAt>j.at||Date.now()-j.at>120000) return;
     const row=_findJumpRow(j.ts,j.from,j.match,{exactOnly:!!(j.live&&j.match?.id>0)});
     if(row){ _revealJumpRow(row,j); return; }
     if(Date.now()-shown<15000) setTimeout(tryReveal,250);
@@ -27589,6 +28059,7 @@ function jumpToMessage(conn_id,target,ts,from,match,opts){
   const tick=()=>{
     if(serial!==_messageJumpSerial || !isActive(conn_id,target))return;
     if(live&&_chatGestureAt>gestureSince)return;   // you moved the chat yourself meanwhile
+    if(live&&_jumpEndedAt>gestureSince)return;   // (or sent, clicked in it, tabbed into it: you moved on)
     // A tap that names its line waits for exactly that line (another line of the sender in the
     // same second, without an id yet, is not it); sender and time only for a tap without an id.
     const row=_findJumpRow(tsNum,from,match,{exactOnly:live&&match?.id>0});
@@ -27666,6 +28137,7 @@ function _exitHistoryView(){
   const history=_historyView;
   const {conn_id,target}=history;
   _historyView = null;
+  _jumpHold = null;
   _jumpAnchor = false;                       // jump-to-present is an intentional
                                              // go-to-bottom; release the anchor so
                                              // the fresh present load scrolls to the
@@ -27813,6 +28285,11 @@ let _notifClickPoll=0;
 // click id (`t`).
 // (Recent click ids, and the newest one followed: an older click's record read late is ignored.)
 const _notifClicksHandled=new Set(); let _notifClickNewest=0, _notifCacheReading=false;
+// A page a notification's link opened (?conn=… — not a popped-out chat window): a tap recorded
+// before it began loading (an older alert whose tap did not get through) is older than the one
+// that opened it, and is never followed instead of it. Set before any tap record can be read
+// (pageshow and a slow sign-in can come before showApp). One recorded since still is.
+try{ const q=new URLSearchParams(location.search); if((q.get('conn')!=null||q.get('open'))&&q.get('detached')!=='1') _notifClickNewest=Math.floor(performance.timeOrigin||0); }catch(_){}
 function _notifClickSeen(t){
   if(t==null) return false;
   if(_notifClicksHandled.has(t)||Number(t)<_notifClickNewest) return true;
@@ -29371,6 +29848,7 @@ function _endLockScreens(){
 const _SIGNIN_KEEP=new Set(['auth-screen','boot-splash','a11y-live','generic-toast']);
 function _signInShown(on){
   if(on){
+    closeSearchPanel();
     document.body.classList.add('cryptirc-signed-out');
     for(const el of [...document.body.children]){
       if(_SIGNIN_KEEP.has(el.id)||/^(SCRIPT|STYLE|TEMPLATE)$/.test(el.tagName)||el.inert) continue;
@@ -29668,7 +30146,7 @@ async function _reloadForUpdate(force,acc){
   if(force&&acc.fate&&fateNow()!==acc.fate){ abort(); return; }
   const real=_composerRealDraft(), draft=real.value&&real.value.trim()?real.value:'';
   if(draft&&active&&!crossReply()&&!acc.draftLost){
-    try{ await _saveReloadDraft(real.chat||active,draft,real.held,real.origin,real.from); }
+    try{ await _saveReloadDraft(real.chat||active,draft,real.held,real.origin,real.from,typeof _draftKept!=='undefined'&&_draftKept.sealed); }
     catch(e){ abort({noStore:e&&e.message===_RELOAD_DRAFT_LOCKED?'locked':true}); return; }   // e.g. storage full: the text would be lost
   }
   window._updateReloading=true;   // a detached window does not say "bye" to the main window for this reload
@@ -29707,7 +30185,7 @@ function _reloadDraftLocked(){
   }
   catch(_){ return true; }
 }
-async function _saveReloadDraft(view,draft,heldDraft=_heldSignalDraft,origin=null,from=null){
+async function _saveReloadDraft(view,draft,heldDraft=_heldSignalDraft,origin=null,from=null,sealAnyway=false){
   // The same input element follows the user between views. A held message
   // belongs to its original conversation even when the update starts elsewhere.
   const {held,c,g}=_reloadDraftView(view,heldDraft);
@@ -29718,7 +30196,7 @@ async function _saveReloadDraft(view,draft,heldDraft=_heldSignalDraft,origin=nul
   if(o) record.o={c:o.conn_id,g:o.target,...(o.enc==='on'||o.enc==='unknown'?{e:o.enc}:{})};
   // (Text an encrypted chat's entry put in the box: that chat comes back with it, for Up's rule.)
   if(!held&&from&&typeof from.conn_id==='string'&&typeof from.target==='string'&&(from.enc==='on'||from.enc==='unknown')) record.f={c:from.conn_id,g:from.target,e:from.enc};
-  if(held||_reloadDraftProtected(c,g,draft)||(o&&_reloadDraftProtected(o.conn_id,o.target,draft))){
+  if(sealAnyway||held||_reloadDraftProtected(c,g,draft)||(o&&_reloadDraftProtected(o.conn_id,o.target,draft))){
     const sealed=await _sealText('reload-draft',draft);
     if(sealed===null) throw new Error(_RELOAD_DRAFT_LOCKED);
     record.s=sealed;
@@ -29738,14 +30216,30 @@ try{
 }catch(_){ _reloadDraft=null; }
 function _restoreReloadDraft(conn_id,target){
   const d=_reloadDraft; if(!d||typeof d.c!=='string'||typeof d.g!=='string') return;
+  // A tapped notification for another chat goes first (its link may have reloaded the app with
+  // this draft kept): put back now, the draft would hold that tap. It is put back when its own
+  // chat is opened.
+  const tapElsewhere=()=>{ try{
+    const p=_pendingNotifNav||(typeof _tapWaiting!=='undefined'&&_tapWaiting?_tapWaitingFor:null);
+    return !!(p&&p.conn_id&&typeof p.target==='string'&&!_sameConvAt(p.conn_id,p.target,conn_id,target));
+  }catch(_){ return false; } };
+  if(tapElsewhere()) return;
   const sameView=d.heldFor?_sameSignalDraftAt:_sameConvAt;
   if(!sameView(d.c,d.heldFor?_dmTarget(d.g):d.g,conn_id,target)) return;
   const i=document.getElementById('msg-input'); if(!i||i.value) return;   // not empty: kept for later
   const remove=()=>{
     _reloadDraft=null;
+    // (Where a notification's link can reload the app, the stored copy stays as the box's kept
+    // draft — a second tap must not lose it — and a sealed one keeps it sealed: _keepDraftForTap.)
+    if(typeof _IOS_TAP_LINK!=='undefined'&&_IOS_TAP_LINK&&typeof _draftKept!=='undefined'){
+      _draftKept.wrote=true; _draftKept.text=''; if(typeof d.s==='string') _draftKept.sealed=true;
+      try{ window._syncTapLink?.(); }catch(_){}
+      return;
+    }
     try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){}
   };
   const put=text=>{
+    if(tapElsewhere()) return;   // (a tap for another chat came while it was being opened: it goes first)
     if(!d.heldFor){
       i.value=text;
       // (Written in another chat: that chat comes back with it.)
@@ -29757,7 +30251,7 @@ function _restoreReloadDraft(conn_id,target){
     if(user&&typeof _e2eSha256Hex==='function') void _e2eSha256Hex(user).then(hash=>{
       if(_reloadDraft!==d||currentUser!==user||window._cryptircWiping) return;
       if(hash!==d.heldFor){ remove(); return; }
-      if(i.value||!active||!sameView(conn_id,target,active.conn_id,active.target)) return;
+      if(i.value||!active||!sameView(conn_id,target,active.conn_id,active.target)||tapElsewhere()) return;
       _heldSignalDraft={user,connId:conn_id,target};
       i.value=text;
       remove();
@@ -30183,6 +30677,9 @@ async function _ssRefresh(){
   }catch(_){}
 }
 async function showAdminPanel(){
+  adminGuestForget();
+  // This load renders only while it is the panel's newest (not after a close or reopen).
+  const panel=_adminGuestPanelSeq;
   const body=document.getElementById('admin-body');
   body.innerHTML='<div style="color:var(--text3);text-align:center;padding:24px">Loading…</div>';
   document.getElementById('admin-overlay').classList.add('show');
@@ -30190,6 +30687,7 @@ async function showAdminPanel(){
 
   try{
     const hdr={headers:{'Authorization':'Bearer '+sessionToken}};
+    const read=++_adminGuestRefreshSeq;
     const sr=await fetch('/cryptirc/admin/settings',hdr);
     if(!sr.ok) throw new Error('Could not load admin settings');
     const settings=await sr.json();
@@ -30199,6 +30697,7 @@ async function showAdminPanel(){
     const lp=lpR.ok?await lpR.json():{mode:'whitelist',whitelist:[]};
     const stR=await fetch('/cryptirc/admin/status',hdr);
     const st=stR.ok?await stR.json():null;
+    if(panel!==_adminGuestPanelSeq)return;
     window._adm={users,settings,lp};
 
     const online=users.filter(u=>u.sessions>0).length;
@@ -30237,9 +30736,22 @@ async function showAdminPanel(){
         <div class="adm-ct">Guest Chat</div>
         <div class="adm-row"><span class="l" id="admin-guest-label">Allow accountless IRC</span><button type="button" class="appear-toggle${settings.guest_chat_enabled?' on':''}" id="admin-guest-chat" role="switch" aria-labelledby="admin-guest-label" aria-checked="${!!settings.guest_chat_enabled}"${settings.guest_chat_available?'':' disabled'}></button></div>
         <div class="adm-hint" id="admin-guest-server-hint"></div>
-        <div class="adm-row"><label class="l" for="admin-guest-server">IRC server</label><select class="adm-input" id="admin-guest-server">
-          <option value="none">No server selected</option><option value="twistednet">TwistedNET (TLS)</option><option value="operator" disabled>Managed by server operator</option>
-        </select> <button class="adm-save" id="admin-guest-server-save" type="button">Save server</button></div>
+        <div class="adm-gnets" id="admin-guest-networks" role="list" aria-label="Guest Chat IRC networks"></div>
+        <div class="adm-row"><span class="adm-hint" id="admin-guest-net-count" style="margin:0"></span><button class="adm-save" id="admin-guest-net-add" type="button">Add network</button></div>
+        <form id="admin-guest-net-form" class="adm-gnet-form" autocomplete="off" novalidate hidden>
+          <div id="admin-guest-net-kind-field"><label for="admin-guest-net-kind">Type</label><select class="adm-sel" id="admin-guest-net-kind"><option value="custom">Custom IRC server</option><option value="twistednet">TwistedNET preset</option></select></div>
+          <div><label for="admin-guest-net-name">Name guests see</label><input class="adm-in" id="admin-guest-net-name" maxlength="40"></div>
+          <div id="admin-guest-net-server-fields">
+            <div class="adm-gnet-pair"><div class="host"><label for="admin-guest-net-host">Server (hostname or IP)</label><input class="adm-in" id="admin-guest-net-host" autocapitalize="none" spellcheck="false" placeholder="irc.example.net"></div><div class="port"><label for="admin-guest-net-port">TLS port</label><input class="adm-in" id="admin-guest-net-port" type="number" inputmode="numeric" min="1" max="65535" placeholder="6697"></div></div>
+            <div><label for="admin-guest-net-tls">TLS certificate name</label><input class="adm-in" id="admin-guest-net-tls" autocapitalize="none" spellcheck="false" placeholder="Same as the server name"></div>
+            <div class="adm-hint" style="margin:6px 0 0">Guests always connect with verified TLS. For an IP address, enter the hostname its certificate is issued for.</div>
+          </div>
+          <div><label for="admin-guest-net-webirc">WEBIRC password (shares each guest's IP)</label><input class="adm-in" id="admin-guest-net-webirc" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false"></div>
+          <label class="adm-gnet-check" id="admin-guest-net-webirc-clear-row"><input type="checkbox" id="admin-guest-net-webirc-clear"> Remove the saved WEBIRC password</label>
+          <div class="adm-hint" id="admin-guest-net-hint" role="status" style="margin:0"></div>
+          <div class="adm-gnet-btns"><button class="adm-save" type="submit" id="admin-guest-net-save">Save network</button><button type="button" class="adm-gnet-cancel" id="admin-guest-net-cancel">Cancel</button></div>
+        </form>
+        <div class="adm-hint" id="admin-guest-webirc-hint"></div>
         <div class="adm-row"><span class="l" id="admin-guest-uploads-label">Allow guest uploads</span><button type="button" class="appear-toggle${settings.guest_uploads_enabled?' on':''}" id="admin-guest-uploads" role="switch" aria-labelledby="admin-guest-uploads-label" aria-checked="${!!settings.guest_uploads_enabled}"${settings.guest_chat_available?'':' disabled'}></button></div>
         <div class="adm-hint">Off by default. Files are download-only (up to 1 MiB). Links expire when the uploader disconnects, or earlier if a file reaches its time or download limit. Guests reconnect after enabling uploads.</div>
         <div id="admin-guest-chat-unsaved" class="adm-hint" role="alert"${settings.guest_chat_unsaved?'':' hidden'}>Guest Chat is off, but the admin setting needs to be saved again. If restart protection also failed, it may return after a restart. <button type="button" class="adm-save">Retry saving off</button></div>
@@ -30316,8 +30828,12 @@ async function showAdminPanel(){
       }
     });
     body.querySelector('#admin-reg-code-set').onclick=()=>adminSaveRegistrationCode(false);
-    adminApplyGuestSettings(settings);
-    body.querySelector('#admin-guest-server-save').onclick=adminSaveGuestServer;
+    // The newest view seen, even if it arrived while this panel was loading.
+    if(!adminGuestShow(settings,read===_adminGuestRefreshSeq)&&_adminGuestLatest)adminApplyGuestSettings(_adminGuestLatest);
+    body.querySelector('#admin-guest-net-add').onclick=()=>adminGuestNetForm(null);
+    body.querySelector('#admin-guest-net-kind').onchange=()=>{adminGuestNetKind();adminGuestNetDestinationChanged();};
+    body.querySelector('#admin-guest-net-cancel').onclick=adminGuestNetClose;
+    body.querySelector('#admin-guest-net-form').onsubmit=adminGuestNetSave;
     body.querySelector('#admin-guest-chat').onclick=event=>adminSaveGuestChat(event.currentTarget);
     body.querySelector('#admin-guest-uploads').onclick=event=>adminSaveGuestChat(event.currentTarget,true);
     body.querySelector('#admin-guest-chat-unsaved button').onclick=()=>adminSaveGuestChat(body.querySelector('#admin-guest-chat'),false,false);
@@ -30351,7 +30867,7 @@ async function showAdminPanel(){
     if(window._ssTimer) clearInterval(window._ssTimer);
     window._ssTimer=setInterval(_ssRefresh,4000);
   }catch(e){
-    _loadFailed(body,'Could not load the admin data.',showAdminPanel);
+    if(panel===_adminGuestPanelSeq)_loadFailed(body,'Could not load the admin data.',showAdminPanel);
   }
 }
 
@@ -30435,7 +30951,7 @@ function renderUserDetail(u){
   _admAvatarInto(b,u);
 }
 
-function closeAdminPanel(){if(window._ssTimer){clearInterval(window._ssTimer);window._ssTimer=null;}closeUserDetail();_overlayClose('adminPanel');document.getElementById('admin-overlay').classList.remove('show');}
+function closeAdminPanel(){if(window._ssTimer){clearInterval(window._ssTimer);window._ssTimer=null;}adminGuestForget();closeUserDetail();_overlayClose('adminPanel');document.getElementById('admin-overlay').classList.remove('show');}
 
 // ─── Bots panel ───────────────────────────────────────────────────────────────
 // Server-side bots (Weather via wttr.in, Urban Dictionary). Config is synced to
@@ -31691,38 +32207,359 @@ async function adminSaveSettings(){
       headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},
       body:JSON.stringify(payload)
     });
+    adminGuestNoteSave(r);
     // Check the status: a 4xx/5xx used to show "saved" anyway.
     showToast(r.ok?'Admin settings saved':await _adminFailMsg(r,'Admin settings not saved'));
   }catch(e){showToast('Admin settings not saved — network error');}
 }
+// Any admin settings save can also save a Guest Chat switch-off that could not be
+// saved before; the server then returns the card's new view, shown in the usual order.
+function adminGuestNoteSave(r){
+  if(!r?.ok)return;
+  r.clone().json().then(d=>{if(d?.settings)adminGuestShow(d.settings);}).catch(()=>{});
+}
+// The admin settings last shown, for the Guest Chat network form.
+let _adminGuest=null, _adminGuestEditing=null, _adminGuestFormSeq=0, _adminGuestRefreshSeq=0, _adminGuestVersion=0;
+let _adminGuestRun='', _adminGuestOldRuns=new Set(), _adminGuestLatest=null, _adminGuestPanelSeq=0, _adminGuestSaving=false;
+// Counts views drawn on this page (older servers number none of theirs).
+let _adminGuestDrawn=0;
+// While the network form is saving, it cannot be reopened for another network (Add and
+// Edit wait), so a draft never shows another save's disabled fields.
+function adminGuestFormBusy(busy){
+  _adminGuestSaving=busy;
+  document.querySelectorAll('#admin-guest-networks button[data-network]').forEach(b=>{b.disabled=busy;});
+  const add=document.getElementById('admin-guest-net-add');
+  if(add)add.disabled=busy||(_adminGuest?.guest_networks?.length||0)>=(_adminGuest?.guest_networks_max||10);
+}
+// Redraw from a view of the settings unless a newer one is already shown. The server
+// numbers every saved change within a run (`guest_settings_run`); a view from a new run
+// (a restart) replaces the old run for good, so late answers from it are ignored too.
+// The newest view is kept while the card is not on screen (the panel is closed or
+// still loading), so a panel opened meanwhile shows it rather than an older one.
+// Which run is current is decided only by the newest settings read (`newestRead`): a
+// late answer sent before a restart cannot replace the running server's views, it asks
+// for a fresh read instead.
+function adminGuestShow(policy,newestRead=false){
+  if(!policy)return false;
+  const run=String(policy.guest_settings_run||''), version=Number(policy.guest_settings_version)||0;
+  // An older server numbers none of its views: then only the newest read is current.
+  if(!run&&!newestRead)return false;
+  if(_adminGuestOldRuns.has(run))return false;
+  if(run!==_adminGuestRun){
+    if(_adminGuestRun&&!newestRead){adminGuestRefresh();return false;}
+    if(_adminGuestRun)_adminGuestOldRuns.add(_adminGuestRun);
+    _adminGuestRun=run;
+    _adminGuestVersion=0;
+  }
+  if(version<_adminGuestVersion)return false;
+  _adminGuestVersion=version;
+  _adminGuestLatest=policy;
+  if(!document.getElementById('admin-guest-networks'))return false;
+  adminApplyGuestSettings(policy);
+  return true;
+}
+// A new or closed panel: results of forms and confirmations from before belong to
+// none of its elements.
+function adminGuestForget(){
+  _adminGuestSaving=false;
+  // A typed WEBIRC password never stays in a closed panel (even while its save runs).
+  const typed=document.getElementById('admin-guest-net-webirc');
+  if(typed)typed.value='';
+  _adminGuestPanelSeq++;
+  _adminGuestEditing=null;
+  _adminGuestFormSeq++;
+  _adminGuestRefreshSeq++;
+}
+// Redraw the Guest Chat card from the server. Only the newest request is applied, so
+// a slow older response can never remove a newer row or close a newer form.
+async function adminGuestRefresh(){
+  const seq=++_adminGuestRefreshSeq;
+  const r=await fetch('/cryptirc/admin/settings',{headers:{'Authorization':'Bearer '+sessionToken},cache:'no-store'}).catch(()=>null);
+  const policy=r?.ok?await r.json().catch(()=>null):null;
+  return !!(policy&&seq===_adminGuestRefreshSeq&&adminGuestShow(policy,true));
+}
+// A switch that is on can always be turned off, even with no network to offer.
+// (An older server's view cannot be switched on from this panel: reload first.)
+function adminGuestSwitchLocked(policy,field){return (!policy.guest_chat_available||!policy.guest_networks_rev)&&!policy[field];}
 function adminApplyGuestSettings(policy){
   const get=id=>document.getElementById('admin-guest-'+id);
-  if(!get('server'))return;
-  get('server').value=policy.guest_irc_server||'none';
-  get('server').disabled=get('server-save').disabled=policy.guest_chat_enabled||policy.guest_irc_server==='operator';
-  get('server-hint').textContent=policy.guest_chat_available
-    ?(policy.guest_chat_enabled?'Turn off Guest Chat before changing its server.':'Guests connect to this network without an account. The TwistedNET preset does not forward visitor IPs.')
-    :(policy.guest_irc_server==='operator'?'The server operator needs to finish configuring Guest Chat.':'Choose an IRC server and tap Save server, then turn on Allow accountless IRC.');
+  if(!get('networks'))return;
+  // (Called through adminGuestShow, which keeps views in order.)
+  _adminGuest=policy;
+  _adminGuestDrawn++;
+  const nets=Array.isArray(policy.guest_networks)?policy.guest_networks:[];
+  // A view without a list token is from an older server (a rollback): nothing here can
+  // be changed on it except switching off, and the panel says to reload.
+  const olderServer=!policy.guest_networks_rev;
+  const locked=!!policy.guest_networks_locked||olderServer, max=policy.guest_networks_max||10;
+  const rows=nets.map(n=>{
+    const row=document.createElement('div');
+    row.className='adm-gnet';
+    row.setAttribute('role','listitem');
+    const text=document.createElement('div');
+    text.className='nm';
+    const name=document.createElement('b');
+    name.textContent=n.name;
+    const where=document.createElement('span');
+    where.textContent=(n.kind==='operator'?'Set on the host'
+      :n.kind==='twistednet'?'TwistedNET preset · irc.twistednet.org:6697'
+      :`${n.host.includes(':')?`[${n.host}]`:n.host}:${n.port}${n.tls_name&&n.tls_name!==n.host?` · certificate ${n.tls_name}`:''}`)
+      +(n.webirc_set?' · shares guest IPs (WEBIRC)':'');
+    text.append(name,where);
+    if(!n.usable){
+      const why=document.createElement('span');
+      why.className='bad';
+      why.textContent='Not offered to guests: WEBIRC needs CRYPTIRC_REAL_IP_HEADER on the host.';
+      text.append(why);
+    }
+    row.append(text);
+    if(!locked){
+      const edit=document.createElement('button');
+      edit.type='button';
+      edit.textContent='Edit';
+      edit.setAttribute('aria-label','Edit '+n.name);
+      edit.dataset.network=n.id;
+      edit.onclick=()=>adminGuestNetForm(n);
+      edit.disabled=_adminGuestSaving;
+      const remove=document.createElement('button');
+      remove.type='button';
+      remove.className='del';
+      remove.textContent='Remove';
+      remove.setAttribute('aria-label','Remove '+n.name);
+      remove.dataset.removeNetwork=n.id;
+      remove.onclick=()=>adminGuestNetRemove(n);
+      // The server keeps one network while Guest Chat is switched on.
+      if(policy.guest_chat_enabled&&nets.length===1){
+        const why=document.createElement('span');
+        why.id='admin-guest-last-network';
+        why.className='note';
+        why.textContent='Turn off Guest Chat to remove its last network.';
+        text.append(why);
+        remove.disabled=true;
+        remove.setAttribute('aria-describedby',why.id);
+      }
+      row.append(edit,remove);
+    }
+    return row;
+  });
+  if(!nets.length){
+    const empty=document.createElement('div');
+    empty.className='adm-hint';
+    empty.style.margin='0';
+    empty.textContent=locked?'The server operator needs to finish configuring Guest Chat.':'No networks yet. Add one, then turn on Allow accountless IRC.';
+    rows.push(empty);
+  }
+  // A redraw replaces the rows: a keyboard user on one of their buttons stays on the
+  // same action of the same network (or its Edit, if that action is gone), else the list.
+  const list=get('networks'), focused=document.activeElement;
+  const wasIn=!!focused&&list.contains(focused)&&focused!==list;
+  const was=wasIn?{id:focused.dataset.network||focused.dataset.removeNetwork,remove:!!focused.dataset.removeNetwork}:null;
+  list.replaceChildren(...rows);
+  if(was){
+    const buttons=Array.from(list.querySelectorAll('button'));
+    const same=buttons.find(b=>(was.remove?b.dataset.removeNetwork:b.dataset.network)===was.id&&!b.disabled);
+    const edit=buttons.find(b=>b.dataset.network===was.id&&!b.disabled);
+    const target=same||edit;
+    if(target)target.focus();
+    else{list.tabIndex=-1;list.focus();}
+  }
+  get('net-add').hidden=locked;
+  get('net-add').disabled=_adminGuestSaving||nets.length>=max;
+  get('net-count').textContent=olderServer?'':locked?'Managed by the server operator.':`${nets.length} of ${max} networks`;
+  get('server-hint').textContent=olderServer
+    ?'This server runs an older version of CryptIRC. Reload the page before changing Guest Chat. Switching it off still works here.'
+    :policy.guest_chat_reset_by_older_version
+    ?'Guest Chat was switched off because an older CryptIRC version changed its settings. Check the networks below, then switch it on again.'
+    :policy.guest_chat_on_for_host_only&&!policy.guest_chat_enabled&&!locked
+    ?'Guest Chat was switched on while the host set its IRC server. The host no longer does, so Guest Chat starts off for this list. Check the networks below, then switch it on again.'
+    :policy.guest_chat_enabled&&!policy.guest_chat_available
+    ?'Guest Chat is on, but no network can be offered right now, so guests cannot join. '+(locked?'Check the host\'s Guest Chat settings.':'Add a network, or set the header WEBIRC needs (below).')
+    :locked?'The host operator set Guest Chat\'s IRC server, so it cannot be changed here.'
+    :'Guests pick one of these networks and join without an account. Changes apply right away: guests on a network whose server or WEBIRC setting changes, or that is removed, are disconnected.';
+  get('webirc-hint').textContent=policy.guest_webirc_ready
+    ?`WEBIRC shares each guest's IP with the IRC server, taken from the ${policy.guest_real_ip_header==='x-real-ip'?'X-Real-IP':'X-Forwarded-For'} header your reverse proxy sets. The IRC server needs a webirc block that accepts this host's IP with the same password.`
+    :`To share guests' IPs (WEBIRC), the host must set CRYPTIRC_REAL_IP_HEADER to x-real-ip or x-forwarded-for, whichever header its reverse proxy writes. It is ${policy.guest_real_ip_header||'auto'} now.`;
+  // The network being edited is gone, or the host now manages the list: the form closes.
+  if(_adminGuestEditing&&!nets.some(n=>n.id===_adminGuestEditing.id)||locked&&!get('net-form').hidden)adminGuestNetClose();
   for(const [id,field] of [['chat','guest_chat_enabled'],['uploads','guest_uploads_enabled']]){
-    get(id).disabled=!policy.guest_chat_available;
+    get(id).disabled=adminGuestSwitchLocked(policy,field);
     get(id).classList.toggle('on',!!policy[field]);
     get(id).setAttribute('aria-checked',String(!!policy[field]));
     get(id+'-unsaved').hidden=!policy[id==='chat'?'guest_chat_unsaved':'guest_uploads_unsaved'];
   }
 }
-async function adminSaveGuestServer(){
-  const select=document.getElementById('admin-guest-server'),save=document.getElementById('admin-guest-server-save');
-  if(save.disabled || !['none','twistednet'].includes(select.value))return;
-  const chosen=select.value;
-  select.disabled=save.disabled=true;
+function adminGuestNetForm(net){
+  const get=id=>document.getElementById('admin-guest-net-'+id);
+  const policy=_adminGuest||{};
+  _adminGuestEditing=net||null;
+  _adminGuestFormSeq++;
+  const hasPreset=(policy.guest_networks||[]).some(n=>n.kind==='twistednet');
+  get('kind-field').hidden=!!net;
+  get('kind').value=net?.kind==='twistednet'?'twistednet':'custom';
+  get('kind').querySelector('option[value="twistednet"]').disabled=hasPreset;
+  get('name').value=net?.name||'';
+  const custom=net?.kind==='custom';
+  get('host').value=custom?net.host:'';
+  get('port').value=custom?String(net.port):'';
+  // Blank only when it is the default (the hostname without a final dot); an IP
+  // server always shows its certificate name, which is required for it.
+  const ipHost=custom&&(net.host.includes(':')||/^\d+\.\d+\.\d+\.\d+$/.test(net.host));
+  get('tls').value=custom&&(ipHost||net.tls_name!==net.host.replace(/\.$/,''))?net.tls_name:'';
+  get('webirc').value='';
+  get('webirc-clear').checked=false;
+  get('webirc-clear-row').hidden=!net?.webirc_set;
+  get('webirc').disabled=!policy.guest_webirc_ready;
+  get('webirc').placeholder=!policy.guest_webirc_ready?'Needs CRYPTIRC_REAL_IP_HEADER on the host'
+    :net?.webirc_set?'Saved. Leave blank to keep it':'Optional';
+  get('hint').textContent=[
+    net&&policy.guest_chat_enabled?'Saving a new server or WEBIRC setting disconnects guests on this network.':'',
+    net?.webirc_set&&net.kind==='custom'?'If you change the server, its WEBIRC password is removed unless you enter it again.':'',
+  ].filter(Boolean).join(' ');
+  get('form').hidden=false;
+  adminGuestNetKind();
+  get('name').focus();
+}
+function adminGuestNetKind(){
+  const get=id=>document.getElementById('admin-guest-net-'+id);
+  const preset=_adminGuestEditing?_adminGuestEditing.kind==='twistednet':get('kind').value==='twistednet';
+  get('server-fields').hidden=preset;
+  if(preset&&!_adminGuestEditing&&!get('name').value.trim())get('name').value='TwistedNET';
+}
+// A typed WEBIRC password belongs to the destination it was typed for. Switching
+// between a custom server and the preset hides one destination's fields, so the
+// typed password is cleared and entered again. (Server fields edited in place stay
+// on screen next to the password when it is saved.)
+function adminGuestNetDestinationChanged(){
+  const field=document.getElementById('admin-guest-net-webirc');
+  if(!field||!field.value)return;
+  field.value='';
+  document.getElementById('admin-guest-net-hint').textContent='The type of server changed, so the WEBIRC password you typed was cleared. Enter the password for this server.';
+}
+function adminGuestNetClose(){
+  const form=document.getElementById('admin-guest-net-form');
+  if(!form)return;
+  const wasOpen=!form.hidden, editedId=_adminGuestEditing?.id;
+  const focused=form.contains(document.activeElement);
+  form.hidden=true;
+  _adminGuestEditing=null;
+  _adminGuestFormSeq++;
+  document.getElementById('admin-guest-net-webirc').value='';
+  if(!wasOpen||!focused&&document.activeElement&&document.activeElement!==document.body)return;
+  // Back to the row that was edited, else Add network, else the list itself.
+  const list=document.getElementById('admin-guest-networks');
+  const row=editedId&&Array.from(list.querySelectorAll('button[data-network]')).find(b=>b.dataset.network===editedId);
+  const add=document.getElementById('admin-guest-net-add');
+  const target=row||(!add.disabled&&!add.hidden?add:list);
+  if(target===list)list.tabIndex=-1;
+  target.focus();
+}
+async function adminGuestNetSend(op,done,fail,formSeq){
+  const hdr={'Authorization':'Bearer '+sessionToken};
   try{
-    const hdr={'Authorization':'Bearer '+sessionToken};
-    const r=await fetch('/cryptirc/admin/settings',{method:'PUT',headers:{...hdr,'Content-Type':'application/json'},body:JSON.stringify({guest_irc_server:chosen})});
-    showToast(r.ok?'Guest Chat server saved':await _adminFailMsg(r,'Guest Chat server not saved'));
-    const current=await fetch('/cryptirc/admin/settings',{headers:hdr,cache:'no-store'});
-    if(current.ok){adminApplyGuestSettings(await current.json());return;}
-    throw new Error('Could not refresh settings');
-  }catch(_){select.disabled=save.disabled=false;showToast('Could not confirm the server setting. Reopen the Admin Panel to check it.');}
+    const r=await fetch('/cryptirc/admin/settings',{method:'PUT',headers:{...hdr,'Content-Type':'application/json'},body:JSON.stringify({guest_network:op})});
+    let saved=null;
+    if(r.ok){
+      saved=await r.json().catch(()=>({}));
+      // Only this version's server confirms a network change; an older one (after a
+      // rollback) answers a plain "Settings updated." without having applied it.
+      if(!saved?.guest_network_saved){
+        const message=fail+' — this server did not apply it. Reload CryptIRC and check the network list.';
+        showToast(message);
+        if(formSeq!==undefined&&formSeq===_adminGuestFormSeq)document.getElementById('admin-guest-net-hint').textContent=message;
+        return false;
+      }
+      showToast(saved.webirc_removed?saved.message+' Enter it again to keep sharing guest IPs.':done);
+      // The save returns the card's new state: shown now, even if a later refresh fails.
+      if(saved.settings){
+        adminGuestShow(saved.settings);
+        return true;
+      }
+    }
+    else{
+      const message=await _adminFailMsg(r,fail);
+      showToast(message);
+      // Only into the form that sent it, if it is still the one open.
+      if(formSeq!==undefined&&formSeq===_adminGuestFormSeq)document.getElementById('admin-guest-net-hint').textContent=message;
+    }
+    await adminGuestRefresh();
+    return r.ok;
+  }catch(_){
+    showToast('Could not confirm the network change. Reopen the Admin Panel to check it.');
+    return false;
+  }
+}
+async function adminGuestNetSave(event){
+  event.preventDefault();
+  const get=id=>document.getElementById('admin-guest-net-'+id);
+  const save=get('save'), hint=get('hint');
+  if(save.disabled)return;
+  const net=_adminGuestEditing;
+  const preset=net?net.kind==='twistednet':get('kind').value==='twistednet';
+  const name=get('name').value.trim(), host=get('host').value.trim(), tls=get('tls').value.trim();
+  const portText=get('port').value.trim(), port=get('port').validity.badInput?NaN:portText?Number(portText):6697;
+  const password=get('webirc').value.trim(), clear=get('webirc-clear').checked;
+  const problem=!name?'Enter the name guests will see.'
+    :!preset&&!host?'Enter the IRC server\'s hostname or IP address.'
+    :!preset&&(!Number.isInteger(port)||port<1||port>65535)?'Enter a port from 1 to 65535.'
+    :clear&&password?'Enter a new WEBIRC password or remove the saved one, not both.':'';
+  if(problem){hint.textContent=problem;return;}
+  const server=preset?{}:{host,port,...(tls?{tls_name:tls}:{})};
+  const op=net
+    ?{op:'update',id:net.id,rev:net.rev,name,...server,webirc:clear?'clear':password?'set':'keep',...(password?{webirc_password:password}:{})}
+    :{op:'add',name,...(preset?{preset:'twistednet'}:server),...(password?{webirc_password:password}:{})};
+  // The draft is what is being saved: no edits until the save has finished.
+  const fields=['kind','name','host','port','tls','webirc','webirc-clear','cancel'].map(get);
+  const wasDisabled=fields.map(field=>field.disabled);
+  fields.forEach(field=>{field.disabled=true;});
+  save.disabled=true;
+  hint.textContent='Saving…';
+  const formSeq=_adminGuestFormSeq, panel=_adminGuestPanelSeq;
+  adminGuestFormBusy(true);
+  try{
+    // The save's own response says if the server change removed the saved password.
+    const ok=await adminGuestNetSend(op,net?'Network saved':'Network added',net?'Network not saved':'Network not added',formSeq);
+    // Add and Edit are usable again before focus returns to them.
+    if(panel===_adminGuestPanelSeq)adminGuestFormBusy(false);
+    // A result only closes or updates the form that sent it.
+    if(formSeq!==_adminGuestFormSeq)return;
+    if(ok)adminGuestNetClose();
+    else if(hint.textContent==='Saving…')hint.textContent='';
+  }finally{
+    if(panel===_adminGuestPanelSeq&&_adminGuestSaving)adminGuestFormBusy(false);
+    fields.forEach((field,n)=>{field.disabled=wasDisabled[n];});
+    save.disabled=false;
+    if(formSeq===_adminGuestFormSeq&&get('form')&&!get('form').hidden)get('name').focus();
+  }
+}
+async function adminGuestNetRemove(net){
+  const panel=_adminGuestPanelSeq;
+  const guestsOn=!!_adminGuest?.guest_chat_enabled;
+  // Pressed from the list (keyboard, or a click that focused the button): focus returns there.
+  const fromList=!!document.getElementById('admin-guest-networks')?.contains(document.activeElement);
+  const confirmed=await customConfirm(`Remove ${net.name} from Guest Chat?${guestsOn?'\n\nGuests chatting on it are disconnected now.':''}`,'Remove','Cancel');
+  const formSeq=_adminGuestFormSeq;
+  const listed=(_adminGuest?.guest_networks||[]).map(n=>n.id), at=listed.indexOf(net.id);
+  // Cancelled: nothing is sent, and focus goes back as for a refusal (below).
+  const removed=confirmed&&await adminGuestNetSend({op:'remove',id:net.id,rev:net.rev},'Network removed','Network not removed');
+  // The panel was closed or reopened meanwhile: this list is gone.
+  if(panel!==_adminGuestPanelSeq)return;
+  if(removed&&formSeq===_adminGuestFormSeq&&_adminGuestEditing?.id===net.id)adminGuestNetClose();
+  // The confirm dialog and the row are gone: focus the next row, else Add network, else the list.
+  const list=document.getElementById('admin-guest-networks');
+  if(!list||!fromList)return;
+  // Only if nothing else has taken focus meanwhile (another form opened, say).
+  const a=document.activeElement;
+  const free=!a||a===document.body||!a.isConnected||list.contains(a)||!!a.closest?.('#admin-overlay')&&!a.closest('input,select,textarea,button,a,[contenteditable]');
+  if(!free)return;
+  // Cancelled or refused: back to that network's Remove button (or its Edit, if Remove
+  // can no longer be used). Removed: the next row's Edit.
+  const again=!removed&&(Array.from(list.querySelectorAll('button[data-remove-network]')).find(b=>b.dataset.removeNetwork===net.id&&!b.disabled)
+    ||Array.from(list.querySelectorAll('button[data-network]')).find(b=>b.dataset.network===net.id));
+  const rows=Array.from(list.querySelectorAll('button[data-network]'));
+  const add=document.getElementById('admin-guest-net-add');
+  const target=again||rows[Math.min(Math.max(at,0),rows.length-1)]||(!add.disabled&&!add.hidden?add:list);
+  if(target===list)list.tabIndex=-1;
+  target.focus();
 }
 async function adminSaveGuestChat(button,uploads=false,force){
   const warning=document.getElementById(button.id+'-unsaved');
@@ -31733,31 +32570,50 @@ async function adminSaveGuestChat(button,uploads=false,force){
   const label=uploads?'Guest uploads':'Guest Chat';
   const reflect=value=>{button.classList.toggle('on',value);button.setAttribute('aria-checked',String(value));};
   const wasDisabled=button.disabled;
+  let redrawn=false;
+  const sentFrom=_adminGuestDrawn;
   button.disabled=retry.disabled=true;
   try{
-    const r=await fetch('/cryptirc/admin/settings',{
+    // A switch-on names the list it was shown (never switched on for another one) and
+    // goes to a path an older server (after a rollback) does not have. A switch-off works
+    // on any version.
+    const r=await fetch(on?'/cryptirc/admin/settings/guest-on':'/cryptirc/admin/settings',{
       method:'PUT',headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},
-      body:JSON.stringify({[field]:on})
+      body:JSON.stringify({[field]:on,...(on?{guest_networks_rev:_adminGuest?.guest_networks_rev}:{})})
     });
     if(!r.ok){
       showToast(await _adminFailMsg(r,label+' setting not saved'));
-      const current=await fetch('/cryptirc/admin/settings',{headers:{'Authorization':'Bearer '+sessionToken}});
-      if(current.ok)adminApplyGuestSettings(await current.json());
+      redrawn=await adminGuestRefresh();
       return;
     }
-    reflect(on);
-    if(!uploads){
-      const select=document.getElementById('admin-guest-server');
-      const save=document.getElementById('admin-guest-server-save');
-      select.disabled=save.disabled=on||select.value==='operator';
-      document.getElementById('admin-guest-server-hint').textContent=on
-        ?'Turn off Guest Chat before changing its server.'
-        :'Guests connect to this network without an account. The TwistedNET preset does not forward visitor IPs.';
+    // The save returns the card's new state, numbered like every view: shown through the
+    // same ordering, so a slow response never puts back an older switch position.
+    // The switch and its warning come only from a view accepted in order.
+    const data=await r.json().catch(()=>({}));
+    // This version always answers a switch-on with the card's new view: without one, it
+    // was not this server that answered.
+    if(on&&!data?.settings){
+      showToast(label+' not switched on — this server did not confirm it. Reload CryptIRC and check the network list.');
+      redrawn=await adminGuestRefresh();
+      return;
     }
-    warning.hidden=true;
-    showToast(r.status===202?(await r.json()).message:label+(on?' enabled':' disabled'));
+    if(data?.settings&&adminGuestShow(data.settings))redrawn=true;
+    else if(!data?.settings){
+      // An older server's answer has no view: it is shown only if the card still shows
+      // the view this request was sent from (nothing newer arrived meanwhile).
+      if(_adminGuestDrawn===sentFrom){
+        warning.hidden=true;
+        reflect(on);
+        // The stored view says the same, so the switch's availability follows it.
+        if(_adminGuest)_adminGuest={..._adminGuest,[field]:on};
+      }
+      adminGuestRefresh();
+    }
+    showToast(r.status===202&&data?.message?data.message:label+(on?' enabled':' disabled'));
   }catch(_){showToast(label+' setting not saved — network error');}
-  finally{button.disabled=wasDisabled;retry.disabled=false;}
+  // A redraw set the switch's state from the saved settings; otherwise it follows the
+  // newest view shown (which may be newer than this request).
+  finally{if(!redrawn)button.disabled=_adminGuest?adminGuestSwitchLocked(_adminGuest,field):wasDisabled;retry.disabled=false;}
 }
 async function adminSaveRegistrationCode(clear){
   const field=document.getElementById('admin-reg-code');
@@ -31772,6 +32628,7 @@ async function adminSaveRegistrationCode(clear){
       headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},
       body:JSON.stringify(clear?{clear_registration_code:true}:{new_registration_code:code})
     });
+    adminGuestNoteSave(r);
     if(!r.ok){showToast(await _adminFailMsg(r,'Invite code not saved'));return;}
     field.value='';
     field.placeholder=clear?'No code set':'Code set';
@@ -31815,6 +32672,7 @@ async function adminSaveGif(){
       headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},
       body:JSON.stringify(payload)
     });
+    adminGuestNoteSave(r);
     if(r.ok){
       if(gk) gk.value=''; if(tk) tk.value='';   // don't leave raw keys sitting in the DOM
       if(msg){ msg.textContent='GIF settings saved.'; setTimeout(()=>{ if(msg) msg.textContent=''; },2500); }
@@ -31831,6 +32689,7 @@ async function adminSaveLastfm(){
   const msg=document.getElementById('admin-lfm-msg');
   try{
     const r=await fetch('/cryptirc/admin/settings',{method:'PUT',headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    adminGuestNoteSave(r);
     if(r.ok){
       if(k) k.value='';   // don't leave the raw key sitting in the DOM
       if(msg){ msg.textContent='Last.fm settings saved.'; setTimeout(()=>{ if(msg) msg.textContent=''; },2500); }
@@ -31842,6 +32701,7 @@ async function adminSaveAvatars(){
   const on=!!document.getElementById('admin-avatars-enabled')?.classList.contains('on');
   try{
     const r=await fetch('/cryptirc/admin/settings',{method:'PUT',headers:{'Authorization':'Bearer '+sessionToken,'Content-Type':'application/json'},body:JSON.stringify({avatars_enabled:on})});
+    adminGuestNoteSave(r);
     showToast(r.ok?(on?'Avatars turned on':'Avatars turned off'):'Avatar setting not saved');
     if(r.ok){ avatarForgetAll(); avatarRefreshActive(); }
   }catch(e){ showToast('Avatar setting not saved — network error'); }
@@ -32149,11 +33009,12 @@ function scrollBottom(){
   updateScrollBtn();
 }
 // The "Jump to latest" button: the user's own move (a tap still waiting for its message stops).
-function jumpToLatest(){ _chatGestureAt=Date.now(); scrollForce(); }
+function jumpToLatest(){ _chatGestureAt=Date.now(); _jumpEndedAt=Date.now(); scrollForce(); }
 function scrollForce(){
   const a=document.getElementById('chat-area');
   if(!a)return;
   _userScrolledAway=false;
+  _jumpHold=null; _jumpLetGoKey=null;
   _jumpAnchor=false; // an intentional go-to-bottom supersedes any jump anchor
   _iosFlushScroll(a);
   // Cancel any previous delayed scrolls
@@ -32228,6 +33089,7 @@ function _onChatScroll(){
   const ours=(_progScrollTop>=0 && Math.abs(top-_progScrollTop)<=1);
   if(ours) _progScrollTop=-1;
   if(_isNearBottom(a,8)){
+    _jumpLetGoKey=null;                      // (back at the bottom: catch-up follows again)
     _userScrolledAway=false;                 // at the bottom is always "following"
     _upTravel=0;
   }else if(!ours){
@@ -32243,7 +33105,8 @@ function _onChatScroll(){
   // bottom, the user drove us here and auto-follow should resume. The grace
   // period keeps reveal()'s own scrollIntoView (which can land at the bottom
   // when the target is the newest row) from self-releasing.
-  if(_jumpAnchor && Date.now()-_jumpAnchorTs>400 && _isNearBottom(a,8)) _jumpAnchor=false;
+  // (Not while a jump's line is being held in place: only your own scroll ends that.)
+  if(_jumpAnchor && Date.now()-_jumpAnchorTs>400 && _isNearBottom(a,8) && !_jumpHoldLive()) _jumpAnchor=false;
   updateScrollBtn();
 }
 // A genuine user scroll gesture releases the jump anchor so normal auto-follow
@@ -32296,6 +33159,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     ro.observe(ca);
   }
   ca.addEventListener('wheel',e=>{
+    if(_jumpHoldLive()) _letGoOfJump();   // (following decided from where the chat is)
     _releaseJumpAnchor();
     // Scrolling up is a decision, not a position. Act on it immediately —
     // otherwise, in a fast channel, each arriving message pins the view back to
@@ -32307,13 +33171,48 @@ document.addEventListener('DOMContentLoaded',()=>{
   // (A touch counts as moving the chat — cancelling a notification's jump — only once it has moved
   // far enough to scroll; tapping a message while the chat loads does not.)
   let _touchY0=null;
-  ca.addEventListener('touchstart',e=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450; _touchY0=e.touches?.[0]?.clientY??null; },{passive:true});
-  ca.addEventListener('touchmove',e=>{ _releaseJumpAnchor(); _userGestureUntil=Date.now()+450;
-    const y=e.touches?.[0]?.clientY; if(_touchY0==null||y==null||Math.abs(y-_touchY0)>10) _chatGestureAt=Date.now(); },{passive:true});
+  // (While a jump's line is held in place, a touch lets go of it only once it scrolls: tapping
+  // a message or a picture there keeps the line where it is.)
+  const touchMove=e=>{ if(e._chatSeen) return; e._chatSeen=true; _userGestureUntil=Date.now()+450;
+    const y=e.touches?.[0]?.clientY, moved=_touchY0==null||y==null||Math.abs(y-_touchY0)>10;
+    const held=_jumpHoldLive();
+    // (A swipe lets go of a held jump; whether the chat follows new lines is then decided by
+    // where it is, as after any scroll.)
+    if(moved&&held) _letGoOfJump();
+    if(moved) _chatGestureAt=Date.now();
+    if(moved||!held) _releaseJumpAnchor(); };
+  ca.addEventListener('touchstart',e=>{ if(!_jumpHoldLive()) _releaseJumpAnchor(); _userGestureUntil=Date.now()+450; _touchY0=e.touches?.[0]?.clientY??null;
+    // (A touch's later events go to where it started, even once a redraw has taken that line out
+    // of the chat: followed there too, so a swipe is still seen as one.)
+    const t=e.target;
+    if(t&&t!==ca&&typeof t.addEventListener==='function'){
+      const done=()=>{ t.removeEventListener('touchmove',touchMove); t.removeEventListener('touchend',done); t.removeEventListener('touchcancel',done); };
+      t.addEventListener('touchmove',touchMove,{passive:true}); t.addEventListener('touchend',done); t.addEventListener('touchcancel',done);
+    }
+  },{passive:true});
+  ca.addEventListener('touchmove',touchMove,{passive:true});
   // Classic-scrollbar drag/track-click: the mousedown lands on the element but
   // in the gutter past the content box (offsetX >= clientWidth). Content clicks
   // deliberately do NOT release — a click to select/copy text isn't a scroll.
   ca.addEventListener('mousedown',e=>{ if(e.target===ca && e.offsetX>=ca.clientWidth){ _releaseJumpAnchor(); _chatGestureAt=Date.now(); } });
+  // Tab / Shift+Tab to a link or button in the chat: the browser scrolls it into view, and a
+  // jump's hold must not pull it back out (the jump is let go of).
+  // (After its hold too, and a jump waiting to be done again as the app shows is not done.)
+  let _tabAt=0;
+  document.addEventListener('keydown',e=>{ if(e.key==='Tab') _tabAt=Date.now(); },true);
+  ca.addEventListener('focusin',()=>{ if(Date.now()-_tabAt<1000){ if(_jumpHoldLive()||_jumpAnchor) _letGoOfJump(); _jumpEndedAt=Date.now(); } });
+  // A mouse pressed in the chat ends a jump's hold (a scrollbar, overlay ones included, can be
+  // dragged from anywhere along the edge); a middle-click starts autoscroll, so it is scrolling.
+  // (Pointer type, not mousedown: a finger's tap also sends a mousedown, and keeps the hold.)
+  ca.addEventListener('pointerdown',e=>{
+    if(e.pointerType!=='mouse') return;
+    // (A jump being done again as the app shows is not done after it either, held or not.)
+    _jumpEndedAt=Date.now();
+    // (The jump is let go of too: a scrollbar dragged away from it must not be undone by the
+    // next redraw. First, so following is decided from where the chat is.)
+    if(_jumpHoldLive()) _letGoOfJump();
+    if(e.button===1){ _releaseJumpAnchor(); _chatGestureAt=Date.now(); }
+  });
   // Keyboard scrolling: #chat-area is a non-focusable div, so a keydown listener
   // on it never fires (events go to the focused element / <body>). Listen at the
   // document level for keys that scroll, ignoring them while the user is typing
@@ -32324,7 +33223,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     // Keys that scroll the chat: on the page itself or in the chat (not arrow keys moving
     // through the chat list, a menu or a window).
     if(t && t!==document.body && t!==document.documentElement && !t.closest?.('#chat-area')) return;
-    if(['PageUp','PageDown','Home','End',' ','ArrowUp','ArrowDown'].includes(e.key)){ _releaseJumpAnchor(); _chatGestureAt=Date.now(); }
+    if(['PageUp','PageDown','Home','End',' ','ArrowUp','ArrowDown'].includes(e.key)){ if(_jumpHoldLive()) _letGoOfJump(); _releaseJumpAnchor(); _chatGestureAt=Date.now(); }
   });
 });
 
@@ -32468,79 +33367,625 @@ function updateMentionsBadge(){
 }
 // ─── Search ───────────────────────────────────────────────────────────────────
 function toggleSearchPanel(){
-  if(isChanListActive()) return;
+  if(isChanListActive()||_srchUnavailable()) return;
   const p=document.getElementById('search-panel');
-  // Close mentions if open
-  // Transfer the existing Back entry when swapping popovers. Calling
-  // history.back() and immediately pushState() races the browser traversal.
+  if(p.classList.contains('show')){ closeSearchPanel(); return; }
   document.getElementById('mentions-panel').classList.remove('show');
   document.getElementById('mentions-btn').setAttribute('aria-expanded','false');
   const noticeSlot=_overlayStack.find(o=>o.name==='mentionsPanel');
   if(noticeSlot){noticeSlot.name='searchPanel';noticeSlot.closeFn=closeSearchPanel;}
-  p.classList.toggle('show');
-  if(p.classList.contains('show')){
-    _overlayOpen('searchPanel', closeSearchPanel);
-    const inp=document.getElementById('search-input');
-    inp.value='';
-    inp.focus();
-    const searchLabel=active&&!active.target.startsWith('#')?'conversation':'channel';
-    document.getElementById('search-results').innerHTML=`<div class="search-empty">Type to search current ${searchLabel}</div>`;
-  } else {
-    _overlayClose('searchPanel');
-  }
+  p.classList.add('show');
+  document.getElementById('search-btn')?.setAttribute('aria-expanded','true');
+  _overlayOpen('searchPanel', closeSearchPanel);
+  _srchRender();
+  _srchHint(_srch.scope==='all'?'Type to search all your chats':'Type to search this chat');
+  document.getElementById('search-input').focus();
 }
-function closeSearchPanel(){_overlayClose('searchPanel');document.getElementById('search-panel').classList.remove('show');}
+function _srchClearPanel(){
+  _srchReset(); _srchHideSug(); _srchRenderChips();
+  const inp=document.getElementById('search-input'); if(inp) inp.value='';
+  document.getElementById('search-results')?.replaceChildren();
+  const status=document.getElementById('search-status'); if(status) status.textContent='';
+  document.getElementById('search-btn')?.setAttribute('aria-expanded','false');
+}
+function closeSearchPanel(){
+  _overlayClose('searchPanel');
+  document.getElementById('search-panel')?.classList.remove('show');
+  _srchClearPanel();
+}
 
-function doSearch(query){
-  const el=document.getElementById('search-results');
-  if(!query||query.length<2){el.innerHTML='<div class="search-empty">Type at least 2 characters</div>';window._searchReq=null;return;}
-  if(!active){el.innerHTML='<div class="search-empty">No channel selected</div>';window._searchReq=null;return;}
-  // Search the FULL server-side log history for this channel/chat — not just the
-  // loaded buffer. The server decrypts + scans every day-file and returns the
-  // matches. Track the in-flight request so a stale/late response (user typed a
-  // newer query or switched channel) is discarded when it arrives.
-  const sConn=active.conn_id, sTarget=active.target;
-  // The user "status"'s conversation lives in the shared "status" log (see _STATUS_NICK_Q).
-  const wire=sTarget===_STATUS_NICK_Q?'status':sTarget;
-  window._searchReq={conn_id:sConn,target:sTarget,query,wire};
-  // r3 (codex-p3 MED app.js:18996): never send the search words to the server for an
-  // end-to-end encrypted conversation — search what this device has loaded instead.
-  const why=_searchLocalOnly(sTarget,sConn);
-  if(why){ _searchLocal(sConn,sTarget,query,why); return; }
-  el.innerHTML='<div class="search-empty">Searching…</div>';
-  // No `limit` → server returns EVERY match across the channel/chat's full history.
-  wsend({type:'search_logs',conn_id:sConn,target:wire,query});
+function _srchUnavailable(){
+  return _vaultNeedsUnlock||encryptionDeviceLocked()||window._signingOut||window._cryptircWiping;
 }
-// Why `target` must be searched on this device only ('' = the server may search it):
-// E2E on / listed / held for it, or its E2E status not known yet (fail closed). The
-// server only holds ciphertext for its encrypted lines, so a server search could not
-// find them anyway — but it would learn the search words.
+
+// An unknown encryption state is kept on this device until discovery has settled.
 function _searchLocalOnly(target,conn_id){
-  // r5 (codex-p3 app.js:19573): without the E2E engine nothing tells which conversations
-  // are encrypted — never send the words (it used to return '' here = server search).
   if(!_e2eEngineOk()) return 'noengine';
-  if(target==='status') return '';   // status window = server output
+  if(target==='status') return '';
   try{
-    if(_isE2eConversation(target)||_e2eChatHeld(conn_id,target)) return 'e2e';   // FB2-6-3: also a held / on-purpose chat
-    const st=e2eTargetState(target,conn_id?{conn_id}:null);   // r3/e2e merge: this network's case rules
-    return st&&st.mode!=='none' ? (/not known yet|still loading/i.test(st.reason||'')?'unknown':'e2e') : '';
-  }catch(_){ return 'e2e'; }
+    const E=window.E2E;
+    if(!E._krReceived||E._resyncPending||(E._booting&&E._bootPhase!=='ready')) return 'unknown';
+    if(_isE2eConversation(target,conn_id)||_e2eChatHeld(conn_id,target)) return 'e2e';
+    const st=e2eTargetState(_e2eRealTarget(target),{conn_id});
+    if(!st?.mode||st.discovery||st.readiness==='loading'||st.readiness==='checking') return 'unknown';
+    if(st.mode!=='none'||(buffers[bk(conn_id,target)]||[]).some(m=>m&&(m.encrypted||m._dmHistoryWire||m._pskHistoryWire||_srchCiphertext(m.text)))) return 'e2e';
+    return '';
+  }catch(_){ return 'unknown'; }
 }
-function _searchLocal(conn_id,target,query,why){
-  const q=String(query).trim().toLowerCase();
-  const hits=[];
-  if(q.length>=2) for(const m of getBuf(conn_id,target)){
-    if(!m||typeof m.text!=='string'||m.kind==='system'||m.kind==='error') continue;
-    if(/^(sd8~|\[e2edm2\]|\[e2ex3dh\])/.test(m.text)) continue;   // still ciphertext
-    if(m.text.toLowerCase().includes(q)) hits.push(m);
+// ==search-core== (scripts/test-search.mjs runs this block on its own: it may use no app globals)
+// Search filters: the twin of src/search.rs. _srchParse reads what was typed; _srchCleanFilter
+// and _srchMatches check and apply the filter exactly as the server does (the shared cases in
+// scripts/fixtures/search-filter-cases.json are run against both).
+const _SRCH_MAX_TERMS=16, _SRCH_MAX_TERM_BYTES=200;
+const _SRCH_IMAGE_EXT=new Set(['jpg','jpeg','png','gif','webp','avif','bmp','svg','heic','heif','tif','tiff','ico','jfif']);
+const _SRCH_VIDEO_EXT=new Set(['mp4','webm','mov','m4v','mkv','avi','ogv','3gp']);
+const _SRCH_FILE_EXT=new Set(['pdf','zip','7z','rar','tar','gz','tgz','bz2','xz','zst','txt','log','md','csv','json','xml',
+  'doc','docx','xls','xlsx','ppt','pptx','odt','ods','odp','rtf','epub','mp3','flac','wav','ogg','opus','m4a','aac',
+  'apk','exe','msi','dmg','deb','rpm','appimage','iso','img','bin']);
+const _SRCH_WS=/\p{White_Space}/u, _SRCH_ALNUM=/[\p{Alphabetic}\p{N}]/u;
+function _srchIrcFold(s,mapping='rfc1459'){
+  if(mapping==='ascii') return _srchAsciiLower(s);
+  let o='';
+  for(const c of String(s)){
+    o+=c>='A'&&c<='Z'?c.toLowerCase():c==='['?'{':c===']'?'}':c==='\\'?'|':c==='~'&&mapping==='rfc1459'?'^':c;
   }
-  renderSearchResults(conn_id,target,query,hits.slice(-500),{local:why||'e2e'});
+  return o;
 }
-function _highlightQuery(text,query){
+function _srchAsciiLower(s){ return String(s).replace(/[A-Z]+/g,m=>m.toLowerCase()); }
+function _srchNickChar(c){ return !!c&&/^[A-Za-z0-9\-_{}|^`[\]\\]$/.test(c); }
+function _srchStripFmt(s){
+  const cs=Array.from(String(s)); let o='';
+  const dig=c=>c!==undefined&&c>='0'&&c<='9', hex=c=>c!==undefined&&/^[0-9A-Fa-f]$/.test(c);
+  for(let i=0;i<cs.length;i++){
+    const c=cs[i];
+    if(c==='\x03'){
+      let n=0; while(n<2&&dig(cs[i+1])){i++;n++;}
+      if(n>0&&cs[i+1]===','&&dig(cs[i+2])){ i++; let m=0; while(m<2&&dig(cs[i+1])){i++;m++;} }
+    }else if(c==='\x04'){
+      let n=0; while(n<6&&hex(cs[i+1])){i++;n++;}
+      if(n===6&&cs[i+1]===','&&hex(cs[i+2])){ i++; let m=0; while(m<6&&hex(cs[i+1])){i++;m++;} }
+    }else if('\x02\x0f\x11\x16\x1d\x1e\x1f'.includes(c)){
+      // formatting: dropped
+    }else o+=c;
+  }
+  return o;
+}
+function _srchEndsLink(c){ return _SRCH_WS.test(c)||/[\x00-\x1f\x7f<>"'`\\]/.test(c); }
+function _srchLinkHost(authority){
+  const hp=authority.slice(authority.lastIndexOf('@')+1);
+  let host,port;
+  if(hp.startsWith('[')){
+    const m=/^\[([0-9a-f:.]+)\](?::([0-9]*))?$/i.exec(hp);
+    if(!m||!m[1].includes(':')) return '';
+    try{ new URL('http://['+m[1]+']'); }catch(_){ return ''; }
+    host='['+m[1]+']'; port=m[2];
+  }else{
+    const colon=hp.indexOf(':');
+    host=colon<0?hp:hp.slice(0,colon);
+    if(colon>=0) port=hp.slice(colon+1);
+    if(Array.from(host).some(c=>_srchEndsLink(c)||'[]%'.includes(c))) return '';
+  }
+  if(port&&(!/^[0-9]+$/.test(port)||Number(port)>65535)) return '';
+  host=_srchAsciiLower(host.replace(/\.+$/,''));
+  return host.startsWith('www.')?host.slice(4):host;
+}
+// The links in a message (http://, https://, or a word starting www.): host (lowercase, no
+// www., no port), path (lowercase), ext, and the link as written (url).
+function _srchFindLinks(text){
+  const cs=Array.from(_srchStripFmt(text)), out=[];
+  let i=0;
+  while(i<cs.length){
+    const atWordStart=i===0||!_SRCH_ALNUM.test(cs[i-1]);
+    const rest=_srchAsciiLower(cs.slice(i,i+8).join(''));
+    const scheme=rest.startsWith('https://')?8:rest.startsWith('http://')?7:0;
+    const www=scheme===0&&atWordStart&&rest.startsWith('www.');
+    if((scheme>0&&atWordStart)||www){
+      let j=i; while(j<cs.length&&!_srchEndsLink(cs[j])) j++;
+      const link=cs.slice(i,j);
+      let parens=0, brackets=0;
+      for(const c of link){
+        if(c==='(') parens++; else if(c===')') parens--;
+        if(c==='[') brackets++; else if(c===']') brackets--;
+      }
+      while(link.length){
+        const last=link[link.length-1];
+        if(last===')'&&parens<0) parens++;
+        else if(last===']'&&brackets<0) brackets++;
+        else if(!'.,;:!?}'.includes(last)) break;
+        link.pop();
+      }
+      const linkStr=link.join('');
+      const body=link.slice(www?0:scheme).join('');
+      let he=body.search(/[/?#]/); if(he<0) he=body.length;
+      const authority=body.slice(0,he), host=_srchLinkHost(authority);
+      const pathAll=body.slice(he);
+      let pe=pathAll.search(/[?#]/); if(pe<0) pe=pathAll.length;
+      const path=_srchAsciiLower(pathAll.slice(0,pe));
+      const seg=path.slice(path.lastIndexOf('/')+1);
+      const d=seg.lastIndexOf('.');
+      const ext=d>=0&&d+1<seg.length?seg.slice(d+1):'';
+      if(host&&(!www||authority.replace(/\.+$/,'').includes('.'))) out.push({host,path,ext,url:linkStr});
+      i=Math.max(j,i+1);
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+function _srchLinkIs(l,kind){
+  if(kind==='link') return true;
+  if(kind==='image') return _SRCH_IMAGE_EXT.has(l.ext);
+  if(kind==='video') return _SRCH_VIDEO_EXT.has(l.ext)
+    ||((l.host==='youtube.com'||l.host==='m.youtube.com'||l.host==='music.youtube.com')&&(l.path==='/watch'||l.path.startsWith('/shorts/')||l.path.startsWith('/live/')))
+    ||l.host==='youtu.be'
+    ||(l.host==='vimeo.com'&&l.path.length>1&&/[0-9]/.test(l.path[1]));
+  if(kind==='file') return l.path.includes('/pub/')||_SRCH_FILE_EXT.has(l.ext);
+  return false;
+}
+function _srchDomainMatches(host,d){
+  return host===d||(host.length>d.length&&host.endsWith(d)&&host[host.length-d.length-1]==='.');
+}
+function _srchMentions(folded,nick){
+  if(!nick) return false;
+  let from=0;
+  for(;;){
+    const s=folded.indexOf(nick,from); if(s<0) return false;
+    const e=s+nick.length;
+    if(!_srchNickChar(folded[s-1])&&!_srchNickChar(folded[e])) return true;
+    from=s+1;
+  }
+}
+function _srchBytes(s){ return new TextEncoder().encode(s).length; }
+// The server's SearchFilter::from_wire: {ok:true,f} or {ok:false,error}.
+function _srchCleanFilter(w){
+  w=w||{};
+  const list=(v,fold)=>{
+    if(v===undefined) return [];
+    if(!Array.isArray(v)) throw new Error('Expected a list of search terms');
+    if(v.length>_SRCH_MAX_TERMS) throw new Error(`too many search terms (at most ${_SRCH_MAX_TERMS} of a kind)`);
+    const out=[];
+    for(const s of v){
+      if(typeof s!=='string'||/[\uD800-\uDFFF]/u.test(s)) throw new Error('Invalid search text');
+      const t=s.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,''); if(!t) continue;
+      if(_srchBytes(t)>_SRCH_MAX_TERM_BYTES) throw new Error(`a search term is too long (at most ${_SRCH_MAX_TERM_BYTES} bytes)`);
+      const f=fold(t); if(!out.includes(f)) out.push(f);
+    }
+    return out;
+  };
+  try{
+    const text=list(w.text,s=>s.toLowerCase()), not_text=list(w.not_text,s=>s.toLowerCase());
+    const from=list(w.from,s=>s), not_from=list(w.not_from,s=>s), mentions=list(w.mentions,s=>s);
+    const nicks=Object.fromEntries(['rfc1459','strict-rfc1459','ascii'].map(cm=>[cm,{
+      from:from.map(n=>_srchIrcFold(n,cm)), not_from:not_from.map(n=>_srchIrcFold(n,cm)), mentions:mentions.map(n=>_srchIrcFold(n,cm))
+    }]));
+    const has=[];
+    for(const h of list(w.has,_srchAsciiLower)){
+      if(!['link','image','video','file'].includes(h)) throw new Error('unknown has: kind '+h);
+      if(!has.includes(h)) has.push(h);
+    }
+    const domains=list(w.domains,s=>{
+      let d=_srchAsciiLower(s);
+      while(d.startsWith('https://')) d=d.slice(8);
+      while(d.startsWith('http://')) d=d.slice(7);
+      return _srchLinkHost(d.split(/[/?#]/)[0]);
+    }).filter(Boolean);
+    if(w.in_chat!==undefined&&typeof w.in_chat!=='boolean') throw new Error('Invalid chat selector');
+    const since=w.since??null, until=w.until??null;
+    if((since!==null&&!Number.isSafeInteger(since))||(until!==null&&!Number.isSafeInteger(until))) throw new Error('Invalid search date');
+    if(since!==null&&until!==null&&since>=until) throw new Error('the dates leave no time to search');
+    const textLen=text.reduce((n,t)=>n+Array.from(t).length,0);
+    if(!(textLen>=2||from.length||mentions.length||has.length||domains.length||since!==null||until!==null||w.in_chat===true)) throw new Error('type at least 2 characters or a filter');
+    return {ok:true,f:{text,not_text,nicks,has,domains,since,until}};
+  }catch(e){ return {ok:false,error:String(e&&e.message||e)}; }
+}
+function _srchMatches(f,from,text,ts,mapping='rfc1459'){
+  from=String(from==null?'':from); text=String(text==null?'':text);
+  if(f.since!==null&&!(ts>=f.since)) return false;
+  if(f.until!==null&&!(ts<f.until)) return false;
+  const nick=f.nicks[mapping];
+  if(nick.from.length||nick.not_from.length){
+    const n=_srchIrcFold(from,mapping);
+    if(nick.from.length&&!nick.from.includes(n)) return false;
+    if(nick.not_from.includes(n)) return false;
+  }
+  if(/[\x00-\x1f]/.test(text)) text=_srchStripFmt(text);
+  if(f.text.length||f.not_text.length){
+    const low=text.toLowerCase();
+    if(!f.text.every(t=>low.includes(t))) return false;
+    if(f.not_text.some(t=>low.includes(t))) return false;
+  }
+  if(nick.mentions.length){
+    const folded=_srchIrcFold(text,mapping);
+    if(!nick.mentions.some(n=>_srchMentions(folded,n))) return false;
+  }
+  if(f.has.length||f.domains.length){
+    const links=_srchFindLinks(text);
+    if(f.has.length&&!f.has.some(k=>links.some(l=>_srchLinkIs(l,k)))) return false;
+    if(f.domains.length&&!links.some(l=>f.domains.some(d=>_srchDomainMatches(l.host,d)))) return false;
+  }
+  return true;
+}
+const _SRCH_KEYS=['from','mentions','has','in','domain','before','after','during'];
+const _SRCH_HAS_ALIASES={link:'link',links:'link',url:'link',image:'image',images:'image',img:'image',picture:'image',pictures:'image',photo:'image',photos:'image',
+  video:'video',videos:'video',file:'file',files:'file',upload:'file',uploads:'file'};
+// A date word: {start,end} in ms (end exclusive), `rel` = a moment ago (7d), not a period.
+function _srchDate(v,now){
+  const s=String(v).trim().toLowerCase();
+  const make=(y,m,d)=>{ const date=new Date(0); date.setFullYear(y,m,d); date.setHours(0,0,0,0); return date; };
+  const day=d=>make(d.getFullYear(),d.getMonth(),d.getDate());
+  const n=new Date(now);
+  if(s==='today'){ const a=day(n); return {start:+a,end:+make(a.getFullYear(),a.getMonth(),a.getDate()+1)}; }
+  if(s==='yesterday'){ const a=day(n); return {start:+make(a.getFullYear(),a.getMonth(),a.getDate()-1),end:+a}; }
+  let m=/^(\d{1,4})([dwmy])$/.exec(s);
+  if(m){
+    const k=Number(m[1]); const d=new Date(now);
+    if(m[2]==='d') d.setDate(d.getDate()-k);
+    else if(m[2]==='w') d.setDate(d.getDate()-7*k);
+    else{
+      const month=d.getMonth()-k*(m[2]==='y'?12:1), y=d.getFullYear();
+      const last=make(y,month+1,0).getDate();
+      d.setFullYear(y,month,Math.min(d.getDate(),last));
+    }
+    return {start:+d,end:+d,rel:true};
+  }
+  m=/^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+  if(m){ const y=+m[1],mo=+m[2]-1,dd=+m[3]; const a=make(y,mo,dd); if(a.getMonth()!==mo||a.getDate()!==dd) return null; return {start:+a,end:+make(y,mo,dd+1)}; }
+  m=/^(\d{4})-(\d{1,2})$/.exec(s);
+  if(m){ const y=+m[1],mo=+m[2]-1; if(mo<0||mo>11) return null; return {start:+make(y,mo,1),end:+make(y,mo+1,1)}; }
+  m=/^(\d{4})$/.exec(s);
+  if(m){ const y=+m[1]; return {start:+make(y,0,1),end:+make(y+1,0,1)}; }
+  return null;
+}
+// What was typed → {wire (the filter sent to the server), ins (in: chat names), errors,
+// toks (each piece with its place in the query, for the chips)}.
+// Words next to each other form one phrase, as plain search always matched them ("rust
+// compiler" = that phrase); a filter or a "quoted phrase" between words starts a new one.
+function _srchParse(query,now){
+  const q=String(query||''); now=now==null?Date.now():now;
+  const toks=[];
+  let i=0, pending=false;
+  while(i<q.length){
+    while(i<q.length&&_SRCH_WS.test(q[i])) i++;
+    if(i>=q.length) break;
+    const start=i; let neg=false, key=null;
+    if(q[i]==='-'&&i+1<q.length&&!_SRCH_WS.test(q[i+1])){ neg=true; i++; }
+    const km=/^([A-Za-z]+):/.exec(q.slice(i,i+12));
+    if(km&&_SRCH_KEYS.includes(km[1].toLowerCase())){ key=km[1].toLowerCase(); i+=km[0].length; }
+    let val='', quoted=false;
+    if(q[i]==='"'){ const j=q.indexOf('"',i+1); if(j<0) pending=true; val=q.slice(i+1,j<0?q.length:j); i=j<0?q.length:j+1; quoted=true; }
+    else{ let j=i; while(j<q.length&&q[j]!=='"'&&!_SRCH_WS.test(q[j])) j++; val=q.slice(i,j); i=j; }
+    if(!key&&neg&&!quoted&&val===''){ neg=false; val='-'; }
+    toks.push({neg,key,val,quoted,start,end:i});
+  }
+  const wire={text:[],not_text:[],from:[],not_from:[],mentions:[],has:[],domains:[],since:null,until:null};
+  const ins=[], errors=[];
+  let run=[];
+  const flush=()=>{ if(run.length){ wire.text.push(q.slice(run[0].start,run[run.length-1].end)); run=[]; } };
+  let since=null, until=null;
+  for(const t of toks){
+    if(!t.key){
+      if(t.neg){ flush(); if(t.val) wire.not_text.push(t.val); }
+      else if(t.quoted){ flush(); if(t.val) wire.text.push(t.val); }
+      else run.push(t);
+      continue;
+    }
+    flush();
+    const v=t.val.trim();
+    if(!v){ pending=true; continue; }
+    if(t.neg&&t.key!=='from'){ errors.push(`"-" works with words and from: only (not ${t.key}:)`); continue; }
+    switch(t.key){
+      case 'from': (t.neg?wire.not_from:wire.from).push(v.replace(/^@/,'')); break;
+      case 'mentions': wire.mentions.push(v.replace(/^@/,'')); break;
+      case 'has': { const k=_SRCH_HAS_ALIASES[v.toLowerCase()]; if(Object.hasOwn(_SRCH_HAS_ALIASES,v.toLowerCase())) wire.has.push(k); else errors.push(`has: takes link, image, video or file (not "${v}")`); break; }
+      case 'domain': wire.domains.push(v); break;
+      case 'in': ins.push(v); break;
+      default: {
+        const d=_srchDate(v,now);
+        if(!d){ errors.push(`${t.key}: needs a date like 2026-12-18, 2026-12, today, 7d, 2w or 3m (not "${v}")`); break; }
+        if(t.key==='before') until=until===null?d.start:Math.min(until,d.start);
+        else if(t.key==='after') since=since===null?d.end:Math.max(since,d.end);
+        else{ since=since===null?d.start:Math.max(since,d.start); if(!d.rel) until=until===null?d.end:Math.min(until,d.end); }
+      }
+    }
+  }
+  flush();
+  if(ins.length) wire.in_chat=true;
+  if(since!==null) wire.since=Math.floor(since/1000);
+  if(until!==null) wire.until=Math.floor(until/1000);
+  for(const k of ['text','not_text','from','not_from','mentions','has','domains']){
+    if(wire[k].length>_SRCH_MAX_TERMS) errors.push(`At most ${_SRCH_MAX_TERMS} of a kind`);
+  }
+  if(ins.length>_SRCH_MAX_TERMS) errors.push(`At most ${_SRCH_MAX_TERMS} chats with in:`);
+  if(wire.since!==null&&wire.until!==null&&wire.since>=wire.until) errors.push('Those dates leave no time to search');
+  return {wire,ins,errors,toks,pending};
+}
+// ==/search-core==
+
+// ─── Search panel ───────────────────────────────────────────────────────────────
+// What the panel shows and where its search stands. `results` hold decrypted text: _srchReset
+// empties it on every lock (with the panel), like the panel's DOM.
+const _srch={seq:0,req:null,q:'',parsed:null,filter:null,spans:[],serverSpans:[],cursor:null,more:false,busy:false,
+  reached:null,error:'',results:[],keys:new Set(),scope:'chat',oldest:false,tab:'messages',auto:0,
+  local:[],localBusy:false,localReached:null,localIndex:0,note:'',submitted:false};
+const _srchWaits=new Map();
+function _srchPrivateLogs(req){ return typeof req==='string'&&req.startsWith('sb-'); }
+let _srchTimeout=null;         // a page the server has not answered
+let _srchReqSeq=0;
+let _srchAbort=new AbortController();
+function _srchReset(){
+  _srchAbort.abort(); _srchAbort=new AbortController();
+  for(const L of _srch.local) L.legacy.clear();
+  _srch.seq++; _srch.req=null; _srch.results=[]; _srch.keys=new Set(); _srch.cursor=null; _srch.more=false;
+  _srch.busy=false; _srch.error=''; _srch.reached=null; _srch.local=[]; _srch.localBusy=false; _srch.localReached=null;
+  _srch.spans=[]; _srch.serverSpans=[]; _srch.filter=null; _srch.parsed=null; _srch.q=''; _srch.note='';
+  _srch.auto=0; _srch.submitted=false; _srch.localIndex=0;
+  clearTimeout(_srchTimeout); clearTimeout(_srchTimer);
+  for(const w of _srchWaits.values()) w.resolve(null);
+  _srchWaits.clear();
+}
+// Chats on a real network the panel can search: every channel and private chat in the list.
+function _srchAllChats(){
+  const out=[];
+  for(const net of networks){
+    const cid=net.config&&net.config.id; if(!cid) continue;
+    for(const ch of (net.channels||[])) if(ch&&ch.name) out.push({conn_id:cid,target:ch.name,net});
+    if(queryBufs[cid]) for(const [lc,display] of queryBufs[cid]){ if(lc&&lc!=='status'&&lc!==OVERFLOW_Q) out.push({conn_id:cid,target:_dmTarget(display||lc),net}); }
+  }
+  const seen=new Set();
+  return out.filter(c=>{
+    const key=c.conn_id+'/'+_srchIrcFold(c.target,_srchCaseRule(c.conn_id,'ascii'));
+    if(seen.has(key)) return false;
+    seen.add(key); return true;
+  });
+}
+function _srchNetName(cid){ const n=networks.find(x=>x.config&&x.config.id===cid); return n?(n.config.name||n.config.host||''):''; }
+function _srchCaseRule(conn_id,fallback){
+  const mode=_srchAsciiLower(_isupport[conn_id]?.casemapping||networks.find(n=>n.config?.id===conn_id)?.casemapping||'');
+  if(mode==='rfc1459') return mode;
+  if(mode==='strict-rfc1459'||mode==='rfc1459-strict') return 'strict-rfc1459';
+  return mode?'ascii':fallback;
+}
+function _srchSpan(conn_id,target){
+  const status=target==='status', nickQ=target===_STATUS_NICK_Q;
+  return {conn_id,target,mapping:_srchCaseRule(conn_id,'rfc1459'),wire:nickQ?'status':target,view:nickQ?'query':status?'server':null,why:_searchLocalOnly(target,conn_id)};
+}
+// The chats a search covers: its in: names, else this chat or every chat.
+function _srchSpans(p){
+  if(p.ins.length){
+    const all=_srchAllChats(), out=[], seen=new Set();
+    for(const name of p.ins){
+      const matches=(c, bare)=>{
+        const fold=s=>_srchIrcFold(s,_srchCaseRule(c.conn_id,'ascii'));
+        const target=_e2eRealTarget(c.target);
+        return fold(bare?target.replace(/^[#&+!]/,''):target)===fold(name);
+      };
+      let found=all.filter(c=>matches(c,false));
+      if(!found.length&&!/^[#&+!]/.test(name)) found=all.filter(c=>matches(c,true));
+      if(!found.length) return {error:`No chat named ${name} in your list`};
+      for(const c of found){
+        const k=bk(c.conn_id,c.target);
+        if(!seen.has(k)){ seen.add(k); out.push(_srchSpan(c.conn_id,c.target)); }
+      }
+    }
+    return {spans:out};
+  }
+  if(_srch.scope==='all'){
+    const all=_srchAllChats();
+    if(!all.length) return {error:'No chats to search yet'};
+    return {spans:all.map(c=>_srchSpan(c.conn_id,c.target))};
+  }
+  if(!active||active.target===OVERFLOW_Q||!networks.some(n=>n.config&&n.config.id===active.conn_id)) return {error:'Open a chat to search it, or choose All chats'};
+  return {spans:[_srchSpan(active.conn_id,active.target)]};
+}
+function _srchKey(conn_id,target,m){ return bk(conn_id,target)+'|'+(m.id?'i'+m.id:'t'+JSON.stringify([m.ts,m.from,m.kind,m.text])); }
+function _srchAdd(span,m,onDevice=false){
+  const k=_srchKey(span.conn_id,span.target,m);
+  if(m.id){
+    if(_srch.keys.has(k)) return;
+    _srch.keys.add(k);
+  }
+  _srch.results.push({conn_id:span.conn_id,target:span.target,m,local:onDevice});
+}
+function _srchHint(text){
+  const el=document.getElementById('search-results'); if(!el) return;
+  document.getElementById('search-status').textContent=text;
+  el.innerHTML=`<div class="search-empty">${esc(text)}</div>`;
+}
+function _srchRun(query,submit=true,deviceOnly=false){
+  _srchReset();
+  if(_srchUnavailable()||!document.getElementById('search-panel')?.classList.contains('show')) return;
+  const raw=String(query||''), q=raw.trim();
+  _srch.q=raw;
+  const p=_srchParse(raw);
+  _srch.parsed=p;
+  _srchRenderChips();
+  if(!q){ _srchHint(_srch.scope==='all'?'Type to search all your chats':'Type to search this chat'); return; }
+  if(p.pending){ _srchHint('Finish the filter or quoted phrase'); return; }
+  if(p.errors.length){ _srchHint(p.errors[0]); return; }
+  const chk=_srchCleanFilter(p.wire);
+  if(!chk.ok){ _srchHint(chk.error==='type at least 2 characters or a filter'?'Type at least 2 characters, or a filter like from: or has:':chk.error); return; }
+  const sp=_srchSpans(p);
+  if(sp.error){ _srchHint(sp.error); return; }
+  _srch.spans=sp.spans;
+  // Chats that must stay on this device (end-to-end encrypted, or their encryption not known
+  // yet) are searched here; the others on the server, and only once Enter or Search is pressed,
+  // so nothing half-typed is sent.
+  const server=deviceOnly?[]:sp.spans.filter(s=>!s.why);
+  if(server.length&&!submit){ _srchHint('Press Enter or Search to search history'); return; }
+  _srch.filter=chk.f;
+  _srch.submitted=submit;
+  if(_srch.spans.length>300){ _srch.note=`Searching the first 300 of your ${_srch.spans.length} chats`; _srch.spans=_srch.spans.slice(0,300); }
+  {
+    for(const span of _srch.spans){
+      if(!deviceOnly&&!span.why) continue;
+      const legacy=new Map();
+      _srch.local.push({span, cursor:[], done:false, legacy});
+      for(const m of getBuf(span.conn_id,span.target)){
+        if(_srchTryLocal(span,m)&&!m.id){
+          const k=_srchKey(span.conn_id,span.target,m);
+          legacy.set(k,(legacy.get(k)||0)+1);
+        }
+      }
+    }
+  }
+  _srch.serverSpans=deviceOnly?[]:_srch.spans.filter(s=>!s.why);
+  if(_srch.serverSpans.length) _srchPage();
+  _srchRender();
+}
+// A row whose text is not the message: an encrypted line this device could not open (its text
+// is a notice about that), a copy, a lock placeholder.
+const _SRCH_PLACEHOLDERS=new Set([DM_HISTORY_LOCKED,DM_HISTORY_UNAVAILABLE,DM_HISTORY_COPY,PSK_HISTORY_LOCKED,PSK_HISTORY_UNAVAILABLE,ENCRYPTED_LOCKED_INCOMPLETE]);
+function _srchNotText(m){
+  return (m._dmHistoryState&&m._dmHistoryState!=='ready')||(m._pskHistoryState&&m._pskHistoryState!=='ready'&&m._pskHistoryState!=='archive')||_SRCH_PLACEHOLDERS.has(m.text);
+}
+// Messages only (said, /me, notices), as on the server: not joins, parts and other events.
+function _srchIsMessage(m){ return m.from!=='*'&&(m.kind==null||m.kind==='privmsg'||m.kind==='action'||m.kind==='notice'); }
+function _srchCiphertext(text){ return /^(sd8~|\[e2edm|\[e2ex3dh\]|e2r1p?:)/.test(text); }
+function _srchTryLocal(span,m,legacy){
+  if(!m||typeof m.text!=='string'||!_srchIsMessage(m)||m._e2eSetupLine||_srchNotText(m)) return;
+  if(_srchCiphertext(m.text)) return;
+  if(span.view&&_isStatusQueryViewLine(m)!==(span.view==='query')) return;
+  if(!_srchMatches(_srch.filter,m.from,m.text,m.ts,span.mapping)) return false;
+  if(legacy&&!m.id){
+    const k=_srchKey(span.conn_id,span.target,m), remaining=legacy.get(k);
+    if(remaining){ legacy.set(k,remaining-1); return false; }
+  }
+  _srchAdd(span,m,true);
+  return true;
+}
+function _srchPage(){
+  if(_srch.busy||!_srch.serverSpans.length||_srchUnavailable()||!_srch.submitted) return;
+  if(document.getElementById('search-input').value!==_srch.q) return;
+  // (A chat that has to stay on this device since the search began: the search starts again,
+  // and it is searched here.)
+  const current=_srchSpans(_srch.parsed);
+  if(current.error||_srch.serverSpans.some(s=>_searchLocalOnly(s.target,s.conn_id))){
+    _srchRun(_srch.q,true); return;
+  }
+  _srch.error='';
+  const req='s-'+(++_srchReqSeq).toString(36);
+  const frame={type:'search_history',req,targets:_srch.serverSpans.map(s=>s.view?{conn_id:s.conn_id,target:s.wire,view:s.view}:{conn_id:s.conn_id,target:s.wire}),
+    filter:_srch.parsed.wire,oldest:_srch.oldest,cursor:_srch.cursor||[],limit:50};
+  // (The server takes frames up to 64 KB: a very long chat list is cut, before the first page,
+  // so every page names the same chats.)
+  if(!_srch.cursor){
+    // Reserve space for continuation offsets, including extra files from legacy directories.
+    const cursorBytes=n=>116*n+17*(512-n);
+    while(frame.targets.length>1&&_srchBytes(JSON.stringify(frame))+cursorBytes(frame.targets.length)>65536) frame.targets.pop();
+    if(frame.targets.length<_srch.serverSpans.length){
+      _srch.note=`Searching the first ${frame.targets.length} of your ${_srch.serverSpans.length} chats`;
+      _srch.serverSpans=_srch.serverSpans.slice(0,frame.targets.length);
+    }
+  }
+  if(_srchBytes(JSON.stringify(frame))>65536){ _srch.more=false; _srch.error='Search fewer chats to continue'; return; }
+  _srch.busy=true;
+  _srch.req=req;
+  clearTimeout(_srchTimeout);
+  _srchTimeout=setTimeout(()=>{ if(_srch.req===req&&_srch.busy){ _srch.busy=false; _srch.req=null; _srch.more=true; _srch.auto=0; _srch.error='The server did not answer. Try again.'; _srchRender(); } },60000);
+  const ok=wsend(frame);
+  if(ok===false){ _srch.busy=false; _srch.req=null; _srch.more=true; _srch.auto=0; _srch.error='Not connected'; clearTimeout(_srchTimeout); }
+}
+function _srchOnPage(ev){
+  if(!ev||!_srch.req||ev.req!==_srch.req||_srchUnavailable()) return;
+  if(document.getElementById('search-input').value!==_srch.q) return;
+  if(_srch.serverSpans.some(s=>_searchLocalOnly(s.target,s.conn_id))){ _srchRun(_srch.q,true); return; }
+  clearTimeout(_srchTimeout);
+  _srch.req=null;
+  _srch.busy=false;
+  if(ev.error){
+    _srch.error=ev.error==='Vault locked'?'Unlock the vault to search history':ev.error;
+    _srch.more=!/start the search again|could not advance|too many history files|too large/i.test(ev.error);
+    _srch.auto=0;
+    _srchRender(); return;
+  }
+  for(const h of (Array.isArray(ev.hits)?ev.hits:[])){
+    const span=_srch.serverSpans[h?.t], m=h?.line;
+    if(span&&m&&typeof m.text==='string'&&_srchIsMessage(m)&&!_srchCiphertext(m.text)){
+      _srchAdd(span,m);
+    }
+  }
+  const next=Array.isArray(ev.next)&&ev.next.length?ev.next:null;
+  if(next&&JSON.stringify(next)===JSON.stringify(_srch.cursor)){
+    _srch.error='History could not advance. Start the search again.'; _srch.more=false; _srchRender(); return;
+  }
+  _srch.cursor=next;
+  _srch.more=!!next;
+  if(Number.isFinite(ev.reached)) _srch.reached=ev.reached;
+  if(_srch.more&&_srch.results.length<40&&_srch.auto<8){ _srch.auto++; _srchPage(); }
+  else _srch.auto=0;
+  _srchRender();
+}
+function _srchGetLogs(span,cursor){
+  return new Promise(resolve=>{
+    const token='sb-'+(++_srchReqSeq).toString(36);
+    const timer=setTimeout(()=>{ if(_srchWaits.delete(token)) resolve(null); },60000);
+    _srchWaits.set(token,{span,resolve:ev=>{ clearTimeout(timer); resolve(ev); }});
+    const msg={type:'get_logs',conn_id:span.conn_id,target:span.wire,limit:200,req:token,search_cursor:cursor};
+    if(span.view) msg.status_view=span.view;
+    if(wsend(msg)===false){ _srchWaits.delete(token); clearTimeout(timer); resolve(null); }
+  });
+}
+async function _srchFurtherBack(){
+  if(_srch.localBusy||_srchUnavailable()) return;
+  const seq=_srch.seq, signal=_srchAbort.signal;
+  _srch.error=''; _srch.localBusy=true; _srchRender();
+  try{
+    for(let pages=0;pages<4;pages++){
+      const n=_srch.local.length;
+      let index=-1;
+      for(let i=0;i<n;i++){
+        const j=(_srch.localIndex+i)%n;
+        if(!_srch.local[j].done){ index=j; break; }
+      }
+      if(index<0) break;
+      _srch.localIndex=(index+1)%n;
+      const L=_srch.local[index];
+      const ev=await _srchGetLogs(L.span,L.cursor);
+      if(seq!==_srch.seq||_srchUnavailable()) return;
+      if(!ev||ev.interrupted||ev.search_error){
+        _srch.error=ev?.search_error||(ev?.interrupted?'History read was interrupted. Try again.':'Could not load history. Try again.');
+        break;
+      }
+      let rows;
+      try{ rows=await _decryptLogLines(L.span.target,ev.lines,L.span.conn_id,{searchSignal:signal}); }
+      catch(_){ if(seq===_srch.seq) _srch.error='Could not open these messages. Try again.'; break; }
+      if(seq!==_srch.seq||_srchUnavailable()) return;
+      for(const m of rows){
+        _srchTryLocal(L.span,m,L.legacy);
+        if(Number.isFinite(m?.ts)&&(_srch.localReached===null||m.ts<_srch.localReached)) _srch.localReached=m.ts;
+      }
+      const next=ev.search_next;
+      if(Array.isArray(next)&&next.length){
+        if(JSON.stringify(next)===JSON.stringify(L.cursor)){ _srch.error='History could not advance. Start the search again.'; break; }
+        L.cursor=next;
+      }else L.done=true;
+      _srchRender();
+    }
+  }finally{
+    if(seq===_srch.seq){ _srch.localBusy=false; _srchRender(); }
+  }
+}
+function _srchSorted(){
+  const r=_srch.results.slice();
+  r.sort((a,b)=>(a.m.ts-b.m.ts)||((a.m.id||0)-(b.m.id||0)));
+  if(!_srch.oldest) r.reverse();
+  return r;
+}
+function _srchTime(ts){ return new Date(ts*1000).toLocaleString([],{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}); }
+function _srchDay(ts){ return new Date(ts*1000).toLocaleDateString([],{year:'numeric',month:'short',day:'numeric'}); }
+function _srchChatLabel(r){
+  const multi=_srch.spans.length>1;
+  if(!multi) return '';
+  const name=r.target===_STATUS_NICK_Q?'status':r.target==='status'?'Server':r.target;
+  const nets=new Set(_srch.spans.map(s=>s.conn_id));
+  return nets.size>1?`${name} (${_srchNetName(r.conn_id)})`:name;
+}
+// Highlight every typed phrase (case-insensitive) in the raw text, each piece escaped.
+function _highlightTerms(text,terms){
   text=String(text==null?'':text);
-  const q=String(query||'');
-  if(!q) return esc(text);
-  const re=new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi');
+  const ts=(terms||[]).filter(Boolean);
+  if(!ts.length) return esc(text);
+  const re=new RegExp(ts.map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).sort((a,b)=>b.length-a.length).join('|'),'gi');
   let out='',last=0,mm;
   while((mm=re.exec(text))){
     if(!mm[0].length){ re.lastIndex++; continue; }
@@ -32549,65 +33994,379 @@ function _highlightQuery(text,query){
   }
   return out+esc(text.slice(last));
 }
-async function renderSearchResults(conn_id,target,query,results,opts){
-  const el=document.getElementById('search-results');
-  if(!el)return;
-  // r3: an E2E conversation was searched on this device only (see _searchLocal) — say so.
-  const local=opts&&opts.local;
-  const note=()=>{ const n=document.createElement('div'); n.className='search-empty'; n.style.cssText='padding:6px 10px;color:var(--text3);font-size:11px;line-height:1.4';
-    n.textContent=(local==='noengine'?'🔒 The encryption engine failed to load (reload the page), so this conversation':local==='unknown'?'🔒 Encryption status of this conversation is not known yet, so it':'🔒 End-to-end encrypted conversation: it')+' was searched on this device only, in the messages loaded here. Your search was not sent to the server (it cannot read encrypted messages). Load older messages to search further back.'; return n; };
-  if(!results||!results.length){el.innerHTML=`<div class="search-empty">${local?'No results in the messages loaded on this device':'No results found'}</div>`; if(local) el.appendChild(note()); return;}
-  if(!local){
-    results=(await _decryptLogLines(target,results,conn_id)).filter(m=>!m._e2eSetupLine);
+function _srchJump(r){
+  closeSearchPanel();
+  // jumpToMessage opens the chat and pages back through history as needed.
+  jumpToMessage(r.conn_id,r.target,r.m.ts,r.m.from,r.m.id?{id:r.m.id}:undefined);
+}
+function _srchHref(url){
+  const u=/^https?:\/\//i.test(url)?url:'http://'+url;
+  try{ const p=new URL(u); return (p.protocol==='http:'||p.protocol==='https:')?p.href:null; }catch(_){ return null; }
+}
+// Show each address once. A link can account for either of a message's link filters.
+function _srchLinks(rows){
+  const f=_srch.filter, map=new Map();
+  for(const r of rows){
+    for(const l of _srchFindLinks(r.m.text)){
+      const has=f?.has.length, domains=f?.domains.length;
+      if((has||domains)&&!(has&&f.has.some(k=>_srchLinkIs(l,k)))&&
+         !(domains&&f.domains.some(d=>_srchDomainMatches(l.host,d)))) continue;
+      const href=_srchHref(l.url); if(!href) continue;
+      const k=href.replace(/#.*$/,'');
+      const e=map.get(k);
+      const privateShare=r.local||r.m.encrypted||!!_searchLocalOnly(r.target,r.conn_id);
+      if(e){ e.count++; e.privateShare ||= privateShare; }
+      else map.set(k,{href,l,r,count:1,privateShare});
+    }
   }
-  // Drop stale results: if the user switched channel/query during the async decrypt,
-  // a slower older response must not overwrite the current view.
-  { const sr=window._searchReq; if(!sr||sr.conn_id!==conn_id||sr.target!==target||sr.query!==query) return; }
-  el.innerHTML='';
-  // Count header so it's clear the full history was searched.
-  const hdr=document.createElement('div');
-  hdr.className='search-empty';
-  hdr.style.cssText='padding:6px 10px;color:var(--text3);font-size:11px';
-  hdr.textContent=local?`${results.length} result${results.length===1?'':'s'} in the messages loaded on this device`:`${results.length} result${results.length===1?'':'s'} across all history`;
+  return [...map.values()];
+}
+function _srchStatusLine(){
+  const parts=[];
+  const n=_srch.results.length;
+  if(_srch.serverSpans.length){
+    if(_srch.more) parts.push(`${n} result${n===1?'':'s'} so far`+(_srch.reached?` · searched ${_srch.oldest?'up to':'back to'} ${_srchDay(_srch.reached)}`:''));
+    else if(!_srch.busy&&!_srch.error) parts.push(`${n} result${n===1?'':'s'} across all history`);
+    else if(_srch.busy) parts.push('Searching…');
+  }else parts.push(`${n} result${n===1?'':'s'} in the messages on this device`);
+  if(_srch.note) parts.push(_srch.note);
+  return parts.join(' · ');
+}
+function _srchRender(){
+  const el=document.getElementById('search-results'); if(!el) return;
+  for(const b of document.querySelectorAll('#search-tabs [data-tab]')){
+    const on=b.dataset.tab===_srch.tab; b.classList.toggle('active',on); b.setAttribute('aria-selected',on?'true':'false'); b.tabIndex=on?0:-1;
+  }
+  for(const b of document.querySelectorAll('#search-opts [data-scope]')) b.setAttribute('aria-pressed',b.dataset.scope===_srch.scope?'true':'false');
+  for(const b of document.querySelectorAll('#search-opts [data-order]')) b.setAttribute('aria-pressed',(b.dataset.order==='old')===_srch.oldest?'true':'false');
+  el.setAttribute('aria-labelledby','search-tab-'+_srch.tab);
+  if(!_srch.filter) return;
+  const rows=_srchSorted();
+  const keep=el.scrollTop;
+  el.replaceChildren();
+  const hdr=document.createElement('div'); hdr.className='search-empty search-count';
+  hdr.textContent=_srchStatusLine();
+  document.getElementById('search-status').textContent=_srch.error||hdr.textContent;
   el.appendChild(hdr);
-  if(local) el.appendChild(note());
-  // Server returns chronological (oldest→newest); show newest first.
-  for(let i=results.length-1;i>=0;i--){
-    const m=results[i];
-    if(!local&&m._pskHistoryWire) _pskCheckPublication(m,true);
-    const d=document.createElement('div');d.className='search-result';
-    const time=new Date(m.ts*1000).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
-    // Match on the RAW text and escape each piece: matching the query inside
-    // already-escaped HTML hit entity names ("amp", "quot", ";") and broke them.
-    const highlighted=_highlightQuery(m.text,query);
-    d.innerHTML=`<div class="search-result-meta">${esc(m.from)} · ${time}</div><div class="search-result-text">${highlighted}</div>`;
-    d.onclick=()=>{
-      closeSearchPanel();
-      // jumpToMessage re-renders the channel and pages back through history as
-      // needed, so clicking an old result still scrolls + flashes the message.
-      jumpToMessage(conn_id,target,m.ts,m.from);
+  if(_srch.error){ const e=document.createElement('div'); e.className='search-empty search-error'; e.textContent=_srch.error; el.appendChild(e); }
+  if(_srch.local.length){
+    const n=document.createElement('div'); n.className='search-empty search-note';
+    const noEngine=_srch.local.some(L=>L.span.why==='noengine');
+    n.textContent=(noEngine?'The encryption engine failed to load. Reload the page to restore it. ':'')
+      + (_srch.serverSpans.length?`🔒 ${_srch.local.length===1?'1 encrypted chat was':_srch.local.length+' encrypted chats were'} searched on this device only; your search went to the server for the other chats only.`:'🔒 Searched on this device only.') + (_srch.local.some(L=>!L.done)?' Showing messages loaded here so far.':' Reached the end of history.')
+      + (_srch.localReached!==null?` Searched back to ${_srchDay(_srch.localReached)}.`:'');
+    el.appendChild(n);
+    if(_srch.local.some(L=>!L.done)){
+      const b=document.createElement('button'); b.type='button'; b.className='search-more';
+      b.textContent=_srch.localBusy?'Loading older messages…':'Search further back on this device';
+      b.disabled=_srch.localBusy;
+      b.onclick=e=>{ e.stopPropagation(); _srchFurtherBack(); };
+      el.appendChild(b);
+    }
+  }
+  const terms=(_srch.filter.text||[]);
+  if(_srch.tab==='messages'){
+    if(!rows.length&&!_srch.busy&&!_srch.more&&!_srch.error){ const e=document.createElement('div'); e.className='search-empty'; e.textContent='No results found'; el.appendChild(e); }
+    for(const r of rows){
+      const d=document.createElement('div'); d.className='search-result'; d.tabIndex=0; d.setAttribute('role','button');
+      const chat=_srchChatLabel(r);
+      d.innerHTML=`<div class="search-result-meta">${esc(r.m.from)}${chat?' · '+esc(chat):''} · ${esc(_srchTime(r.m.ts))}</div><div class="search-result-text">${_highlightTerms(_srchStripFmt(r.m.text),terms)}</div>`;
+      d.onclick=()=>_srchJump(r);
+      d.onkeydown=e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); _srchJump(r); } };
+      el.appendChild(d);
+    }
+  }else{
+    const links=_srchLinks(rows);
+    const media=_srch.tab==='media'?links.filter(x=>_srchLinkIs(x.l,'image')||_srchLinkIs(x.l,'video')):links;
+    if(_srch.tab==='links'&&links.length){
+      // The most shared domains: a tap narrows the search to one.
+      const counts=new Map();
+      for(const x of links) counts.set(x.l.host,(counts.get(x.l.host)||0)+1);
+      const top=[...counts].sort((a,b)=>b[1]-a[1]).slice(0,8);
+      if(top.length>1){
+        const bar=document.createElement('div'); bar.className='search-domains';
+        for(const [host,c] of top){
+          const b=document.createElement('button'); b.type='button'; b.className='search-domain';
+          b.textContent=`${host} ${c}`; b.title='Only links to '+host;
+          b.onclick=e=>{ e.stopPropagation(); _srchAddToken('domain:'+host); };
+          bar.appendChild(b);
+        }
+        el.appendChild(bar);
+      }
+    }
+    if(!media.length&&!_srch.busy&&!_srch.more&&!_srch.error){ const e=document.createElement('div'); e.className='search-empty'; e.textContent=_srch.tab==='media'?'No pictures or videos in these results':'No links in these results'; el.appendChild(e); }
+    const grid=_srch.tab==='media'?document.createElement('div'):el;
+    if(_srch.tab==='media'){ grid.className='search-media'; el.appendChild(grid); }
+    for(const x of media){
+      const chat=_srchChatLabel(x.r);
+      if(_srch.tab==='links'){
+        const d=document.createElement('div'); d.className='search-result search-link';
+        const a=document.createElement('a'); a.href=x.href; a.target='_blank'; a.rel='noopener noreferrer'; a.className='search-link-url';
+        a.textContent=x.l.url; a.onclick=e=>e.stopPropagation();
+        const meta=document.createElement('div'); meta.className='search-result-meta';
+        meta.textContent=`${x.l.host} · ${x.count>1?'shared '+x.count+' times · ':''}by ${x.r.m.from}${chat?' in '+chat:''} · ${_srchTime(x.r.m.ts)}`;
+        const go=document.createElement('button'); go.type='button'; go.className='search-show'; go.textContent='Show message';
+        go.onclick=e=>{ e.stopPropagation(); _srchJump(x.r); };
+        d.append(a,meta,go);
+        el.appendChild(d);
+      }else{
+        const d=document.createElement('div'); d.className='search-result search-tile'; d.tabIndex=0; d.setAttribute('role','button');
+        d.title=`${x.r.m.from}${chat?' in '+chat:''} · ${_srchTime(x.r.m.ts)} — show message`;
+        const video=_srchLinkIs(x.l,'video')&&!_srchLinkIs(x.l,'image');
+        // Pictures from other sites load only as the chat would load them (Appearance ▸
+        // External media); never for an end-to-end encrypted chat's results.
+        if(!video&&typeof _mediaAutoLoad==='function'&&_mediaAutoLoad(x.href,x.privateShare)){
+          const img=document.createElement('img'); img.loading='lazy'; img.decoding='async'; img.referrerPolicy='no-referrer'; img.alt='';
+          img.src=x.href; img.onerror=()=>{ img.remove(); d.classList.add('search-tile-text'); d.textContent='🖼 '+x.l.host; };
+          d.appendChild(img);
+        }else{ d.classList.add('search-tile-text'); d.textContent=(video?'▶ ':'🖼 ')+x.l.host; }
+        d.onclick=()=>_srchJump(x.r);
+        d.onkeydown=e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); _srchJump(x.r); } };
+        grid.appendChild(d);
+      }
+    }
+  }
+  if(_srch.serverSpans.length&&(_srch.more||_srch.busy)){
+    const b=document.createElement('button'); b.type='button'; b.className='search-more';
+    b.textContent=_srch.busy?'Searching…':(_srch.oldest?'Load newer results':'Load older results');
+    b.disabled=_srch.busy;
+    b.onclick=e=>{ e.stopPropagation(); _srchPage(); _srchRender(); };
+    el.appendChild(b);
+  }
+  el.scrollTop=keep;
+}
+// Chips: each filter typed, with × to take it out of the search.
+function _srchRenderChips(){
+  const box=document.getElementById('search-chips'); if(!box) return;
+  const p=_srch.parsed;
+  box.replaceChildren();
+  const chips=p?p.toks.filter(t=>t.key||t.neg):[];
+  box.hidden=!chips.length;
+  const inp=document.getElementById('search-input');
+  for(const t of chips){
+    // (Places in the query that was searched: the field may have changed since.)
+    const raw=_srch.q.slice(t.start,t.end);
+    const c=document.createElement('span'); c.className='search-chip';
+    const label=document.createElement('span'); label.textContent=raw;
+    const x=document.createElement('button'); x.type='button'; x.className='search-chip-x'; x.setAttribute('aria-label','Remove '+raw); x.textContent='×';
+    x.onclick=e=>{
+      e.stopPropagation();
+      if(!inp) return;
+      const v=inp.value;
+      if(v!==_srch.q||v.slice(t.start,t.end)!==raw) return;
+      const submitted=_srch.submitted&&_srch.serverSpans.length>0;
+      const left=v.slice(0,t.start).trimEnd(), right=v.slice(t.end).trimStart();
+      inp.value=left&&right?left+' '+right:left+right;
+      inp.focus(); _srchHideSug(); _srchRun(inp.value,submitted);
     };
-    el.appendChild(d);
+    c.append(label,x);
+    box.appendChild(c);
   }
 }
+function _srchAddToken(tok){
+  const inp=document.getElementById('search-input'); if(!inp) return;
+  const submitted=_srch.submitted&&_srch.serverSpans.length>0&&inp.value===_srch.q;
+  inp.value=(inp.value.trim()+' '+tok).trim();
+  _srchRun(inp.value,submitted);
+}
+// ── Suggestions while typing (from: nicks, has: kinds, in: chats, dates, domains) ──
+const _SRCH_KEY_HELP=[
+  ['from:','messages from someone'],['-from:','leave someone out'],['mentions:','messages naming someone'],
+  ['has:','link, image, video or file'],['domain:','links to a site'],['in:','a chat (by name)'],
+  ['before:','older than a date'],['after:','newer than a date'],['during:','on a day, month or year'],
+];
+let _srchSug={items:[],idx:-1,tok:null};
+function _srchCaretToken(inp){
+  const v=inp.value, c=inp.selectionStart??v.length;
+  const t=_srchParse(v).toks.find(t=>t.start<=c&&c<=t.end);
+  if(t?.quoted&&!t.key) return {s:c,e:c,text:'',quoted:true,value:v};
+  return t?{s:t.start,e:t.end,text:v.slice(t.start,c),value:v}:{s:c,e:c,text:'',value:v};
 
-// Search input listener
+}
+function _srchNicks(){
+  const seen=new Map();
+  const add=n=>{ n=String(n||'').trim(); if(!n||n==='*'||/\s/.test(n)) return; const k=n.toLowerCase(); if(!seen.has(k)) seen.set(k,n); };
+  if(active){
+    const net=networks.find(n=>n.config&&n.config.id===active.conn_id);
+    const ch=net&&(net.channels||[]).find(c=>c.name&&c.name.toLowerCase()===String(active.target).toLowerCase());
+    if(ch&&Array.isArray(ch.names)) for(const n of ch.names) add(stripPfx(n));
+  }
+  const spans=_srch.spans.length?_srch.spans:(active?[{conn_id:active.conn_id,target:active.target}]:[]);
+  for(const s of spans.slice(0,50)){ const b=getBuf(s.conn_id,s.target); for(let i=b.length-1,k=0;i>=0&&k<400;i--,k++) add(b[i]&&b[i].from); }
+  return [...seen.values()];
+}
+function _srchDomainsSeen(){
+  const counts=new Map();
+  const spans=active?[{conn_id:active.conn_id,target:active.target}]:[];
+  for(const s of spans){ const b=getBuf(s.conn_id,s.target); for(let i=b.length-1,k=0;i>=0&&k<600;i--,k++){ const m=b[i]; if(m&&typeof m.text==='string'&&m.text.length<2000) for(const l of _srchFindLinks(m.text)) counts.set(l.host,(counts.get(l.host)||0)+1); } }
+  return [...counts].sort((a,b)=>b[1]-a[1]).map(x=>x[0]);
+}
+function _srchSuggest(){
+  const inp=document.getElementById('search-input'), box=document.getElementById('search-suggest');
+  if(!inp||!box) return;
+  const tok=_srchCaretToken(inp);
+  let items=[];
+  const m=/^(-?)([a-z]+):(.*)$/i.exec(tok.text);
+  if(m&&_SRCH_KEYS.includes(m[2].toLowerCase())){
+    const key=m[2].toLowerCase(), pre=m[1]+key+':', part=m[3].replace(/^"/,'').toLowerCase();
+    let vals=[];
+    if(key==='from'||key==='mentions') vals=_srchNicks().map(n=>[n,'']);
+    else if(key==='has') vals=[['link','any link'],['image','pictures'],['video','videos'],['file','files and uploads']];
+    else if(key==='in') vals=_srchAllChats().map(c=>[_e2eRealTarget(c.target),_srchNetName(c.conn_id)]);
+    else if(key==='domain'&&active&&!_searchLocalOnly(active.target,active.conn_id)) vals=_srchDomainsSeen().map(d=>[d,'']);
+    else vals=[['today',''],['yesterday',''],['7d','7 days'],['30d','30 days'],['3m','3 months'],['1y','a year'],[null,'Choose a date…']];
+    items=vals.filter(([v])=>v===null||v.toLowerCase().startsWith(part)&&v.toLowerCase()!==part).slice(0,8)
+      .map(([v,d])=>({label:v===null?'📅 '+d:pre+v,desc:v===null?'':d,insert:v===null?null:pre+(/\s/.test(v)?'"'+v+'"':v)+' ',pick:v===null?pre:null}));
+  }else if(!tok.quoted&&tok.text===''&&!inp.value.trim()){
+    items=_SRCH_KEY_HELP.map(([k,d])=>({label:k,desc:d,insert:k,keep:true}));
+  }else if(/^-?[a-z]+$/i.test(tok.text)){
+    const t=tok.text.toLowerCase();
+    items=_SRCH_KEY_HELP.filter(([k])=>k.startsWith(t)&&k!==t+':').map(([k,d])=>({label:k,desc:d,insert:k,keep:true}));
+  }
+  _srchSug={items,idx:-1,tok};
+  box.replaceChildren();
+  box.hidden=!items.length;
+  inp.setAttribute('aria-expanded',items.length?'true':'false');
+  inp.removeAttribute('aria-activedescendant');
+  items.forEach((it,i)=>{
+    const o=document.createElement('div'); o.className='search-sug'; o.id='search-sug-'+i; o.setAttribute('role','option');
+    o.innerHTML=`<span class="search-sug-k">${esc(it.label)}</span>${it.desc?`<span class="search-sug-d">${esc(it.desc)}</span>`:''}`;
+    o.setAttribute('aria-selected','false');
+    o.onmousedown=e=>e.preventDefault();
+    o.onclick=e=>{ e.stopPropagation(); _srchPickSug(i); };   // (the list is rebuilt: the click must not reach the page as one outside the panel)
+    box.appendChild(o);
+  });
+}
+function _srchHideSug(){
+  const box=document.getElementById('search-suggest'), inp=document.getElementById('search-input');
+  if(box){ box.hidden=true; box.replaceChildren(); box.setAttribute('role','listbox'); box.setAttribute('aria-label','Suggestions'); }
+  if(inp){ inp.setAttribute('aria-expanded','false'); inp.removeAttribute('aria-activedescendant'); }
+  _srchSug={items:[],idx:-1,tok:null};
+}
+function _srchPickSug(i){
+  const it=_srchSug.items[i], tok=_srchSug.tok, inp=document.getElementById('search-input');
+  if(!it||!tok||!inp||inp.value!==tok.value) return;
+  if(it.pick){
+    const box=document.getElementById('search-suggest'); if(!box) return;
+    box.replaceChildren(); box.setAttribute('role','group'); box.setAttribute('aria-label','Choose a search date');
+    inp.setAttribute('aria-expanded','false'); inp.removeAttribute('aria-activedescendant');
+    const row=document.createElement('label'); row.className='search-sug search-date-row';
+    const lab=document.createElement('span'); lab.className='search-sug-k'; lab.textContent=it.pick;
+    const d=document.createElement('input'); d.type='date'; d.id='search-date'; d.setAttribute('aria-label','Date for '+it.pick);
+    d.onmousedown=e=>e.stopPropagation();
+    d.onchange=()=>{
+      if(inp.value!==tok.value||!/^\d{4}-\d{2}-\d{2}$/.test(d.value)) return;
+      const v=inp.value; inp.value=v.slice(0,tok.s)+it.pick+d.value+' '+v.slice(tok.e).replace(/^\s+/,'');
+      inp.focus(); _srchHideSug(); _srchRun(inp.value,false);
+    };
+    row.append(lab,d); box.appendChild(row); box.hidden=false;
+    _srchSug={items:[],idx:-1,tok};
+    d.focus();
+    try{ d.showPicker?.(); }catch(_){}
+    return;
+  }
+  const v=inp.value;
+  const after=v.slice(tok.e);
+  const suffix=it.insert.endsWith(' ')?after.trimStart():after||'';
+  inp.value=v.slice(0,tok.s)+it.insert+suffix;
+  const caret=tok.s+it.insert.length;
+  try{ inp.setSelectionRange(caret,caret); }catch(_){}
+  inp.focus();
+  if(it.keep) _srchSuggest(); else _srchHideSug();
+  _srchRun(inp.value,false);
+}
+let _srchTimer=null;
+// Opens the panel with a search (the nick menu's "Messages from …").
+function openSearchWith(query,tab){
+  // (After the click that asked for it: that click reaching the page would close the panel.)
+  const owner=currentUser, lock=window.E2E?._lockGen;
+  setTimeout(()=>{ if(owner===currentUser&&lock===window.E2E?._lockGen&&!_srchUnavailable()) _openSearchWith(query,tab); },0);
+}
+function _openSearchWith(query,tab){
+  const p=document.getElementById('search-panel');
+  if(!p) return;
+  if(!p.classList.contains('show')) toggleSearchPanel();
+  if(!p.classList.contains('show')) return;
+  _srch.scope='chat'; _srch.tab=tab||'messages';
+  const inp=document.getElementById('search-input');
+  inp.value=query; _srchHideSug();
+  _srchRun(query);
+}
 document.addEventListener('DOMContentLoaded',()=>{
   const sinp=document.getElementById('search-input');
   if(sinp){
-    let searchTimer;
-    sinp.addEventListener('input',()=>{
-      clearTimeout(searchTimer);
-      searchTimer=setTimeout(()=>{
-        if(document.getElementById('search-panel')?.classList.contains('show')) doSearch(sinp.value);
-      },200);
+    sinp.addEventListener('input',e=>{
+      _srchReset(); _srchRenderChips();
+      _srchHint('');
+      if(e.isComposing) return;
+      _srchSuggest();
+      _srchTimer=setTimeout(()=>{
+        if(document.getElementById('search-panel')?.classList.contains('show')) _srchRun(sinp.value,false);
+      },300);
     });
-    sinp.addEventListener('keydown',e=>{if(e.key==='Escape')closeSearchPanel();});
+    sinp.addEventListener('focus',()=>_srchSuggest());
+    sinp.addEventListener('click',()=>_srchSuggest());
+    sinp.addEventListener('blur',()=>setTimeout(()=>{ const a=document.activeElement; if(a!==sinp&&!document.getElementById('search-date')&&!a?.closest('#search-suggest')) _srchHideSug(); },150));
+    sinp.addEventListener('keydown',e=>{
+      if(e.isComposing||e.keyCode===229) return;
+      const open=_srchSug.items.length>0;
+      if(e.key==='Escape'){
+        if(open){ e.preventDefault(); e.stopPropagation(); _srchHideSug(); return; }
+        e.preventDefault(); e.stopPropagation(); closeSearchPanel(); document.getElementById('search-btn')?.focus(); return;
+      }
+      if(!open) return;
+      if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+        e.preventDefault();
+        const n=_srchSug.items.length;
+        _srchSug.idx=e.key==='ArrowDown'?(_srchSug.idx+1)%n:(_srchSug.idx<=0?n-1:_srchSug.idx-1);
+        document.querySelectorAll('#search-suggest .search-sug').forEach((o,i)=>{
+          o.classList.toggle('active',i===_srchSug.idx); o.setAttribute('aria-selected',String(i===_srchSug.idx));
+        });
+        sinp.setAttribute('aria-activedescendant','search-sug-'+_srchSug.idx);
+      }else if(e.key==='Enter'&&_srchSug.idx>=0){
+        e.preventDefault(); _srchPickSug(_srchSug.idx);
+      }
+    });
+    sinp.addEventListener('keydown',e=>{
+      if(e.key==='Enter'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229){ e.preventDefault(); _srchHideSug(); _srchRun(sinp.value); }
+    });
   }
+  document.getElementById('search-submit')?.addEventListener('click',()=>{ _srchHideSug(); _srchRun(sinp.value); });
+  document.getElementById('search-suggest')?.addEventListener('keydown',e=>{
+    if(e.key==='Escape'){
+      e.preventDefault(); e.stopPropagation(); sinp.focus(); _srchHideSug();
+    }
+  });
+  for(const b of document.querySelectorAll('#search-opts [data-scope]')) b.addEventListener('click',e=>{
+    e.stopPropagation(); _srch.scope=b.dataset.scope; _srchRun(sinp.value,false); _srchRender();
+  });
+  for(const b of document.querySelectorAll('#search-opts [data-order]')) b.addEventListener('click',e=>{
+    e.stopPropagation();
+    const oldest=b.dataset.order==='old';
+    if(oldest===_srch.oldest) return;
+    _srch.oldest=oldest;
+    const submitted=_srch.submitted&&_srch.q===sinp.value;
+    _srchRun(sinp.value,submitted); _srchRender();
+  });
+  document.getElementById('search-panel')?.addEventListener('keydown',e=>{
+    if(e.key!=='Escape'||e.defaultPrevented) return;
+    e.preventDefault(); e.stopPropagation(); closeSearchPanel(); document.getElementById('search-btn')?.focus();
+  });
+  const tabs=[...document.querySelectorAll('#search-tabs [data-tab]')];
+  tabs.forEach((b,i)=>{
+    b.addEventListener('click',e=>{ e.stopPropagation(); _srch.tab=b.dataset.tab; _srchRender(); });
+    b.addEventListener('keydown',e=>{
+      const next={ArrowRight:(i+1)%tabs.length,ArrowLeft:(i+tabs.length-1)%tabs.length,Home:0,End:tabs.length-1}[e.key];
+      if(next===undefined) return;
+      e.preventDefault(); tabs[next].click(); tabs[next].focus();
+    });
+  });
+  _srchRender();
 });
 // Close search on outside click
 document.addEventListener('click',e=>{
-  if(!e.target.closest('#search-panel')&&!e.target.closest('#search-btn') && document.getElementById('search-panel')?.classList.contains('show'))closeSearchPanel();
+  // (A click on something removed meanwhile, like a picked suggestion, is not one outside.)
+  if(e.target.isConnected&&!e.target.closest('#search-panel')&&!e.target.closest('#search-btn') && document.getElementById('search-panel')?.classList.contains('show'))closeSearchPanel();
 });
 
 function closeMentionsPanel(restoreFocus=false){
@@ -32621,7 +34380,7 @@ function toggleMentionsPanel(){
   const p=document.getElementById('mentions-panel');
   if(p.classList.contains('show')){closeMentionsPanel();return;}
   if(document.getElementById('search-panel')?.classList.contains('show')){
-    document.getElementById('search-panel').classList.remove('show');
+    document.getElementById('search-panel').classList.remove('show'); _srchClearPanel();
     const searchSlot=_overlayStack.find(o=>o.name==='searchPanel');
     if(searchSlot){searchSlot.name='mentionsPanel';searchSlot.closeFn=()=>closeMentionsPanel();}
   }

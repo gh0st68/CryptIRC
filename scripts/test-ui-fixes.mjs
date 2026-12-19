@@ -66,8 +66,8 @@ const fixture=`(()=>{
  return true;
 })()`;
 let loadNumber=0;
-const load=async()=>{
- await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+const load=async(metrics={width:1440,height:900,deviceScaleFactor:1,mobile:false})=>{
+ await send('Emulation.setDeviceMetricsOverride',metrics);
  const destination='http://127.0.0.1:'+port+'/cryptirc/?fixture='+ ++loadNumber;
  await send('Page.navigate',{url:destination});
  for(let i=0;i<80;i++){
@@ -992,6 +992,122 @@ await load();
  ok('Vault screen: an ordinary unlock asks for the passphrase once',r.initial.first&&!r.initial.second&&r.unlock.first&&!r.unlock.second,r);
  ok('Page: no element marked hidden is shown by its own style',r.initial.leaks.length===0,r.initial.leaks);
  ok('Vault screen: creating the vault asks for it twice',/Create your vault/.test(r.create.title)&&r.create.first&&r.create.second,r);
+}
+
+// Touch listeners with a simulated keyboard that shrinks only the visual viewport.
+{
+ const metrics={width:390,height:844,deviceScaleFactor:2,mobile:true};
+ await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
+ try{
+  await load(metrics);
+  const r=await ev(`(async()=>{
+   const vv=visualViewport, saved=Object.getOwnPropertyDescriptor(vv,'height');
+   const app=document.getElementById('app'), wrap=document.getElementById('input-wrap');
+   const composer=document.getElementById('msg-input'), search=document.getElementById('search-input');
+   const panel=document.getElementById('search-panel'), area=document.getElementById('chat-area');
+   const frame=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+   const state=()=>({h:app.style.height,pad:wrap.style.paddingBottom,focused:document.activeElement.id});
+   const out={coarse:matchMedia('(pointer: coarse)').matches};
+   const resize=h=>{
+    Object.defineProperty(vv,'height',{configurable:true,value:h});
+    vv.dispatchEvent(new Event('resize'));
+   };
+   const filler=document.createElement('div'); filler.style.height='2000px'; area.appendChild(filler);
+   const oldAway=_userScrolledAway, oldJump=_jumpAnchor, oldTop=area.scrollTop;
+   try{
+    composer.focus(); await frame(); out.beforeKeyboard=state();
+    resize(500); resize(480); await frame(); out.typing=state();
+    panel.classList.add('show'); search.focus(); await frame(); out.search=state();
+    search.blur(); resize(780); await frame(); out.closed={...state(),app:app.clientHeight,page:innerHeight};
+    area.scrollTop=0; await frame();
+    _userScrolledAway=false; _jumpAnchor=false; resize(775); await frame();
+    out.following=area.scrollHeight-area.clientHeight-area.scrollTop<=1;
+    _userScrolledAway=true; area.scrollTop=50; resize(770); await frame();
+    out.away=area.scrollTop===50;
+    _userScrolledAway=false; _jumpAnchor=true; area.scrollTop=60; resize(765); await frame();
+    out.jumped=area.scrollTop===60;
+   }finally{
+    if(saved) Object.defineProperty(vv,'height',saved); else delete vv.height;
+    search.blur(); composer.blur(); panel.classList.remove('show'); filler.remove();
+    _userScrolledAway=oldAway; _jumpAnchor=oldJump; area.scrollTop=oldTop;
+    vv.dispatchEvent(new Event('resize'));
+   }
+   return out;
+  })()`);
+  ok('Keyboard (touch): focus alone preserves the layout and safe area',r.coarse&&r.beforeKeyboard.h===''&&r.beforeKeyboard.pad==='',r);
+  ok('Keyboard (touch): the last resize fits the composer and clears safe-area padding',r.typing.h==='480px'&&r.typing.pad==='0px',r);
+  ok('Keyboard (touch): moving from the composer to search keeps the keyboard layout',r.search.focused==='search-input'&&r.search.h==='480px'&&r.search.pad==='0px',r);
+  ok('Keyboard (touch): on blur a short visual viewport leaves CSS in charge',r.closed.h===''&&r.closed.pad===''&&Math.abs(r.closed.app-r.closed.page)<=1,r);
+  ok('Keyboard (touch): viewport resize follows the tail and respects history and jumps',r.following&&r.away&&r.jumped,r);
+ }finally{
+  await send('Emulation.setTouchEmulationEnabled',{enabled:false});
+  await send('Emulation.clearDeviceMetricsOverride');
+ }
+}
+// iPhone recovery policy with simulated viewport readings. Chromium cannot reproduce the
+// WebKit layout bug, so check when the probe runs and that CSS still sizes the app.
+await load();
+{
+ const r=await ev(`(()=>{
+  const app=document.getElementById('app'), wrap=document.getElementById('input-wrap');
+  const keep={held:_appHHeld,closed:_appHKbClosedAt,was:_appHWasTyping,pwa:_pwaInstalled,full:_appFullH,stored:localStorage.getItem(_APP_FULL_H_KEY),height:app.style.height,pad:wrap.style.paddingBottom};
+  const descriptors=['visualViewport','innerHeight','innerWidth'].map(k=>[k,Object.getOwnPropertyDescriptor(window,k)]);
+  const ua=Object.getOwnPropertyDescriptor(navigator,'userAgent');
+  const field=document.createElement('div'); field.contentEditable='plaintext-only'; field.tabIndex=0;
+  const probe=new MutationObserver(()=>{});
+  let IH=844,VH=844,IW=390;
+  const fake={get height(){return VH;},scale:1};
+  const userAgent=device=>Object.defineProperty(navigator,'userAgent',{configurable:true,value:device});
+  const step=(ih,vh,typing=false)=>{
+   IH=ih; VH=vh;
+   if(typing) field.focus(); else field.blur();
+   _appHeightApply();
+   const measured=probe.takeRecords().some(r=>Array.from(r.addedNodes).some(el=>el.style?.height==='100vh'));
+   return {height:app.style.height,measured};
+  };
+  const out={};
+  try{
+   for(const [k,get] of [['visualViewport',()=>fake],['innerHeight',()=>IH],['innerWidth',()=>IW]])
+    Object.defineProperty(window,k,{configurable:true,get});
+   document.body.appendChild(field);
+   probe.observe(document.body,{childList:true});
+   localStorage.removeItem(_APP_FULL_H_KEY); _appFullH=null;
+   userAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 26_2 like Mac OS X)');
+   _pwaInstalled=()=>true;
+   out.full=step(844,844);
+   out.typing=step(844,450,true);
+   out.shortVisual=step(844,780);
+   out.stuck=step(785,785);                     // right after the keyboard closed: the iOS band
+   out.stillStuck=step(785,785);                // later checks while the band lasts
+   out.stored=JSON.parse(localStorage.getItem(_APP_FULL_H_KEY)||'{}');
+   out.recoveredHeld=step(844,844);
+   step(844,450,true); out.tooShort=step(700,700);   // more than a band short: never held
+   _appFullH=null; _appHKbClosedAt=0; _appHWasTyping=false; out.reload=step(785,785);
+   out.recovered=step(844,844);
+   IW=844; out.landscape=step(390,390); IW=390;
+   _pwaInstalled=()=>false; out.tab=step(785,785);
+   _pwaInstalled=()=>true; userAgent('Mozilla/5.0 (iPad; CPU OS 26_2 like Mac OS X)'); out.ipad=step(785,785);
+   userAgent('Mozilla/5.0 (Linux; Android 16)'); out.android=step(785,785);
+   userAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 26_2 like Mac OS X)');
+   localStorage.setItem(_APP_FULL_H_KEY,'true'); _appFullH=null; out.badShape=step(785,785);
+   localStorage.setItem(_APP_FULL_H_KEY,'{"390":999999}'); _appFullH=null; out.badHeight=step(785,785);
+  }finally{
+   probe.disconnect(); field.remove();
+   if(ua) Object.defineProperty(navigator,'userAgent',ua); else delete navigator.userAgent;
+   for(const [k,d] of descriptors){ if(d) Object.defineProperty(window,k,d); else delete window[k]; }
+   _pwaInstalled=keep.pwa; _appFullH=keep.full; _appHHeld=keep.held; _appHKbClosedAt=keep.closed; _appHWasTyping=keep.was;
+   if(keep.stored===null) localStorage.removeItem(_APP_FULL_H_KEY); else localStorage.setItem(_APP_FULL_H_KEY,keep.stored);
+   app.style.height=keep.height; wrap.style.paddingBottom=keep.pad;
+  }
+  return out;
+ })()`);
+ const css=x=>x.height===''&&!x.measured;
+ ok('Keyboard: an editable field fits the visual viewport and a short visual viewport alone leaves CSS in charge',r.typing.height==='450px'&&css(r.full)&&css(r.shortVisual),r);
+ ok('Keyboard: short right after the keyboard: re-measured, then held at the full height while it lasts',r.stuck.measured&&r.stuck.height==='844px'&&r.stillStuck.height==='844px'&&css(r.recoveredHeld)&&css(r.recovered),r);
+ ok('Keyboard: more than a band short is never held',r.tooShort.measured&&r.tooShort.height==='',r);
+ ok('Keyboard: the probe can run after reload and uses a separate height for each width',r.stored['390']===844&&r.reload.measured&&r.reload.height===''&&css(r.landscape),r);
+ ok('Keyboard: Safari tabs, iPad, and Android skip the iPhone probe',css(r.tab)&&css(r.ipad)&&css(r.android),r);
+ ok('Keyboard: invalid saved heights are ignored',css(r.badShape)&&css(r.badHeight),r);
 }
 
 ok('no runtime exceptions',errors.length===0,errors.map(e=>e.exception?.description||e.text));

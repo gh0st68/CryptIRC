@@ -296,15 +296,38 @@ async fn rpc(
             }
             // Serialize tool effects with account deletion, resets, and token
             // rotation. Recheck the token after waiting for the account lock.
-            let lock = state.auth.user_lock(&username);
-            let (_guards, held) = state.auth.lock_with_admin(&[&lock]).await;
-            let Ok(_held) = held else {
-                return auth_busy_response();
+            let locked_call = {
+                let (state, headers, username) = (state.clone(), headers.clone(), username.clone());
+                let (name, args) = (name.to_owned(), params["arguments"].clone());
+                async move {
+                    let lock = state.auth.user_lock(&username);
+                    let (_guards, held) = state.auth.lock_with_admin(&[&lock]).await;
+                    let Ok(_held) = held else {
+                        return Err(auth_busy_response());
+                    };
+                    if authorize(&state, &headers).await.as_deref() != Some(&username) {
+                        return Err(unauthorized());
+                    }
+                    Ok(call(&state, &username, &name, &args).await)
+                }
             };
-            if authorize(&state, &headers).await.as_deref() != Some(&username) {
-                return unauthorized();
-            }
-            match call(&state, &username, name, &params["arguments"]).await {
+            // A settings save runs to the end even if the client goes away (one stopped
+            // halfway would leave live and saved settings apart). It runs here, as one
+            // task, so the account locks and the token check stay with it until it is
+            // committed: a token revoked meanwhile waits for it, never the other way round.
+            let outcome = if name == "cryptirc_settings" {
+                match tokio::spawn(locked_call).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save settings."),
+                }
+            } else {
+                locked_call.await
+            };
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(response) => return response,
+            };
+            match outcome {
                 Ok(value) => {
                     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
                 }
@@ -994,18 +1017,26 @@ async fn admin_settings(state: &AppState, section: &str, update: Option<&Value>)
         let response = if section == "admin" {
             let body =
                 serde_json::from_value(value.clone()).map_err(|_| "Invalid admin settings.")?;
-            crate::save_admin_settings(state, body).await
+            // Already one task with the account locks (see the tools/call handler).
+            crate::save_admin_settings_now(state, body).await
         } else {
             let body = serde_json::from_value(value.clone())
                 .map_err(|_| "Invalid link preview settings.")?;
             crate::save_preview_settings(state, body).await
         };
         if !response.status().is_success() {
-            return Err("Could not save settings.".into());
+            // The save's own message is fixed text that never quotes the request, and
+            // says what to do (for example, to read the network list before a switch-on).
+            let message = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+                .and_then(|body| body.get("message")?.as_str().map(str::to_owned));
+            return Err(message.unwrap_or_else(|| "Could not save settings.".into()));
         }
     }
     let value = if section == "admin" {
-        crate::admin_settings(state).await
+        crate::admin_settings_view(state).await
     } else {
         json!(state.preview_service.load_settings().await)
     };

@@ -3984,6 +3984,473 @@ ok('a tap whose message arrives 13 s later (catch-up after waking) still scrolls
 ok('scrolling the chat yourself while a tap waits for its message: the view is not moved',tapShow.left&&!tapShow.left.flash);
 ok('a plain tap on the chat while a notification waits does not cancel its jump',tapShow.tapped?.inView&&tapShow.tapped?.flash);
 if(checks.slice(-3).some(c=>!c.pass))console.error('TAPSHOW',JSON.stringify(tapShow));
+// After a tap's jump the line stays where it was put while the chat settles around it: content
+// above it growing (pictures, link cards) or shrinking, a redraw (catch-up, decrypting), a plain
+// tap on the chat. Scrolling yourself, sending, or the hold's time running out lets it go.
+// (Chromium keeps the view in place by itself — "scroll anchoring" — which iPhone Safari does not
+// do reliably: it is turned off here so the page's own hold is what is tested.)
+await load(390,844,true);
+const tapHold=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000), out={};
+ area.style.overflowAnchor='none';
+ const rowOf=id=>document.querySelector('#chat-area .msg-row[data-msg-id="'+id+'"]');
+ const top=id=>{const r=rowOf(id);return r?Math.round(r.getBoundingClientRect().top-area.getBoundingClientRect().top):null;};
+ const inView=id=>{const r=rowOf(id);if(!r)return false;const a=area.getBoundingClientRect(),b=r.getBoundingClientRect();return b.top>=a.top-2&&b.bottom<=a.bottom+2;};
+ const grow=(id,px)=>{const r=rowOf(id);if(r)r.style.paddingTop=px+'px';};
+ const t=y=>new Touch({identifier:1,target:area,clientX:50,clientY:y});
+ const jump=async(chan,base,at)=>{
+  for(let i=0;i<60;i++) addMessage('preview',chan,{ts:now-900+i*5,from:i===at?'alex':'river',text:i===at?'ghost: held line':'line '+i,kind:'privmsg',id:base+i});
+  setActive('preview','#dev'); await wait(200);
+  jumpToMessage('preview',chan,now-900+at*5,'alex',{id:base+at},{live:true}); await wait(700);
+  return top(base+at);
+ };
+ // 1. a picture above it finishes loading (the rows above grow): the line stays put
+ let at=await jump('#hold1',8000,30); out.start1=at;
+ for(const id of [8010,8020,8028]) grow(id,250); await wait(200);
+ out.grown={top:top(8030),inView:inView(8030),start:at};
+ // 2. rows above get shorter (decrypted text shorter than its ciphertext)
+ for(const id of [8010,8020,8028]) grow(id,0); await wait(200);
+ out.shrunk={top:top(8030),inView:inView(8030),start:at};
+ // 3. a redraw with taller rows above (catch-up / decrypting draws the chat again)
+ getBuf('preview','#hold1').forEach(m=>{ if(m.id>=8001&&m.id<=8029) m.text='a much longer line that wraps across several lines on a phone-sized chat '.repeat(3); });
+ renderChat(); await wait(200);
+ out.redrawn={top:top(8030),inView:inView(8030),start:at};
+ // 4. a plain tap on the chat (no scroll), then more growth above: still held
+ area.dispatchEvent(new TouchEvent('touchstart',{touches:[t(300)],bubbles:true}));
+ area.dispatchEvent(new TouchEvent('touchend',{touches:[],bubbles:true}));
+ grow(8015,300); await wait(200);
+ out.tapped={top:top(8030),inView:inView(8030),start:at,held:(typeof _jumpHoldLive==='function'&&!!_jumpHoldLive())};
+ // 5. a touch that scrolls lets go: later growth above is not followed
+ area.dispatchEvent(new TouchEvent('touchstart',{touches:[t(300)],bubbles:true}));
+ area.dispatchEvent(new TouchEvent('touchmove',{touches:[t(200)],bubbles:true}));
+ const before=top(8030); grow(8016,300); await wait(200);
+ out.scrolled={held:(typeof _jumpHoldLive==='function'&&!!_jumpHoldLive()),anchor:_jumpAnchor,moved:top(8030)-before};
+ // 6. the hold runs out
+ const saved=typeof JUMP_HOLD_MS==='number'?JUMP_HOLD_MS:10000; window.JUMP_HOLD_MS=600;
+ try{ at=await jump('#hold2',8100,30); await wait(700); const b=top(8130); grow(8120,300); await wait(200); out.expired={held:(typeof _jumpHoldLive==='function'&&!!_jumpHoldLive()),moved:top(8130)-b}; }
+ finally{ window.JUMP_HOLD_MS=saved; }
+ // 7. sending a message goes to the bottom and ends the hold
+ at=await jump('#hold3',8200,30);
+ addMessage('preview','#hold3',{ts:now,from:(networks.find(n=>n.config.id==='preview')||{}).nick||'me',text:'my reply',kind:'privmsg',id:8299,own:true});
+ await wait(400);
+ out.sent={held:(typeof _jumpHoldLive==='function'&&!!_jumpHoldLive()),atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10};
+ // 8. another chat opened: the hold ends
+ at=await jump('#hold4',8300,30); setActive('preview','#dev'); await wait(100);
+ out.switched={held:(typeof _jumpHoldLive==='function'&&!!_jumpHoldLive())};
+ area.style.overflowAnchor='';
+ return out;
+})()`);
+const near=(o)=>o&&o.inView&&Math.abs(o.top-o.start)<=3;
+ok('after a tap\'s jump, pictures loading above the line do not push it out of view',near(tapHold.grown));
+ok('after a tap\'s jump, rows above getting shorter do not pull the line out of view',near(tapHold.shrunk));
+ok('after a tap\'s jump, a redraw of the chat keeps the line where it was',near(tapHold.redrawn));
+ok('after a tap\'s jump, a plain tap on the chat keeps the line held',near(tapHold.tapped)&&tapHold.tapped.held);
+ok('after a tap\'s jump, scrolling the chat yourself lets the line go',tapHold.scrolled&&!tapHold.scrolled.held&&!tapHold.scrolled.anchor&&tapHold.scrolled.moved>=250);
+ok('a jump\'s hold ends after its time',tapHold.expired&&!tapHold.expired.held&&tapHold.expired.moved>=250);
+ok('sending a message after a jump goes to the bottom and ends the hold',tapHold.sent&&!tapHold.sent.held&&tapHold.sent.atBottom);
+ok('opening another chat ends a jump\'s hold',tapHold.switched&&!tapHold.switched.held);
+if(checks.slice(-8).some(c=>!c.pass))console.error('TAPHOLD',JSON.stringify(tapHold));
+// More of the hold: a redraw keeps the line where it was held even when it could not be centred
+// (near the start of the chat) and older lines come in above it; a hold that runs out at the
+// bottom follows new lines again; a real swipe, and a scroll the page did not make (a desktop
+// middle-click autoscroll, a scrollbar dragged), end it and the view stays where it was put; a
+// send while the app is coming back cancels the jump being done again as it shows.
+const holdSetup=async(chan,base,at,n=60)=>ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ area.style.overflowAnchor='none';
+ for(let i=0;i<${n};i++) addMessage('preview','${chan}',{ts:now-900+i*5,from:i===${at}?'alex':'river',text:i===${at}?'ghost: held line':'line '+i,kind:'privmsg',id:${base}+i});
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','${chan}',now-900+${at}*5,'alex',{id:${base}+${at}},{live:true}); await wait(700);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="'+(${base}+${at})+'"]');
+ return r?Math.round(r.getBoundingClientRect().top-area.getBoundingClientRect().top):null;
+})()`);
+const holdTop=id=>ev(`(()=>{const area=document.getElementById('chat-area'),r=document.querySelector('#chat-area .msg-row[data-msg-id="${id}"]');if(!r)return null;const a=area.getBoundingClientRect(),b=r.getBoundingClientRect();return {top:Math.round(b.top-a.top),inView:b.top>=a.top-2&&b.bottom<=a.bottom+2,held:typeof _jumpHoldLive==='function'&&!!_jumpHoldLive(),scrollTop:Math.round(area.scrollTop),atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10};})()`);
+const hold2={};
+await load(390,844,true);
+// a. near the start: not centred; older lines arrive above it and the chat is drawn again
+hold2.nearStart=await holdSetup('#hold5',8400,1);
+await ev(`(async()=>{const now=Math.floor(Date.now()/1000),buf=getBuf('preview','#hold5');
+ for(let i=0;i<30;i++) buf.unshift({ts:now-3000+i,from:'river',text:'older '+i,kind:'privmsg',id:8370+i});
+ renderChat(); await new Promise(r=>setTimeout(r,300));})()`);
+hold2.afterOlder=await holdTop(8401);
+// b. the hold runs out with the chat at its bottom: a new line is followed
+await ev(`window._savedHold=typeof JUMP_HOLD_MS==='number'?JUMP_HOLD_MS:10000; window.JUMP_HOLD_MS=1600;`);
+try{ await holdSetup('#hold6',8500,59);
+ hold2.beforeExpiry=await ev(`({held:typeof _jumpHoldLive==='function'&&!!_jumpHoldLive(),anchor:_jumpAnchor,atBottom:(a=>a.scrollHeight-a.scrollTop-a.clientHeight<10)(document.getElementById('chat-area'))})`);
+ await sleep(1300);
+ await ev(`addMessage('preview','#hold6',{ts:Math.floor(Date.now()/1000),from:'river',text:'after the hold',kind:'privmsg',id:8599});`); await sleep(500);
+ hold2.followed=await holdTop(8599);
+}finally{ await ev(`window.JUMP_HOLD_MS=window._savedHold;`); }
+// c. a real swipe during the hold: it ends, and later growth above is not undone
+await holdSetup('#hold7',8600,30);
+const beforeSwipe=await holdTop(8630);
+await swipe(200,600,200);
+hold2.swiped=await holdTop(8630); hold2.swiped.scrolledBy=hold2.swiped.scrollTop-beforeSwipe.scrollTop;
+await ev(`(()=>{const r=document.querySelector('#chat-area .msg-row[data-msg-id="8615"]');if(r)r.style.paddingTop='300px';})()`); await sleep(300);
+hold2.swipedLater=await holdTop(8630);
+// d. a scroll the page did not make (no touch, wheel or key): it ends, the view stays put
+await holdSetup('#hold8',8700,30);
+await ev(`(()=>{const a=document.getElementById('chat-area');a.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:1,bubbles:true}));a.scrollTop-=200;})()`); await sleep(300);
+hold2.autoscroll=await holdTop(8730);
+await ev(`renderChat()`); await sleep(300);
+hold2.autoscrollRedrawn=await holdTop(8730);
+// a finger's real tap on the held line (it also sends a mouse event) keeps the hold
+await holdSetup('#hold10',8900,30);
+{ const p=await ev(`(()=>{const r=document.querySelector('#chat-area .msg-row[data-msg-id="8930"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+  await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[p]}); await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]}); await sleep(200);
+  const b=await holdTop(8930);
+  await ev(`(()=>{const r=document.querySelector('#chat-area .msg-row[data-msg-id="8915"]');if(r)r.style.paddingTop='300px';})()`); await sleep(300);
+  hold2.fingerTap={...(await holdTop(8930)),start:b.top}; }
+// a link card growing in the first row on screen (its own layout keeping) does not move the held line
+await holdSetup('#hold11',9000,30);
+{ const b=await holdTop(9030);
+  await ev(`(()=>{const area=document.getElementById('chat-area'),top=area.getBoundingClientRect().top;
+   const first=[...area.querySelectorAll('.msg-row')].find(r=>r.getBoundingClientRect().bottom>top);
+   const tgt=()=>document.querySelector('#chat-area .msg-row[data-msg-id="9030"]'), start=tgt().getBoundingClientRect().top;
+   withTweetLayoutChange(()=>{ first.style.paddingBottom='300px'; });
+   return (async()=>{ const off=[]; for(let f=0;f<12;f++){ await new Promise(r=>requestAnimationFrame(r)); off.push(Math.round(tgt().getBoundingClientRect().top-start)); } window._cardOff=off; })();})()`); await sleep(200);
+  hold2.card={...(await holdTop(9030)),start:b.top,frames:await ev(`window._cardOff`)}; }
+// (and a card growing ABOVE the first row on screen, which the card's own layout keeping corrects
+// for: in no frame does the held line move — the two corrections are not both applied)
+await holdSetup('#hold15',9400,30);
+hold2.cardFrames=await ev(`(async()=>{const area=document.getElementById('chat-area'),top=area.getBoundingClientRect().top;
+ const tgt=()=>document.querySelector('#chat-area .msg-row[data-msg-id="9430"]');
+ const start=tgt().getBoundingClientRect().top;
+ const rows=[...area.querySelectorAll('.msg-row')], i=rows.findIndex(r=>r.getBoundingClientRect().bottom>top);
+ const above=rows[Math.max(0,i-2)];
+ withTweetLayoutChange(()=>{ above.style.paddingTop='300px'; });
+ const off=[]; for(let f=0;f<12;f++){ await new Promise(r=>requestAnimationFrame(r)); off.push(Math.round(tgt().getBoundingClientRect().top-start)); }
+ return off;})()`);
+// a line taller than the chat, redrawn much shorter, stays on screen
+await holdSetup('#hold12',9100,30);
+await ev(`(async()=>{const m=getBuf('preview','#hold12').find(x=>x.id===9130); m.text='ghost: '+'tall line '.repeat(600); renderChat(); await new Promise(r=>setTimeout(r,300));
+ jumpToMessage('preview','#hold12',m.ts,'alex',{id:9130},{live:true}); await new Promise(r=>setTimeout(r,700));
+ m.text='ghost: short now'; renderChat(); await new Promise(r=>setTimeout(r,300));})()`);
+hold2.shrunkTall=await holdTop(9130);
+// e. the app comes back from the background and you send at once: no jump back to the line
+hold2.replay=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<60;i++) addMessage('preview','#hold9',{ts:now-900+i*5,from:i===30?'alex':'river',text:i===30?'ghost: held line':'line '+i,kind:'privmsg',id:8800+i});
+ setActive('preview','#dev'); await wait(200);
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#hold9',now-900+150,'alex',{id:8830},{live:true}); await wait(700); }finally{ delete document.hidden; }
+ const queued=!!_jumpOnVisible;
+ document.dispatchEvent(new Event('visibilitychange'));
+ { const inp=document.getElementById('msg-input'), hi=handleInput;
+   try{ handleInput=async()=>{ addMessage('preview','#hold9',{ts:now,from:(networks.find(n=>n.config.id==='preview')||{}).nick||'me',text:'my reply',kind:'privmsg',id:8899,own:true}); };
+     inp.value='my reply'; await doSend({focus:false}); }finally{ handleInput=hi; inp.value=''; } }
+ await wait(800);
+ const sent={queued,atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10,held:typeof _jumpHoldLive==='function'&&!!_jumpHoldLive()};
+ // (control: the same without a send is jumped to again as the app shows)
+ for(let i=0;i<60;i++) addMessage('preview','#hold13',{ts:now-900+i*5,from:i===30?'alex':'river',text:i===30?'ghost: held line':'line '+i,kind:'privmsg',id:9200+i});
+ setActive('preview','#dev'); await wait(200);
+ // (its first hold runs out while hidden, and the page's own go-to-bottom of a redraw follows:
+ // neither is you, so the jump is still done again as it shows, with a hold of its own)
+ const savedMs=JUMP_HOLD_MS; JUMP_HOLD_MS=300;
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#hold13',now-900+150,'alex',{id:9230},{live:true}); await wait(700); }finally{ delete document.hidden; JUMP_HOLD_MS=savedMs; }
+ const queued2=!!_jumpOnVisible, expired=!_jumpHoldLive(); _jumpAnchor=false; scrollForce(); await wait(100);
+ const wentDown=area.scrollHeight-area.scrollTop-area.clientHeight<10;
+ document.dispatchEvent(new Event('visibilitychange')); await wait(500);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="9230"]'), a=area.getBoundingClientRect(), b=r?.getBoundingClientRect();
+ sent.control={queued:queued2,expired,wentDown,held:!!_jumpHoldLive(),inView:!!b&&b.top>=a.top-2&&b.bottom<=a.bottom+2};
+ return sent;
+})()`);
+await ev(`document.getElementById('chat-area').style.overflowAnchor='';`);
+ok('a redraw with older lines above a held line near the start keeps it where it was',hold2.afterOlder&&hold2.afterOlder.inView&&Math.abs(hold2.afterOlder.top-hold2.nearStart)<=3);
+ok('a hold that runs out at the bottom of the chat follows new lines again',hold2.beforeExpiry?.held&&hold2.beforeExpiry?.anchor&&hold2.beforeExpiry?.atBottom&&hold2.followed&&hold2.followed.inView&&hold2.followed.atBottom);
+ok('a real swipe during a hold ends it, and the view is not pulled back afterwards',hold2.swiped&&Math.abs(hold2.swiped.scrolledBy)>=100&&!hold2.swiped.held&&hold2.swipedLater&&hold2.swipedLater.top-hold2.swiped.top>=250);
+ok('a middle-click autoscroll ends a hold and the view stays where it went, also after a redraw',hold2.autoscroll&&!hold2.autoscroll.held&&hold2.autoscroll.top>=300&&hold2.autoscrollRedrawn&&Math.abs(hold2.autoscrollRedrawn.top-hold2.autoscroll.top)<=3);
+ok('a finger\'s real tap on the held line keeps the hold',hold2.fingerTap&&hold2.fingerTap.held&&hold2.fingerTap.inView&&Math.abs(hold2.fingerTap.top-hold2.fingerTap.start)<=3);
+ok('a link card growing above the held line does not move it',hold2.card&&hold2.card.held&&Math.abs(hold2.card.top-hold2.card.start)<=3&&Array.isArray(hold2.card.frames)&&hold2.card.frames.every(d=>Math.abs(d)<=3)&&Array.isArray(hold2.cardFrames)&&hold2.cardFrames.every(d=>Math.abs(d)<=3));
+ok('a held line redrawn much shorter stays on screen',hold2.shrunkTall&&hold2.shrunkTall.inView);
+ok('sending as the app comes back cancels the jump being done again',hold2.replay&&hold2.replay.queued&&hold2.replay.atBottom&&!hold2.replay.held&&hold2.replay.control?.queued&&hold2.replay.control?.expired&&hold2.replay.control?.wentDown&&hold2.replay.control?.held&&hold2.replay.control?.inView);
+if(checks.slice(-8).some(c=>!c.pass))console.error('TAPHOLD2',JSON.stringify(hold2));
+// A left mouse press during a hold (an overlay scrollbar dragged) lets go of the jump: a redraw
+// afterwards does not bring the line back. A held join/part line folded up again by a redraw is
+// opened again (the chat does not run off to its top). A held line taller than the chat stays
+// centred, not top-aligned, when the keyboard shortens the chat.
+const hold3={};
+await holdSetup('#hold16',9500,30);
+await ev(`(()=>{const a=document.getElementById('chat-area');a.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true}));a.scrollTop-=200;})()`); await sleep(300);
+hold3.left=await holdTop(9530); await ev(`renderChat()`); await sleep(300); hold3.leftRedrawn=await holdTop(9530);
+hold3.folded=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ area.style.overflowAnchor='none';
+ for(let i=0;i<30;i++) addMessage('preview','#hold17',{ts:now-900+i,from:'river',text:'line '+i,kind:'privmsg',id:9600+i});
+ for(let i=0;i<3;i++) addMessage('preview','#hold17',{ts:now-800+i,from:'joiner'+i,text:'',kind:'join'});
+ for(let i=0;i<30;i++) addMessage('preview','#hold17',{ts:now-700+i,from:'river',text:'after '+i,kind:'privmsg',id:9640+i});
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#hold17',now-799,'joiner1'); await wait(800);
+ const shown=()=>{const r=[...area.querySelectorAll('.msg-row')].find(x=>Number(x.dataset.ts)===now-799&&x.dataset.from==='joiner1');if(!r)return null;const a=area.getBoundingClientRect(),b=r.getBoundingClientRect();return {inView:b.height>0&&b.top>=a.top-2&&b.bottom<=a.bottom+2,top:Math.round(b.top-a.top)};};
+ const before=shown(); renderChat(); await wait(300);
+ const out={before,after:shown(),scrollTop:Math.round(area.scrollTop),held:!!_jumpHoldLive()};
+ area.style.overflowAnchor=''; return out;
+})()`);
+await holdSetup('#hold18',9700,30);
+hold3.tall=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area');
+ const m=getBuf('preview','#hold18').find(x=>x.id===9730); m.text='ghost: '+'tall line '.repeat(600); renderChat(); await wait(300);
+ jumpToMessage('preview','#hold18',m.ts,'alex',{id:9730},{live:true}); await wait(700);
+ const h0=area.clientHeight; area.style.flex='none'; area.style.height=(h0-300)+'px'; await wait(300);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="9730"]'), a=area.getBoundingClientRect(), b=r.getBoundingClientRect(), mid=a.top+a.height/2;
+ const out={covers:b.top<mid&&b.bottom>mid,topAligned:Math.abs(b.top-a.top)<=3,centred:Math.abs((b.top+b.bottom)/2-mid)<=3,held:!!_jumpHoldLive()};
+ area.style.flex=''; area.style.height=''; return out;
+})()`);
+await ev(`document.getElementById('chat-area').style.overflowAnchor='';`);
+ok('a left mouse press during a hold lets go of the jump: a redraw does not bring the line back',hold3.left&&!hold3.left.held&&hold3.leftRedrawn&&Math.abs(hold3.leftRedrawn.top-hold3.left.top)<=3);
+ok('a held join/part line folded up again by a redraw is opened again and stays in view',hold3.folded?.before?.inView&&hold3.folded?.after?.inView&&hold3.folded.scrollTop>0);
+ok('a held line taller than the chat stays centred when the chat gets shorter',hold3.tall&&hold3.tall.covers&&hold3.tall.centred&&!hold3.tall.topAligned&&hold3.tall.held);
+if(checks.slice(-3).some(c=>!c.pass))console.error('TAPHOLD3',JSON.stringify(hold3));
+// A swipe that starts on a line a redraw then takes out of the chat is still seen as a swipe. A
+// mouse press after a line arrived below a jump at the bottom does not turn following back on.
+// A redraw that crosses the hold's deadline puts the line back before the hold ends. A mouse
+// press while the jump waits to be done again as the app shows cancels it; the app rejoining
+// the channel by itself does not. A held line dropped from the chat lets go of the jump. A
+// join/part group you fold up stays folded.
+const hold4={};
+await holdSetup('#hold19',9800,30);
+hold4.detached=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), row=document.querySelector('#chat-area .msg-row[data-msg-id="9830"]');
+ const t=y=>new Touch({identifier:1,target:row,clientX:50,clientY:y});
+ row.dispatchEvent(new TouchEvent('touchstart',{touches:[t(400)],bubbles:true}));
+ renderChat(); await wait(50);
+ const gone=!row.isConnected;
+ row.dispatchEvent(new TouchEvent('touchmove',{touches:[t(300)],bubbles:true}));
+ row.dispatchEvent(new TouchEvent('touchend',{touches:[],bubbles:true}));
+ return {gone,held:!!_jumpHoldLive(),anchor:_jumpAnchor};})()`);
+await holdSetup('#hold20',9900,59);
+hold4.below=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ addMessage('preview','#hold20',{ts:now,from:'river',text:'a tall one '.repeat(300),kind:'privmsg',id:9960}); await wait(200);
+ area.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true})); await wait(50);
+ const st=area.scrollTop;
+ addMessage('preview','#hold20',{ts:now+1,from:'river',text:'and another',kind:'privmsg',id:9961}); await wait(400);
+ return {anchor:_jumpAnchor,away:_userScrolledAway,stayed:Math.abs(area.scrollTop-st)<=3};})()`);
+hold4.deadline=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ area.style.overflowAnchor='none';
+ for(let i=0;i<30;i++) addMessage('preview','#hold21',{ts:now-900+i,from:'river',text:'tall above '.repeat(60),kind:'privmsg',id:10000+i});
+ addMessage('preview','#hold21',{ts:now-800,from:'alex',text:'ghost: held line',kind:'privmsg',id:10030});
+ for(let i=0;i<100;i++) addMessage('preview','#hold21',{ts:now-700+i,from:'river',text:'below '+i,kind:'privmsg',id:10031+i});
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#hold21',now-800,'alex',{id:10030},{live:true}); await wait(700);
+ const topOf=()=>{const r=document.querySelector('#chat-area .msg-row[data-msg-id="10030"]');return r?Math.round(r.getBoundingClientRect().top-area.getBoundingClientRect().top):null;};
+ const start=topOf();
+ _jumpHold.until=Date.now()-1;   // (the hold's time runs out just as this redraw comes)
+ getBuf('preview','#hold21').forEach(m=>{ if(m.id<10030) m.text='short'; }); renderChat();
+ _restoreMessageJump();   // (a history page restores once more after its redraw: see prependLogs)
+ await wait(200);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="10030"]'), a=area.getBoundingClientRect(), b=r?.getBoundingClientRect();
+ const out={start,top:topOf(),inView:!!b&&b.top>=a.top-2&&b.bottom<=a.bottom+2,held:!!_jumpHoldLive()};
+ // (and when that redraw also drops the line, the jump is let go of)
+ jumpToMessage('preview','#hold21',now-800,'alex',{id:10030},{live:true}); await wait(700);
+ _jumpHold.until=Date.now()-1;
+ const buf=getBuf('preview','#hold21'); buf.splice(buf.findIndex(m=>m.id===10030),1); renderChat(); await wait(200);
+ out.droppedAnchor=_jumpAnchor; out.droppedHeld=!!_jumpHoldLive();
+ area.style.overflowAnchor='';
+ return out;})()`);
+const replayCase=(chan,base,between)=>ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<60;i++) addMessage('preview','${chan}',{ts:now-900+i*5,from:i===30?'alex':'river',text:i===30?'ghost: held line':'line '+i,kind:'privmsg',id:${base}+i});
+ setActive('preview','#dev'); await wait(200);
+ const savedMs=JUMP_HOLD_MS; JUMP_HOLD_MS=300;
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','${chan}',now-900+150,'alex',{id:${base}+30},{live:true}); await wait(700); }finally{ delete document.hidden; JUMP_HOLD_MS=savedMs; }
+ _jumpAnchor=false; area.scrollTop=area.scrollHeight; await wait(100);
+ document.dispatchEvent(new Event('visibilitychange'));
+ ${between}
+ await wait(600);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="'+(${base}+30)+'"]'), a=area.getBoundingClientRect(), b=r?.getBoundingClientRect();
+ return {inView:!!b&&b.top>=a.top-2&&b.bottom<=a.bottom+2,atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10};})()`);
+hold4.mouseReplay=await replayCase('#hold22',10200,`area.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true}));`);
+hold4.rejoinReplay=await replayCase('#hold23',10300,`addMessage('preview','#hold23',{ts:now,from:(networks.find(n=>n.config.id==='preview')||{}).nick||'me',text:'',kind:'join'});`);
+await holdSetup('#hold24',10400,30);
+hold4.dropped=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area');
+ const buf=getBuf('preview','#hold24'); buf.splice(buf.findIndex(m=>m.id===10430),1);
+ renderChat(); await wait(300);
+ return {held:!!_jumpHoldLive(),anchor:_jumpAnchor};})()`);
+hold4.fold=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<30;i++) addMessage('preview','#hold25',{ts:now-900+i,from:'river',text:'line '+i,kind:'privmsg',id:10500+i});
+ for(let i=0;i<3;i++) addMessage('preview','#hold25',{ts:now-800+i,from:'joiner'+i,text:'',kind:'join'});
+ for(let i=0;i<30;i++) addMessage('preview','#hold25',{ts:now-700+i,from:'river',text:'after '+i,kind:'privmsg',id:10540+i});
+ setActive('preview','#dev'); await wait(200);
+ jumpToMessage('preview','#hold25',now-799,'joiner1'); await wait(800);
+ const g=[...area.querySelectorAll('.status-condensed')].find(x=>x.classList.contains('expanded'));
+ const wasOpen=!!g; g?.querySelector('.sc-summary')?.click();
+ const atOnce={held:!!_jumpHold,anchor:_jumpAnchor};
+ _restoreMessageJump(); await wait(300);
+ return {wasOpen,atOnce,folded:!!g&&!g.classList.contains('expanded'),held:!!_jumpHoldLive()};})()`);
+ok('a swipe that starts on a line a redraw takes out of the chat still ends the hold',hold4.detached?.gone&&!hold4.detached.held&&!hold4.detached.anchor);
+ok('a mouse press after a line arrived below a jump at the bottom does not turn following back on',hold4.below&&!hold4.below.anchor&&hold4.below.away&&hold4.below.stayed);
+ok('a redraw crossing the hold\'s deadline puts the line back where it was held, and the hold ends',hold4.deadline?.inView&&Math.abs(hold4.deadline.top-hold4.deadline.start)<=3&&!hold4.deadline.held&&!hold4.deadline.droppedAnchor&&!hold4.deadline.droppedHeld);
+ok('a mouse press as the app shows cancels the jump being done again',hold4.mouseReplay&&!hold4.mouseReplay.inView&&hold4.mouseReplay.atBottom);
+ok('the app rejoining the channel by itself does not cancel the jump being done again',hold4.rejoinReplay?.inView);
+ok('a held line dropped from the chat lets go of the jump',hold4.dropped&&!hold4.dropped.held&&!hold4.dropped.anchor);
+ok('a held join/part group you fold up stays folded',hold4.fold?.wasOpen&&!hold4.fold.atOnce?.held&&!hold4.fold.atOnce?.anchor&&hold4.fold.folded&&!hold4.fold.held);
+if(checks.slice(-7).some(c=>!c.pass))console.error('TAPHOLD4',JSON.stringify(hold4));
+// A middle-click after a line arrived below a jump at the bottom does not turn following back
+// on. Leaving a history window by itself (an automatic rejoin) does not cancel a jump being done
+// again as the app shows; "Jump to present" does. Tab to a link off the held view lets go of the
+// jump. Real mouse input: a scrollbar dragged and a middle-click end the hold, and the dragged-to
+// place survives the next frames and a redraw.
+const hold5={};
+await holdSetup('#hold26',11000,59);
+hold5.middle=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ addMessage('preview','#hold26',{ts:now,from:'river',text:'a tall one '.repeat(300),kind:'privmsg',id:11060}); await wait(200);
+ area.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:1,bubbles:true})); await wait(50);
+ const st=area.scrollTop;
+ addMessage('preview','#hold26',{ts:now+1,from:'river',text:'and another',kind:'privmsg',id:11061}); await wait(400);
+ return {anchor:_jumpAnchor,away:_userScrolledAway,stayed:Math.abs(area.scrollTop-st)<=3};})()`);
+hold5.history=await ev(`(()=>{
+ const before=_jumpEndedAt; _enterHistoryView('preview','#hold27'); _exitHistoryView(); return {stamped:_jumpEndedAt!==before};})()`);
+await holdSetup('#hold28',11100,30);
+hold5.tab=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area');
+ const row=document.querySelector('#chat-area .msg-row[data-msg-id="11158"]'), b=document.createElement('button'); b.textContent='link'; row.appendChild(b);
+ document.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true})); b.focus(); await wait(300);
+ const a=area.getBoundingClientRect(), r=b.getBoundingClientRect();
+ const out={held:!!_jumpHoldLive(),anchor:_jumpAnchor,inView:r.top>=a.top-2&&r.bottom<=a.bottom+2,focused:document.activeElement===b};
+ b.remove(); return out;})()`);
+await load(1280,800,false);
+await holdSetup('#hold29',11200,30);
+{ const g=await ev(`(()=>{const a=document.getElementById('chat-area').getBoundingClientRect();return {x:Math.round(a.right-4),y:Math.round(a.top+a.height/2),h:Math.round(a.height)};})()`);
+  const st0=(await holdTop(11230)).scrollTop;
+  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:g.x,y:g.y,button:'left',clickCount:1});
+  for(let i=1;i<=8;i++){ await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:g.x,y:g.y-i*15,button:'left'}); await sleep(16); }
+  await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:g.x,y:g.y-120,button:'left',clickCount:1}); await sleep(300);
+  hold5.drag=await holdTop(11230); hold5.drag.moved=hold5.drag.scrollTop-st0;
+  await ev(`renderChat()`); await sleep(300);
+  hold5.dragRedrawn=await holdTop(11230); }
+await holdSetup('#hold30',11300,30);
+{ const g=await ev(`(()=>{const a=document.getElementById('chat-area').getBoundingClientRect();return {x:Math.round(a.left+a.width/2),y:Math.round(a.top+a.height/2)};})()`);
+  await send('Input.dispatchMouseEvent',{type:'mousePressed',x:g.x,y:g.y,button:'middle',clickCount:1});
+  await send('Input.dispatchMouseEvent',{type:'mouseReleased',x:g.x,y:g.y,button:'middle',clickCount:1}); await sleep(200);
+  hold5.realMiddle=await ev(`({held:!!_jumpHoldLive(),anchor:_jumpAnchor})`); }
+await ev(`document.getElementById('chat-area').style.overflowAnchor='';`);
+ok('a middle-click after a line arrived below a jump at the bottom does not turn following back on',hold5.middle&&!hold5.middle.anchor&&hold5.middle.away&&hold5.middle.stayed);
+ok('leaving a history window by itself does not cancel a jump being done again as the app shows',hold5.history&&!hold5.history.stamped);
+ok('Tab to a link in the chat during a hold lets go of the jump; the link stays in view',hold5.tab&&!hold5.tab.held&&!hold5.tab.anchor&&hold5.tab.inView&&hold5.tab.focused);
+ok('a real scrollbar drag ends a hold and the dragged-to place survives a redraw',hold5.drag&&Math.abs(hold5.drag.moved)>=50&&!hold5.drag.held&&hold5.dragRedrawn&&Math.abs(hold5.dragRedrawn.scrollTop-hold5.drag.scrollTop)<=3);
+ok('a real middle-click ends a hold and lets go of the jump',hold5.realMiddle&&!hold5.realMiddle.held&&!hold5.realMiddle.anchor);
+if(checks.slice(-5).some(c=>!c.pass))console.error('TAPHOLD5',JSON.stringify(hold5));
+// Catch-up that drops the held line leaves the chat where it is (no pull to the bottom). A swipe
+// toward newer lines after a tall line arrived below a jump at the bottom does not turn following
+// back on. A line dropped after its hold has run out lets go of the jump.
+await load(390,844,true);
+const hold6={};
+await holdSetup('#hold31',11400,30);
+hold6.sync=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ const buf=getBuf('preview','#hold31'); buf.splice(buf.findIndex(m=>m.id===11430),1);
+ const st=area.scrollTop;
+ try{ await appendSyncLines('preview','#hold31',[{id:11470,ts:now,from:'river',text:'caught up',kind:'privmsg'}]); }catch(e){ return {error:String(e)}; }
+ await wait(400);
+ return {anchor:_jumpAnchor,away:_userScrolledAway,atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10,moved:Math.round(area.scrollTop-st)};})()`);
+await holdSetup('#hold32',11500,59);
+hold6.swipeDown=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ addMessage('preview','#hold32',{ts:now,from:'river',text:'a tall one '.repeat(300),kind:'privmsg',id:11560}); await wait(200);
+ const t=y=>new Touch({identifier:1,target:area,clientX:50,clientY:y});
+ area.dispatchEvent(new TouchEvent('touchstart',{touches:[t(500)],bubbles:true}));
+ area.dispatchEvent(new TouchEvent('touchmove',{touches:[t(400)],bubbles:true}));
+ area.scrollTop+=100; await wait(50);
+ area.dispatchEvent(new TouchEvent('touchend',{touches:[],bubbles:true})); await wait(500);
+ const st=area.scrollTop;
+ addMessage('preview','#hold32',{ts:now+1,from:'river',text:'and another',kind:'privmsg',id:11561}); await wait(400);
+ return {anchor:_jumpAnchor,away:_userScrolledAway,stayed:Math.abs(area.scrollTop-st)<=3};})()`);
+await holdSetup('#hold33',11600,30);
+hold6.afterHold=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area');
+ _jumpHold.until=Date.now()-1; await wait(150);
+ const expired=!_jumpHold&&_jumpAnchor;
+ const buf=getBuf('preview','#hold33'); buf.splice(buf.findIndex(m=>m.id===11630),1); renderChat(); await wait(200);
+ return {expired,anchor:_jumpAnchor};})()`);
+await ev(`document.getElementById('chat-area').style.overflowAnchor='';`);
+ok('catch-up that drops the held line leaves the chat where it is',hold6.sync&&!hold6.sync.error&&!hold6.sync.anchor&&hold6.sync.away&&!hold6.sync.atBottom&&Math.abs(hold6.sync.moved)<=3);
+ok('a swipe toward newer lines after a tall line arrived below a jump does not turn following back on',hold6.swipeDown&&!hold6.swipeDown.anchor&&hold6.swipeDown.away&&hold6.swipeDown.stayed);
+ok('a line dropped after its hold has run out lets go of the jump',hold6.afterHold?.expired&&!hold6.afterHold.anchor);
+if(checks.slice(-3).some(c=>!c.pass))console.error('TAPHOLD6',JSON.stringify(hold6));
+// Catch-up after you let go of a jump above the bottom (a mouse press) leaves the chat where it
+// is. A queued jump to be done again as the app shows: not cancelled by leaving a history window
+// by itself; cancelled by Enter in the message box, by Tab to a control in the chat and by
+// folding the jump's group. After a hold: a redraw that folds the jump's group up opens it
+// again; the chat getting shorter keeps the line's last place (not the middle).
+const hold7={};
+await holdSetup('#hold36',11700,30);
+hold7.syncAfterPress=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ area.dispatchEvent(new PointerEvent('pointerdown',{pointerType:'mouse',button:0,bubbles:true})); await wait(50);
+ const st=area.scrollTop;
+ try{ await appendSyncLines('preview','#hold36',[{id:11770,ts:now,from:'river',text:'caught up',kind:'privmsg'}]); }catch(e){ return {error:String(e)}; }
+ await wait(400);
+ return {atBottom:area.scrollHeight-area.scrollTop-area.clientHeight<10,moved:Math.round(area.scrollTop-st)};})()`);
+hold7.history=await replayCase('#hold37',11800,`_enterHistoryView('preview','#hold38'); _exitHistoryView();`);
+hold7.enter=await replayCase('#hold39',11900,`{ const inp=document.getElementById('msg-input'), hi=handleInput;
+  handleInput=async()=>{ addMessage('preview','#hold39',{ts:now,from:(networks.find(n=>n.config.id==='preview')||{}).nick||'me',text:'my reply',kind:'privmsg',id:11999,own:true}); };
+  try{ inp.value='my reply'; inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})); await wait(100); }finally{ handleInput=hi; inp.value=''; } }`);
+hold7.tab=await replayCase('#hold40',12000,`{ const row=document.querySelector('#chat-area .msg-row[data-msg-id="12058"]'), b=document.createElement('button'); b.textContent='link'; row.appendChild(b);
+  document.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true})); b.focus(); }`);
+const foldCase=(chan,base,expire,between)=>ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ for(let i=0;i<30;i++) addMessage('preview','${chan}',{ts:now-900+i,from:'river',text:'line '+i,kind:'privmsg',id:${base}+i});
+ for(let i=0;i<3;i++) addMessage('preview','${chan}',{ts:now-800+i,from:'joiner'+i,text:'',kind:'join'});
+ for(let i=0;i<40;i++) addMessage('preview','${chan}',{ts:now-700+i,from:'river',text:'after '+i,kind:'privmsg',id:${base}+40+i});
+ setActive('preview','#dev'); await wait(200);
+ const shown=()=>{const r=[...area.querySelectorAll('.msg-row')].find(x=>Number(x.dataset.ts)===now-799&&x.dataset.from==='joiner1');if(!r)return {inView:false};const a=area.getBoundingClientRect(),b=r.getBoundingClientRect();return {inView:b.height>0&&b.top>=a.top-2&&b.bottom<=a.bottom+2,folded:!r.closest('.status-condensed')?.classList.contains('expanded')};};
+ ${expire}
+ ${between}
+ await wait(600);
+ return {...shown(),anchor:_jumpAnchor};})()`);
+hold7.foldReplay=await foldCase('#hold41',12100,`
+ const savedMs=JUMP_HOLD_MS; JUMP_HOLD_MS=300;
+ Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ try{ jumpToMessage('preview','#hold41',now-799,'joiner1'); await wait(800); }finally{ delete document.hidden; JUMP_HOLD_MS=savedMs; }
+ document.dispatchEvent(new Event('visibilitychange'));`,
+ `[...area.querySelectorAll('.status-condensed.expanded')].forEach(g=>g.querySelector('.sc-summary')?.click());`);
+hold7.foldRedraw=await foldCase('#hold42',12200,`
+ jumpToMessage('preview','#hold42',now-799,'joiner1'); await wait(800);
+ _jumpHold.until=Date.now()-1; await wait(150);`,`renderChat();`);
+await holdSetup('#hold43',12300,1);
+hold7.resize=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area');
+ const topOf=()=>{const r=document.querySelector('#chat-area .msg-row[data-msg-id="12301"]'),a=area.getBoundingClientRect(),b=r.getBoundingClientRect();return {top:Math.round(b.top-a.top),mid:Math.abs((b.top+b.bottom)/2-(a.top+a.height/2))<=3};};
+ const start=topOf().top;
+ _jumpHold.until=Date.now()-1; await wait(150);
+ // (older lines come in above it too: it could be centred now)
+ const now=Math.floor(Date.now()/1000), buf=getBuf('preview','#hold43');
+ for(let i=0;i<30;i++) buf.unshift({ts:now-5000+i,from:'river',text:'older '+i,kind:'privmsg',id:12260+i});
+ const h0=area.clientHeight; area.style.flex='none'; area.style.height=(h0-300)+'px'; await wait(100);
+ renderChat(); await wait(200);
+ const out={start,...topOf(),anchor:_jumpAnchor};
+ area.style.flex=''; area.style.height=''; return out;})()`);
+await ev(`document.getElementById('chat-area').style.overflowAnchor='';`);
+ok('catch-up after you let go of a jump above the bottom leaves the chat where it is',hold7.syncAfterPress&&!hold7.syncAfterPress.error&&!hold7.syncAfterPress.atBottom&&Math.abs(hold7.syncAfterPress.moved)<=3);
+ok('leaving a history window by itself does not cancel a queued jump being done again',hold7.history?.inView);
+ok('Enter in the message box cancels a queued jump being done again',hold7.enter&&!hold7.enter.inView&&hold7.enter.atBottom);
+ok('Tab to a control in the chat cancels a queued jump being done again',hold7.tab&&!hold7.tab.inView);
+ok('folding the jump\'s group cancels a queued jump being done again',hold7.foldReplay&&hold7.foldReplay.folded&&!hold7.foldReplay.anchor);
+ok('after a hold, a redraw that folds the jump\'s group up opens it again',hold7.foldRedraw?.inView);
+ok('after a hold, a shorter chat keeps the line\'s last place, not the middle',hold7.resize&&Math.abs(hold7.resize.top-hold7.resize.start)<=3&&!hold7.resize.mid);
+if(checks.slice(-7).some(c=>!c.pass))console.error('TAPHOLD7',JSON.stringify(hold7));
+// A tap still waiting for its message (the app catching up) stops waiting once you send: the
+// message arriving afterwards does not pull the chat up to it.
+hold7.waitSend=await ev(`(async()=>{
+ const wait=ms=>new Promise(r=>setTimeout(r,ms)), area=document.getElementById('chat-area'), now=Math.floor(Date.now()/1000);
+ setActive('preview','#dev'); await wait(200);
+ addMessage('preview','#hold44',{ts:now-2000,from:'river',text:'older',kind:'privmsg',id:12399});
+ jumpToMessage('preview','#hold44',now-900+25,'alex',{id:12405},{live:true}); await wait(500);
+ { const inp=document.getElementById('msg-input'), hi=handleInput;
+   handleInput=async()=>{ addMessage('preview','#hold44',{ts:now,from:(networks.find(n=>n.config.id==='preview')||{}).nick||'me',text:'my reply',kind:'privmsg',id:12499,own:true}); };
+   try{ inp.value='my reply'; await doSend({focus:false}); }finally{ handleInput=hi; inp.value=''; } }
+ for(let i=0;i<60;i++) addMessage('preview','#hold44',{ts:now-900+i*5,from:i===5?'alex':'river',text:i===5?'ghost: arrives late':'line '+i,kind:'privmsg',id:12400+i});
+ await wait(800);
+ const r=document.querySelector('#chat-area .msg-row[data-msg-id="12405"]'), a=area.getBoundingClientRect(), b=r?.getBoundingClientRect();
+ return {jumped:!!b&&b.top>=a.top-2&&b.bottom<=a.bottom+2,flash:!!r?.classList.contains('flash')};})()`);
+ok('a tap still waiting for its message stops waiting once you send',hold7.waitSend&&!hold7.waitSend.jumped&&!hold7.waitSend.flash);
 // A tap with the line's id waits for that line (not another line of the same sender in the
 // same second); "Jump to latest" and scroll keys end a tap's wait like a touch does; choosing
 // an emoji with a mouse gives the message box its cursor back when it had it.
@@ -4449,6 +4916,390 @@ ok('a tap waits behind an informational alert',await ev(`(async()=>{
  [...document.querySelectorAll('button')].reverse().find(b=>b.textContent==='OK'&&b.isConnected&&b.offsetParent)?.click();
  await p.catch(()=>{}); await w(600);
  return waited&&ran;})()`));
+// The app's own chat notifications carry the tap link on an iPhone (iOS 18.4+ opens it itself
+// when tapped), also the same alert shown again without its text when locking; on a desktop none.
+const tapLinkOn=async ua=>{
+ await send('Emulation.setUserAgentOverride',{userAgent:ua});
+ await load(390,844,true);
+ return ev(`(async()=>{
+  const shown=[], reg={showNotification:async(t,o)=>{shown.push(JSON.parse(JSON.stringify(o)));},
+   getNotifications:async()=>{ const up=new Map(); for(const o of shown) up.set(o.tag,o); return [...up.values()].map(o=>({...o,title:'t',close(){}})); }};
+  const saved={sw:swRegistration,perm:Object.getOwnPropertyDescriptor(Notification,'permission'),locked:_previewsLockedNow};
+  const inp=document.getElementById('msg-input');
+  try{
+   swRegistration=reg; Object.defineProperty(Notification,'permission',{configurable:true,get:()=>'granted'});
+   _previewsLockedNow=()=>false;   // (unlocked: the first alert shows its text)
+   const meta={conn_id:'preview',target:'#general',ts:1765950000,from:'eve',msg_id:4242};
+   await _showChatNotification('eve in #general','gh0st: hi',meta);
+   await _closeMessageNotifications(true);   // (locking: shown again without its text)
+   const free=shown.map(o=>({link:o.navigate||null,locked:o.body===_LOCKED_NOTE}));
+   // text in the message box: kept for the reload once stored (no link until then)
+   const post=async id=>{ const before=shown.length; await _showChatNotification('eve in #general','gh0st: hi',{...meta,msg_id:id}); return shown[before]?.navigate||null; };
+   setActive('preview','#dev'); await new Promise(r=>setTimeout(r,100));
+   try{ sessionStorage.removeItem('cryptirc_reload_draft'); }catch(_){}
+   inp.value='a draft';
+   const held={notStored:await post(4243)};
+   // (a protected chat's draft with encryption locked here cannot be stored: the link stays off)
+   await _keepDraftForTap();
+   held.lockedLink=await post(42430); held.lockedRec=sessionStorage.getItem('cryptirc_reload_draft');
+   const prot=_reloadDraftProtected; _reloadDraftProtected=()=>false;
+   // (with the account's key here: stored sealed — never in clear)
+   const sealT0=_sealText; _sealText=async(kind,t)=>'SEALED:'+t;
+   _draftKept.text='';
+   await _keepDraftForTap();
+   const rec=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'null');
+   held.stored=rec&&rec.c==='preview'&&rec.g==='#dev'&&rec.s==='SEALED:a draft'&&!('v' in rec);
+   held.storedLink=await post(4244);
+   // the box follows you to another chat: stored again for that chat
+   setActive('preview','#lounge'); await new Promise(r=>setTimeout(r,100)); await _keepDraftForTap();
+   held.moved=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'null')?.g==='#lounge';
+   // a reply being written, lines set aside with Up, a window with unsaved work: no link
+   _replyTo={nick:'eve',text:'x',conn_id:'preview',target:'#lounge'}; held.reply=await post(4245); _replyTo=null;
+   _histDrafts.push({user:currentUser,value:'set aside'}); held.aside=await post(4246); _histDrafts.pop();
+   _overlayStack.push({name:'notepad',closeFn:()=>{}}); held.window=await post(4247); _overlayStack.pop();
+   // the box cleared: the stored draft goes
+   inp.value=''; await _keepDraftForTap();
+   held.cleared=sessionStorage.getItem('cryptirc_reload_draft')===null;
+   // a draft from before a reload not put back yet is never replaced
+   sessionStorage.setItem('cryptirc_reload_draft',JSON.stringify({c:'preview',g:'#music',t:Date.now(),v:'old one'})); _reloadDraft={c:'preview',g:'#music',t:Date.now(),v:'old one'};
+   inp.value='new text'; await _keepDraftForTap();
+   held.kept=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'null')?.v==='old one';
+   held.pendingLink=await post(4248);
+   // signing out: nothing is written back
+   _reloadDraft=null; sessionStorage.removeItem('cryptirc_reload_draft'); _draftKept.text='';
+   window._cryptircWiping=true; inp.value='after sign-out'; try{ await _keepDraftForTap(); }finally{ window._cryptircWiping=false; }
+   held.wipe=sessionStorage.getItem('cryptirc_reload_draft')===null;
+   // a draft stored sealed stays sealed when the box moves to a chat that would not need it
+   const sealT=_sealText; let protNow=true;
+   _sealText=async(kind,t)=>'SEALED:'+t.length; _reloadDraftProtected=()=>protNow; _draftKept.text=''; _draftKept.sealed=false;
+   try{
+    inp.value='secret words'; await _keepDraftForTap();
+    const r1=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'{}');
+    protNow=false; setActive('preview','status'); await new Promise(r=>setTimeout(r,100)); await _keepDraftForTap();
+    const r2=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'{}');
+    held.sticky=typeof r1.s==='string'&&!('v' in r1)&&typeof r2.s==='string'&&!('v' in r2)&&r2.g==='status';
+    inp.value=''; await _keepDraftForTap(); held.unsealedAfter=!_draftKept.sealed;
+   }finally{ _sealText=sealT; inp.value=''; sessionStorage.removeItem('cryptirc_reload_draft'); }
+   // an alert first shown with its link keeps it when shown again on a lock, even with work started
+   shown.length=0; await post(4250); _replyTo={nick:'eve',text:'x',conn_id:'preview',target:'#general'};
+   await _closeMessageNotifications(true); _replyTo=null;
+   held.keptOnLock=!!shown[0]?.navigate&&shown.length>=2&&shown.slice(1).every(o=>!!o.navigate&&o.body===_LOCKED_NOTE);
+   // an alert an older version showed (no decision kept) gets no link when a lock shows it again
+   shown.length=0; shown.push({body:'<eve> hi',tag:'cryptirc:preview:#music',data:{conn_id:'preview',target:'#music',from:'eve',ts:5,hasText:true}});
+   await _closeMessageNotifications(true);
+   const reOld=shown.slice(1).filter(o=>o.tag==='cryptirc:preview:#music');
+   held.oldNoLink=reOld.length>=1&&reOld.every(o=>!o.navigate&&o.body===_LOCKED_NOTE);
+   // a sealed draft put back after a reload is kept sealed (and its stored copy stays meanwhile)
+   {
+    const sealT=_sealText, unsealT=_unsealText, keyT=_sealKey;
+    _sealText=async(kind,t)=>'SEALED:'+t; _unsealText=async(kind,t)=>String(t).replace(/^SEALED:/,''); _sealKey=()=>true; _reloadDraftProtected=()=>false;
+    try{
+     inp.value=''; _draftKept.text=''; _draftKept.sealed=false; _draftKept.wrote=false;
+     const rec={c:'preview',g:'status',t:Date.now(),s:'SEALED:sealed words'};
+     sessionStorage.setItem('cryptirc_reload_draft',JSON.stringify(rec)); _reloadDraft=rec;
+     setActive('preview','#dev'); await new Promise(r=>setTimeout(r,100));
+     setActive('preview','status'); await new Promise(r=>setTimeout(r,300));
+     const put=inp.value;
+     const kept=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'null');
+     await _keepDraftForTap(); await new Promise(r=>setTimeout(r,100));
+     const after=JSON.parse(sessionStorage.getItem('cryptirc_reload_draft')||'null');
+     held.sealedBack=put==='sealed words'&&!!kept&&typeof after?.s==='string'&&!('v' in after)&&_draftKept.sealed;
+     // the box emptied by a send: the kept copy goes at once
+     inp.value=''; window._syncTapLink?.(); await new Promise(r=>setTimeout(r,200));
+     held.sentCleared=sessionStorage.getItem('cryptirc_reload_draft')===null;
+    }finally{ _sealText=sealT; _unsealText=unsealT; _sealKey=keyT; _reloadDraft=null; inp.value=''; sessionStorage.removeItem('cryptirc_reload_draft'); }
+   }
+   // a view without its own message box (Uploads) keeps what was stored before it
+   inp.value='for #dev'; setActive('preview','#dev'); await new Promise(r=>setTimeout(r,100)); _draftKept.text=''; await _keepDraftForTap();
+   const beforeUp=sessionStorage.getItem('cryptirc_reload_draft');
+   try{ setActive(UPLOAD_CONN,UPLOAD_TARGET); await new Promise(r=>setTimeout(r,100)); _draftKept.text=''; await _keepDraftForTap(); }catch(_){}
+   held.pseudoKept=!!beforeUp&&sessionStorage.getItem('cryptirc_reload_draft')===beforeUp;
+   setActive('preview','#dev'); await new Promise(r=>setTimeout(r,100));
+   // sign-out confirmed: nothing is stored any more
+   sessionStorage.removeItem('cryptirc_reload_draft'); _draftKept.text=''; _draftKept.wrote=false;
+   window._signingOut=true; inp.value='typed during sign-out'; try{ await _keepDraftForTap(); }finally{ window._signingOut=false; }
+   held.signOut=sessionStorage.getItem('cryptirc_reload_draft')===null;
+   // a real send empties the box: the kept copy goes at once
+   inp.value='to send'; _draftKept.text=''; await _keepDraftForTap();
+   const hadCopy=!!sessionStorage.getItem('cryptirc_reload_draft');
+   { const hi=handleInput; try{ handleInput=async()=>{}; await doSend({focus:false}); }finally{ handleInput=hi; } }
+   await new Promise(r=>setTimeout(r,300));
+   held.realSend=hadCopy&&inp.value===''&&sessionStorage.getItem('cryptirc_reload_draft')===null;
+   _sealText=sealT0;
+   // a sealed draft being opened when a tap for another chat comes: the tap goes first
+   {
+    const unsealT=_unsealText, keyT=_sealKey; let release; const gate=new Promise(r=>{release=r;});
+    _unsealText=async(kind,t)=>{ await gate; return 'slow words'; }; _sealKey=()=>true;
+    try{
+     inp.value=''; const rec={c:'preview',g:'#music',t:Date.now(),s:'SEALED:x'};
+     sessionStorage.setItem('cryptirc_reload_draft',JSON.stringify(rec)); _reloadDraft=rec;
+     setActive('preview','#music'); await new Promise(r=>setTimeout(r,100));
+     _pendingNotifNav={conn_id:'preview',target:'#lounge',ts:null,from:null,live:true,_tapNo:++_liveTapSerial,_tapAt:Date.now(),_tapSameChat:false};
+     release(); await new Promise(r=>setTimeout(r,200));
+     held.tapFirst=inp.value==='';
+    }finally{ _unsealText=unsealT; _sealKey=keyT; _pendingNotifNav=null; _reloadDraft=null; inp.value=''; }
+   }
+   _reloadDraft=null; sessionStorage.removeItem('cryptirc_reload_draft'); _reloadDraftProtected=prot;
+   return {flag:_IOS_TAP_LINK,free,held};
+  }finally{ inp.value=''; _replyTo=null; _previewsLockedNow=saved.locked; swRegistration=saved.sw; if(saved.perm) Object.defineProperty(Notification,'permission',saved.perm); else delete Notification.permission; }
+ })()`);
+};
+const tapLinkPhone=await tapLinkOn('Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1');
+const tapLinkDesk=await tapLinkOn('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36');
+await send('Emulation.setUserAgentOverride',{userAgent:''});
+const wantLink=l=>{try{const u=new URL(l);return u.pathname==='/cryptirc/'&&JSON.stringify(Object.fromEntries(u.searchParams))===JSON.stringify({conn:'preview',target:'#general',ts:'1765950000',from:'eve',mid:'4242'});}catch(_){return false;}};
+ok('on an iPhone the app\'s chat notifications carry their tap link (also when shown again without text)',tapLinkPhone.flag&&tapLinkPhone.free.length===2&&!tapLinkPhone.free[0].locked&&tapLinkPhone.free[1].locked&&tapLinkPhone.free.every(f=>wantLink(f.link)));
+ok('on an iPhone the message box\'s text is kept for a tap\'s reload (for its chat), and the link waits for that',tapLinkPhone.held.notStored===null&&tapLinkPhone.held.lockedLink===null&&tapLinkPhone.held.lockedRec===null&&tapLinkPhone.held.stored&&!!tapLinkPhone.held.storedLink&&tapLinkPhone.held.moved&&tapLinkPhone.held.cleared);
+ok('on an iPhone a reply, lines set aside with Up, a window with unsaved work, or an earlier draft not put back yet hold the link off',tapLinkPhone.held.reply===null&&tapLinkPhone.held.aside===null&&tapLinkPhone.held.window===null&&tapLinkPhone.held.kept&&tapLinkPhone.held.pendingLink===null&&tapLinkPhone.held.wipe);
+ok('on an iPhone a sealed draft stays sealed when the box moves to an unprotected chat; an alert keeps its first link decision on a lock',tapLinkPhone.held.sticky&&tapLinkPhone.held.unsealedAfter&&tapLinkPhone.held.keptOnLock);
+ok('on an iPhone an older version\'s alert gets no link on a lock; a sealed draft put back stays sealed (its copy kept); a send clears the kept copy at once',tapLinkPhone.held.oldNoLink&&tapLinkPhone.held.sealedBack&&tapLinkPhone.held.sentCleared);
+ok('on an iPhone the kept draft is never stored in clear; Uploads keeps the earlier copy; nothing after sign-out; a real send clears it; a tap for another chat beats a draft still being opened',tapLinkPhone.held.stored&&tapLinkPhone.held.pseudoKept&&tapLinkPhone.held.signOut&&tapLinkPhone.held.realSend&&tapLinkPhone.held.tapFirst);
+ok('on a desktop the app\'s chat notifications carry no tap link',!tapLinkDesk.flag&&tapLinkDesk.free.length===2&&tapLinkDesk.free.every(f=>f.link===null));
+if(checks.slice(-7).some(c=>!c.pass))console.error('TAPLINK',JSON.stringify({tapLinkPhone,tapLinkDesk}));
+// Auto-lock across loads: a load is not activity. Reopened (iOS) or reloaded (a notification's
+// link) past the limit, the device locks as the app shows; within it, the countdown goes on from
+// the last activity, not from the load.
+const lockAtLoad=async ageMin=>{
+ await ev(`localStorage.setItem('cryptirc_vault_autolock','5');localStorage.setItem('cryptirc_vault_activity_ts',String(Date.now()-${ageMin}*60000));`);
+ await load(390,844,true);
+ return ev(`(()=>{ const due=!!window._vaultLockOnShow, idle=_vaultIdleMs(); let locked=0; const f=_deviceLockNow;
+  try{ _deviceLockNow=()=>{locked++;}; const shown=window._appShown; window._appShown=true; _vaultLockIfDueOnShow(); window._appShown=shown; }finally{ _deviceLockNow=f; }
+  localStorage.removeItem('cryptirc_vault_autolock'); localStorage.removeItem('cryptirc_vault_activity_ts');
+  return {due,locked,idleMin:Math.round(idle/60000)}; })()`);
+};
+const lockPast=await lockAtLoad(30), lockWithin=await lockAtLoad(2);
+// (the limit passing while signing in: the timer found no app shown and stopped; the state check
+// still locks, from the last activity)
+const lockLater=await ev(`(()=>{ localStorage.setItem('cryptirc_vault_autolock','5'); localStorage.setItem('cryptirc_vault_activity_ts',String(Date.now()-6*60000));
+ _vaultLastActivity=Date.now()-6*60000; clearTimeout(_vaultAutoLockTimer); _vaultAutoLockTimer=null;
+ let locked=0; const f=_deviceLockNow; try{ _deviceLockNow=()=>{locked++;}; window._appShown=true; _vaultLockIfDueOnShow(); }finally{ _deviceLockNow=f; }
+ const lockedPast=locked;
+ localStorage.setItem('cryptirc_vault_activity_ts',String(Date.now()-60000)); _vaultLastActivity=Date.now()-60000; clearTimeout(_vaultAutoLockTimer); _vaultAutoLockTimer=null;
+ _vaultLockIfDueOnShow(); const rearmed=!!_vaultAutoLockTimer;
+ clearTimeout(_vaultAutoLockTimer); _vaultAutoLockTimer=null; localStorage.removeItem('cryptirc_vault_autolock'); localStorage.removeItem('cryptirc_vault_activity_ts');
+ return {lockedPast,rearmed}; })()`);
+ok('auto-lock: a load past the limit locks the device as the app shows (the load is not activity)',lockPast.due&&lockPast.locked===1&&lockPast.idleMin>=29);
+ok('auto-lock: a load within the limit goes on counting from the last activity',!lockWithin.due&&lockWithin.locked===0&&lockWithin.idleMin>=1);
+ok('auto-lock: a limit passed while signing in still locks when the state comes; not due, the countdown is armed again',lockLater.lockedPast===1&&lockLater.rearmed);
+if(checks.slice(-3).some(c=>!c.pass))console.error('LOCKLOAD',JSON.stringify({lockPast,lockWithin,lockLater}));
+// Search panel (structured search): filters go to the server as a filter (not words), pages
+// continue from the server's cursor, chips/suggestions edit the query, encrypted chats are
+// searched on this device (and further back from history the device opens), Links / Media
+// views, the nick menu, and a lock empties everything.
+await load(1280,800,false);
+const srch=await ev(`(async()=>{
+ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ const frames=[]; const origSend=wsend, origLocal=_searchLocalOnly;
+ wsend=f=>{frames.push(JSON.parse(JSON.stringify(f)));return true;};
+ const out={};
+ const submit=()=>document.getElementById('search-submit').click();
+ try{
+  _searchLocalOnly=()=>'';   // (the harness has no encryption engine: every chat would be device-only)
+  setActive('preview','#dev');
+  const now=Math.floor(Date.now()/1000);
+  toggleSearchPanel();
+  const inp=document.getElementById('search-input');
+  out.open=document.getElementById('search-panel').classList.contains('show');
+  out.keyHelp=[...document.querySelectorAll('#search-suggest .search-sug-k')].map(e=>e.textContent).includes('from:');
+  const sentBeforeDraft=frames.length;
+  inp.value='from:Alex has:link'; inp.dispatchEvent(new Event('input')); await sleep(350);
+  out.draftPrivate=!frames.slice(sentBeforeDraft).some(f=>f.type==='search_history');
+  submit();
+  const f1=frames.filter(f=>f.type==='search_history').pop();
+  out.frame=f1&&JSON.stringify(f1.targets)==='[{"conn_id":"preview","target":"#dev"}]'&&JSON.stringify(f1.filter.from)==='["Alex"]'&&JSON.stringify(f1.filter.has)==='["link"]'&&!f1.oldest&&f1.cursor.length===0;
+  out.noWordsLeak=!frames.some(f=>f.type==='search_logs');
+  out.chips=[...document.querySelectorAll('#search-chips .search-chip')].map(c=>c.firstChild.textContent);
+  // A stale page is dropped; the current one shows, and Load older asks with the cursor.
+  handleEvent({type:'search_page',req:'stale',hits:[{t:0,line:{id:1,ts:now-50,from:'Alex',text:'old https://x.example/a',kind:'privmsg'}}]});
+  const next=[{t:0,date:'2026-12-18',id:150}];
+  handleEvent({type:'search_page',req:f1.req,hits:[
+    {t:0,line:{id:160,ts:now-100,from:'Alex',text:'see https://github.com/a/b and https://i.example/p.png',kind:'privmsg'}},
+    {t:0,line:{id:155,ts:now-200,from:'Alex',text:'again https://github.com/a/b',kind:'privmsg'}}],next,reached:now-300});
+  await sleep(150);
+  out.rows=document.querySelectorAll('#search-results .search-result').length;
+  out.staleDropped=!document.getElementById('search-results').textContent.includes('x.example');
+  const more=[...document.querySelectorAll('#search-results .search-more')].find(b=>/older/.test(b.textContent));
+  out.moreBtn=!!more;
+  // (a page with few matches already asked for the next one by itself)
+  let f2=frames.filter(f=>f.type==='search_history').pop();
+  out.autoNext=f2!==f1&&JSON.stringify(f2.cursor)===JSON.stringify(next);
+  handleEvent({type:'search_page',req:f2.req,hits:[{t:0,line:{id:120,ts:now-900,from:'Alex',text:'https://youtu.be/xyz first',kind:'privmsg'}}]});
+  await sleep(150);
+  out.rows2=document.querySelectorAll('#search-results .search-result').length;
+  out.done=/across all history/.test(document.querySelector('#search-results .search-count')?.textContent||'')&&!document.querySelector('#search-results .search-more');
+  out.order=[...document.querySelectorAll('#search-results .search-result-text')].map(e=>e.textContent.slice(0,5)).join('|');
+  // Links: each address once, shared count; Media: the picture and the video.
+  document.querySelector('#search-tabs [data-tab="links"]').click(); await sleep(50);
+  out.links=[...document.querySelectorAll('#search-results .search-link-url')].map(a=>a.getAttribute('href'));
+  out.linkCount=/shared 2 times/.test(document.getElementById('search-results').textContent);
+  document.querySelector('#search-tabs [data-tab="media"]').click(); await sleep(50);
+  out.media=document.querySelectorAll('#search-results .search-tile').length;
+  document.querySelector('#search-tabs [data-tab="messages"]').click();
+  // Removing a chip edits the query and searches again.
+  document.querySelector('#search-chips .search-chip-x').click(); await sleep(50);
+  out.afterChip=inp.value;
+  const f3=frames.filter(f=>f.type==='search_history').pop();
+  out.chipSearch=f3&&!f3.filter.from.length&&JSON.stringify(f3.filter.has)==='["link"]';
+  // Suggestions: nicks of the channel for from:, picked with the keyboard.
+  inp.value='from:Ma'; inp.setSelectionRange(7,7); inp.dispatchEvent(new Event('input')); await sleep(30);
+  out.sug=[...document.querySelectorAll('#search-suggest .search-sug-k')].map(e=>e.textContent);
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  out.picked=inp.value;
+  // Highlight, errors, too short.
+  inp.value='morning'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  submit();
+  const f4=frames.filter(f=>f.type==='search_history').pop();
+  handleEvent({type:'search_page',req:f4.req,hits:[{t:0,line:{id:101,ts:now-60,from:'Alex',text:'Morning everyone',kind:'privmsg'}}]});
+  await sleep(100);
+  out.mark=document.querySelector('#search-results mark')?.textContent;
+  inp.value='before:soon'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  out.dateError=/needs a date/.test(document.getElementById('search-results').textContent);
+  inp.value='a'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  out.short=/at least 2 characters/.test(document.getElementById('search-results').textContent);
+  inp.value='zzz'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  submit();
+  const f5=frames.filter(f=>f.type==='search_history').pop();
+  handleEvent({type:'search_page',req:f5.req,hits:[],error:'Vault locked'});
+  await sleep(50);
+  out.lockedMsg=/Unlock the vault/.test(document.getElementById('search-results').textContent);
+  // All chats: every channel of the list, one request.
+  document.querySelector('#search-opts [data-scope="all"]').click(); await sleep(50);
+  inp.value='hello'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  submit();
+  const f6=frames.filter(f=>f.type==='search_history').pop();
+  out.all=f6.targets.map(t=>t.target).join(',');
+  inp.value='hello in:#lounge'; inp.dispatchEvent(new Event('input')); await sleep(350); submit();
+  out.inChat=frames.filter(f=>f.type==='search_history').pop().targets.map(t=>t.target).join(',');
+  document.querySelector('#search-opts [data-scope="chat"]').click(); await sleep(50);
+  // Oldest first.
+  document.querySelector('#search-opts [data-order="old"]').click(); await sleep(50);
+  submit();
+  out.oldest=frames.filter(f=>f.type==='search_history').pop().oldest===true;
+  document.querySelector('#search-opts [data-order="new"]').click(); await sleep(50);
+  // An end-to-end encrypted chat: searched here, never sent; further back loads + opens history.
+  _searchLocalOnly=()=>'e2e';
+  const before=frames.length;
+  inp.value='morning'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  out.localNoSend=!frames.slice(before).some(f=>f.type==='search_history'||f.type==='search_logs');
+  out.localRows=document.querySelectorAll('#search-results .search-result').length;
+  out.localNote=/searched on this device only/i.test(document.getElementById('search-results').textContent);
+  const back=[...document.querySelectorAll('#search-results .search-more')].find(b=>/further back/.test(b.textContent));
+  out.backBtn=!!back;
+  back.click(); await sleep(50);
+  const g1=frames.filter(f=>f.type==='get_logs').pop();
+  out.backFrame=!!g1&&g1.target==='#dev'&&g1.search_cursor.length===0&&g1.req.startsWith('sb-')&&!('query' in g1)&&!('filter' in g1);
+  const localNext=[{t:0,date:'2026-12-17',id:50,files:'0123456789abcdef',offsets:[500]}];
+  handleEvent({type:'log_lines',conn_id:'preview',target:'#dev',req:g1.req,search_next:localNext,lines:[{id:50,ts:now-90000,from:'river',text:'good morning from long ago',kind:'privmsg'}]});
+  await sleep(150);
+  const g2=frames.filter(f=>f.type==='get_logs').pop();
+  out.backNext=g2!==g1&&JSON.stringify(g2.search_cursor)===JSON.stringify(localNext);
+  handleEvent({type:'log_lines',conn_id:'preview',target:'#dev',req:g2.req,lines:[]});
+  await sleep(150);
+  out.backFound=document.getElementById('search-results').textContent.includes('good morning from long ago');
+  out.backDone=![...document.querySelectorAll('#search-results .search-more')].some(b=>/further back/.test(b.textContent));
+  out.notInChat=!getBuf('preview','#dev').some(m=>m.text==='good morning from long ago');
+  const savedSend=wsend, realWs=ws, authed=_wsAuthed;
+  wsend=f=>{
+    if(f.type!=='get_logs') return savedSend(f);
+    ws={readyState:1,send:wire=>frames.push(JSON.parse(wire))}; _wsAuthed=true;
+    try{ return origSend(f); }finally{ ws=realWs; _wsAuthed=authed; }
+  };
+  _searchLocalOnly=t=>t==='#dev'||t===_STATUS_NICK_Q?'e2e':'';
+  document.querySelector('#search-opts [data-scope="all"]').click();
+  const mixedStart=frames.length;
+  inp.value='private-draft'; inp.dispatchEvent(new Event('input')); submit();
+  // Mixed: the encrypted chats stay on this device; only the others go to the server.
+  const sentTargets=()=>{ const f=frames.filter(x=>x.type==='search_history').pop(); return f?f.targets.map(t=>t.target):[]; };
+  out.mixedPrivate=_srch.local.some(L=>L.span.target==='#dev')&&!_srch.local.some(L=>L.span.target==='#lounge')&&frames.length===mixedStart+1
+    &&sentTargets().includes('#lounge')&&!sentTargets().includes('#dev')&&!sentTargets().includes(_STATUS_NICK_Q)
+    &&/searched on this device only; your search went to the server for the other chats only/.test(document.getElementById('search-results').textContent);
+  inp.value='private-draft in:#dev in:#lounge'; inp.dispatchEvent(new Event('input')); submit();
+  out.mixedInPrivate=_srch.local.length===1&&_srch.local[0].span.target==='#dev'&&frames.length===mixedStart+2&&JSON.stringify(sentTargets())==='["#lounge"]';
+  document.querySelector('#search-opts [data-scope="chat"]').click();
+  inp.value='morning'; inp.dispatchEvent(new Event('input')); submit();
+  _srchFurtherBack(); await sleep(30);
+  const abandoned=frames.filter(f=>f.type==='get_logs').pop();
+  out.privateUntracked=!!abandoned&&!_logsReqs.has(abandoned.req)&&!('sealed' in abandoned);
+  inp.value='another query'; inp.dispatchEvent(new Event('input'));
+  handleEvent({type:'log_lines',conn_id:'preview',target:'#dev',req:abandoned.req,
+    lines:[{id:123450,ts:now-90000,from:'river',text:'late private result',kind:'privmsg'}]});
+  await sleep(30);
+  out.latePrivateDropped=!getBuf('preview','#dev').some(m=>m.id===123450)&&_srchWaits.size===0&&_srch.results.length===0;
+  wsend=savedSend;
+  _searchLocalOnly=()=>'';
+  inp.value='morning'; inp.dispatchEvent(new Event('input')); submit();
+  const pending=frames.filter(f=>f.type==='search_history').pop(), pendingCount=frames.length;
+  _searchLocalOnly=()=>'unknown';
+  handleEvent({type:'search_page',req:pending.req,hits:[],next});
+  out.becamePrivate=frames.length===pendingCount&&_srch.local.length===1;
+  _searchLocalOnly=()=>'';
+  inp.value='before:'; inp.setSelectionRange(7,7); inp.dispatchEvent(new Event('input'));
+  [...document.querySelectorAll('#search-suggest .search-sug')].find(x=>x.textContent.includes('Choose a date')).click();
+  const date=document.getElementById('search-date');
+  out.dateFocus=date===document.activeElement;
+  date.value='2026-12-18'; date.dispatchEvent(new Event('change'));
+  out.datePicked=inp.value==='before:2026-12-18 '&&!document.getElementById('search-date');
+  // Leading spaces: a chip still removes its own piece; colour codes are not shown.
+  inp.value='   from:Alex  morning'; inp.dispatchEvent(new Event('input')); await sleep(350); submit();
+  out.spacedChip=[...document.querySelectorAll('#search-chips .search-chip')].map(c=>c.firstChild.textContent).join('|');
+  document.querySelector('#search-chips .search-chip-x').click(); await sleep(50);
+  out.spacedAfter=inp.value;
+  const f7=frames.filter(f=>f.type==='search_history').pop();
+  handleEvent({type:'search_page',req:f7.req,hits:[{t:0,line:{id:102,ts:now-30,from:'Alex',text:'\x0304Morning\x0f in red <img src=x onerror=alert(1)>',kind:'privmsg'}}]});
+  await sleep(100);
+  out.noCodes=!!document.querySelector('#search-results .search-result-text')&&!document.querySelector('#search-results img')&&!/[\x00-\x1f]/.test(document.querySelector('#search-results .search-result-text')?.textContent||'x');
+  // A chat list too long for one frame: cut, and said.
+  _searchLocalOnly=()=>'';
+  const chans=networks[0].channels;
+  networks[0].channels=chans.concat(Array.from({length:400},(_,i)=>({name:'#'+'界'.repeat(62)+i,names:[]})));
+  document.querySelector('#search-opts [data-scope="all"]').click(); await sleep(50);
+  inp.value='hello'; inp.dispatchEvent(new Event('input')); await sleep(400);
+  submit();
+  const f8=frames.filter(f=>f.type==='search_history').pop();
+  out.bigFrame=new TextEncoder().encode(JSON.stringify(f8)).length<=65536&&f8.targets.length<300&&/Searching the first/.test(document.getElementById('search-results').textContent);
+  out.bigDiag={len:JSON.stringify(f8).length,n:f8.targets.length,text:document.getElementById('search-results').textContent.slice(0,200)};
+  networks[0].channels=chans; _searchLocalOnly=origLocal;
+  document.querySelector('#search-opts [data-scope="chat"]').click(); await sleep(50);
+  // A lock empties the panel and what it held.
+  _closeSecretPanels();
+  out.lockEmpty=!document.getElementById('search-panel').classList.contains('show')&&_srch.results.length===0&&!document.querySelector('#search-results .search-result')&&!inp.value&&!document.querySelector('#search-chips .search-chip');
+  // The nick menu searches for that person.
+  const nick=document.createElement('span'); nick.dataset.nick='Maya'; document.getElementById('chat-area').appendChild(nick);
+  showNickMenu(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:200,clientY:200}),'Maya');
+  const item=[...document.querySelectorAll('.nick-ctx-item')].find(e=>/Links they shared/.test(e.textContent));
+  out.nickItem=!!item;
+  item&&item.click(); await sleep(400);
+  out.nickSearch=inp.value==='from:Maya has:link'&&_srch.tab==='links'&&document.getElementById('search-panel').classList.contains('show');
+  nick.remove();
+  closeSearchPanel();
+ }finally{ wsend=origSend; _searchLocalOnly=origLocal; }
+ return out;
+})()`);
+ok('search: the panel opens with the filters listed',srch.open&&srch.keyHelp);
+ok('search: typed filters go to the server as a filter for this chat, never as plain words',srch.frame&&srch.noWordsLeak&&srch.draftPrivate);
+ok('search: each filter typed shows as a chip',JSON.stringify(srch.chips)==='["from:Alex","has:link"]');
+ok('search: a stale page is dropped; results show newest first',srch.staleDropped&&srch.rows===2&&srch.rows2===3&&srch.order.startsWith('see h'));
+ok('search: a page with few matches asks for the next one from the server cursor',srch.autoNext);
+ok('search: the end of history says so and offers no more',srch.done);
+ok('search: Links lists each address once with how often it was shared',JSON.stringify(srch.links)==='["https://github.com/a/b","https://i.example/p.png","https://youtu.be/xyz"]'&&srch.linkCount);
+ok('search: Media shows the picture and the video',srch.media===2);
+ok('search: removing a chip takes the filter out and searches again',srch.afterChip==='has:link'&&srch.chipSearch);
+ok('search: from: suggests the nicks of the chat and the keyboard picks one',srch.sug.includes('from:Maya')&&srch.picked==='from:Maya ');
+ok('search: matches are highlighted',srch.mark==='Morning');
+ok('search: a bad date, a one-letter search and a locked vault are explained',srch.dateError&&srch.short&&srch.lockedMsg);
+ok('search: All chats searches every chat of the list in one request; in: narrows it',srch.all.startsWith('#dev,#lounge,#music,')&&srch.all.split(',').includes('alice')&&srch.inChat==='#lounge');
+ok('search: Oldest asks the server for the oldest first',srch.oldest);
+ok('search: an encrypted chat is searched on this device and nothing is sent',srch.localNoSend&&srch.localRows>=1&&srch.localNote);
+ok('search: Search further back loads older history page by page, opens it here and searches it',srch.backBtn&&srch.backFrame&&srch.backNext&&srch.backFound&&srch.backDone&&srch.notInChat);
+ok('search: a lock closes the panel and drops its results',srch.lockEmpty);
+ok('search: with leading spaces a chip removes its own piece; colour codes are not shown',srch.spacedChip==='from:Alex'&&srch.spacedAfter==='morning'&&srch.noCodes);
+ok('search: a chat list too long for one request is cut, and the panel says so',srch.bigFrame);
+ok('search: mixed All chats and in: send only the unencrypted chats; a chat becoming encrypted stays local',srch.mixedPrivate&&srch.mixedInPrivate&&srch.becamePrivate);
+ok('search: real private history request never registers chat work, and stale replies are isolated',srch.privateUntracked&&srch.latePrivateDropped);
+ok('search: the date field has focus and replaces its token',srch.dateFocus&&srch.datePicked);
+ok('search: the nick menu opens a search of what that person shared',srch.nickItem&&srch.nickSearch);
+if(checks.slice(-20).some(c=>!c.pass))console.error('SEARCH',JSON.stringify(srch.bigDiag),JSON.stringify(srch).slice(-600));
 ok('no runtime exceptions',errors.length===0);
 const result={passed:checks.filter(x=>x.pass).length,total:checks.length,failed:checks.filter(x=>!x.pass),errors};console.log(JSON.stringify(result));socket.close();if(result.failed.length)process.exitCode=1;
 }finally{chrome.kill();await new Promise(resolve=>server.close(resolve));await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}

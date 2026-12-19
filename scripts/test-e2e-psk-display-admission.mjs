@@ -51,14 +51,15 @@ const appFunctions = ['bk', 'getBuf', '_splitParse', '_isDMTarget', '_e2eRealTar
   'restoreSignalReactionReference', 'e2eCanRecoverSignalHistory', '_e2eEnqueue', '_enterHistoryView', '_replaceHistoryWindow', '_exitHistoryView',
   'prependLogs','appendSyncLines','_idlessRowIndex','_stampIdlessRow','addMessage','_isOwnMsg', 'stageLogSignalRecovery',
   // Round 2: the real originating send helpers/callsites, local search and self-row reconcile.
-  '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_searchLocal', '_reconcileSelfRow'];
+  '_queueChatSend', '_queueChatParts', '_chatRowText', '_e2eSendToTargets', '_splitTargets', '_srchIsMessage', '_srchCiphertext', '_srchNotText', '_srchTryLocal', '_reconcileSelfRow'];
 for (const m of appSource.matchAll(/^(?:async )?function (_psk\w+)\(/gm)) appFunctions.push(m[1]);
 const appConsts = ['DM_HISTORY_LOCKED', 'DM_HISTORY_UNAVAILABLE', 'PSK_HISTORY_LOCKED', 'PSK_HISTORY_UNAVAILABLE',
   '_e2eQueues', '_SELF_RECONCILE_TAIL','_SELF_RECONCILE_SKEW', '_rateRows', '_sentChatRows', '_rowTwins', '_queuedPlainApprovals', 'MAX_SEND_TARGETS', 'ENCRYPTED_LOCKED_INCOMPLETE',
   // FBL-2-4 (rows shown before a lock, the "copy" row text) and FBL-6-2 / FBL-6-4 (log row kinds, the windows that get no mark).
-  'DM_HISTORY_COPY', '_dmShownRows', '_LOG_ROW_KINDS', 'CHAN_LIST_CONN', 'UPLOAD_CONN'];
+  'DM_HISTORY_COPY', '_dmShownRows', '_LOG_ROW_KINDS', 'CHAN_LIST_CONN', 'UPLOAD_CONN', '_SRCH_PLACEHOLDERS'];
 for (const m of appSource.matchAll(/^const ((?:_psk|PSK_)\w+)\b/gm)) if (!appConsts.includes(m[1])) appConsts.push(m[1]);
 const subset = [
+  appSource.slice(appSource.indexOf('// ==search-core=='), appSource.indexOf('// ==/search-core==')),
   ...appConsts.map(name => appSource.match(new RegExp(`^const ${name}\\b.*$`, 'm'))?.[0]).filter(Boolean),
   ...[...new Set(appFunctions)].map(name => name==='addMessage'?extract(appSource,name)?.replace('function addMessage(','function fixtureAddMessage('):extract(appSource, name)).filter(Boolean),
 ].join('\n');
@@ -102,10 +103,18 @@ function _signalHeldDraftFor(){return false;}
 function _plainChatPieces(c,v,t,text){return [text];}
 function _rememberQueuedPlain(){}
 function _chatApprovalStillValid(){return true;}
-function renderSearchResults(c,t,q,hits){
+const _srch={filter:null,hits:[]};
+function _srchAdd(_span,m){_srch.hits.push(m);}
+function closeSearchPanel(){document.getElementById('search-results')?.replaceChildren(); _srch.hits=[]; _srch.filter=null;}
+function _srchUnavailable(){return !E2E.keyReady;}
+function _e2eEngineOk(){return true;}
+function fixtureSearch(c,t,q){
   let el=document.getElementById('search-results');
   if(!el){el=document.createElement('div');el.id='search-results';document.body.appendChild(el);}
-  el.replaceChildren(...hits.map(m=>{const d=document.createElement('div');d.className='search-result';d.textContent=m.text;return d;}));
+  _srch.hits=[];
+  _srch.filter=_srchCleanFilter(_srchParse(q).wire).f;
+  for(const m of getBuf(c,t)) _srchTryLocal({conn_id:c,target:t,mapping:'rfc1459'},m);
+  el.replaceChildren(..._srch.hits.map(m=>{const d=document.createElement('div');d.className='search-result';d.textContent=m.text;return d;}));
 }
 function renderSplitChat(){}
 function isMessagesActive(){return !!window.__inboxActive;}
@@ -1138,12 +1147,12 @@ test('round 2 P2: single-recipient optimistic shared-key sends keep wire + local
     conversationHistory.set(key,{view:{bk:key},rows:[saved]});
     renderChat();
     const domBefore = document.getElementById('rows').textContent;
-    _searchLocal('lab','#lab','round two');
+    fixtureSearch('lab','#lab','round two');
     const searchBefore = document.getElementById('search-results').textContent;
     lockDevice();
     const locked = {single:single.text,split:split.text,saved:saved.text,dom:document.getElementById('rows').textContent,
       states:[single._pskHistoryState,split._pskHistoryState,saved._pskHistoryState],refs:[single.reactionRef,split.reactionRef]};
-    _searchLocal('lab','#lab','round two');
+    fixtureSearch('lab','#lab','round two');
     locked.search = document.getElementById('search-results').textContent;
     await unlockDevice();
     const opened = {single:single.text,split:split.text,states:[single._pskHistoryState,split._pskHistoryState],
@@ -1151,7 +1160,7 @@ test('round 2 P2: single-recipient optimistic shared-key sends keep wire + local
     // setActive restores the saved window into the buffer and reopens locked rows.
     conversationHistory.delete(key); buf.push(saved); await redecryptChannelHistory('#lab');
     opened.saved = saved.text;
-    _searchLocal('lab','#lab','round two');
+    fixtureSearch('lab','#lab','round two');
     opened.search = document.getElementById('search-results').textContent;
     // A second cycle and the server's later copy of this device's own send: still no receipt.
     lockDevice(); await unlockDevice();
@@ -1200,7 +1209,7 @@ test('round 2 P2: multi-recipient shared-key sends keep a wire + proof per recip
     window.__activeKey = bk('lab','#lab2'); renderChat();
     lockDevice();
     const locked = [a.text,b.text,document.getElementById('rows').textContent];
-    _searchLocal('lab','#lab2','multi nu');
+    fixtureSearch('lab','#lab2','multi nu');
     locked.push(document.getElementById('search-results').textContent);
     await unlockDevice(); await installSlot('#lab2'); await redecryptChannelHistory('#lab2');
     const out = {sent,locked,a:a.text,b:b.text,dom:document.getElementById('rows').textContent,receipts:(await receipts())-start};
@@ -1245,7 +1254,7 @@ test('round 2 P2: rerouted incoming rows keep wire, proof/refusal and their auth
     const deferred = await routed(deferredWire,'*overflow*','[alice] ',true);
     const locked = {notice:notice.text,overflow:overflow.text,refusedSame:refused.text===refusedText,refusedState:refused._pskHistoryState,
       dom:document.getElementById('rows').textContent,deferred:deferred.text,deferredState:deferred._pskHistoryState,refs:[notice.reactionRef,overflow.reactionRef]};
-    _searchLocal('lab','#lab','rerouted notice');
+    fixtureSearch('lab','#lab','rerouted notice');
     locked.search = document.getElementById('search-results').textContent;
     // Unlock reopens the channel '#lab': the rerouted DM row in that buffer is NOT
     // opened under the display target's channel context.
@@ -1297,7 +1306,7 @@ test('round 2 P2: encrypted rows without known ciphertext are masked on lock (fa
     conversationHistory.set(key,{view:{bk:key},rows:[savedLegacy]});
     window.__activeKey = key; renderChat();
     lockDevice();
-    _searchLocal('lab','#lab','legacy');
+    fixtureSearch('lab','#lab','legacy');
     const locked = {texts:[legacy.text,savedLegacy.text,status.text,document.getElementById('rows').textContent,
       document.getElementById('search-results').textContent],kind:legacy.kind,ref:legacy.reactionRef,plain:plain.text};
     await unlockDevice(); await restoreAll();

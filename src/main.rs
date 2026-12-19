@@ -46,6 +46,7 @@ mod ipc_client;
 mod irc;
 mod lastfm;
 mod logs;
+mod search;
 mod mcp;
 mod passkeys;
 mod notifications;
@@ -693,8 +694,15 @@ pub enum ClientMessage {
                        #[serde(default)] hidden_after: Option<u64>,
                        /// The request's own id, echoed in its answer (LogLines `req`): a browser tells
                        /// an inbox preview's answer from its full history's (codex-rx13).
-                       #[serde(default)] req: Option<String> },
+                       #[serde(default)] req: Option<String>, #[serde(default)] search_cursor: Option<Vec<logs::StreamPos>> },
     SearchLogs       { conn_id: String, target: String, query: String, limit: Option<usize> },
+    /// Structured search (the search panel, search.rs): `targets` = the chats searched together
+    /// (one, or every chat the browser may search on the server), `filter` = what app.js read
+    /// from the typed words, `oldest` = oldest first, `cursor` = the previous page's `next`.
+    /// Answered with SearchPage (same `req`) to the asking socket only.
+    SearchHistory    { req: String, targets: Vec<SearchTargetWire>, filter: search::SearchFilterWire,
+                       #[serde(default)] oldest: bool, #[serde(default)] cursor: Vec<logs::StreamPos>,
+                       #[serde(default)] limit: Option<usize> },
     Sync             { conn_id: String, target: String, after_id: u64, #[serde(default)] status_view: Option<String>,
                        /// Newest reaction (timestamp) this browser has from the reaction log.
                        #[serde(default)] reactions_after: Option<i64>,
@@ -1091,8 +1099,19 @@ pub enum ServerEvent {
         /// The server's time when it answered (Unix seconds): the browser judges the age of the
         /// reaction rows it keeps (their times are the server's) by it, never by its own clock
         /// (codex-rx39).
-        #[serde(default)] server_now: i64 },
+        #[serde(default)] server_now: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] search_next: Option<Vec<logs::StreamPos>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] search_error: Option<String>,
+        #[serde(skip)] search_epoch: Option<u64> },
     SearchResults    { conn_id: String, target: String, query: String, lines: Vec<LogLine> },
+    /// One page of a SearchHistory: `hits` (chat index `t` into the request's targets, line),
+    /// `next` = the cursor for the following page (absent = everything was searched),
+    /// `reached` = the time of the last line read, `error` = why there is no page.
+    SearchPage       { req: String, hits: Vec<SearchHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] next: Option<Vec<logs::StreamPos>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] reached: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String>,
+        #[serde(skip)] search_epoch: Option<u64> },
     /// `after` (with `covered`): the position the catch-up was asked from — the answer covers
     /// (after, covered], so a browser extends what it has only from a range it holds.
     SyncLines        { conn_id: String, target: String, lines: Vec<LogLine>,
@@ -1810,6 +1829,27 @@ pub struct LogLine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrivateThread { nick: String, prefix: String, ts: i64 }
 
+/// One chat of a SearchHistory request; `view` ("server" / "query") only for "status".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchTargetWire { conn_id: String, target: String, #[serde(default)] view: Option<String> }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SearchHit { t: usize, line: LogLine }
+
+/// Most chats one SearchHistory may search together.
+const SEARCH_MAX_TARGETS: usize = 300;
+fn valid_search_cursor(cursor: &[logs::StreamPos], targets: usize) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    cursor.len() <= targets && cursor.iter().all(|p| p.t < targets && seen.insert(p.t) && if p.done {
+        p.date.is_empty() && p.offsets.is_empty() && p.files.is_empty()
+    } else {
+        p.date.len() == 10 && chrono::NaiveDate::parse_from_str(&p.date, "%Y-%m-%d").is_ok()
+            && (1..=logs::SEARCH_OPEN_FILES).contains(&p.offsets.len())
+            && p.files.len() == 16 && p.files.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+
 // ─── HTTP types ───────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)] struct RegisterBody      { username: String, #[serde(default)] email: String, password: String, #[serde(default)] code: String, #[serde(default)] captcha_id: String, #[serde(default)] captcha_answer: String }
@@ -2416,15 +2456,29 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         captchas:          Arc::new(DashMap::new()),
         admin_settings_lock: Arc::new(tokio::sync::Mutex::new(())),
         guest: Arc::new({
-            let saved_chat = admin_settings_val.as_ref().and_then(|v| v.get("guest_chat_enabled"))
+            // An "on" made under a host override that is gone now, or changed by an older
+            // build after a rollback, does not switch the panel's list on.
+            let saved_on = admin_settings_val.as_ref().map_or(GuestSavedOn::Applies, guest_saved_on);
+            let operator_now = guest::Service::operator_configured();
+            let saved_enabled = admin_settings_val.as_ref().and_then(|v| v.get("guest_chat_enabled"))
                 .and_then(|v| v.as_bool()).unwrap_or(false);
+            let saved_chat = saved_enabled && (saved_on == GuestSavedOn::Applies || operator_now);
+            // Said in the panel whether that build left the switch on (it starts off here)
+            // or off (so the admin knows why the list is not being offered).
+            let reset_by_older = !operator_now && saved_on == GuestSavedOn::ChangedByOlderBuild;
+            // ... or that "on" was made for a host server that is no longer set.
+            let on_for_host_only = !operator_now && saved_enabled && saved_on == GuestSavedOn::OperatorOnly
+                && !guest::Service::disabled_at_boot(&data_dir, false);
             let saved_uploads = admin_settings_val.as_ref().and_then(|v| v.get("guest_uploads_enabled"))
                 .and_then(|v| v.as_bool()).unwrap_or(false);
             let chat_off = guest::Service::disabled_at_boot(&data_dir, false);
             let uploads_off = guest::Service::disabled_at_boot(&data_dir, true);
-            let preset = admin_settings_val.as_ref().and_then(|v| v.get("guest_irc_server")).and_then(|v| v.as_str());
-            let guest = guest::Service::from_env(saved_chat && !chat_off, saved_uploads && !uploads_off, preset, &guest_app_base);
-            guest.chat_unsaved.store(saved_chat && chat_off, Ordering::Release);
+            let guest = guest::Service::from_env(saved_chat && !chat_off, saved_uploads && !uploads_off, admin_settings_val.as_ref(), &guest_app_base);
+            // The stored "on" with the marker: a switch-off took effect but was not saved,
+            // whichever list that "on" applied to.
+            guest.chat_unsaved.store(saved_enabled && chat_off, Ordering::Release);
+            guest.reset_by_older.store(reset_by_older, Ordering::Release);
+            guest.on_for_host_only.store(on_for_host_only, Ordering::Release);
             guest.uploads_unsaved.store(saved_uploads && uploads_off, Ordering::Release);
             guest
         }),
@@ -2673,6 +2727,7 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/admin/user/:username/email", post(route_admin_set_email).layer(DefaultBodyLimit::max(8_192)))
         .route("/admin/user/:username/upload-permission", post(route_admin_toggle_upload))
         .route("/admin/settings",        get(route_admin_get_settings).put(route_admin_put_settings))
+        .route("/admin/settings/guest-on", axum::routing::put(route_admin_put_guest_on))
         .route("/admin/adduser",         post(route_admin_add_user).layer(DefaultBodyLimit::max(4_096)))
         .route("/auth/login",            post(route_login).layer(DefaultBodyLimit::max(8_192)))
         .merge(passkeys::routes())
@@ -2728,7 +2783,8 @@ async fn run(listener: tokio::net::TcpListener, data_dir: String,
         .route("/push/test",             post(route_push_test))
         // E2E public key bundle (unauthenticated — public keys are public)
         .route("/e2e/bundle/:username",  get(route_e2e_get_bundle))
-        .route("/guest/ws",              get(guest::upgrade))
+        .route("/guest/ws",              get(guest::upgrade_legacy))
+        .route("/guest/ws2",             get(guest::upgrade))
         .route("/guest/files/:id",       get(guest_files::download))
         .route("/ws",                    get(ws_handler));
 
@@ -3370,6 +3426,61 @@ fn parse_forwarded_ip(s: &str) -> Option<std::net::IpAddr> {
         .map(canonical_ip)
 }
 
+/// Where a saved Guest Chat "on" applies. `guest_chat_scope` records it together with
+/// the switch and `guest_irc_server` values it was written with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GuestSavedOn {
+    /// Written by this build in the panel: it applies to the panel's list.
+    Applies,
+    /// Switched on under a host override: it applies to the host's server only.
+    OperatorOnly,
+    /// The values differ from the record: an older build changed them after a
+    /// rollback. Without a host override, Guest Chat then starts off and the admin
+    /// checks the list (it may hold networks that build did not show).
+    ChangedByOlderBuild,
+}
+
+fn guest_saved_on(saved: &serde_json::Value) -> GuestSavedOn {
+    let enabled = saved.get("guest_chat_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let legacy = saved.get("guest_irc_server").and_then(|v| v.as_str()).unwrap_or("none");
+    match saved.get("guest_chat_scope") {
+        Some(scope) if scope.get("enabled").and_then(|v| v.as_bool()) == Some(enabled)
+            && scope.get("legacy").and_then(|v| v.as_str()) == Some(legacy) =>
+        {
+            if scope.get("operator").and_then(|v| v.as_bool()) == Some(true) { GuestSavedOn::OperatorOnly } else { GuestSavedOn::Applies }
+        }
+        Some(_) => GuestSavedOn::ChangedByOlderBuild,
+        // A 0.5.51 file: it saved "on" with "none" only under a host override
+        // (switching on its own server needed the preset).
+        None if enabled && legacy == "none" => GuestSavedOn::OperatorOnly,
+        None => GuestSavedOn::Applies,
+    }
+}
+
+/// The `guest_chat_scope` record for a settings file about to be written.
+fn guest_chat_scope(saved: &serde_json::Value, operator: bool) -> serde_json::Value {
+    serde_json::json!({
+        "operator": operator,
+        "enabled": saved.get("guest_chat_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        "legacy": saved.get("guest_irc_server").and_then(|v| v.as_str()).unwrap_or("none"),
+    })
+}
+
+/// WEBIRC can vouch for a visitor only when CRYPTIRC_REAL_IP_HEADER names one header.
+fn webirc_header_ready() -> bool {
+    matches!(client_ip_config().header, RealIpHeader::XRealIp | RealIpHeader::XForwardedFor)
+}
+
+/// CRYPTIRC_REAL_IP_HEADER as the admin panel shows it.
+fn real_ip_header_label() -> &'static str {
+    match client_ip_config().header {
+        RealIpHeader::Auto => "auto",
+        RealIpHeader::XForwardedFor => "x-forwarded-for",
+        RealIpHeader::XRealIp => "x-real-ip",
+        RealIpHeader::Off => "off",
+    }
+}
+
 /// Resolve the full address for WEBIRC, not the rate-limit bucket. Auto/header-only
 /// fallback is deliberately not allowed when vouching for a visitor to another server.
 fn guest_webirc_ip(peer: std::net::IpAddr, headers: &HeaderMap, cfg: &ClientIpConfig) -> Option<std::net::IpAddr> {
@@ -3900,6 +4011,34 @@ mod client_ip_tests {
     }
 
     #[test]
+    fn guest_on_made_under_a_host_override_is_recognised_in_older_files() {
+        use serde_json::json;
+        use GuestSavedOn::*;
+        // 0.5.51 files (no record): "on" with "none" only happened under a host override.
+        assert_eq!(guest_saved_on(&json!({"guest_chat_enabled": true, "guest_irc_server": "none"})), OperatorOnly);
+        assert_eq!(guest_saved_on(&json!({"guest_chat_enabled": true, "guest_irc_server": "twistednet"})), Applies);
+        assert_eq!(guest_saved_on(&json!({"guest_chat_enabled": false, "guest_irc_server": "none"})), Applies);
+        // A record written with the current values decides.
+        let panel_on = json!({"guest_chat_enabled": true, "guest_irc_server": "panel", "guest_networks": [{"id": "n1"}]});
+        let scoped = |file: &serde_json::Value, operator| {
+            let mut file = file.clone();
+            file["guest_chat_scope"] = guest_chat_scope(&file, operator);
+            file
+        };
+        assert_eq!(guest_saved_on(&scoped(&panel_on, false)), Applies);
+        assert_eq!(guest_saved_on(&scoped(&panel_on, true)), OperatorOnly);
+        // Rollback: 0.5.51 then changed the switch or the server (under a host override,
+        // or selecting its own preset): recognised either way.
+        for (on, legacy) in [(true, "none"), (true, "twistednet"), (false, "twistednet")] {
+            let mut rolled = scoped(&panel_on, false);
+            rolled["guest_chat_enabled"] = json!(on);
+            rolled["guest_irc_server"] = json!(legacy);
+            assert_eq!(guest_saved_on(&rolled), ChangedByOlderBuild, "{on} {legacy}");
+            assert_ne!(guest_saved_on(&rolled), Applies);
+        }
+    }
+
+    #[test]
     fn home_href_follows_base_path() {
         assert_eq!(app_home_href(""), "/");
         assert_eq!(app_home_href("/cryptirc"), "/cryptirc");
@@ -3909,11 +4048,17 @@ mod client_ip_tests {
 async fn route_auth_status(State(state): State<AppState>) -> impl IntoResponse {
     let open = *state.registration_open.read().await;
     let has_code = !state.registration_code.read().await.is_empty();
+    // Pages before 0.5.52 read only these two flags and join through /guest/ws, which
+    // takes the host operator's fixed server without WEBIRC and nothing else: they offer
+    // Guest Chat only then, and never say the IP is shared (that endpoint never shares it).
+    let legacy = state.guest.legacy_joinable();
     Json(serde_json::json!({
         "registration_open": open,
         "requires_code": has_code,
-        "guest_chat_enabled": state.guest.active(),
-        "guest_webirc_enabled": state.guest.webirc_enabled(),
+        "guest_chat_enabled": legacy,
+        "guest_webirc_enabled": false,
+        // What this version's page offers: id, name, and whether it receives the visitor's IP.
+        "guest_networks": state.guest.public_networks(),
         "guest_uploads_enabled": state.guest.files.active(),
         "email_required": *state.email_required.read().await,
         "captcha_enabled": *state.captcha_enabled.read().await,
@@ -4051,7 +4196,13 @@ async fn route_admin_get_settings(State(state): State<AppState>, headers: Header
     if !state.auth.is_admin(&user).await {
         return StatusCode::FORBIDDEN.into_response();
     }
-    Json(admin_settings(&state).await).into_response()
+    Json(admin_settings_view(&state).await).into_response()
+}
+
+/// The admin settings as one consistent view: never taken in the middle of a save.
+pub(crate) async fn admin_settings_view(state: &AppState) -> serde_json::Value {
+    let _guard = state.admin_settings_lock.lock().await;
+    admin_settings(state).await
 }
 
 async fn admin_settings(state: &AppState) -> serde_json::Value {
@@ -4064,9 +4215,25 @@ async fn admin_settings(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "registration_open": open,
         "registration_code_set": code_set,
-        "guest_chat_enabled": state.guest.active(),
+        // The admin's switch; `guest_chat_active` says whether guests can join right now.
+        "guest_chat_enabled": state.guest.preferred(),
+        "guest_chat_active": state.guest.active(),
+        // Increases with every saved change: the panel never redraws from an older view.
+        "guest_settings_version": state.guest.settings_version(),
+        "guest_settings_run": state.guest.settings_run(),
+        // Sent back with a switch-on (see guest::Service::list_rev).
+        "guest_networks_rev": state.guest.list_rev(),
+        // Started off because an older CryptIRC changed its settings after a rollback.
+        "guest_chat_reset_by_older_version": state.guest.reset_by_older.load(Ordering::Acquire),
+        // Started off because its "on" was made for a host server that is no longer set.
+        "guest_chat_on_for_host_only": state.guest.on_for_host_only.load(Ordering::Acquire),
         "guest_chat_available": state.guest.available(),
-        "guest_irc_server": state.guest.preset(),
+        // WEBIRC passwords are reported only as webirc_set.
+        "guest_networks": state.guest.admin_networks(),
+        "guest_networks_locked": state.guest.operator_locked,
+        "guest_networks_max": guest::MAX_NETWORKS,
+        "guest_webirc_ready": state.guest.webirc_ready(),
+        "guest_real_ip_header": real_ip_header_label(),
         "guest_uploads_enabled": state.guest.files.preferred(),
         "guest_chat_unsaved": state.guest.chat_unsaved.load(Ordering::Acquire),
         "guest_uploads_unsaved": state.guest.uploads_unsaved.load(Ordering::Acquire),
@@ -4095,7 +4262,12 @@ struct AdminSettings {
     registration_open: Option<bool>,
     guest_chat_enabled: Option<bool>,
     guest_uploads_enabled: Option<bool>,
-    guest_irc_server: Option<String>,
+    /// 0.5.51 panels: refused with a refresh message (the network list replaced it).
+    guest_irc_server: Option<serde_json::Value>,
+    /// Add, edit or remove one Guest Chat network.
+    guest_network: Option<guest::NetworkOp>,
+    /// With a switch-on: the `guest_networks_rev` of the list the panel showed.
+    guest_networks_rev: Option<String>,
     registration_code: Option<String>,
     new_registration_code: Option<String>,
     #[serde(default)]
@@ -4171,20 +4343,99 @@ async fn route_admin_add_user(State(state): State<AppState>, headers: HeaderMap,
     }
 }
 
-async fn route_admin_put_settings(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<AdminSettings>) -> impl IntoResponse {
-    let Some(user) = extract_session_user(&state, &headers) else {
+async fn route_admin_put_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<AdminSettings>, axum::extract::rejection::JsonRejection>,
+) -> impl IntoResponse {
+    admin_put_settings(&state, &headers, body).await
+}
+
+/// Guest Chat and upload switch-ons from this version's panel. 0.5.51 has no such path,
+/// so a panel left open across a rollback can never switch Guest Chat on there (for
+/// whatever server that build would use) and report success.
+async fn route_admin_put_guest_on(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    // Exactly an object with one switch set to true and the list it names, nothing else
+    // (no null extras, no array form, no repeated member): refused before anything changes.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Members {
+        guest_chat_enabled: Option<serde_json::Value>,
+        guest_uploads_enabled: Option<serde_json::Value>,
+        guest_networks_rev: Option<serde_json::Value>,
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json")));
+    // (A derived struct refuses a repeated member; a map keeps only the last one.)
+    let unique = json && serde_json::from_slice::<Members>(&body).is_ok();
+    let body = unique.then(|| serde_json::from_slice::<serde_json::Value>(&body).ok()).flatten().and_then(|value| {
+        let fields = value.as_object()?;
+        let rev = fields.get("guest_networks_rev")?.as_str()?.to_owned();
+        let switch = ["guest_chat_enabled", "guest_uploads_enabled"]
+            .into_iter()
+            .find(|name| fields.get(*name) == Some(&serde_json::Value::Bool(true)))?;
+        (fields.len() == 2).then(|| serde_json::json!({ switch: true, "guest_networks_rev": rev }))
+    })
+    .and_then(|body| serde_json::from_value::<AdminSettings>(body).ok());
+    let Some(body) = body.map(Json) else {
+        // Checked after sign-in, like every admin request.
+        let Some(user) = extract_session_user(&state, &headers) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if !state.auth.is_admin(&user).await {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return (StatusCode::BAD_REQUEST, Json(Msg { message: "Only one Guest Chat switch-on is accepted here.".into() })).into_response();
+    };
+    admin_put_settings(&state, &headers, Ok(body)).await
+}
+
+async fn admin_put_settings(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Result<Json<AdminSettings>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let Some(user) = extract_session_user(state, headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if !state.auth.is_admin(&user).await {
         return StatusCode::FORBIDDEN.into_response();
     }
-    save_admin_settings(&state, body).await
+    // A fixed message: a rejection would quote the request (a WEBIRC password, an API
+    // key) back in the response and in rejection tracing.
+    let Ok(Json(body)) = body else {
+        return (StatusCode::BAD_REQUEST, Json(Msg { message: "Invalid settings request.".into() })).into_response();
+    };
+    save_admin_settings(state, body).await
 }
 
+/// Saves run on their own task: if the caller is dropped (an HTTP client or MCP
+/// request goes away), the settings file and the live settings still end up the same.
 async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::response::Response {
+    let state = state.clone();
+    tokio::spawn(async move { save_admin_settings_now(&state, body).await })
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn save_admin_settings_now(state: &AppState, body: AdminSettings) -> axum::response::Response {
     // Old clients sent whatever was displayed in the invite-code field on every
     // settings change. Once reads omit the code, those writes must never replace it.
     let legacy_code = body.registration_code.is_some();
+    // A network change is answered with its own confirmation: never saved and then
+    // reported as the refused invite code of an older panel's request.
+    if legacy_code && body.guest_network.is_some() {
+        return (StatusCode::BAD_REQUEST, Json(Msg {
+            message: "Save the Guest Chat network on its own.".into(),
+        })).into_response();
+    }
     if legacy_code && (body.registration_open.is_none() || body.new_registration_code.is_some() || body.clear_registration_code) {
         return (StatusCode::BAD_REQUEST, Json(Msg {
             message: "Refresh CryptIRC or use new_registration_code to set an invite code.".into(),
@@ -4203,17 +4454,32 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     let _guard = state.admin_settings_lock.lock().await;
     let disabling_guest = body.guest_chat_enabled == Some(false);
     let disabling_uploads = body.guest_uploads_enabled == Some(false);
-    let preset_change = if let Some(preset) = body.guest_irc_server.as_deref() {
+    if body.guest_irc_server.is_some() {
+        return (StatusCode::BAD_REQUEST, Json(Msg { message: "Refresh CryptIRC to change Guest Chat networks.".into() })).into_response();
+    }
+    let network_change = if let Some(op) = body.guest_network {
         if body.guest_chat_enabled.is_some() || body.guest_uploads_enabled.is_some() {
-            return (StatusCode::BAD_REQUEST, Json(Msg { message: "Save the server and the Guest Chat switches separately.".into() })).into_response();
+            return (StatusCode::BAD_REQUEST, Json(Msg { message: "Save the network and the Guest Chat switches separately.".into() })).into_response();
         }
-        match state.guest.preset_change(preset) {
-            Ok(target) => Some(target),
-            Err((status, message)) => return (status, Json(Msg { message: message.into() })).into_response(),
+        match state.guest.network_change(op) {
+            Ok(change) => Some(change),
+            Err((status, message)) => return (status, Json(Msg { message })).into_response(),
         }
     } else { None };
-    if (body.guest_chat_enabled == Some(true) || body.guest_uploads_enabled == Some(true)) && !state.guest.available() {
-        return (StatusCode::CONFLICT, Json(Msg { message: "Choose a Guest Chat server first.".into() })).into_response();
+    let switching_on = body.guest_chat_enabled == Some(true) || body.guest_uploads_enabled == Some(true);
+    // Switched on only for the list the admin was shown: not one changed since by another
+    // admin, nor the other list a restart with or without a host override brings.
+    if switching_on && body.guest_networks_rev.as_deref() != Some(state.guest.list_rev().as_str()) {
+        return (StatusCode::CONFLICT, Json(Msg {
+            message: "The Guest Chat networks changed since this panel showed them (or the panel is out of date). Check the list, then switch it on again.".into(),
+        })).into_response();
+    }
+    if switching_on && !state.guest.available() {
+        return (StatusCode::CONFLICT, Json(Msg { message: if state.guest.operator_locked {
+            "The host's Guest Chat server cannot be offered right now. Check the host's Guest Chat settings."
+        } else {
+            "Add a Guest Chat network first."
+        }.into() })).into_response();
     }
     if disabling_guest {
         state.guest.chat_unsaved.store(true, Ordering::Release);
@@ -4222,6 +4488,11 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     if disabling_uploads {
         state.guest.uploads_unsaved.store(true, Ordering::Release);
         state.guest.files.set_uploads(false);
+    }
+    if disabling_guest || disabling_uploads {
+        // Live state changed before anything is written, and stays changed if the
+        // write fails: views from now on are newer than any taken before this save.
+        state.guest.settings_saved();
     }
     let persist_guest = |uploads, disabled| tokio::task::block_in_place(||
         guest::Service::persist_disable(&state.data_dir, uploads, disabled));
@@ -4312,19 +4583,72 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     if set_reg_open || existing.get("registration_open").is_some() {
         existing["registration_open"] = serde_json::json!(*state.registration_open.read().await);
     }
-    if let Some(enabled) = body.guest_chat_enabled {
-        existing["guest_chat_enabled"] = serde_json::json!(enabled);
-        if enabled && state.guest.operator_locked {
-            // Removing an operator override must never activate a dusty GUI preset.
-            existing["guest_irc_server"] = serde_json::json!("none");
+    // A switch-off that is live but whose save failed (guest_*_unsaved) is saved with
+    // this change as if asked for again, so no later save keeps the saved "on" (paired
+    // with a new network list, say) for the next start.
+    let chat_switch = body.guest_chat_enabled.or_else(|| {
+        (state.guest.chat_unsaved.load(Ordering::Acquire) && !state.guest.preferred()).then_some(false)
+    });
+    let uploads_switch = body.guest_uploads_enabled.or_else(|| {
+        (state.guest.uploads_unsaved.load(Ordering::Acquire) && !state.guest.files.preferred()).then_some(false)
+    });
+    // Where the saved "on" applies, before this save changes anything (see guest_chat_scope).
+    let file_state = guest_saved_on(&existing);
+    // A 0.5.51 file names its network only in guest_irc_server. From the first save of
+    // any setting (which also writes guest_chat_scope) it is kept as a list entry, so a
+    // later rewrite of that value, here or by 0.5.51 after a rollback, cannot erase it.
+    // ("none" names nothing: left as it is, a later choice made in 0.5.51 is still read.)
+    if existing.get("guest_networks").is_none() {
+        let list = guest::Service::saved_list_form(&existing);
+        if list.as_array().is_some_and(|list| !list.is_empty()) {
+            existing["guest_networks"] = list;
         }
     }
-    if let Some(enabled) = body.guest_uploads_enabled {
+    // Started off because an older build changed the switch: from now on the file says
+    // "off" for the panel's own list, with the older-build value that list gets, so the
+    // record and the values agree again and a later rollback change is noticed.
+    let acknowledging = chat_switch.is_none() && state.guest.reset_by_older.load(Ordering::Acquire);
+    let was_operator_only = file_state != GuestSavedOn::Applies && !acknowledging;
+    if acknowledging {
+        existing["guest_chat_enabled"] = serde_json::json!(false);
+        existing["guest_irc_server"] = serde_json::json!(state.guest.legacy_preset_now());
+    }
+    if let Some(enabled) = chat_switch {
+        existing["guest_chat_enabled"] = serde_json::json!(enabled);
+        existing["guest_irc_server"] = serde_json::json!(if state.guest.operator_locked {
+            // Under a host override the list in use is the host's, so "off" is written
+            // for the saved panel list. "On" is "none": a 0.5.51 build has no such marker
+            // and must not switch on its old preset.
+            if enabled { "none" } else { guest::Service::saved_legacy_preset(&existing) }
+        } else {
+            state.guest.legacy_preset_now()
+        });
+    }
+    if let Some(enabled) = uploads_switch {
         existing["guest_uploads_enabled"] = serde_json::json!(enabled);
     }
-    if let Some(preset) = body.guest_irc_server.as_deref() {
-        existing["guest_irc_server"] = serde_json::json!(preset);
-        existing["guest_chat_enabled"] = serde_json::json!(false);
+    let webirc_removed = network_change.as_ref().is_some_and(|(_, removed)| *removed);
+    if let Some((list, _)) = &network_change {
+        existing["guest_networks"] = guest::Service::saved_form(list);
+        // While the saved "on" belongs to a removed host override, an older build
+        // must not see a preset it would switch on.
+        existing["guest_irc_server"] = serde_json::json!(if was_operator_only { "none" } else { guest::Service::legacy_preset(list) });
+    }
+    // Switched on under a host override, "on" applies to the host's server only: once
+    // the override is removed, the panel's list stays off until switched on again
+    // here (startup reads this). The list itself is kept.
+    let scope_operator = match chat_switch {
+        Some(enabled) => enabled && state.guest.operator_locked,
+        None => was_operator_only,
+    };
+    // Under a host override, an older build's change stays recognisable through
+    // unrelated saves: once the override is removed, the panel can still say why
+    // Guest Chat starts off.
+    let keep_mismatch = chat_switch.is_none()
+        && state.guest.operator_locked
+        && file_state == GuestSavedOn::ChangedByOlderBuild;
+    if !keep_mismatch {
+        existing["guest_chat_scope"] = guest_chat_scope(&existing, scope_operator);
     }
     if let Some(code) = &reg_code {
         existing["registration_code"] = serde_json::json!(code);
@@ -4349,16 +4673,20 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
     if let Some(code) = reg_code {
         *state.registration_code.write().await = code;
     }
+    state.guest.reset_by_older.store(false, Ordering::Release);
+    if chat_switch.is_some() {
+        state.guest.on_for_host_only.store(false, Ordering::Release);
+    }
     // Never activate a feature until its positive setting is on disk and the
     // independent deny marker is removed. A failed removal leaves it off.
-    if let Some(target) = preset_change {
-        state.guest.install_preset(target);
-        state.guest.chat_unsaved.store(false, Ordering::Release);
+    let network_change_saved = network_change.is_some();
+    if let Some((list, _)) = network_change {
+        state.guest.install_networks(list);
     }
     let mut guest_enable_failed = false;
     for (uploads, requested, unsaved) in [
-        (false, body.guest_chat_enabled, &state.guest.chat_unsaved),
-        (true, body.guest_uploads_enabled, &state.guest.uploads_unsaved),
+        (false, chat_switch, &state.guest.chat_unsaved),
+        (true, uploads_switch, &state.guest.uploads_unsaved),
     ] {
         if let Some(enabled) = requested {
             if enabled {
@@ -4373,6 +4701,12 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
             unsaved.store(false, Ordering::Release);
         }
     }
+    // After the live state changed: a view showing this version shows this state.
+    state.guest.settings_saved();
+    // The card's new state for a network save, read before the lock is released so
+    // no other save can change part of it meanwhile.
+    let guest_saved = network_change_saved || chat_switch.is_some() || uploads_switch.is_some();
+    let snapshot = if guest_saved { Some(admin_settings(state).await) } else { None };
     drop(_guard);
     if avatars_switched {
         avatar::remote::republish_all(&state.auth, &state.avatars, &state.connections, &state.conn_owners).await;
@@ -4390,7 +4724,25 @@ async fn save_admin_settings(state: &AppState, body: AdminSettings) -> axum::res
         })).into_response();
     }
     if !guests_drained {
-        return (StatusCode::ACCEPTED, Json(Msg { message: "Guest Chat is off; existing sessions are still closing.".into() })).into_response();
+        return (StatusCode::ACCEPTED, Json(serde_json::json!({
+            "message": "Guest Chat is off; existing sessions are still closing.",
+            "settings": snapshot,
+        }))).into_response();
+    }
+    if let (true, Some(snapshot)) = (network_change_saved, &snapshot) {
+        // The save itself says what it did, with the card's new state, so the panel is
+        // right even if a later refresh fails.
+        return (StatusCode::OK, Json(serde_json::json!({
+            "message": if webirc_removed { "Network saved. Its WEBIRC password was removed because the server changed." } else { "Settings updated." },
+            // Older servers ignore guest_network and answer only "Settings updated.".
+            "guest_network_saved": true,
+            "webirc_removed": webirc_removed,
+            "settings": snapshot,
+        }))).into_response();
+    }
+    if let Some(snapshot) = snapshot {
+        // A Guest Chat switch save returns the card's new (versioned) state too.
+        return (StatusCode::OK, Json(serde_json::json!({ "message": "Settings updated.", "settings": snapshot }))).into_response();
     }
     (StatusCode::OK, Json(Msg { message: "Settings updated.".into() })).into_response()
 }
@@ -7411,6 +7763,7 @@ fn canonicalize_cmd_ids(mut cmd: ClientMessage) -> ClientMessage {
         // re-cased id was refused as "not this account's" by owns_conn).
         ClientMessage::E2EFetchBundle { conn_id: Some(conn_id), .. }
         | ClientMessage::E2ERelayX3DH { conn_id: Some(conn_id), .. } => *conn_id = canonical_network_id(conn_id),
+        ClientMessage::SearchHistory { targets, .. } => for t in targets.iter_mut() { t.conn_id = canonical_network_id(&t.conn_id); },
         _ => {}
     }
     cmd
@@ -7842,6 +8195,12 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                     // queue is drained — e.g. after an explicit "message too large" error
                     // was queued just before closing — so the socket can close now.
                     let Some(evt) = evt else { break };
+                    if let ServerEvent::SearchPage { search_epoch: Some(epoch), .. }
+                        | ServerEvent::LogLines { search_epoch: Some(epoch), .. } = &evt
+                    {
+                        if state_sv.crypto.lock_epoch(&user_sv) != *epoch { continue; }
+                        if !state_sv.auth.session_valid_for(&token_sv, &user_sv) { break; }
+                    }
                     match serde_json::to_string(&evt) {
                         Ok(s)  => { if !send_text!(s) { break; } }
                         Err(_) => continue,
@@ -7880,6 +8239,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
         // r3 WW-2: inside a "lock burst" of this socket since… (see mark_lock_burst).
         let mut lock_burst: Option<tokio::time::Instant> = None;
         let mut preferences_basis = preferences::SocketBasis::default();
+        // A search's pages (search_history) and the older history a search opens on the device
+        // (get_logs with a search position) run apart: a newer one of each kind replaces the
+        // older one of that kind only, as a search can use both at once.
+        let mut search_task = tokio::task::JoinSet::new();
+        let mut search_history_task = tokio::task::JoinSet::new();
         // R4FX-S: this socket's per-network send tasks (see ConnSender).
         let mut conn_senders: std::collections::HashMap<String, ConnSender> = std::collections::HashMap::new();
         loop {
@@ -7968,6 +8332,18 @@ async fn handle_ws(socket: WebSocket, state: AppState, _conn_guard: WsConnGuard,
                             let _ = socket_tx2.try_send(ServerEvent::Error { message: format!(
                                 "Message too large ({} KB; max {} KB) — not processed.",
                                 text.len() / 1024, WS_MAX_MSG_BYTES / 1024) });
+                        } else if matches!(&cmd, ClientMessage::SearchHistory { .. } | ClientMessage::GetLogs { search_cursor: Some(_), .. }) {
+                            // A newer search supersedes the old one. Reads never block this socket's lock command.
+                            let tasks = if matches!(&cmd, ClientMessage::SearchHistory { .. }) { &mut search_task } else { &mut search_history_task };
+                            tasks.abort_all();
+                            while tasks.try_join_next().is_some() {}
+                            let (state, user, tx) = (state2.clone(), user2.clone(), socket_tx2.clone());
+                            tasks.spawn(async move {
+                                handle_command(cmd, &user, &state, &tx, CommandSource::WebSocket {
+                                    outdated_browser: legacy_web, supports_history_sync,
+                                    preferences_basis: &mut preferences::SocketBasis::default(), browser: page,
+                                }).await;
+                            });
                         } else if let Some(answers) = e2e_key_change_answer(&state2.e2e_store, &user2, &cmd, frame_keyring(&cmd, text).flatten().as_deref()).await {
                             // FBL-3-4: a write of sealed data from a page that does not hold
                             // the account's current key is not carried out; the page is told.
@@ -10691,17 +11067,47 @@ async fn handle_command(
                 }
             });
         }
-        ClientMessage::GetLogs { conn_id, target, limit, before, before_id, status_view, sealed, hidden_after, req } => {
+        ClientMessage::GetLogs { conn_id, target, limit, before, before_id, status_view, sealed, hidden_after, req, search_cursor } => {
             if !state.owns_network(username, &conn_id).await { return; }
             // (Before anything is read or written: a lock from here on cuts the request off, codex-rx33/34.)
             let window = ReadWindow::start(state, username).await;
-            if before.is_none() { write_held_first(state, username).await; }
+            if before.is_none() && search_cursor.is_none() { write_held_first(state, username).await; }
             let browser = matches!(source, CommandSource::WebSocket { browser: true, .. });
             // (A short token of the browser's own, echoed as it is.)
             let req = req.filter(|r| !r.is_empty() && r.len() <= 32 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
             let view = status_view_for(&target, status_view.as_deref());
             // (The "status" log — the network's console, and the private chat with the user named
             // "status" — has no reaction catch-up: rows and positions are for other chats, see Sync.)
+            if let Some(cursor) = search_cursor {
+                let result = if !browser || !req.as_deref().is_some_and(|r| r.starts_with("sb-")) ||
+                    !is_plausible_target(&target) || !valid_search_cursor(&cursor, 1) {
+                    Err(anyhow::anyhow!("Invalid search history position"))
+                } else if !window.open {
+                    Err(anyhow::anyhow!("Vault locked"))
+                } else {
+                    let read = async {
+                        let view = view.or_else(|| target.eq_ignore_ascii_case("status").then_some(logs::StatusView::Server));
+                        let span = logs::SearchSpan { target: target.clone(), conn_id: conn_id.clone(), view,
+                            casemapping: crate::irc::casemapping_for(state, &conn_id).await };
+                        state.logger.search_history(username, &[span], None, false, &cursor, limit.unwrap_or(100)).await
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(55), read).await {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("History search timed out; try again")),
+                    }
+                };
+                let interrupted = window.cut_off(state, username).await;
+                let (lines, search_next, search_error) = match result {
+                    Ok(_) if interrupted => (Vec::new(), None, Some("Vault locked".into())),
+                    Ok(page) => (page.hits.into_iter().rev().map(|(_, line)| line).collect(), page.next, None),
+                    Err(e) => (Vec::new(), None, Some(e.to_string())),
+                };
+                let view = status_view_name(&target, view);
+                send_self(ServerEvent::LogLines { conn_id, target, lines, covered: None, more: false, hidden_after: None,
+                    older: None, view, req, interrupted, server_now: chrono::Utc::now().timestamp(), search_next,
+                    search_epoch: search_error.is_none().then_some(window.epoch), search_error });
+                return;
+            }
             let sealed = sealed && matches!(source, CommandSource::WebSocket { browser: true, .. })
                 && !target.eq_ignore_ascii_case("status");
             let lim = limit.unwrap_or(200).min(500);
@@ -10754,11 +11160,11 @@ async fn handle_command(
                 // (Read across a lock: its messages as they were read — as 0.5.49 answered — and none
                 // of its reactions, covering nothing, codex-rx33 / rule 0.)
                 if window.cut_off(state, username).await {
-                    send_self(ServerEvent::LogLines { conn_id, target, lines: without_hidden_rows(lines), covered: None, more: false, hidden_after: None, older: None, view, req, interrupted: true , server_now: chrono::Utc::now().timestamp() });
+                    send_self(ServerEvent::LogLines { conn_id, target, lines: without_hidden_rows(lines), covered: None, more: false, hidden_after: None, older: None, view, req, interrupted: true , server_now: chrono::Utc::now().timestamp(), search_next: None, search_error: None, search_epoch: None });
                     for event in batch_reaction_anchors(anchors) { send_self(event); }
                     return;
                 }
-                send_self(ServerEvent::LogLines { conn_id, target, lines, covered, more, hidden_after, older, view, req, interrupted: false , server_now: chrono::Utc::now().timestamp() });
+                send_self(ServerEvent::LogLines { conn_id, target, lines, covered, more, hidden_after, older, view, req, interrupted: false , server_now: chrono::Utc::now().timestamp(), search_next: None, search_error: None, search_epoch: None });
                 for event in batch_reaction_anchors(anchors) { send_self(event); }
                 return;
             }
@@ -10771,7 +11177,7 @@ async fn handle_command(
             // (A browser's page read across a lock: said so — its messages as they were read, as in
             // 0.5.49.)
             let interrupted = browser && window.cut_off(state, username).await;
-            send_self(ServerEvent::LogLines { conn_id, target, lines, covered: None, more: false, hidden_after: None, older: None, view, req, interrupted , server_now: chrono::Utc::now().timestamp() });
+            send_self(ServerEvent::LogLines { conn_id, target, lines, covered: None, more: false, hidden_after: None, older: None, view, req, interrupted , server_now: chrono::Utc::now().timestamp(), search_next: None, search_error: None, search_epoch: None });
             for event in batch_reaction_anchors(anchors) { send_self(event); }
         }
         ClientMessage::SearchLogs { conn_id, target, query, limit } => {
@@ -10784,6 +11190,57 @@ async fn handle_command(
             let anchors = restore_reaction_anchors(state, username, &conn_id, &target, &lines, false).await;
             send(ServerEvent::SearchResults { conn_id, target, query, lines });
             for event in batch_reaction_anchors(anchors) { send(event); }
+        }
+        ClientMessage::SearchHistory { req, targets, filter, oldest, cursor, limit } => {
+            // (A short token of the browser's own, echoed as it is.)
+            if req.is_empty() || req.len() > 32 || !req.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return; }
+            let refuse = |error: String| send_self(ServerEvent::SearchPage { req: req.clone(), hits: Vec::new(), next: None, reached: None, error: Some(error), search_epoch: None });
+            if targets.is_empty() || targets.len() > SEARCH_MAX_TARGETS { refuse(format!("search 1 to {SEARCH_MAX_TARGETS} chats")); return; }
+            if !valid_search_cursor(&cursor, targets.len()) {
+                refuse("bad search position".into()); return;
+            }
+            let filter = match search::SearchFilter::from_wire(filter) { Ok(f) => f, Err(e) => { refuse(e); return } };
+            // (A lock while reading: lines after it fail to open and would be passed over unseen,
+            // with the position moved past them — the page is refused instead.)
+            let window = ReadWindow::start(state, username).await;
+            if !window.open { refuse("Vault locked".into()); return; }
+            let read = async {
+                let mut owned = std::collections::HashMap::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut spans = Vec::with_capacity(targets.len());
+                for t in targets {
+                    let mine = match owned.get(&t.conn_id) {
+                        Some(&m) => m,
+                        None => {
+                            let m = state.owns_network(username, &t.conn_id).await;
+                            owned.insert(t.conn_id.clone(), m);
+                            m
+                        }
+                    };
+                    if !mine || !is_plausible_target(&t.target) { anyhow::bail!("not a chat of this account"); }
+                    let view = match (t.target.eq_ignore_ascii_case("status"), t.view.as_deref()) {
+                        (true, None | Some("server")) => Some(logs::StatusView::Server),
+                        (true, Some("query")) => Some(logs::StatusView::Query),
+                        (false, None) => None,
+                        _ => anyhow::bail!("bad search view"),
+                    };
+                    let mapping = crate::irc::casemapping_for(state, &t.conn_id).await;
+                    let name = mapping.map_or_else(|| t.target.to_ascii_lowercase(), |cm| cm.fold(&t.target));
+                    if !seen.insert((t.conn_id.clone(), name, view)) { anyhow::bail!("duplicate search chat"); }
+                    spans.push(logs::SearchSpan { conn_id: t.conn_id, target: t.target, view, casemapping: mapping });
+                }
+                state.logger.search_history(username, &spans, Some(&filter), oldest, &cursor, limit.unwrap_or(100)).await
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(55), read).await {
+                Err(_) => refuse("History search timed out; try again".into()),
+                Ok(Ok(_)) if window.cut_off(state, username).await => refuse("Vault locked".into()),
+                Ok(Ok(page)) => send_self(ServerEvent::SearchPage {
+                    req, hits: page.hits.into_iter().map(|(t, line)| SearchHit { t, line }).collect(),
+                    next: page.next, reached: page.reached, error: None, search_epoch: Some(window.epoch),
+                }),
+                Ok(Err(_)) if window.cut_off(state, username).await => refuse("Vault locked".into()),
+                Ok(Err(e)) => refuse(e.to_string()),
+            }
         }
         ClientMessage::Sync { conn_id, target, after_id, status_view, reactions_after, sealed, hidden_after, req } => {
             if !state.owns_network(username, &conn_id).await { return; }

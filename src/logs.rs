@@ -1304,6 +1304,98 @@ impl EncryptedLogger {
         Ok(matches)
     }
 
+    /// Structured search across one or more chats (app.js search panel): every line of
+    /// `spans` that `filter` keeps, newest first (or oldest first), at most `limit` of them,
+    /// and where to go on from (`SearchPage::next`, None = the whole history was searched).
+    ///
+    /// The chats are read together in time order (a k-way merge of their day files), so a
+    /// page holds the newest (oldest) matches of all of them and the next page continues
+    /// exactly where each chat was left. The cursor holds each chat's date and file offsets.
+    /// Late lines may be out of timestamp order within a file, so their positions follow
+    /// append order. Days outside the filter's dates are never opened.
+    ///
+    /// The page has a line budget, a byte budget and a serialized hit budget. A filter
+    /// excludes encrypted messages. With no filter, the device receives message rows to
+    /// open and search locally.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_history(
+        &self, username: &str, spans: &[SearchSpan], filter: Option<&crate::search::SearchFilter>,
+        oldest: bool, cursor: &[StreamPos], limit: usize,
+    ) -> Result<SearchPage> {
+        let epoch = self.crypto.lock_epoch(username);
+        if !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        let _slot = self.read_slot(username).await;
+        let limit = limit.clamp(1, SEARCH_PAGE_MAX);
+        let mut streams = Vec::with_capacity(spans.len());
+        for (t, span) in spans.iter().enumerate() {
+            let pos = cursor.iter().find(|p| p.t == t);
+            let mut groups = Vec::new();
+            if !pos.is_some_and(|p| p.done) {
+                let mut targets = vec![span.target.clone()];
+                if let Some(cm) = span.casemapping {
+                    targets.extend(self.logged_spellings_as(&span.conn_id, &span.target, |s| cm.fold(s), 64).await);
+                }
+                let mut files = Vec::new();
+                let mut spellings = std::collections::HashSet::new();
+                for target in &targets {
+                    if spellings.insert(target.to_ascii_lowercase()) {
+                        files.extend(self.collect_day_files(&span.conn_id, target, true).await
+                            .map_err(|_| anyhow::anyhow!("History could not be listed; try again"))?);
+                    }
+                }
+                files.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+                files.dedup();
+                groups = same_date_groups(&files);
+                groups.retain(|g| {
+                    let date = search_day(&g[0]);
+                    day_start_ts(date).is_some_and(|ds| filter.is_none_or(|f| f.day_ok(ds)))
+                        && pos.is_none_or(|p| if oldest { date >= p.date.as_str() } else { date <= p.date.as_str() })
+                });
+                if !oldest { groups.reverse(); }
+            }
+            streams.push(SearchStream::new(t, span.view, groups, pos));
+        }
+        let mut budget = SearchBudget { scanned: 0, bytes: SEARCH_READ_BYTES, open: 0, files: 2048 };
+        let mut hits = Vec::new();
+        let mut reply_bytes = 0;
+        let mut reached = None;
+        'scan: loop {
+            if self.crypto.lock_epoch(username) != epoch { anyhow::bail!("Vault locked"); }
+            for s in &mut streams {
+                if !s.fill(self, username, epoch, oldest, &mut budget).await? { break 'scan; }
+            }
+            let Some((i, _)) = streams.iter().enumerate().filter_map(|(i, s)| {
+                s.line().map(|l| (i, (l.ts, l.id)))
+            }).reduce(|a, b| if (oldest && b.1 < a.1) || (!oldest && b.1 > a.1) { b } else { a }) else { break };
+            let s = &mut streams[i];
+            let line = s.line().expect("picked a head");
+            let message = matches!(line.kind.as_str(), "privmsg" | "action" | "notice")
+                && line.from != "*" && !line.text.starts_with("e2r1:") && !line.text.starts_with("e2r1p:")
+                && s.view.map_or(true, |v| v.keeps(line))
+                && (filter.is_none() || (!crate::reactions::encrypted_wire(&line.text) && !line.text.starts_with("[e2ex3dh]")));
+            let keeps = message && filter.is_none_or(|f| f.matches(&line.from, &line.text, line.ts, spans[s.pos.t].casemapping.unwrap_or_default()));
+            if keeps {
+                let cost = serde_json::to_vec(line)?.len() + 32;
+                if cost > SEARCH_HIT_BYTES { anyhow::bail!("A matching message is too large to return"); }
+                if reply_bytes + cost > SEARCH_HIT_BYTES { break; }
+                reply_bytes += cost;
+            }
+            let line = s.take();
+            reached = Some(line.ts);
+            if keeps {
+                hits.push((s.pos.t, line));
+                if hits.len() >= limit { break; }
+            }
+        }
+        if self.crypto.lock_epoch(username) != epoch || !self.crypto.is_unlocked(username).await { anyhow::bail!("Vault locked"); }
+        let next = if streams.iter().all(|s| s.pos.done) { None } else {
+            let next: Vec<_> = streams.into_iter().map(|s| s.pos).filter(|p| p.done || !p.date.is_empty()).collect();
+            if next == cursor { anyhow::bail!("Search could not advance within one page; search fewer chats or days"); }
+            Some(next)
+        };
+        Ok(SearchPage { hits, next, reached })
+    }
+
     /// Return up to `limit` messages with ts < `before`, the most-recent such, plus
     /// the lines of the `before` second itself (see read_tail_before), in
     /// chronological order. Reads newest-first and stops once `limit` matching
@@ -1424,21 +1516,28 @@ impl EncryptedLogger {
     /// date-based FILE NAME (not full path) so records from the two dirs interleave
     /// chronologically rather than grouping by directory.
     async fn day_files(&self, conn_id: &str, target: &str) -> Result<Vec<PathBuf>> {
+        self.collect_day_files(conn_id, target, false).await
+    }
+
+    async fn collect_day_files(&self, conn_id: &str, target: &str, strict: bool) -> Result<Vec<PathBuf>> {
         let dirs = self.resolve_read_dirs(conn_id, target).await?;
-        if dirs.is_empty() { return Ok(Vec::new()); }
-        let mut day_files: Vec<PathBuf> = Vec::new();
-        for dir in &dirs {
-            if let Ok(mut rd) = tokio::fs::read_dir(&dir.path).await {
-                while let Ok(Some(e)) = rd.next_entry().await {
-                    let p = e.path();
-                    if p.extension().map(|x| x == "log").unwrap_or(false) {
-                        // r6: an ambiguous legacy dir only up to the scheme switch.
-                        if let Some(before) = &dir.before {
-                            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                            if stem >= before.as_str() { continue; }
-                        }
-                        day_files.push(p);
-                    }
+        let mut day_files = Vec::new();
+        for dir in dirs {
+            let mut rd = match tokio::fs::read_dir(&dir.path).await {
+                Ok(rd) => rd,
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => continue,
+            };
+            loop {
+                let e = match rd.next_entry().await {
+                    Ok(Some(e)) => e,
+                    Err(e) if strict => return Err(e.into()),
+                    _ => break,
+                };
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "log") {
+                    if dir.before.as_deref().is_some_and(|before| search_day(&p) >= before) { continue; }
+                    day_files.push(p);
                 }
             }
         }
@@ -2277,7 +2376,7 @@ struct MergeHead {
 ///    and NOTICEs whose sender is `status`.
 ///  - Server: everything else (numerics, server notices, off-channel QUIT/NICK/AWAY,
 ///    user-mode changes, manual WHO output).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusView { Server, Query }
 
 impl StatusView {
@@ -2457,7 +2556,7 @@ struct RevLines {
     /// The line being assembled is longer than MAX_LOG_LINE_BYTES: drop it.
     carry_overflow: bool,
     /// Complete lines of the last block read, newest first.
-    ready: std::collections::VecDeque<Vec<u8>>,
+    ready: std::collections::VecDeque<(Vec<u8>, u64)>,
     done: bool,
 }
 
@@ -2466,11 +2565,12 @@ impl RevLines {
     async fn open(path: &std::path::Path, end: Option<u64>) -> Option<Self> {
         let file = tokio::fs::File::open(path).await.ok()?;
         let len = file.metadata().await.ok()?.len();
-        Some(Self {
-            file, pos: end.map_or(len, |e| e.min(len)),
-            carry: Vec::new(), carry_len: 0, carry_overflow: false,
-            ready: std::collections::VecDeque::new(), done: false,
-        })
+        Some(Self::at(file, end.map_or(len, |e| e.min(len))))
+    }
+
+    fn at(file: tokio::fs::File, pos: u64) -> Self {
+        Self { file, pos, carry: Vec::new(), carry_len: 0, carry_overflow: false,
+            ready: std::collections::VecDeque::new(), done: false }
     }
 
     /// `head` (the earlier bytes) + the carried pieces as one line; None when it is too long.
@@ -2490,20 +2590,38 @@ impl RevLines {
 
     /// The next older non-empty line, or None at the start of the range / on an I/O error.
     async fn next_line(&mut self) -> Option<String> {
+        self.next_positioned(None).await.ok().flatten().map(|(line, _)| line)
+    }
+
+    async fn next_positioned(&mut self, mut bytes: Option<&mut usize>) -> Result<Option<(String, u64)>> {
         loop {
-            if let Some(mut raw) = self.ready.pop_front() {
+            if let Some((mut raw, start)) = self.ready.pop_front() {
                 while raw.last() == Some(&b'\r') { raw.pop(); }
-                if raw.is_empty() { continue; }
-                return Some(String::from_utf8_lossy(&raw).into_owned());
+                if raw.is_empty() && bytes.is_none() { continue; }
+                return Ok(Some((String::from_utf8_lossy(&raw).into_owned(), start)));
             }
-            if self.done { return None; }
+            if self.done { return Ok(None); }
             if self.pos == 0 {
                 self.done = true;
-                if let Some(first) = self.take_carry(&[]) { self.ready.push_back(first); }
+                let first = self.take_carry(&[]).unwrap_or_default();
+                self.ready.push_back((first, 0));
                 continue;
             }
-            if self.read_block().await.is_err() { self.done = true; return None; }
+            if let Some(left) = bytes.as_deref_mut() {
+                if *left == 0 { return Ok(None); }
+                *left = left.saturating_sub(self.pos.min(REV_BLOCK_BYTES as u64) as usize);
+            }
+            self.read_block().await?;
         }
+    }
+
+    fn queue_line(&mut self, line: Vec<u8>, start: u64) {
+        if line.is_empty() {
+            if let Some((previous, offset)) = self.ready.back_mut() {
+                if previous.is_empty() { *offset = start; return; }
+            }
+        }
+        self.ready.push_back((line, start));
     }
 
     async fn read_block(&mut self) -> std::io::Result<()> {
@@ -2520,9 +2638,10 @@ impl RevLines {
             if block[i] != b'\n' { continue; }
             if seg_end == n {
                 // The newest segment of this block continues with the carried bytes.
-                if let Some(line) = self.take_carry(&block[i + 1..n]) { self.ready.push_back(line); }
+                let line = self.take_carry(&block[i + 1..n]).unwrap_or_default();
+                self.queue_line(line, start + i as u64 + 1);
             } else {
-                self.ready.push_back(block[i + 1..seg_end].to_vec());
+                self.queue_line(block[i + 1..seg_end].to_vec(), start + i as u64 + 1);
             }
             seg_end = i;
         }
@@ -2545,6 +2664,199 @@ impl RevLines {
             self.carry.push(block);
         }
         Ok(())
+    }
+}
+
+// ── search_history: chats read together in time order ──────────────────────────────────────
+
+/// Search resumes at byte boundaries without decrypting skipped rows to find an id.
+const SEARCH_PAGE_MAX: usize = 200;
+const SEARCH_READ_BYTES: usize = 4 * MAX_READ_BYTES;
+const SEARCH_HIT_BYTES: usize = MAX_REPLY_BYTES - 64 * 1024;
+pub const SEARCH_OPEN_FILES: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct SearchSpan {
+    pub conn_id: String,
+    pub target: String,
+    pub view: Option<StatusView>,
+    pub casemapping: Option<cryptirc::ircproto::CaseMapping>,
+}
+
+/// The consumed position in every file of one chat's current day. Empty offsets
+/// are unstarted files. Byte boundaries also distinguish id-less rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamPos {
+    pub t: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub date: String,
+    #[serde(default, skip_serializing_if = "crate::is_zero_u64")] pub id: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub offsets: Vec<Option<u64>>,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub files: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub done: bool,
+}
+
+#[derive(Debug)]
+pub struct SearchPage {
+    pub hits: Vec<(usize, LogLine)>,
+    pub next: Option<Vec<StreamPos>>,
+    pub reached: Option<i64>,
+}
+
+fn search_day(path: &Path) -> &str { path.file_stem().and_then(|x| x.to_str()).unwrap_or("") }
+
+struct SearchBudget { scanned: usize, bytes: usize, open: usize, files: usize }
+
+enum DayReader {
+    Back(RevLines),
+    Fwd(tokio::io::BufReader<tokio::io::Take<tokio::fs::File>>, u64, Vec<u8>, bool),
+}
+
+impl DayReader {
+    async fn open(path: &Path, oldest: bool, offset: Option<u64>, metadata: &std::fs::Metadata) -> Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if !metadata.is_file() { anyhow::bail!("Not a history file"); }
+        let mut file = tokio::fs::File::open(path).await?;
+        let len = metadata.len();
+        if offset.is_some_and(|n| n > len) { anyhow::bail!("History changed; start the search again"); }
+        let start = offset.unwrap_or(if oldest { 0 } else { len });
+        if oldest {
+            let discarding = if start == 0 { false } else {
+                file.seek(std::io::SeekFrom::Start(start - 1)).await?;
+                file.read_u8().await? != b'\n'
+            };
+            Ok(Self::Fwd(tokio::io::BufReader::with_capacity(REV_BLOCK_BYTES, file.take(len - start)), start, Vec::new(), discarding))
+        } else {
+            Ok(Self::Back(RevLines::at(file, start)))
+        }
+    }
+
+    async fn next(&mut self, bytes: &mut usize) -> Result<Option<(String, u64)>> {
+        match self {
+            Self::Back(r) => r.next_positioned(Some(bytes)).await,
+            Self::Fwd(r, pos, buf, discarding) => {
+                let l = read_line_bounded(r, buf, if *discarding { 0 } else { MAX_LOG_LINE_BYTES }).await?;
+                if l.consumed == 0 { return Ok(None); }
+                *pos += l.consumed;
+                *bytes = bytes.saturating_sub(l.consumed as usize);
+                while buf.last() == Some(&b'\r') { buf.pop(); }
+                let line = if l.fits && !*discarding { String::from_utf8_lossy(buf).into_owned() } else { String::new() };
+                *discarding = !l.newline && !l.fits;
+                Ok(Some((line, *pos)))
+            }
+        }
+    }
+}
+
+struct SearchHead {
+    reader: DayReader,
+    aad: Vec<u8>,
+    head: Option<(LogLine, u64)>,
+    eof: bool,
+}
+
+struct SearchStream {
+    view: Option<StatusView>,
+    groups: std::vec::IntoIter<Vec<PathBuf>>,
+    heads: Vec<SearchHead>,
+    pick: Option<usize>,
+    pos: StreamPos,
+}
+
+impl SearchStream {
+    fn new(t: usize, view: Option<StatusView>, groups: Vec<Vec<PathBuf>>, pos: Option<&StreamPos>) -> Self {
+        Self { view, groups: groups.into_iter(), heads: Vec::new(), pick: None,
+            pos: pos.cloned().unwrap_or(StreamPos { t, ..Default::default() }) }
+    }
+
+    async fn fill(&mut self, logger: &EncryptedLogger, username: &str, epoch: u64, oldest: bool, budget: &mut SearchBudget) -> Result<bool> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if self.pos.done || self.pick.is_some() { return Ok(true); }
+        loop {
+            if self.heads.is_empty() {
+                let Some(group) = self.groups.next() else {
+                    self.pos = StreamPos { t: self.pos.t, done: true, ..Default::default() };
+                    return Ok(true);
+                };
+                if budget.open + group.len() > SEARCH_OPEN_FILES {
+                    anyhow::bail!("Too many history files; search fewer chats");
+                }
+                if group.len() > budget.files { return Ok(false); }
+                budget.files -= group.len();
+                let date = search_day(&group[0]);
+                let mut hash = DefaultHasher::new();
+                group.hash(&mut hash);
+                let mut metadata = Vec::with_capacity(group.len());
+                for path in &group {
+                    let m = tokio::fs::metadata(path).await.map_err(|_| anyhow::anyhow!("History could not be read; start the search again"))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        (m.dev(), m.ino()).hash(&mut hash);
+                    }
+                    m.created().ok().hash(&mut hash);
+                    metadata.push(m);
+                }
+                let files = format!("{:016x}", hash.finish());
+                if self.pos.date == date {
+                    if self.pos.files != files || self.pos.offsets.len() != group.len() {
+                        anyhow::bail!("History files changed; start the search again");
+                    }
+                } else {
+                    self.pos.date = date.to_owned();
+                    self.pos.id = 0;
+                    self.pos.files = files;
+                    self.pos.offsets = vec![None; group.len()];
+                }
+                for (i, path) in group.iter().enumerate() {
+                    let reader = DayReader::open(path, oldest, self.pos.offsets[i], &metadata[i]).await
+                        .map_err(|_| anyhow::anyhow!("History could not be read; start the search again"))?;
+                    if self.pos.offsets[i].is_none() && !oldest {
+                        if let DayReader::Back(r) = &reader { self.pos.offsets[i] = Some(r.pos); }
+                    }
+                    self.heads.push(SearchHead { reader, aad: file_aad(path), head: None, eof: false });
+                }
+                budget.open += group.len();
+            }
+            for (i, h) in self.heads.iter_mut().enumerate() {
+                while !h.eof && h.head.is_none() {
+                    if logger.crypto.lock_epoch(username) != epoch { anyhow::bail!("Vault locked"); }
+                    if budget.scanned >= MAX_SEARCH_SCAN_LINES || budget.bytes == 0 { return Ok(false); }
+                    let Some((enc, offset)) = h.reader.next(&mut budget.bytes).await? else {
+                        if budget.bytes == 0 { return Ok(false); }
+                        h.eof = true;
+                        break;
+                    };
+                    let line = if enc.is_empty() { None } else {
+                        budget.scanned += 1;
+                        match logger.decrypt_log_line(username, &enc, &h.aad).await {
+                            Ok(plain) => EncryptedLogger::parse_line(&plain),
+                            Err(e) => { logger.warn_decrypt_failure(&enc, &e).await; None }
+                        }
+                    };
+                    if let Some(line) = line { h.head = Some((line, offset)); }
+                    else { self.pos.offsets[i] = Some(offset); }
+                }
+            }
+            self.pick = self.heads.iter().enumerate()
+                .filter_map(|(i, h)| h.head.as_ref().map(|(l, _)| (i, (l.id, l.ts))))
+                .reduce(|a, b| if (oldest && b.1 < a.1) || (!oldest && b.1 > a.1) { b } else { a })
+                .map(|(i, _)| i);
+            if self.pick.is_some() { return Ok(true); }
+            budget.open -= self.heads.len();
+            self.heads.clear();
+        }
+    }
+
+    fn line(&self) -> Option<&LogLine> {
+        self.heads.get(self.pick?).and_then(|h| h.head.as_ref()).map(|(l, _)| l)
+    }
+
+    fn take(&mut self) -> LogLine {
+        let i = self.pick.take().expect("picked a file");
+        let (line, offset) = self.heads[i].head.take().expect("picked a head");
+        self.pos.offsets[i] = Some(offset);
+        self.pos.id = line.id;
+        line
     }
 }
 
@@ -4565,4 +4877,271 @@ mod srv_b_r6_legacy_tests {
         for n in ["alice", "Bob-1", "_23alice", "_5Bbob_5D", "x_23y", "_C3_A9"] { assert!(is_current_encoding(n), "{n}"); }
         for n in ["a_b", "über", "_41", "a_2", "", "a_zz", "_FF"] { assert!(!is_current_encoding(n), "{n}"); }
     }
+}
+
+#[cfg(test)]
+mod search_history_tests {
+    use super::*;
+    use crate::search::{SearchFilter, SearchFilterWire};
+
+    const CONN: &str = "11111111-2222-3333-4444-555555555555";
+
+    async fn setup(tag: &str) -> (EncryptedLogger, String) {
+        let dir = std::env::temp_dir().join(format!("cryptirc-search-{}-{}", tag, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.to_string_lossy().to_string();
+        let crypto = Arc::new(CryptoManager::new(&dir).unwrap());
+        crypto.unlock("alice", "vault pass for alice").await.unwrap();
+        (EncryptedLogger::new(&dir, crypto), dir)
+    }
+
+    fn filt(w: SearchFilterWire) -> SearchFilter { SearchFilter::from_wire(w).unwrap() }
+    fn text(t: &str) -> SearchFilter { filt(SearchFilterWire { text: vec![t.into()], ..Default::default() }) }
+    fn span(t: &str) -> SearchSpan { SearchSpan { conn_id: CONN.into(), target: t.into(), view: None, casemapping: None } }
+
+    /// Every page until the end: the hits' texts in order, and how many pages it took.
+    async fn all_pages(lg: &EncryptedLogger, spans: &[SearchSpan], f: &SearchFilter, oldest: bool, limit: usize) -> (Vec<String>, usize) {
+        let mut cursor: Vec<StreamPos> = Vec::new();
+        let mut out = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = lg.search_history("alice", spans, Some(f), oldest, &cursor, limit).await.unwrap();
+            pages += 1;
+            assert!(page.hits.len() <= limit);
+            out.extend(page.hits.into_iter().map(|(t, l)| format!("{t}:{}", l.text)));
+            match page.next { Some(n) => { assert_ne!(n, cursor); cursor = n; }, None => break }
+            assert!(pages < 256, "paging does not end");
+        }
+        (out, pages)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_chats_in_time_order_and_pages_are_exact() {
+        let (lg, dir) = setup("order").await;
+        let day = 86_400;
+        let t0 = 1_767_225_600; // 2026-01-01
+        // #a and #b interleaved over three days; every 3rd line matches.
+        let mut want_newest = Vec::new();
+        lg.append("alice", CONN, "#a", t0 - 10, "*", "hit as a status line", "notice").await;
+        lg.append("alice", CONN, "#a", t0 - 9, "carol", "hit carol joined", "join").await;
+        for i in 0..90i64 {
+            let (target, t) = if i % 2 == 0 { ("#a", 0) } else { ("#b", 1) };
+            let ts = t0 + (i / 30) * day + i * 60;
+            let body = if i % 3 == 0 { format!("hit {i}") } else { format!("miss {i}") };
+            lg.append("alice", CONN, target, ts, "bob", &body, "privmsg").await;
+            if i % 3 == 0 { want_newest.push(format!("{t}:hit {i}")); }
+        }
+        // (A line logged late with an older time — a bouncer's playback — holds its chat back
+        // in this order: nothing is lost or repeated (late_lines_…), and the browser sorts what
+        // it has by time.)
+        let spans = [span("#a"), span("#b")];
+        let f = text("hit");
+        want_newest.reverse();
+        for limit in [1, 4, 7, 100] {
+            let (got, _) = all_pages(&lg, &spans, &f, false, limit).await;
+            assert_eq!(got, want_newest, "newest first, limit {limit}");
+            let (got, _) = all_pages(&lg, &spans, &f, true, limit).await;
+            let mut asc = want_newest.clone(); asc.reverse();
+            assert_eq!(got, asc, "oldest first, limit {limit}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_lines_are_neither_skipped_nor_repeated() {
+        let (lg, dir) = setup("late").await;
+        let t0 = 1_767_225_600;
+        for i in 0..40i64 { lg.append("alice", CONN, "#a", t0 + i * 10, "bob", &format!("x{i}"), "privmsg").await; }
+        // A bouncer's playback: older times logged after newer lines (same day).
+        for i in 0..10i64 { lg.append("alice", CONN, "#a", t0 + 5 + i * 3, "bob", &format!("late{i}"), "privmsg").await; }
+        let f = filt(SearchFilterWire { from: vec!["bob".into()], ..Default::default() });
+        for oldest in [false, true] {
+            for limit in [1, 3, 11] {
+                let (got, _) = all_pages(&lg, &[span("#a")], &f, oldest, limit).await;
+                let mut seen = got.clone(); seen.sort(); seen.dedup();
+                assert_eq!(seen.len(), 50, "oldest {oldest} limit {limit}: every line once ({got:?})");
+                assert_eq!(got.len(), 50);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dates_skip_days_and_filters_apply() {
+        let (lg, dir) = setup("dates").await;
+        let day = 86_400;
+        let t0 = 1_767_225_600;
+        for d in 0..5i64 {
+            lg.append("alice", CONN, "#a", t0 + d * day + 100, "bob", &format!("day{d} https://github.com/x"), "privmsg").await;
+            lg.append("alice", CONN, "#a", t0 + d * day + 200, "carol", &format!("day{d} https://example.com/p.png"), "privmsg").await;
+        }
+        let out_of_range = lg.log_path(CONN, "#a", t0 - day, "privmsg");
+        std::fs::create_dir(&out_of_range).unwrap();
+        let f = filt(SearchFilterWire { has: vec!["image".into()], since: Some(t0 + day), until: Some(t0 + 3 * day), ..Default::default() });
+        let (got, _) = all_pages(&lg, &[span("#a")], &f, false, 50).await;
+        assert_eq!(got, vec!["0:day2 https://example.com/p.png", "0:day1 https://example.com/p.png"]);
+        assert!(lg.search_history("alice", &[span("#a")], Some(&text("any")), true, &[], 50).await.is_err());
+        std::fs::remove_dir(out_of_range).unwrap();
+        let f = filt(SearchFilterWire { domains: vec!["github.com".into()], not_from: vec!["carol".into()], ..Default::default() });
+        let (got, _) = all_pages(&lg, &[span("#a")], &f, true, 2).await;
+        assert_eq!(got.len(), 5);
+        assert!(got.iter().all(|g| g.contains("github")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Lines logged before ids existed (id 0, pre-0.3) come first in their day: a page that ends
+    // among them goes on with the next one, not the next day.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idless_legacy_lines_page_exactly() {
+        let (lg, dir) = setup("idless").await;
+        let date = "2026-01-01";
+        let t0 = 1_767_225_600;
+        let enc_tgt = encode_path_component("#old").unwrap();
+        let base = PathBuf::from(&lg.data_dir).join("logs").join(CONN).join(&enc_tgt);
+        std::fs::create_dir_all(&base).unwrap();
+        let aad = log_aad(CONN, &enc_tgt, date);
+        let mut out = String::new();
+        for k in 0..12u64 {
+            let id = if k < 6 { 0 } else { k };
+            let rec = serde_json::json!({"id": id, "ts": t0 + k as i64, "from": "bob", "text": format!("line {k}"), "kind": "privmsg"}).to_string();
+            out.push_str(&lg.crypto.encrypt_aad("alice", rec.as_bytes(), &aad).await.unwrap());
+            out.push('\n');
+        }
+        std::fs::write(base.join(format!("{date}.log")), out).unwrap();
+        lg.append("alice", CONN, "#old", t0 + 86_400, "bob", "line next day", "privmsg").await;
+        let f = text("line");
+        for oldest in [false, true] {
+            for limit in [1, 2, 5] {
+                let (got, _) = all_pages(&lg, &[span("#old")], &f, oldest, limit).await;
+                let mut seen = got.clone(); seen.sort(); seen.dedup();
+                assert_eq!((got.len(), seen.len()), (13, 13), "oldest {oldest} limit {limit}: {got:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ciphertext_and_reactions_are_not_results_and_lock_refuses() {
+        let (lg, dir) = setup("wire").await;
+        let t0 = 1_767_225_600;
+        lg.append("alice", CONN, "bob", t0, "bob", "[e2edm2]sd-ciphertext", "privmsg").await;
+        lg.append("alice", CONN, "bob", t0 + 1, "bob", "sd8~abcsd", "privmsg").await;
+        lg.append("alice", CONN, "bob", t0 + 2, "bob", "[e2ex3dh]sd", "privmsg").await;
+        lg.append("alice", CONN, "bob", t0 + 3, "bob", "plain sd", "privmsg").await;
+        lg.append("alice", CONN, "bob", t0 + 4, "bob", "sd reaction", "reaction").await;
+        lg.append("alice", CONN, "bob", t0 + 5, "bob", "e2r1:sd", "privmsg").await;
+        let page = lg.search_history("alice", &[span("bob")], Some(&text("sd")), false, &[], 50).await.unwrap();
+        assert_eq!(page.hits.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>(), vec!["plain sd"]);
+        assert!(page.next.is_none());
+        let mut private = span("bob");
+        let one = lg.search_history("alice", &[private.clone()], None, false, &[], 1).await.unwrap();
+        let older = lg.search_history("alice", &[private.clone()], None, false, &one.next.unwrap(), 50).await.unwrap();
+        assert_eq!(older.hits.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>(),
+            vec!["[e2ex3dh]sd", "sd8~abcsd", "[e2edm2]sd-ciphertext"]);
+        assert!(older.next.is_none());
+        // Both status views share a log but only one contains the nick's query.
+        lg.append("alice", CONN, "status", t0, "status", "query view", "privmsg").await;
+        lg.append("alice", CONN, "status", t0, "server.name", "server view", "notice").await;
+        private.target = "status".into();
+        private.view = Some(StatusView::Query);
+        let page = lg.search_history("alice", &[private], None, false, &[], 50).await.unwrap();
+        assert_eq!(page.hits.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>(), vec!["query view"]);
+        // An empty chat (no files) is simply done.
+        let page = lg.search_history("alice", &[span("nobody"), span("bob")], Some(&text("plain")), false, &[], 50).await.unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].0, 1);
+        lg.crypto.lock("alice").await;
+        assert!(lg.search_history("alice", &[span("bob")], Some(&text("sd")), false, &[], 50).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_merges_legacy_day_files_without_repeating_idless_rows() {
+        let (lg, dir) = setup("siblings").await;
+        let t0 = 1_767_225_600;
+        for (target, rows) in [("#Split", [1, 3, 5, 7]), ("#split", [2, 4, 6, 8])] {
+            let path = lg.log_path(CONN, target, t0, "privmsg");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let aad = file_aad(&path);
+            let mut wire = String::new();
+            for k in rows {
+                let rec = serde_json::json!({"id": if k <= 4 { 0 } else { k }, "ts": t0 + k,
+                    "from": "bob", "text": format!("row {k}")}).to_string();
+                wire.push_str(&lg.crypto.encrypt_aad("alice", rec.as_bytes(), &aad).await.unwrap());
+                wire.push('\n');
+            }
+            std::fs::write(path, wire).unwrap();
+        }
+        for oldest in [true, false] {
+            let mut expected: Vec<_> = (1..=8).map(|k| format!("0:row {k}")).collect();
+            if !oldest { expected.reverse(); }
+            assert_eq!(all_pages(&lg, &[span("#split")], &text("row"), oldest, 1).await.0, expected);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_advances_past_both_the_old_day_cap_and_the_scan_budget() {
+        let (lg, dir) = setup("long-day").await;
+        let t0 = 1_767_225_600;
+        let path = lg.log_path(CONN, "#large", t0, "privmsg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let aad = file_aad(&path);
+        let record = |s: &str| serde_json::json!({"ts": t0, "from": "bob", "text": s}).to_string();
+        let first = lg.crypto.encrypt_aad("alice", record("needle first").as_bytes(), &aad).await.unwrap();
+        let miss = lg.crypto.encrypt_aad("alice", record(&"x".repeat(320)).as_bytes(), &aad).await.unwrap();
+        let last = lg.crypto.encrypt_aad("alice", record("needle last").as_bytes(), &aad).await.unwrap();
+        let wire = format!("{first}\n{}{last}\n", format!("{miss}\n").repeat(MAX_SEARCH_SCAN_LINES + 10));
+        assert!(wire.len() > MAX_READ_BYTES && wire.len() < SEARCH_READ_BYTES);
+        let (head, tail) = wire.split_once('\n').unwrap();
+        let wire = format!("{head}\n{}\n{tail}", "X".repeat(MAX_LOG_LINE_BYTES + 500));
+        std::fs::write(path, wire).unwrap();
+        for oldest in [true, false] {
+            let first = if oldest { "0:needle first" } else { "0:needle last" };
+            let last = if oldest { "0:needle last" } else { "0:needle first" };
+            let (got, pages) = all_pages(&lg, &[span("#large")], &text("needle"), oldest, 10).await;
+            assert_eq!(got, [first, last]);
+            assert_eq!(pages, 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_serialized_reply_budget_keeps_the_first_overflowing_hit_for_next_page() {
+        let (lg, dir) = setup("reply").await;
+        let t0 = 1_767_225_600;
+        for k in 0..20 {
+            lg.append("alice", CONN, "#large", t0 + k, "bob", &format!("hit {k} {}", "\x01".repeat(35_000)), "privmsg").await;
+        }
+        let mut next = Vec::new();
+        let mut found = Vec::new();
+        for _ in 0..5 {
+            let page = lg.search_history("alice", &[span("#large")], Some(&text("hit")), true, &next, 200).await.unwrap();
+            assert!(serde_json::to_vec(&(&page.hits, &page.next, page.reached)).unwrap().len() < MAX_REPLY_BYTES);
+            found.extend(page.hits.into_iter().map(|(_, l)| l.ts));
+            let Some(cursor) = page.next else { break };
+            next = cursor;
+        }
+        assert_eq!(found, (t0..t0 + 20).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_refuses_when_vault_locks_and_reopens_while_waiting_for_a_read_slot() {
+        let (lg, dir) = setup("lock").await;
+        let slots = lg.hold_read_slots_for_tests("alice").await;
+        let spans = [span("#a")];
+        let needle = text("hit");
+        let (page, _) = tokio::join!(
+            lg.search_history("alice", &spans, Some(&needle), true, &[], 10),
+            async {
+                lg.crypto.lock("alice").await;
+                lg.crypto.unlock("alice", "vault pass for alice").await.unwrap();
+                drop(slots);
+            }
+        );
+        assert_eq!(page.unwrap_err().to_string(), "Vault locked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

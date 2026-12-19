@@ -34,11 +34,21 @@ test('history checks the captured context after hashing and before plaintext and
 });
 
 test('async history consumers check pending PSK displays at their own publication boundary', () => {
-  for (const name of ['_decryptLogLines','prependLogs','appendSyncLines','renderSearchResults','redecryptChannelHistory']) {
+  for (const name of ['_decryptLogLines','prependLogs','appendSyncLines','redecryptChannelHistory']) {
     const source = appFunction(name).replace(/^\s*\/\/.*$/gm, '');
     const awaits=source.replace(/await (?:psks|_pskScheduleOwners\([^;]+\));/g,'');
     assert.ok(awaits.lastIndexOf('_pskCheckPublication(') > awaits.lastIndexOf('await '), name);
   }
+});
+
+test('private search only reads proven PSK history and leaves normal admission available', () => {
+  const pub = body.indexOf('await _e2ePskHistorySeen');
+  const readOnly = body.indexOf('if (opts.readOnly) return null;');
+  assert.ok(pub >= 0 && readOnly > pub && readOnly < body.indexOf('await _e2ePskAdmitLive'));
+  assert.match(appFunction('_srchFurtherBack'), /_decryptLogLines\(L\.span\.target,ev\.lines,L\.span\.conn_id,\{searchSignal:signal\}\)/);
+  assert.match(appFunction('_pskNetworkRow'), /readOnly:!!searchCurrent/);
+  assert.match(appFunction('_pskOpen'), /readOnly:cap\.readOnly/);
+  assert.match(appFunction('_decryptLogLines'), /if\(!searchCurrent\) _markPlainLogRows/);
 });
 
 test('live PSK publication rechecks the opening context after the reaction hash', () => {

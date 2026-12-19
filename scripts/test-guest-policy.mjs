@@ -67,8 +67,13 @@ try {
   start(CRYPTIRC_CORE_BIN,env);
   await until('core ready',()=>fs.stat(path.join(tmp,'irc-core.sock')).catch(()=>null));
   let web=await boot();
-  const status=async()=> (await request('/auth/status')).data.guest_chat_enabled;
-  const set=(on,token)=>request('/admin/settings',{method:'PUT',token,body:{guest_chat_enabled:on}});
+  // What this version's guest page offers (pages before 0.5.52 read guest_chat_enabled).
+  const status=async()=> (await request('/auth/status')).data.guest_networks.length>0;
+  const legacyStatus=async()=> (await request('/auth/status')).data.guest_chat_enabled;
+  // As the panel does: a switch-on names the network list it was shown.
+  const listRev=async token=>(await request('/admin/settings',{token})).data?.guest_networks_rev;
+  // (`revToken` reads the token: a non-admin is refused with a valid body too.)
+  const set=async(on,token,revToken=token)=>request(on?'/admin/settings/guest-on':'/admin/settings',{method:'PUT',token,body:{guest_chat_enabled:on,...(on?{guest_networks_rev:await listRev(revToken)}:{})}});
   assert.equal(await status(),false);
   assert.equal((await request('/auth/status')).data.guest_uploads_enabled,false);
   await assert.rejects(socket('/guest/ws'),/upgrade refused/);
@@ -87,11 +92,12 @@ try {
   };
   let adminToken=await login(admin);
   const userToken=await login(user);
-  assert.equal((await set(true,userToken)).status,403);
-  const setUploads=(on,token)=>request('/admin/settings',{method:'PUT',token,body:{guest_uploads_enabled:on}});
-  assert.equal((await setUploads(true,userToken)).status,403);
+  assert.equal((await set(true,userToken,adminToken)).status,403);
+  const setUploads=async(on,token,revToken=token)=>request(on?'/admin/settings/guest-on':'/admin/settings',{method:'PUT',token,body:{guest_uploads_enabled:on,...(on?{guest_networks_rev:await listRev(revToken)}:{})}});
+  assert.equal((await setUploads(true,userToken,adminToken)).status,403);
   assert.equal((await set(true,adminToken)).status,200);
   assert.equal(await status(),true);
+  assert.equal(await legacyStatus(),true,'older pages can join the host server without WEBIRC through /guest/ws');
   assert.equal(JSON.parse(await fs.readFile(file,'utf8')).guest_chat_enabled,true);
   say('only administrators can enable Guest Chat; enable is persisted');
 
@@ -278,25 +284,40 @@ try {
   const guiEnv={...env}; delete guiEnv.CRYPTIRC_GUEST_IRC_ADDR;
   web=await boot(guiEnv);
   adminToken=await login(admin);
-  const server=(preset,token)=>request('/admin/settings',{method:'PUT',token,body:{guest_irc_server:preset}});
-  assert.equal((await server('twistednet',await login(user))).status,403);
-  assert.equal((await server('unlisted',adminToken)).status,400,'server selection rejects unknown destinations');
-  assert.equal((await set(true,adminToken)).status,409,'a server must be selected before enabling Guest Chat');
-  assert.equal((await server('twistednet',adminToken)).status,200);
+  const edit=(op,token)=>request('/admin/settings',{method:'PUT',token,body:{guest_network:op}});
+  const preset={op:'add',name:'TwistedNET',preset:'twistednet'};
+  const revOf=async id=>(await request('/admin/settings',{token:adminToken})).data.guest_networks.find(n=>n.id===id).rev;
+  assert.equal((await edit(preset,await login(user))).status,403);
+  assert.equal((await edit({op:'add',name:'Elsewhere',preset:'unlisted'},adminToken)).status,400,'presets are a fixed list');
+  assert.equal((await request('/admin/settings',{method:'PUT',token:adminToken,body:{guest_irc_server:'twistednet'}})).status,400,'0.5.51 panels are asked to refresh');
+  assert.equal((await set(true,adminToken)).status,409,'a network must be added before enabling Guest Chat');
+  assert.equal((await edit(preset,adminToken)).status,200);
   const selectable=(await request('/admin/settings',{token:adminToken})).data;
-  assert.equal(selectable.guest_irc_server,'twistednet');
+  assert.deepEqual(selectable.guest_networks.map(n=>[n.id,n.kind,n.webirc_set,n.usable]),[['twistednet','twistednet',false,true]]);
   assert.equal(selectable.guest_chat_available,true);
-  assert.equal(await status(),false,'selecting a server does not enable Guest Chat');
+  assert.equal(selectable.guest_networks_locked,false);
+  assert.equal(await status(),false,'adding a network does not enable Guest Chat');
+  assert.equal(JSON.parse(await fs.readFile(file,'utf8')).guest_irc_server,'none','the saved "on" was made under the removed host override: an older build must not switch on the preset');
   await stop(web);
   web=await boot(guiEnv);
   adminToken=await login(admin);
-  assert.equal((await request('/admin/settings',{token:adminToken})).data.guest_irc_server,'twistednet');
+  assert.deepEqual((await request('/admin/settings',{token:adminToken})).data.guest_networks.map(n=>n.id),['twistednet']);
+  assert.equal((await request('/admin/settings',{token:adminToken})).data.guest_chat_enabled,false,'an "on" made for the host override does not apply to the panel list');
   assert.equal((await set(true,adminToken)).status,200);
-  assert.equal((await server('none',adminToken)).status,409,'disable Guest Chat before changing servers');
+  assert.equal(JSON.parse(await fs.readFile(file,'utf8')).guest_irc_server,'twistednet','switched on here, an older build offers the same preset after a rollback');
+  assert.deepEqual((await request('/auth/status')).data.guest_networks.map(({id,name,webirc})=>({id,name,webirc})),[{id:'twistednet',name:'TwistedNET',webirc:false}]);
+  assert.equal(await legacyStatus(),false,'older pages offer no join their endpoint would refuse (a panel network)');
+  assert.equal((await edit({op:'remove',id:'twistednet',rev:await revOf('twistednet')},adminToken)).status,409,'the last network stays while Guest Chat is on');
+  assert.equal((await edit({op:'add',name:'Lab',host:'irc.lab.invalid',port:6697},adminToken)).status,200,'networks can be added while Guest Chat is on');
+  assert.equal((await edit({op:'remove',id:'twistednet',rev:await revOf('twistednet')},adminToken)).status,200);
+  assert.equal(JSON.parse(await fs.readFile(file,'utf8')).guest_irc_server,'panel','an older build offers nothing it cannot reach');
   assert.equal((await set(false,adminToken)).status,200);
-  assert.equal((await server('none',adminToken)).status,200);
+  const lab=(await request('/admin/settings',{token:adminToken})).data.guest_networks[0];
+  assert.equal(lab.kind,'custom');
+  assert.equal((await edit({op:'remove',id:lab.id,rev:lab.rev},adminToken)).status,200);
   assert.equal((await request('/admin/settings',{token:adminToken})).data.guest_chat_available,false);
-  say('admin-only server preset persists, stays off until enabled, and cannot change during use');
+  assert.deepEqual(JSON.parse(await fs.readFile(file,'utf8')).guest_networks,[]);
+  say('admin-only network list persists, stays off until enabled, and keeps one network while in use');
 } catch(error) {
   for(const child of children)if(child.logs)console.error(child.logs);
   throw error;

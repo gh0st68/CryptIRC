@@ -8,6 +8,68 @@ const CACHE = 'cryptirc-v210';
 // The single cache key for the app shell. Every navigation (/cryptirc, /cryptirc/,
 // /cryptirc/?conn=…&target=…, /cryptirc/?detached=1) serves the same index.html.
 const NAV_KEY = '/cryptirc/';
+// The app's link for a tap on a chat's notification (app.js reads these separate, individually
+// encoded params at startup): ?conn=…&target=…[&ts=…][&from=…][&mid=…].
+function tapUrl(data) {
+  const u = new URL(NAV_KEY, self.location.origin);
+  if (!data) return u.href;
+  if (data.conn_id) u.searchParams.set('conn', data.conn_id);
+  if (data.target) u.searchParams.set('target', data.target);
+  if (data.ts) u.searchParams.set('ts', data.ts);
+  if (data.from) u.searchParams.set('from', data.from);
+  if (Number(data.msg_id) > 0) u.searchParams.set('mid', String(Number(data.msg_id)));
+  return u.href;
+}
+// An iPhone or iPad (iOS 18.4 and later) opens a notification's own link (`navigate`) itself when
+// it is tapped, whether the home-screen app was open, in the background or closed. Its
+// notificationclick is not dependable there: it may not run at all with the app open, and its
+// message to a resumed app or its focus() can be lost (WebKit 252544, 268797, 282935). Older iOS
+// ignores the field (the click handler below still runs). Desktop browsers that know the field
+// would open a new tab for every tap, so it is only set on these devices.
+const IOS_TAP_LINK = /\b(iPhone|iPad|iPod)\b/.test((self.navigator && self.navigator.userAgent) || '');
+// `on`: whether this device takes the link now (tapLinkOn).
+// (The decision is kept with the alert, data.tapLink: shown again — without its text, on a lock —
+// it keeps the one it was first shown with, and one an older version showed (no decision kept)
+// gets none; a new alert is decided now.)
+function withTapLink(options, on, reshow) {
+  const d = options && options.data;
+  if (d && typeof d.tapLink === 'boolean') on = d.tapLink;
+  else if (reshow) on = false;
+  if (d && (d.conn_id || d.target)) d.tapLink = !!on;
+  if (on && d && (d.conn_id || d.target)) options.navigate = tapUrl(d);
+  else if (options) delete options.navigate;
+  return options;
+}
+// What the page reports (a "tap_link" message, kept in storage like the lock state so a worker
+// started later still knows): `device` — an iOS home-screen app whose user agent does not say so
+// (an iPad reporting a Mac); `hold` — work on the page a reload would lose and that the page
+// cannot keep for it (a reply being written, lines set aside with Up, a window with unsaved work,
+// a draft it could not store; the message box's text itself is kept across the reload, see
+// app.js _keepDraftForTap). Opening the link reloads the app, so a notification posted while there
+// is such work gets none and its tap goes the old way, which waits for the work (_afterCoverGone).
+const TAP_LINK_KEY = '/cryptirc/__tap-link';
+const tapMem = { device: null, hold: null };   // (null: nothing heard since this worker started)
+async function tapLinkState() {
+  if (tapMem.device != null && tapMem.hold != null) return { device: tapMem.device, hold: tapMem.hold };
+  try {
+    const rec = await newestRecord(await caches.open(DEVICE_LOCK_CACHE), TAP_LINK_KEY);
+    const st = rec ? JSON.parse(rec.text) : {};
+    return { device: tapMem.device != null ? tapMem.device : st.device === true, hold: tapMem.hold != null ? tapMem.hold : st.hold === true };
+  } catch (err) { return { device: tapMem.device === true, hold: tapMem.hold === true }; }
+}
+// `clients`: the windows open now, when known. Work can only be lost while the app is open: with
+// no app window (iOS ended it in the background), a hold reported earlier no longer counts.
+// (With a hold, the windows are looked up again — the app may have opened since — and a failed
+// lookup counts as open.)
+async function tapLinkOn(clients) {
+  const st = await withTimeout(tapLinkState(), 2000, { device: false, hold: true });
+  if (!(IOS_TAP_LINK || st.device)) return false;
+  if (!st.hold) return true;
+  let now = clients;
+  if (clients) now = await withTimeout(self.clients.matchAll({ type: 'window', includeUncontrolled: true }), 2000, null);
+  const appOpen = !now || now.some(c => appClientUrl(c));
+  return !appOpen;
+}
 function isAppPath(path) {
   return path === NAV_KEY || path === NAV_KEY.slice(0, -1);
 }
@@ -115,9 +177,9 @@ async function closeMessagePreviews() {
     for (const n of list || []) {
       if (!String(n.tag || '').startsWith('cryptirc:') || !showsMessageText(n)) continue;
       n.close();
-      await withTimeout(self.registration.showNotification(n.title || 'CryptIRC', {
+      await withTimeout(self.registration.showNotification(n.title || 'CryptIRC', withTapLink({
         body: LOCKED_BODY, tag: n.tag, silent: true, renotify: false, data: { ...(n.data || {}), hasText: false },
-      }), 2000, undefined);
+      }, false, true)), 2000, undefined);
     }
   } catch (err) { /* non-fatal */ }
 }
@@ -219,6 +281,15 @@ async function pruneQueryEntries() {
 // Allow the app to clear the notif-intent bridge on logout (audit #75), and sweep
 // any query-string navigation copies while at it.
 self.addEventListener('message', e => {
+  // The page's tap-link state (see TAP_LINK_KEY): the newest report counts.
+  if (e.data && e.data.type === 'tap_link') {
+    const v = versionOf(e.data.v, 'tap_link');
+    if (seen.tap_link != null && v <= seen.tap_link) return;   // stale
+    seen.tap_link = v;
+    tapMem.device = e.data.device === true; tapMem.hold = e.data.hold === true;
+    e.waitUntil(mustFinish(writeRecord(TAP_LINK_KEY, v, JSON.stringify({ device: tapMem.device, hold: tapMem.hold })), 4000).catch(() => {}));
+    return;
+  }
   if (e.data && e.data.type === 'clear_notif_intent') {
     e.waitUntil(Promise.all([caches.delete(NOTIF_INTENT_CACHE), pruneQueryEntries()]));
   }
@@ -398,10 +469,10 @@ self.addEventListener('push', e => {
     // The same alert without its text (a lock came in, or the first try failed or stalled).
     // (quiet: a replacement of an alert already up makes no second sound. Text only, no icon:
     // nothing to load that could hold it up; bounded too.)
-    const plain = (quiet, ownTag) => withTimeout(self.registration.showNotification(chat ? title : 'CryptIRC', {
+    const plain = (quiet, ownTag) => withTimeout(self.registration.showNotification(chat ? title : 'CryptIRC', withTapLink({
       body: chat ? LOCKED_BODY : 'New notification', tag: ownTag || tag,
       silent: !!(quiet || options.silent), renotify: false, data: { ...options.data, hasText: false },
-    }), 4000, undefined);
+    }, linkOn)), 4000, undefined);
     // A newer alert for this chat already up (a later push that was quicker): left alone.
     const newerUp = async () => {
       const now = await withTimeout(self.registration.getNotifications({ tag }), 2000, []);
@@ -409,11 +480,13 @@ self.addEventListener('push', e => {
     };
     // An older push that comes late does not replace a newer alert for the chat: its own tag.
     if (chat && await newerUp()) options.tag = tag + ':' + options.data.ts;
-    // A lock that came in while the browser listed its notifications counts too: the first
-    // notification carries no text then either.
+    // (The link is decided right before posting: a report of work that came in meanwhile counts.)
+    const linkOn = await tapLinkOn(clients);
+    // A lock that came in while the browser listed its notifications (or the link state was read)
+    // counts too: the first notification carries no text then either. Nothing is awaited after this.
     if (chat && !locked && lockedInMemory()) { options.body = LOCKED_BODY; options.data.hasText = false; }
     let posted = false;
-    const first = self.registration.showNotification(title, options).then(() => { posted = true; }, () => {});
+    const first = self.registration.showNotification(title, withTapLink(options, linkOn)).then(() => { posted = true; }, () => {});
     await withTimeout(first, 4000, undefined);
     // Never nothing: a plain alert when the browser refused it or has not shown it in time.
     // (A newer alert for this chat already up: the backup gets a tag of its own instead of
@@ -448,20 +521,9 @@ self.addEventListener('notificationclick', e => {
   const data    = e.notification.data || {};
   // Only ever open our own app URL. Notifications shown without data.url (e.g. the
   // diagnostic SW test) used to open '/cryptirc/undefined'.
-  const openUrl = new URL(NAV_KEY, self.location.origin);
-  // Build the open URL by passing conn_id and target as SEPARATE, individually
-  // URL-encoded query params instead of '/'-joining them. Joining was unsafe: a
-  // '/' inside conn_id or target could shift the boundary between the two fields
-  // (audit #77). app.js must read these distinct params.
-  //
-  // notificationclick query-param format (app.js must match):
-  //   ?conn=<encodeURIComponent(conn_id)>&target=<encodeURIComponent(target)>
-  //    [&ts=<ts>][&from=<encodeURIComponent(from)>]
-  if (data.conn_id) openUrl.searchParams.set('conn', data.conn_id);
-  if (data.target) openUrl.searchParams.set('target', data.target);
-  if (data.ts) openUrl.searchParams.set('ts', data.ts);
-  if (data.from) openUrl.searchParams.set('from', data.from);
-  if (Number(data.msg_id) > 0) openUrl.searchParams.set('mid', String(Number(data.msg_id)));
+  // conn_id and target go as SEPARATE, individually URL-encoded query params, never '/'-joined
+  // (a '/' inside either could shift the boundary between them, audit #77): see tapUrl.
+  const openUrl = new URL(tapUrl(data));
 
   // `t` tags this click: the page deletes the cache-bridge entry carrying the same
   // `t` once the postMessage arrives (extra field — older pages ignore it).
