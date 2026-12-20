@@ -10597,9 +10597,11 @@ async fn handle_command(
                 // IDENTIFY/REGISTER/GHOST/REGAIN, OPER, PASS) before logging, and
                 // never log message bodies — log only verb+target+byte-count. Use a
                 // char-safe truncation so a multibyte byte at the boundary can't panic.
-                // A private message's target at INFO would record who talks (or encrypts)
-                // with whom: those lines are logged at DEBUG only.
-                if is_private_message_line(&safe) {
+                // Message sends are not logged at INFO at all: a private message's target
+                // would record who talks (or encrypts) with whom, and a channel message's
+                // line would record when and how much a user posts where. They are logged
+                // at DEBUG only.
+                if is_message_line(&safe) {
                     tracing::debug!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
                 } else {
                     info!("[{}] SEND ({}B): {}", conn_id, safe.len(), redact_for_log(&safe));
@@ -14714,21 +14716,14 @@ fn prune_network_config_locks() {
     network_claim_locks().retain(|_, v| Arc::strong_count(v) > 1);
 }
 
-/// PRIVMSG / NOTICE / TAGMSG to a nick (not a channel).
-fn is_private_message_line(line: &str) -> bool {
+/// Any message-carrying line (PRIVMSG / NOTICE / TAGMSG / CPRIVMSG / CNOTICE / SQUERY),
+/// to a channel or to a nick. Used to keep message activity out of INFO logs.
+fn is_message_line(line: &str) -> bool {
     let mut line = line.trim_start();
     if let Some(r) = line.strip_prefix('@') { line = r.splitn(2, ' ').nth(1).unwrap_or("").trim_start(); }
     if let Some(r) = line.strip_prefix(':') { line = r.splitn(2, ' ').nth(1).unwrap_or("").trim_start(); }
-    let mut it = line.split_whitespace();
-    let verb = it.next().unwrap_or("").to_ascii_uppercase();
-    let target = it.next().unwrap_or("");
-    let is_channel = |t: &str| {
-        let chan = |x: &str| x.starts_with(['#', '&', '+', '!']);
-        // A channel, or a STATUSMSG form of one (`@#chan`, `+#chan`).
-        chan(t) || chan(t.trim_start_matches(['~', '&', '@', '%', '+']))
-    };
+    let verb = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
     matches!(verb.as_str(), "PRIVMSG" | "NOTICE" | "TAGMSG" | "CPRIVMSG" | "CNOTICE" | "SQUERY")
-        && !target.split(',').all(is_channel)
 }
 
 pub fn redact_for_log(line: &str) -> String {
@@ -15039,6 +15034,21 @@ mod ws_fix_tests {
         assert!(!r.contains("123456"), "{r}");
         let r = redact_for_log("IDENTIFY hunter2pass");
         assert!(!r.contains("hunter2pass"), "{r}");
+    }
+
+    #[test]
+    fn message_sends_are_kept_out_of_info_logs() {
+        // Channel and private messages alike go to DEBUG only.
+        for line in [
+            "PRIVMSG #dev :hello", "PRIVMSG bob :hi", "NOTICE #chan :x", "notice bob :x",
+            "TAGMSG #chan", "@+typing=active TAGMSG bob", ":me!u@h PRIVMSG #a,#b :x",
+            "  PRIVMSG @#ops :x", "CPRIVMSG bob #c :x", "CNOTICE bob #c :x", "SQUERY svc :x",
+        ] {
+            assert!(is_message_line(line), "{line}");
+        }
+        for line in ["JOIN #dev", "MODE #chan +o bob", "PING :x", "NICK new", "", "PRIVMSGX #a :b"] {
+            assert!(!is_message_line(line), "{line}");
+        }
     }
 
     #[test]
