@@ -26,8 +26,19 @@ test('HTTPS base paths and explicit HTTP loopback endpoints work; other plaintex
     assert.equal(normalizeServerUrl(`http://${host}:8080/chat`), null);
   }
   assert.equal(normalizeServerUrl(['https://chat.example.test/']), null);
+  assert.equal(normalizeServerUrl('https://chat.example.test/%70aste/item'), null);
+  assert.equal(normalizeServerUrl('https://chat.example.test/' + 'é'.repeat(700)), null);
+  const base = 'https://chat.example.test/';
+  const atLimit = base + 'a'.repeat(4096 - base.length);
+  assert.equal(normalizeServerUrl(atLimit), null, 'the saved URL must also fit with its trailing slash');
 });
 
+test('non-regular files fail closed for both profile stores', { skip: process.platform === 'win32' }, (t) => {
+  const file = profile(t);
+  fs.symlinkSync('/dev/null', file);
+  assert.equal(loadConfig(file).kind, 'damaged');
+  assert.equal(certpin.loadStore(file).kind, 'damaged');
+});
 test('only absent settings select the default; blocked and damaged settings are preserved', (t) => {
   const file = profile(t);
   assert.deepEqual(loadConfig(file), { kind: 'valid', config: {} });
@@ -120,7 +131,7 @@ test('native notification text and locator are bounded without breaking click me
 });
 
 
-test('packaged Linux refuses an unsandboxed launch before opening the profile', () => {
+test('packaged apps refuse unsandboxed launches before opening the profile', () => {
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   const exits = [];
   const app = {
@@ -129,12 +140,17 @@ test('packaged Linux refuses an unsandboxed launch before opening the profile', 
     exit: (code) => exits.push(code),
     getPath: () => assert.fail('The app accessed the profile before refusing launch'),
   };
-  vm.runInNewContext(`(function(){${main}\n})()`, {
-    require: (name) => { assert.equal(name, 'electron'); return { app }; },
-    process: { platform: 'linux' },
-    console: { error: () => {} },
-  });
-  assert.deepEqual(exits, [1]);
+  for (const platform of ['linux', 'win32', 'darwin']) {
+    for (const flag of [true, false]) {
+      app.commandLine.hasSwitch = (name) => flag && name === 'no-sandbox';
+      vm.runInNewContext(`(function(){${main}\n})()`, {
+        require: (name) => { assert.equal(name, 'electron'); return { app }; },
+        process: { platform, env: flag ? {} : { ELECTRON_DISABLE_SANDBOX: '1' } },
+        console: { error: () => {} },
+      });
+    }
+  }
+  assert.deepEqual(exits, [1, 1, 1, 1, 1, 1]);
 });
 
 test('Linux AppImage desktop entry does not request sandbox bypass', () => {

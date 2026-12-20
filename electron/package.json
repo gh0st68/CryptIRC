@@ -1,7 +1,7 @@
 {
   "name": "cryptirc",
-  "version": "0.5.55",
-  "description": "CryptIRC — Encrypted IRC Client",
+  "version": "1.0.0",
+  "description": "CryptIRC Desktop: encrypted IRC client",
   "main": "main.js",
   "author": "gh0st",
   "license": "MIT",
@@ -12,7 +12,7 @@
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
     "build:mac": "electron-builder --mac",
-    "publish": "electron-builder --publish always"
+    "test:smoke": "test/run-smoke.sh"
   },
   "build": {
     "appId": "com.cryptirc.app",
@@ -22,6 +22,8 @@
       "preload.js",
       "policy.js",
       "certpin.js",
+      "update.js",
+      "autostart.js",
       "icons/**",
       "package.json"
     ],
@@ -34,16 +36,11 @@
       "enableNodeCliInspectArguments": false,
       "grantFileProtocolExtraPrivileges": false
     },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "gh0st68",
-        "repo": "CryptIRC"
-      }
-    ],
+    "publish": null,
     "win": {
       "target": "nsis",
-      "icon": "icons/icon.ico"
+      "icon": "icons/icon.ico",
+      "artifactName": "CryptIRC-Desktop-Setup-${version}.${ext}"
     },
     "appImage": {
       "executableArgs": []
@@ -64,15 +61,27 @@
         }
       ],
       "icon": "icons/icon.png",
-      "category": "public.app-category.social-networking"
+      "category": "public.app-category.social-networking",
+      "artifactName": "CryptIRC-Desktop-${version}-${arch}-mac.${ext}",
+      "identity": null,
+      "extendInfo": {
+        "NSHumanReadableCopyright": ""
+      }
     },
     "nsis": {
       "oneClick": true,
       "allowToChangeInstallationDirectory": false
-    }
+    },
+    "copyright": "",
+    "artifactName": "CryptIRC-Desktop-${version}.${ext}",
+    "forceCodeSigning": false
   },
   "devDependencies": {
-    "electron": "^44.10.1",
-    "electron-builder": "^26.17.0"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "overrides": {
+    "tar": "^8.1.10",
+    "semver@>=7.0.0 <7.8.6": "^7.8.6"
   }
 }

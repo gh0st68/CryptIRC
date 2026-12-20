@@ -15,6 +15,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const { TextDecoder } = require('node:util');
+const { readProfileFile } = require('./policy');
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const STORE_VERSION = 1;
@@ -87,7 +88,7 @@ function emptyStore(kind) { return { kind, version: STORE_VERSION, pins: Object.
 // for recovery, and never let a partial parse drop another server's pin.
 function loadStore(file) {
   let raw;
-  try { raw = fs.readFileSync(file); } catch (err) {
+  try { raw = readProfileFile(file); } catch (err) {
     if (err.code === 'ENOENT') {
       // A dangling symlink is existing data, not an absent store.
       try { fs.lstatSync(file); }

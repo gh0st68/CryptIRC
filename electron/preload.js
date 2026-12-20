@@ -5,11 +5,16 @@ const { contextBridge, ipcRenderer } = require('electron');
 if (process.isMainFrame) {
   const api = { isElectron: true };
   if (window.location.protocol === 'data:') {
-    const kind = ['setup', 'error', 'cert-changed'].find((page) => window.location.href.startsWith(
+    const kind = ['setup', 'error', 'cert-changed', 'proxy'].find((page) => window.location.href.startsWith(
       'data:text/html;charset=utf-8,' + encodeURIComponent(`<!--cryptirc:${page}-->`)));
     if (kind === 'setup') {
       api.setupSubmit = (url) => ipcRenderer.send('setup-url', url);
       api.setupQuit = () => ipcRenderer.send('setup-quit');
+    } else if (kind === 'proxy') {
+      // Plain data only: the main process validates it again.
+      api.proxySubmit = (v) => ipcRenderer.send('proxy-submit', v?.mode === 'direct' ? { mode: 'direct' } :
+        v?.mode === 'socks5' ? { mode: v.mode, host: v.host, port: v.port } : null);
+      api.proxyCancel = () => ipcRenderer.send('proxy-cancel');
     } else if (kind === 'error' || kind === 'cert-changed') {
       api.retryLoad = () => ipcRenderer.send('retry-load');
       api.changeServer = () => ipcRenderer.send('change-server');
